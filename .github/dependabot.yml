@@ -1,0 +1,63 @@
+# Dependabot version updates (security updates are toggled in repo settings).
+version: 2
+updates:
+
+- package-ecosystem: github-actions
+  directory: /
+  schedule:
+    interval: weekly
+    day: monday
+  open-pull-requests-limit: 5
+  labels:
+  - dependencies
+  - github-actions
+  - no changelog
+  commit-message:
+    prefix: ci(deps)
+  cooldown:
+    default-days: 7
+  groups:
+    actions-minor-patch:
+      update-types:
+      - minor
+      - patch
+
+- package-ecosystem: pip
+  directory: /
+  schedule:
+    interval: weekly
+    day: monday
+  open-pull-requests-limit: 5
+  labels:
+  - dependencies
+  - python
+  - no changelog
+  commit-message:
+    prefix: deps(pip)
+  cooldown:
+    default-days: 7
+  groups:
+    pip-minor-patch:
+      update-types:
+      - minor
+      - patch
+
+- package-ecosystem: docker
+  directory: /
+  schedule:
+    interval: weekly
+    day: monday
+  open-pull-requests-limit: 5
+  labels:
+  - dependencies
+  - docker
+  - no changelog
+  commit-message:
+    prefix: deps(docker)
+  cooldown:
+    default-days: 7
+  groups:
+    docker-minor-patch:
+      update-types:
+      - minor
+      - patch

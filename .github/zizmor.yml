@@ -1,0 +1,41 @@
+# zizmor configuration — the CI supply-chain auditor run by quality.yml.
+#
+# Everything zizmor reports is on by default. This file records the places where
+# the default disagrees with a deliberate decision in this repo, and why.
+rules:
+
+  # Pin third-party actions to release tags (kept current by Dependabot/Renovate),
+  # and kubed-io/actions + duplocloud/version-bump to @main.
+  unpinned-uses:
+    config:
+      policies:
+        kubed-io/*: ref-pin
+        duplocloud/*: ref-pin
+        "*": ref-pin
+
+  # Local reusable workflow calls (./.github/workflows/x.yml) are intentional.
+  self-repository:
+    ignore:
+    - publish.yml
+    - pr.yml
+
+  # pr.yml and the agent workflows forward secrets to reusable workflows by design.
+  secrets-inherit:
+    ignore:
+    - pr.yml
+    - agent-issue.yml
+    - agent-pr.yml
+    - agent-review.yml
+    - agent-renovate.yml
+
+  # publish.yml needs persisted credentials for duplocloud/version-bump to commit
+  # and tag main; wiki.yml needs them to push inside the wiki/ submodule.
+  artipacked:
+    ignore:
+    - publish.yml
+    - wiki.yml
+
+  # softprops/action-gh-release is the house standard across kubed-io repos.
+  superfluous-actions:
+    ignore:
+    - publish.yml

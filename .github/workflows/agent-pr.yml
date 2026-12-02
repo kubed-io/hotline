@@ -1,0 +1,26 @@
+name: 🛠️ Agent · Pull Request
+
+# The plan and code agents on a PR from an issue: kubed-io/actions' agent-pr.yml says what
+# they do.
+
+on:
+  # n8n sends these (Agent flow · intake)
+  repository_dispatch:
+    types: [agent-code, agent-route]
+
+permissions: {}
+
+jobs:
+  agent:
+    name: Agent
+    uses: kubed-io/actions/.github/workflows/agent-pr.yml@main
+    with:
+      wiki: wiki
+    secrets: inherit
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+      checks: read
+      security-events: read

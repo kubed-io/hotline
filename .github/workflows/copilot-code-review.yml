@@ -1,0 +1,45 @@
+name: Copilot Code Review
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+    - .github/workflows/copilot-code-review.yml
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+    paths:
+    - .github/workflows/copilot-code-review.yml
+
+permissions:
+  contents: read
+
+jobs:
+
+  copilot-setup-steps:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Copilot Review Setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+
+    - name: Not on a Draft
+      if: github.event_name == 'dynamic'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        number=$(jq -r '.inputs.COPILOT_AGENT_PULL_REQUEST_NUMBER // empty' "$GITHUB_EVENT_PATH")
+        case "$number" in ''|*[!0-9]*) exit 0 ;; esac
+        if [ "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq .draft)" = true ]; then
+          echo "::notice::#${number} is a draft: Copilot reviews it once it is ready"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/cancel"
+          sleep 300
+        fi
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false

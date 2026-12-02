@@ -1,0 +1,72 @@
+name: 🧹 Lint
+
+# Static gates: dependency vulnerability audit (pip-audit) and Dockerfile lint (hadolint).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+
+  deps:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Setup Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+        cache: pip
+        cache-dependency-path: pyproject.toml
+
+    - name: Install Runtime Dependencies
+      run: pip install --editable ".[telemetry]"
+
+    - name: Freeze Runtime Dependencies
+      run: pip freeze --exclude-editable > requirements.txt
+
+    - name: Audit Dependencies
+      uses: pypa/gh-action-pip-audit@v1.1.0
+      with:
+        inputs: requirements.txt
+        summary: true
+
+    - name: Upload Resolved Dependencies
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: requirements-lock
+        path: requirements.txt
+        if-no-files-found: error
+
+  docker:
+    name: Dockerfile Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Lint Dockerfile
+      uses: hadolint/hadolint-action@v3.5.0
+      with:
+        dockerfile: Dockerfile
+        failure-threshold: warning

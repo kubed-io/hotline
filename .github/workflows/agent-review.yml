@@ -1,0 +1,25 @@
+name: 🔍 Agent · Review
+
+# The review agent and the `Agent review` status: kubed-io/actions' agent-review.yml says
+# what they do.
+
+on:
+  # pr.yml's Checks job sends it, for an `agent` PR only
+  repository_dispatch:
+    types: [agent-review]
+
+permissions: {}
+
+jobs:
+  agent:
+    name: Agent
+    uses: kubed-io/actions/.github/workflows/agent-review.yml@main
+    secrets: inherit
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      checks: read
+      security-events: read

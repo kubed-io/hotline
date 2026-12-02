@@ -1,0 +1,179 @@
+name: 📖 Wiki
+
+# Regenerates and publishes generated wiki pages from the live hotline server.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+    - kubed/**
+    - wiki
+    - scripts/generate_wiki.py
+    - .github/workflows/wiki.yml
+    - pyproject.toml
+  push:
+    branches: [main, 'issue-*']
+    paths:
+    - kubed/**
+    - wiki
+    - scripts/generate_wiki.py
+    - .github/workflows/wiki.yml
+    - pyproject.toml
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push to the wiki
+        type: boolean
+        required: false
+        default: true
+  workflow_call:
+    inputs:
+      push:
+        description: Push to the wiki
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: Git tag to generate the wiki from (empty = the triggering ref)
+        type: string
+        required: false
+        default: ''
+
+concurrency:
+  group: wiki-${{ github.ref }}
+
+jobs:
+
+  wiki:
+    name: Publish Wiki
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      PUSH: ${{ ((github.event_name == 'push' && github.ref_name == 'main') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.push)) && 'true' || 'false' }}
+      FAMILY: ${{ github.event_name == 'push' && github.ref_name != 'main' }}
+    steps:
+
+    - name: Authenticate to GCP
+      if: env.PUSH == 'true'
+      uses: google-github-actions/auth@v3
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: github@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
+
+    - name: Get secrets
+      id: secrets
+      if: env.PUSH == 'true'
+      uses: google-github-actions/get-secretmanager-secrets@v3
+      with:
+        secrets: |-
+          github_app:${{ vars.GCP_PROJECT }}/github-app
+
+    - name: Mint kubed.io app token
+      id: app-token
+      if: env.PUSH == 'true'
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ fromJson(steps.secrets.outputs.github_app).github_app_client_id }}
+        private-key: ${{ fromJson(steps.secrets.outputs.github_app).github_app_private_key }}
+        permission-contents: write
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ inputs.tag }}
+        submodules: true
+        persist-credentials: true
+
+    - name: Bring the Wiki's Master In
+      id: master
+      if: env.PUSH == 'true'
+      working-directory: wiki
+      run: |
+        git fetch --quiet --unshallow origin 2>/dev/null || git fetch --quiet origin
+        git fetch --quiet origin master
+        if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            merge --no-edit -X ours -m "Merge the wiki's master into ${GITHUB_SHA:0:8}'s pin" FETCH_HEAD
+        fi
+        if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+          echo "unpublished=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Python
+      if: env.FAMILY != 'true'
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+
+    - name: Install
+      if: env.FAMILY != 'true'
+      run: pip install .
+
+    - name: Generate
+      if: env.FAMILY != 'true'
+      run: python scripts/generate_wiki.py
+
+    - name: Diff
+      id: diff
+      if: env.FAMILY != 'true'
+      working-directory: wiki
+      run: |
+        git add -A
+        if git diff --cached --quiet; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "The wiki is already current." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        echo "changed=true" >> "$GITHUB_OUTPUT"
+        {
+          echo "## Wiki changes"
+          echo ""
+          echo '```'
+          git diff --cached --stat
+          echo '```'
+          if [[ "$PUSH" != "true" ]]; then
+            echo ""
+            echo "_Not published — this run does not push._"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Push
+      if: env.PUSH == 'true' && (steps.diff.outputs.changed == 'true' || steps.master.outputs.unpublished == 'true')
+      working-directory: wiki
+      env:
+        SHA: ${{ github.sha }}
+        CHANGED: ${{ steps.diff.outputs.changed }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        if [ "$CHANGED" = "true" ]; then
+          git commit -m "Regenerate from ${SHA:0:8}"
+        fi
+        git push origin HEAD:master
+
+    - name: Record the Submodule Pointer
+      if: env.PUSH == 'true' && (steps.diff.outputs.changed == 'true' || steps.master.outputs.unpublished == 'true')
+      env:
+        TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        if git diff --quiet -- wiki; then
+          exit 0
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        remote="https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+        git fetch origin "$GITHUB_REF_NAME"
+        git checkout -B "$GITHUB_REF_NAME" FETCH_HEAD
+        git add wiki
+        git commit -m "chore: bump wiki submodule [skip ci]"
+        git push "$remote" "HEAD:${GITHUB_REF_NAME}"
+
+    - name: Bring the Open PRs Up to Date
+      if: ${{ !cancelled() && env.FAMILY == 'true' }}
+      uses: kubed-io/actions/pr-update@main
+      with:
+        client-id: ${{ vars.GH_CLIENT_ID }}
+        private-key: ${{ secrets.GH_APP_KEY }}

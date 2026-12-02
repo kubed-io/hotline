@@ -1,0 +1,122 @@
+[project]
+name = "kubed-hotline"
+description = "An A2A and MCP hub that bridges interactive coding agents with cluster and remote agentic backends."
+readme = "README.md"
+dynamic = ["version"]
+requires-python = ">=3.11"
+keywords = ["a2a", "mcp", "agents", "fastmcp", "ai"]
+license = "MIT"
+license-files = ["LICENSE"]
+# One entry per interpreter CI actually sweeps, so the metadata and
+# .github/workflows/test.yml make the same claim. A bare "Python :: 3" tells an
+# installer nothing it can act on.
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+  "Typing :: Typed",
+]
+authors = [{ name = "kubed-io" }]
+maintainers = [{ name = "kubed-io" }]
+dependencies = [
+  # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
+  # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
+  "kubed-mcp>=0.6.0,<0.7",
+  # Imported directly for custom HTTP routes (/health). Arrives with fastmcp today;
+  # declared because routes.py/app.py imports it directly.
+  "starlette>=0.48",
+]
+
+[project.optional-dependencies]
+# Profiles to Pyroscope, and traces and metrics over OpenTelemetry. The image
+# installs it (Dockerfile's --extra telemetry) and nothing else does, so a plain
+# install carries no profiler unless asked for. kubed-mcp owns the pins.
+telemetry = ["kubed-mcp[telemetry]>=0.6.0,<0.7"]
+build = [
+  "setuptools_scm",
+  "build",
+  "wheel",
+  # Validates the built distribution's metadata before it can become a rejected
+  # upload to a package index. Used by .github/workflows/package.yml.
+  "twine",
+]
+test = [
+  "pytest",
+  "pytest-asyncio",
+  "ruff",
+  "uvicorn",
+  "httpx",
+  "pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["setuptools>=77.0.3", "setuptools_scm[toml]>=6.2"]
+build-backend = "setuptools.build_meta"
+
+[project.urls]
+Homepage = "https://github.com/kubed-io"
+Repository = "https://github.com/kubed-io/hotline"
+Issues = "https://github.com/kubed-io/hotline/issues"
+Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
+
+[project.scripts]
+hotline = "kubed.hotline.main:main"
+
+[tool.setuptools_scm]
+
+[tool.setuptools]
+# Every package, spelled out. `kubed` is a PEP 420 namespace with no __init__.py,
+# so it is never listed: naming only `kubed.hotline` and below keeps the namespace
+# open for kubed.mcp, kubed.mcp_kb and kubed.selenium_flow.
+packages = [
+  "kubed.hotline",
+]
+
+[tool.setuptools.package-data]
+"kubed.hotline" = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "6.0"
+asyncio_mode = "auto"
+addopts = "--verbose"
+testpaths = ["tests"]
+markers = [
+  "unit: mark a test as a unit test",
+  "integration: mark a test as an integration test",
+]
+
+[tool.ruff]
+# The oldest interpreter supported, so ruff flags what would break there.
+target-version = "py311"
+
+[tool.ruff.format]
+# Python only: keep ruff from reformatting code blocks in Markdown and the wiki.
+exclude = ["*.md", "wiki/**"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W",   # pycodestyle
+  "F",        # pyflakes
+  "I",        # import sorting
+  "UP",       # constructs a newer supported Python does better
+  "B",        # bugbear
+  "SIM",      # simplifications
+  "C4",       # comprehensions
+  "PIE",      # small dead weight
+  "PTH",      # pathlib over os.path
+  "RET",      # return-flow noise
+  "RUF",      # ruff's own, incl. RUF100 for noqas that stopped applying
+  "BLE",      # blind except: each one must carry a noqa saying why
+]
+
+[tool.ruff.lint.per-file-ignores]
+# A long, specific assertion message is the point of a test.
+"tests/*" = ["E501"]
+"scripts/generate_wiki.py" = ["E402"]

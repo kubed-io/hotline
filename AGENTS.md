@@ -1,0 +1,55 @@
+# AGENTS.md
+
+Lightweight guide for coding agents working in `kubed-io/hotline`. Keep this file short,
+concrete, and current — add a bullet under **Learned invariants** whenever a PR establishes
+a rule that is easy to break by accident.
+
+## What this repo is
+
+`hotline` (`kubed-hotline`, package `kubed.hotline`, CLI `hotline`, image `kubed/hotline`)
+is an A2A + MCP hub built on `kubed-mcp` (`kubed-io/quick-mcp`). It serves MCP and A2A on
+the front and normalizes heterogeneous agentic backends into an A2A-style model.
+
+Design context lives in the wiki submodule (`wiki/Architecture.md`).
+
+## Layout
+
+| Path | Owns |
+|---|---|
+| `kubed/hotline/app.py` | `QuickMCP` server wiring, MCP tools, and HTTP routes (`/health`) |
+| `kubed/hotline/main.py` | `hotline` CLI entry point, env/flag parsing, logging setup |
+| `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
+| `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
+| `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
+| `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`) |
+
+## Non-negotiable rules
+
+1. **PEP 420 namespace:** `kubed/` must NEVER have an `__init__.py`. Every subpackage under
+   `kubed/hotline` must be explicitly listed in `[tool.setuptools].packages` in
+   `pyproject.toml`. `tests/test_packaging.py` enforces both.
+2. **FastMCP through `kubed.mcp`:** Import FastMCP/MCP symbols through `kubed.mcp` rather
+   than pinning `fastmcp` directly. `kubed-mcp` owns the FastMCP pin.
+3. **Python 3.11 floor:** PRs test on 3.11 and 3.14; `main` and releases sweep 3.11–3.14.
+   Avoid 3.12+ syntax.
+4. **Wiki stays in sync:** Whenever tools or documented surfaces change, run
+   `python scripts/generate_wiki.py`. Hand-written prose for generated pages goes in
+   `wiki/notes/<Page>.notes.md` (never `wiki/notes/<Page>.md`, which shadows the page).
+5. **Changelog discipline:** Only edit `[Unreleased]` in `CHANGELOG.md` (short, user-facing
+   lines). Never edit released sections or bump versions by hand. Internal-only PRs use the
+   `no changelog` label.
+6. **Public repository hygiene:** Never commit homelab hostnames, personal emails, internal
+   cluster domains, or credentials. Use `example.com` in examples and docs.
+
+## Local verification
+
+```bash
+pip install -e ".[test,build]"
+ruff check .
+pytest
+python scripts/generate_wiki.py --check
+```
+
+## Learned invariants
+
+- _(Add concise, permanent rules here as the architecture grows.)_

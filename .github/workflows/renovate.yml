@@ -1,0 +1,22 @@
+name: 🐙 Renovate
+
+# New versions of everything this repo pins, on the Dependency Dashboard issue.
+on:
+  issues:
+    types:
+    - edited
+  push:
+    branches:
+    - main
+  schedule:
+  # Unique day/hour slot across kubed-io repos
+  - cron: 0 14 * * 6
+  workflow_dispatch:
+
+jobs:
+  renovate:
+    name: Renovate
+    uses: kubed-io/actions/.github/workflows/renovate.yml@main
+    permissions:
+      contents: read
+      id-token: write

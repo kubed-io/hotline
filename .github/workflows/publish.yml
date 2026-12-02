@@ -1,0 +1,236 @@
+name: 🧬 Publish Version
+
+# Manual, intentional release:
+#   test    → full 3.11 → 3.14 matrix
+#   version → roll CHANGELOG [Unreleased], commit + tag on main
+#   image   → build and push kubed/hotline:<tag>
+#   package → build sdist + wheel → GHA artifact
+#   wiki    → regenerate and publish the wiki from that tag
+#   release → download package artifact and cut the GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Version to bump to
+        default: patch
+        type: choice
+        options:
+        - patch
+        - minor
+        - major
+        - premajor
+        - preminor
+        - prepatch
+      push:
+        description: Push changes and create release
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+
+  test:
+    name: Test
+    uses: ./.github/workflows/test.yml
+
+  version:
+    name: Version
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+
+    - name: Validate Branch
+      if: inputs.push
+      env:
+        REF: ${{ github.ref_name }}
+      run: |
+        if [[ "$REF" != "main" ]]; then
+          echo "::error::Releases can only be pushed from main. Current ref: $REF"
+          exit 1
+        fi
+
+    - name: Authenticate to GCP
+      uses: google-github-actions/auth@v3
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: github@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
+
+    - name: Get secrets
+      id: secrets
+      uses: google-github-actions/get-secretmanager-secrets@v3
+      with:
+        secrets: |-
+          github_app:${{ vars.GCP_PROJECT }}/github-app
+
+    - name: Mint kubed.io app token
+      id: app-token
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ fromJson(steps.secrets.outputs.github_app).github_app_client_id }}
+        private-key: ${{ fromJson(steps.secrets.outputs.github_app).github_app_private_key }}
+        permission-contents: write
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        token: ${{ steps.app-token.outputs.token }}
+
+    - name: Bump Version
+      id: bump
+      uses: duplocloud/version-bump@main
+      with:
+        version: ${{ inputs.action }}
+        push: ${{ inputs.push }}
+        token: ${{ steps.app-token.outputs.token }}
+
+    - name: Save the Release Notes
+      env:
+        NOTES: ${{ steps.bump.outputs.release-notes }}
+      run: |
+        mkdir -p notes
+        printf '%s\n' "$NOTES" > notes/release-notes.md
+        if [[ ! -s notes/release-notes.md || -z "$(tr -d '[:space:]' < notes/release-notes.md)" ]]; then
+          echo "::error::The release notes came back empty. Add entries under [Unreleased] in CHANGELOG.md."
+          exit 1
+        fi
+        echo "Release notes: $(wc -l < notes/release-notes.md) lines." >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload the Release Notes
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-notes
+        path: notes/release-notes.md
+        retention-days: 1
+
+  image:
+    name: Publish Image
+    needs: version
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/image.yml
+    with:
+      tag: ${{ inputs.push && needs.version.outputs.tag || '' }}
+      push: ${{ inputs.push }}
+
+  package:
+    name: Package
+    needs: version
+    uses: ./.github/workflows/package.yml
+    with:
+      tag: ${{ inputs.push && needs.version.outputs.tag || '' }}
+
+  wiki:
+    name: Publish Wiki
+    needs: version
+    if: inputs.push
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/wiki.yml
+    with:
+      push: true
+      tag: ${{ needs.version.outputs.tag }}
+
+  release:
+    name: Release
+    needs:
+    - version
+    - image
+    - package
+    if: inputs.push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+
+    - name: Download Package
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ needs.package.outputs.package }}
+        path: dist
+
+    - name: Download the Release Notes
+      uses: actions/download-artifact@v8
+      with:
+        name: release-notes
+        path: notes
+
+    - name: Show Release Assets
+      run: ls -l dist notes
+
+    - name: Compose the Release Body
+      env:
+        SERVER: ${{ github.server_url }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        TAG: ${{ needs.version.outputs.tag }}
+        WHEEL: ${{ needs.package.outputs.wheel }}
+      run: |
+        {
+          echo "[![Publish](${SERVER}/${REPO}/actions/workflows/publish.yml/badge.svg)](${SERVER}/${REPO}/actions/runs/${RUN_ID})"
+          echo "[![Image Builder](${SERVER}/${REPO}/actions/workflows/image.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/image.yml)"
+          echo "[![Test](${SERVER}/${REPO}/actions/workflows/test.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/test.yml)"
+          echo "[![Quality](${SERVER}/${REPO}/actions/workflows/quality.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/quality.yml)"
+          echo
+          cat notes/release-notes.md
+          echo
+          echo "## Container image"
+          echo
+          echo '```sh'
+          echo "docker pull kubed/hotline:${TAG}"
+          echo '```'
+          echo
+          echo "## Python package"
+          echo
+          echo "The wheel and sdist are attached to this release:"
+          echo
+          echo '```sh'
+          echo "pip install ${SERVER}/${REPO}/releases/download/${TAG}/${WHEEL}"
+          echo '```'
+          echo
+          echo "Or straight from the tag:"
+          echo
+          echo '```sh'
+          echo "pip install git+${SERVER}/${REPO}.git@${TAG}"
+          echo '```'
+          echo
+          echo "The manual is the [wiki](${SERVER}/${REPO}/wiki)."
+        } > body.md
+        cat body.md >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v3.0.4
+      with:
+        name: ${{ needs.version.outputs.tag }}
+        tag_name: ${{ needs.version.outputs.tag }}
+        prerelease: ${{ contains(needs.version.outputs.tag, '-') }}
+        body_path: body.md
+        files: |
+          dist/${{ needs.package.outputs.sdist }}
+          dist/${{ needs.package.outputs.wheel }}
+
+    - name: Summary
+      env:
+        TAG: ${{ needs.version.outputs.tag }}
+        VERSION: ${{ needs.package.outputs.version }}
+        WHEEL: ${{ needs.package.outputs.wheel }}
+      run: |
+        cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+        ## Publish
+
+        - **Tag**: \`${TAG}\`
+        - **Version**: \`${VERSION}\`
+        - **Image**: \`kubed/hotline:${TAG}\`
+        - **Wheel**: \`${WHEEL}\`
+        EOF

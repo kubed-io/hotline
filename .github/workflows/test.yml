@@ -1,0 +1,54 @@
+name: 🧪 Test
+
+# Unit tests across the supported Python range (3.11 + 3.14 on PRs; 3.11 → 3.14 on main & releases).
+
+on:
+  push:
+    branches: [main]
+    paths:
+    - kubed/**
+    - tests/**
+    - scripts/**
+    - pyproject.toml
+    - .github/workflows/test.yml
+  workflow_dispatch:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11", "3.14"]') || fromJSON('["3.11", "3.12", "3.13", "3.14"]') }}
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        submodules: true
+
+    - name: Setup Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
+
+    - name: Install
+      run: pip install ".[test]"
+
+    - name: Lint
+      run: ruff check .
+
+    - name: Test
+      run: pytest
