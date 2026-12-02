@@ -1,0 +1,32 @@
+# Local build + smoke test for the kubed/hotline image. `docker buildx bake`
+# reads the build block below — that is what CI runs, so the tag list and
+# x-bake settings here are the release configuration, not just local convenience.
+services:
+  hotline:
+    image: &image kubed/hotline:latest
+    build:
+      context: .
+      target: runner
+      args:
+        PY_VERSION: ${PY_VERSION:-3.14}
+        # build-image's `fresh` lookup: a kubed-mcp release reinstalls the dependency layer
+        DEPS_FRESH: ${DEPS_FRESH:-}
+      tags:
+      - *image
+      - kubed/hotline:${GIT_SHA:-latest}
+      - kubed/hotline:${GIT_REF:-latest}
+      - kubed/hotline:${GIT_TAG:-latest}
+      x-bake:
+        platforms:
+        - linux/amd64
+        - linux/arm64
+        cache-to: type=gha,mode=max,scope=hotline
+        cache-from: type=gha,scope=hotline
+    container_name: hotline
+    restart: no
+    ports:
+    - 8000:8000
+    environment:
+      TRANSPORT: ${TRANSPORT:-http}
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-8000}

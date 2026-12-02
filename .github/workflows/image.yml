@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
     - Dockerfile
+    - docker-compose.yaml
     - pyproject.toml
     - .github/workflows/image.yml
     - kubed/**
