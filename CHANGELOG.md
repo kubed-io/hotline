@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
+- `hotline schema` prints the config's JSON Schema, and `hotline --help` lists every setting with its env var and flag.
+
+### Changed
+
+- The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`, which answer "not implemented" until Epic 1 lands.
+- The image no longer sets `TRANSPORT`, `HOST` or `PORT`, so a mounted config file's values apply.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

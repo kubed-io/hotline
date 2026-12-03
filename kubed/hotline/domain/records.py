@@ -1,0 +1,56 @@
+"""What the hub keeps: a task and a conversation's cursor (DOM-8, DOM-9)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .content import Artifact, Message, PendingInput
+from .states import TaskState
+
+STRICT = ConfigDict(extra="forbid")
+
+
+class TaskRecord(BaseModel):
+    """One task, as stored. ``backend_state`` never leaves the hub."""
+
+    model_config = STRICT
+
+    task_id: str
+    context_id: str
+    agent: str
+    caller: str
+    state: TaskState
+    version: int = Field(0, description="Raised by one on every write.")
+    turn: int = Field(0, description="The turn running or last run, from 1.")
+    runner_key: str | None = Field(
+        None, description="The Docket key running the current turn (STA-9)."
+    )
+    status_message: str | None = None
+    messages: list[Message] = Field(default_factory=list)
+    artifacts: list[Artifact] = Field(default_factory=list)
+    pending_inputs: list[PendingInput] = Field(default_factory=list)
+    backend_state: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+
+
+class ContextRecord(BaseModel):
+    """A conversation with one agent, keyed by ``(caller, agent, context_id)``."""
+
+    model_config = STRICT
+
+    latest_task_id: str
+    backend_cursor: str | None = None
+    updated_at: str
+
+
+class TaskPage(BaseModel):
+    """One page of a caller's tasks, newest first."""
+
+    model_config = STRICT
+
+    tasks: list[TaskRecord]
+    next_page_token: str = ""
+    total: int

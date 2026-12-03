@@ -48,12 +48,10 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 
 # Fail the build if any dependency or telemetry wheel cannot load on -slim.
-RUN python -c "import pyroscope, opentelemetry.sdk; from kubed.hotline import create_app"
+RUN python -c "import pyroscope, opentelemetry.sdk; from kubed.hotline.main import cli"
 
-ENV TRANSPORT=http \
-    HOST=0.0.0.0 \
-    PORT=8000
-
+# No TRANSPORT, HOST or PORT here: env beats a mounted config.yaml, so a baked
+# default would shadow the file. The defaults are the serving section's (PKG-10).
 EXPOSE 8000
 # Numeric UID so Kubernetes runAsNonRoot can verify the container without lookup.
 USER 65534

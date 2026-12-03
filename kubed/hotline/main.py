@@ -1,95 +1,72 @@
-"""Entry point for the ``hotline`` console script."""
+"""The entry point: Hotline's components, handed to kubed-mcp.
+
+This file is the whole composition. ``components()`` is what the server is made of,
+``build`` makes the server from a loaded config, and ``cli`` is the console script.
+The command word, ``--help``, loading the config, the exit codes and ``run()`` are
+kubed-mcp's (``upstream.cli`` until its ``Cli`` ships).
+"""
 
 from __future__ import annotations
 
-import argparse
-import logging
-import os
-import sys
-import time
-from collections.abc import Sequence
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
-from .app import create_app, package_version
+from kubed.mcp import Component, LoadedConfig, load_config
 
-THIRD_PARTY_LOGGERS = (
-    "fastmcp",
-    "mcp",
-    "uvicorn",
-    "uvicorn.error",
-    "uvicorn.access",
+from .components import (
+    A2AComponent,
+    BackendsComponent,
+    HttpComponent,
+    HubComponent,
+    McpComponent,
 )
+from .config import SECTIONS
+from .names import HEADER_PREFIX, SERVER_NAME, package_version
+from .upstream.cli import Cli
+from .upstream.health import Health
+
+if TYPE_CHECKING:
+    from kubed.mcp import QuickMCP
 
 
-def configure_logging(level: str) -> None:
-    """Configure one stderr handler and format across hotline and its libraries."""
-    handler = logging.StreamHandler(sys.stderr)
-    formatter = logging.Formatter(
-        "%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%dT%H:%M:%SZ"
+def components() -> tuple[Component, ...]:
+    """New instances each call: one load builds one server."""
+    own = (
+        BackendsComponent(),
+        HubComponent(),
+        McpComponent(),
+        A2AComponent(),
+        HttpComponent(),
     )
-    formatter.converter = time.gmtime
-    handler.setFormatter(formatter)
-    root = logging.getLogger()
-    root.handlers[:] = [handler]
-    root.setLevel(level)
-    for name in THIRD_PARTY_LOGGERS:
-        logger = logging.getLogger(name)
-        logger.handlers.clear()
-        logger.propagate = True
-        logger.setLevel(logging.NOTSET)
+    # kubed-mcp's health built-in sees every component by itself. Until it ships,
+    # the stand-in is told which ones report.
+    return (*own, Health(own, version=package_version()))
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser, with environment defaults."""
-    parser = argparse.ArgumentParser(
-        prog="hotline",
-        description="Run the hotline A2A and MCP hub.",
+def build(loaded: LoadedConfig) -> QuickMCP:
+    """The server over a loaded config. Everything else is the components'."""
+    from kubed.mcp import QuickMCP
+
+    return QuickMCP(
+        SERVER_NAME,
+        loaded=loaded,
+        header_prefix=HEADER_PREFIX,
+        version=package_version(),
     )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {package_version()}",
-    )
-    parser.add_argument(
-        "--transport",
-        default=os.environ.get("TRANSPORT", "http"),
-        choices=("http", "stdio"),
-        help="MCP transport to serve (env: TRANSPORT, default: http).",
-    )
-    parser.add_argument(
-        "--host",
-        default=os.environ.get("HOST", "0.0.0.0"),
-        help="Bind host for HTTP transport (env: HOST, default: 0.0.0.0).",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("PORT", "8000")),
-        help="Bind port for HTTP transport (env: PORT, default: 8000).",
-    )
-    parser.add_argument(
-        "--log-level",
-        default=os.environ.get("LOG_LEVEL", "INFO"),
-        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
-        help="Logging verbosity (env: LOG_LEVEL, default: INFO).",
-    )
-    return parser
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point for the ``hotline`` console script."""
-    args = build_parser().parse_args(argv)
-    configure_logging(args.log_level)
-    app = create_app()
-    if args.transport == "stdio":
-        app.server.run(transport="stdio")
-    else:
-        app.server.run(
-            transport="http",
-            host=args.host,
-            port=args.port,
-            uvicorn_config={"log_config": None},
-        )
+def create_app(config: Mapping[str, Any] | None = None) -> QuickMCP:
+    """A server from ``config`` alone, for tests and generators: no file, env var
+    or flag is read."""
+    return build(
+        load_config(sections=SECTIONS, components=components(), config=config or {})
+    )
 
 
-if __name__ == "__main__":
-    main()
+cli = Cli(
+    SERVER_NAME,
+    build=build,
+    sections=SECTIONS,
+    components=components(),
+    version=package_version,
+)

@@ -9,6 +9,7 @@ import tomllib
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 pytestmark = pytest.mark.unit
 
@@ -101,3 +102,30 @@ def test_requirements_script_includes_telemetry_extra() -> None:
     data = requirements.read(PYPROJECT)
     runtime_deps = requirements.runtime(data, ["telemetry"])
     assert any(dep.startswith("kubed-mcp[telemetry]") for dep in runtime_deps)
+
+
+def _project() -> dict:
+    return tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+
+
+def _named(deps: list[str], name: str) -> Requirement:
+    return next(r for r in map(Requirement, deps) if r.name == name)
+
+
+def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
+    project = _project()
+    base = _named(project["dependencies"], "kubed-mcp")
+    extra = _named(project["optional-dependencies"]["telemetry"], "kubed-mcp")
+    assert "telemetry" in extra.extras
+    assert extra.specifier == base.specifier
+
+
+def test_direct_imports_are_declared() -> None:
+    names = {Requirement(d).name for d in _project()["dependencies"]}
+    assert {"kubed-mcp", "httpx2", "pydantic", "anyio", "starlette"} <= names
+
+
+def test_the_image_sets_no_serving_env() -> None:
+    """Env beats a mounted config.yaml, so a baked default would shadow the file."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert not re.search(r"\b(TRANSPORT|HOST|PORT)=", text)

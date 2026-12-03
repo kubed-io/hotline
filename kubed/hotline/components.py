@@ -1,0 +1,141 @@
+"""Hotline's components: every seam between Hotline and kubed-mcp, in one file.
+
+A component names the config section it takes, registers with the server, and
+reports its health. ``main.components()`` lists them, and that list is the whole
+server: nothing else wires anything.
+
+The rules these follow, for the next component:
+
+- Its ``__init__`` does nothing. It is built at import, before any config is read.
+- The top of this module imports no FastMCP, so ``hotline schema`` loads none. What
+  a component registers is imported inside ``register``.
+- ``register`` builds nothing. It gives the container a recipe by type, and the
+  container builds on first use, hands each factory what its annotations name, and
+  closes what it opened. So nothing is passed down by hand, and a test replaces any
+  part with ``mcp.override(Type, fake)``.
+- A front door (MCP, A2A, HTTP) holds no rule and no state. It calls the ``Hub``.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from kubed.mcp import Component
+from pydantic import BaseModel
+
+from .config import A2ASettings, HotlineConfig, HubSettings
+
+if TYPE_CHECKING:
+    from kubed.mcp import QuickMCP
+
+
+class BackendsComponent(Component):
+    """The configured agents and the installed backends that reach them.
+
+    Takes the root section. Registers each discovered backend class as a singleton
+    the container builds, one HTTP client for all of them, and the
+    ``BackendRegistry`` the hub reads agents through.
+    """
+
+    section = HotlineConfig
+    # The root section has no key, so this is what the agents report health under.
+    name = "agents"
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        import httpx2
+
+        from .backends import BackendRegistry, discover
+        from .upstream.routes import resolve
+
+        kinds = discover()
+        agents = tuple(getattr(section, "agents", ()))
+
+        # An async context manager, so the container enters it and closes it with
+        # the server. A lambda: the container evaluates a factory's annotations in
+        # this module, where nothing imported inside register is a name.
+        mcp.singleton(httpx2.AsyncClient, lambda: httpx2.AsyncClient())
+        for backend in kinds.values():
+            mcp.singleton(backend)
+        mcp.singleton(
+            BackendRegistry,
+            lambda: BackendRegistry(agents, kinds, lambda cls: resolve(mcp, cls)),
+        )
+
+    def health(self, section: BaseModel | None) -> dict[str, Any]:
+        """Each agent's kind and whether it takes messages (HTTP-1)."""
+        return {
+            agent.name: {
+                "kind": agent.kind,
+                "status": "online" if agent.enabled else "offline",
+            }
+            for agent in getattr(section, "agents", ())
+        }
+
+
+class HubComponent(Component):
+    """The hub and what it keeps: the directory, the records, the turns.
+
+    Until kubed-mcp ships them, it also registers the placeholders for ``Store``,
+    ``Bus`` and ``Docket`` (``upstream.state``).
+    """
+
+    section = HubSettings
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .hub import Directory, Hub, TaskRecords, Turns
+        from .upstream.state import register_awaited
+
+        register_awaited(mcp)
+        mcp.singleton(TaskRecords)
+        mcp.singleton(Turns)
+        mcp.singleton(Directory)
+        mcp.singleton(Hub)
+        # TODO(kubed-io/hotline#6): with kubed-io/quick-mcp#111, main's components
+        # gain TasksComponent(work=hub.work.WORK, before_drain=[<hub.stop>],
+        # carry=<MCP-16's headers>), and tasks.concurrency defaults to 20 through a
+        # HotlineTasks section (CFG-5).
+
+
+class McpComponent(Component):
+    """The MCP front door: three tools, two resources, what a caller is shown."""
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .caller import Caller, caller_of
+        from .mcp import resources, tools
+        from .mcp.instructions import instructions
+        from .mcp.visibility import HotlineVisibility
+
+        # One per call, so every tool and resource in a call sees one caller.
+        mcp.transient(Caller, caller_of)
+        tools.register(mcp)
+        resources.register(mcp)
+        mcp.add_middleware(HotlineVisibility())
+        mcp.instructions(instructions)
+        # TODO(kubed-io/hotline#6): MCP-21, the bundled hotline skill, as a plugin.
+
+
+class A2AComponent(Component):
+    """The A2A front door: Agent Cards and JSON-RPC, when ``a2a.enabled``."""
+
+    section = A2ASettings
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        if not getattr(section, "enabled", True):
+            return
+        from .a2a import routes
+        from .a2a.service import A2A
+
+        mcp.singleton(A2A)
+        routes.register(mcp)
+
+    def health(self, section: BaseModel | None) -> dict[str, Any]:
+        return {"enabled": bool(getattr(section, "enabled", True))}
+
+
+class HttpComponent(Component):
+    """The plain HTTP front door: the roster."""
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .http import routes
+
+        routes.register(mcp)
