@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate wiki reference pages from the live hotline server.
 
-    python scripts/generate_wiki.py           # write generated pages into wiki/
-    python scripts/generate_wiki.py --check   # exit 1 if any generated page is stale
+python scripts/generate_wiki.py           # write generated pages into wiki/
+python scripts/generate_wiki.py --check   # exit 1 if any generated page is stale
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from kubed.hotline import create_app
+from kubed.hotline.main import create_app
 
 WIKI = ROOT / "wiki"
 NOTES = WIKI / "notes"

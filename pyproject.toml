@@ -28,9 +28,15 @@ maintainers = [{ name = "kubed-io" }]
 dependencies = [
   # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
   # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
-  "kubed-mcp>=0.6.0,<0.7",
-  # Imported directly for custom HTTP routes (/health). Arrives with fastmcp today;
-  # declared because routes.py/app.py imports it directly.
+  "kubed-mcp>=0.8.0,<0.9",
+  # Every config section, domain record and wire model is a pydantic model.
+  "pydantic>=2.12,<3",
+  # The backends call it directly. It is the client the MCP SDK under FastMCP
+  # already requires, so no second HTTP client is installed.
+  "httpx2>=2.10",
+  # Timeouts and cancel scopes around a backend exchange.
+  "anyio>=4.9",
+  # Route handlers take and return its Request and Response.
   "starlette>=0.48",
 ]
 
@@ -38,7 +44,7 @@ dependencies = [
 # Profiles to Pyroscope, and traces and metrics over OpenTelemetry. The image
 # installs it (Dockerfile's --extra telemetry) and nothing else does, so a plain
 # install carries no profiler unless asked for. kubed-mcp owns the pins.
-telemetry = ["kubed-mcp[telemetry]>=0.6.0,<0.7"]
+telemetry = ["kubed-mcp[telemetry]>=0.8.0,<0.9"]
 build = [
   "setuptools_scm",
   "build",
@@ -52,8 +58,9 @@ test = [
   "pytest-asyncio",
   "ruff",
   "uvicorn",
-  "httpx",
   "pyyaml>=6.0",
+  # test_packaging reads the dependency ranges with it.
+  "packaging",
 ]
 
 [build-system]
@@ -67,7 +74,13 @@ Issues = "https://github.com/kubed-io/hotline/issues"
 Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 
 [project.scripts]
-hotline = "kubed.hotline.main:main"
+# The object is the entry point, as kubed-mcp's Cli will be (its CLI-2).
+hotline = "kubed.hotline.main:cli"
+
+# The backends: one class per kind of remote agent, each a kubed.hotline.backends
+# Backend. Another distribution adds a kind by naming its own class in this group.
+[project.entry-points."backends.hotline.kubed.io"]
+openai_responses = "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend"
 
 [tool.setuptools_scm]
 
@@ -77,6 +90,13 @@ hotline = "kubed.hotline.main:main"
 # open for kubed.mcp, kubed.mcp_kb and kubed.selenium_flow.
 packages = [
   "kubed.hotline",
+  "kubed.hotline.a2a",
+  "kubed.hotline.backends",
+  "kubed.hotline.domain",
+  "kubed.hotline.http",
+  "kubed.hotline.hub",
+  "kubed.hotline.mcp",
+  "kubed.hotline.upstream",
 ]
 
 [tool.setuptools.package-data]

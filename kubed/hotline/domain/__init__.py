@@ -1,0 +1,65 @@
+"""The model every backend is normalized into, shaped on A2A 1.0.
+
+Pure pydantic: no I/O, no ``kubed.mcp``. How a type is stored is the hub's, and how
+it is written on a wire is each surface's.
+"""
+
+from __future__ import annotations
+
+from .cards import AgentCapabilities, AgentCard, AgentSkill, AgentStatus
+from .commands import Decision, SendRequest, TaskQuery
+from .content import Artifact, DataPart, Message, Part, PendingInput, TextPart
+from .errors import (
+    AgentOffline,
+    ContextBusy,
+    ContextNotFound,
+    DecisionRequired,
+    HotlineError,
+    InvalidRequest,
+    TaskNotAcceptingInput,
+    TaskNotCancelable,
+    TaskNotFound,
+    UnknownAgent,
+)
+from .records import ContextRecord, TaskPage, TaskRecord
+from .states import (
+    A2A_STATE,
+    INTERRUPTED_STATES,
+    MCP_TASK_STATUS,
+    TERMINAL_STATES,
+    TaskState,
+)
+
+__all__ = [
+    "A2A_STATE",
+    "INTERRUPTED_STATES",
+    "MCP_TASK_STATUS",
+    "TERMINAL_STATES",
+    "AgentCapabilities",
+    "AgentCard",
+    "AgentOffline",
+    "AgentSkill",
+    "AgentStatus",
+    "Artifact",
+    "ContextBusy",
+    "ContextNotFound",
+    "ContextRecord",
+    "DataPart",
+    "Decision",
+    "DecisionRequired",
+    "HotlineError",
+    "InvalidRequest",
+    "Message",
+    "Part",
+    "PendingInput",
+    "SendRequest",
+    "TaskNotAcceptingInput",
+    "TaskNotCancelable",
+    "TaskNotFound",
+    "TaskPage",
+    "TaskQuery",
+    "TaskRecord",
+    "TaskState",
+    "TextPart",
+    "UnknownAgent",
+]

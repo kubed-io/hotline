@@ -10,18 +10,28 @@ a rule that is easy to break by accident.
 is an A2A + MCP hub built on `kubed-mcp` (`kubed-io/quick-mcp`). It serves MCP and A2A on
 the front and normalizes heterogeneous agentic backends into an A2A-style model.
 
-Design context lives in the wiki submodule (`wiki/Architecture.md`).
+The spec lives in the wiki submodule (`wiki/superpowers/specs/`); `wiki/Architecture.md`
+is the overview.
 
 ## Layout
 
 | Path | Owns |
 |---|---|
-| `kubed/hotline/app.py` | `QuickMCP` server wiring, MCP tools, and HTTP routes (`/health`) |
-| `kubed/hotline/main.py` | `hotline` CLI entry point, env/flag parsing, logging setup |
+| `kubed/hotline/main.py` | The whole composition: `components()`, `build`, the `cli` console script |
+| `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `serving`, and the root's `agents`) |
+| `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
+| `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
+| `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
+| `kubed/hotline/mcp/` | The MCP front door: tools, resources, visibility, instructions |
+| `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
+| `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
+| `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
+| `kubed/hotline/upstream/` | Stand-ins for unreleased `kubed-mcp` features; each names the issue that deletes it |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
 | `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
-| `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`) |
+| `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`); the spec is `wiki/superpowers/specs/` |
 
 ## Non-negotiable rules
 
@@ -52,4 +62,23 @@ python scripts/generate_wiki.py --check
 
 ## Learned invariants
 
-- _(Add concise, permanent rules here as the architecture grows.)_
+- **A blank names its work.** Unbuilt code raises `NotImplementedError("<spec rows>:
+  kubed-io/hotline#<issue>")`. `grep -rn NotImplementedError kubed/` is what is left; fill a
+  blank, and replace its skeleton test with the behaviour's own.
+- **Components are the only wiring.** A new part is a `Component` in `components.py`, listed
+  in `main.components()`. Its `__init__` does nothing, `register` gives the container recipes
+  by type and builds nothing, and what it registers is imported inside `register`, so
+  `hotline schema` loads no FastMCP (a test holds this).
+- **Nothing is passed down by hand.** A class takes what it needs as annotated `__init__`
+  parameters and the container builds it. A tool takes `Inject[T]`. A test swaps a part with
+  `mcp.override(T, fake)`.
+- **Front doors hold no rules.** MCP tools, A2A methods and HTTP routes translate their wire
+  to a `domain` command, call `Hub`, and translate the answer. A refusal is a
+  `domain.HotlineError` subclass, mapped per front door.
+- **A backend is an entry point.** It subclasses `backends.Backend`, and its distribution
+  names it in `[project.entry-points."backends.hotline.kubed.io"]`. Entry points exist only
+  once the package is installed: use `pip install -e .`, never a bare `PYTHONPATH`.
+- **`upstream/` only shrinks.** It mirrors a `kubed-mcp` call shape and adds no feature. When
+  the release ships, delete the stand-in and import from `kubed.mcp`.
+- **The image sets no `TRANSPORT`, `HOST` or `PORT`.** Env beats a mounted config file, so
+  the defaults live in `config.HotlineServing`.

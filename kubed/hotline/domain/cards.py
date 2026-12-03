@@ -1,0 +1,47 @@
+"""An agent's directory entry (DOM-1 to DOM-3)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+STRICT = ConfigDict(extra="forbid")
+
+AgentStatus = Literal["online", "busy", "offline"]
+
+
+class AgentSkill(BaseModel):
+    model_config = STRICT
+
+    id: str
+    name: str
+    description: str
+    tags: list[str] = Field(default_factory=list)
+
+
+class AgentCapabilities(BaseModel):
+    """What Hotline offers a caller for this agent, not what its backend does."""
+
+    model_config = STRICT
+
+    streaming: bool = True
+    multi_turn: bool = True
+    approvals: bool = True
+    push_notifications: bool = False
+
+
+class AgentCard(BaseModel):
+    model_config = STRICT
+
+    name: str
+    title: str
+    description: str
+    kind: str = Field(description="The backend's kind, or peer for a live session.")
+    status: AgentStatus
+    skills: list[AgentSkill]
+    capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Display only: never a credential or an internal URL.",
+    )
