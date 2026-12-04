@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from kubed.mcp import Component
 from pydantic import BaseModel
 
-from .config import A2ASettings, HotlineConfig, HubSettings
+from .config import A2ASettings, HotlineConfig, HubSettings, display
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -75,11 +75,7 @@ class BackendsComponent(Component):
             backend.name: backend.kind for backend in getattr(section, "backends", ())
         }
         return {
-            (
-                agent.name
-                if agent.namespace == "default"
-                else f"{agent.namespace}/{agent.name}"
-            ): {
+            display(agent.namespace, agent.name): {
                 "kind": kinds[agent.backend],
                 "status": "online" if agent.enabled else "offline",
             }

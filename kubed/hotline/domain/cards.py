@@ -34,10 +34,13 @@ class AgentCapabilities(BaseModel):
 class AgentCard(BaseModel):
     model_config = STRICT
 
+    namespace: str = Field(
+        "default", description="The namespace the agent is addressed in."
+    )
     name: str
     title: str
     description: str
-    kind: str = Field(description="The backend's kind, or peer for a live session.")
+    kind: str = Field(description="The backend's kind, or member for a live session.")
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)

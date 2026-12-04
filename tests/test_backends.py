@@ -187,6 +187,23 @@ async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> N
     assert (await registry.line("echo")).backend is line.backend, "one per kind"
 
 
+async def test_the_registry_gives_an_agents_resolved_config_unbuilt() -> None:
+    async def build(cls: type[Backend]) -> Backend:
+        pytest.fail("resolved builds nothing")
+
+    registry = BackendRegistry(
+        [EchoConfig(name="echo", kind="echo", url="http://x.example.com", shout=True)],
+        [AgentEntry(name="echo", description="d", backend="echo")],
+        {"echo": EchoBackend},
+        build,
+    )
+
+    assert registry.resolved("echo").shout is True
+    assert registry.resolved("echo").name == "echo"
+    with pytest.raises(KeyError):
+        registry.resolved("echo", "ops")
+
+
 async def test_a_configured_agent_reaches_its_backend(mcp) -> None:
     registry = await mcp.resolve(BackendRegistry)
     line = await registry.line("assistant")

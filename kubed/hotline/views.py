@@ -26,6 +26,7 @@ class AgentView(BaseModel):
 
     model_config = STRICT
 
+    namespace: str = Field(description="The namespace the agent is addressed in.")
     name: str
     title: str
     description: str
