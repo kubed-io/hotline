@@ -23,6 +23,13 @@ from pydantic import BaseModel, Field, model_validator
 from .backends import STRICT, AgentEntry, discover, resolve
 
 
+def address(value: str) -> tuple[str, str]:
+    """``(namespace, name)`` of an address, split on the last ``/``; a bare name is
+    in ``default`` (MAIL-2)."""
+    namespace, slash, name = value.rpartition("/")
+    return (namespace if slash else "default", name)
+
+
 @config("hub")
 class HubSettings(BaseModel):
     """How long the hub keeps records, and how long a call waits for a turn (CFG-6)."""
@@ -64,7 +71,12 @@ class HubSettings(BaseModel):
         env="HUB_MAX_WAIT",
         arg="--hub-max-wait",
     )
-    # TODO(kubed-io/hotline#3): CFG-6, max_wait below default_wait fails the load.
+
+    @model_validator(mode="after")
+    def _max_wait_covers_default_wait(self) -> HubSettings:
+        if self.max_wait < self.default_wait:
+            raise ValueError("max_wait must be at least default_wait")
+        return self
 
 
 @config("a2a")
@@ -87,7 +99,8 @@ class A2ASettings(BaseModel):
     )
     default_agent: str | None = Item(
         None,
-        doc="The agent /a2a and the root card serve; the sole agent when unset.",
+        doc="The agent /a2a and the root card serve, as namespace/name (a bare name is "
+        "in default); the sole agent when unset.",
         env="A2A_DEFAULT_AGENT",
         arg="--a2a-default-agent",
     )
@@ -126,9 +139,6 @@ class HotlineConfig(BaseModel):
         env="HOTLINE_AGENTS",
         arg="--agents",
     )
-    # TODO(kubed-io/hotline#3): CFG-7, an a2a.default_agent that names no agent
-    # fails the load. It reads another section, so it is a validator on this root
-    # section, which kubed-mcp runs on the composed config.
 
     @model_validator(mode="after")
     def _entries_hold_together(self) -> HotlineConfig:
@@ -155,4 +165,15 @@ class HotlineConfig(BaseModel):
                 )
         for agent in self.agents:
             resolve(agent, backends[agent.backend])
+        return self
+
+    @model_validator(mode="after")
+    def _default_agent_is_configured(self) -> HotlineConfig:
+        """CFG-7: an ``a2a.default_agent`` must be an agent this config has. ``a2a``
+        is a field only on the composed config, so a bare root has nothing to check."""
+        wanted = getattr(getattr(self, "a2a", None), "default_agent", None)
+        if wanted is not None and address(wanted) not in {
+            (agent.namespace, agent.name) for agent in self.agents
+        }:
+            raise ValueError("a2a.default_agent names no configured agent")
         return self

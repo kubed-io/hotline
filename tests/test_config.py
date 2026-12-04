@@ -21,6 +21,7 @@ from kubed.hotline.backends import (
     resolve,
 )
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
+from kubed.hotline.config import A2ASettings, HotlineConfig, HubSettings, address
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
@@ -290,3 +291,120 @@ def test_an_agent_entry_round_trips() -> None:
     again = AgentEntry.model_validate(entry.model_dump())
     assert again == entry
     assert again.settings == {"model": "gpt-5"}
+
+
+ITEMS = [
+    ("HUB_TASK_TTL", "--hub-task-ttl", "hub", "task_ttl", "60", 60),
+    ("HUB_CONTEXT_TTL", "--hub-context-ttl", "hub", "context_ttl", "120", 120),
+    ("HUB_POLL_INTERVAL", "--hub-poll-interval", "hub", "poll_interval", "0.5", 0.5),
+    ("HUB_DEFAULT_WAIT", "--hub-default-wait", "hub", "default_wait", "0", 0.0),
+    ("HUB_MAX_WAIT", "--hub-max-wait", "hub", "max_wait", "45", 45.0),
+    ("A2A_ENABLED", "--a2a-enabled", "a2a", "enabled", "false", False),
+    (
+        "A2A_PUBLIC_URL",
+        "--a2a-public-url",
+        "a2a",
+        "public_url",
+        "https://hotline.example.com",
+        "https://hotline.example.com",
+    ),
+]
+
+
+def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
+    config = load()
+    assert config.hub.model_dump() == {
+        "task_ttl": 86400,
+        "context_ttl": 604800,
+        "poll_interval": 1.0,
+        "default_wait": 30.0,
+        "max_wait": 90.0,
+    }
+    assert config.a2a.model_dump() == {
+        "enabled": True,
+        "public_url": None,
+        "default_agent": None,
+    }
+
+
+@pytest.mark.parametrize(("env", "arg", "section", "field", "raw", "value"), ITEMS)
+def test_each_item_reads_its_env_var_and_its_flag(
+    env: str, arg: str, section: str, field: str, raw: str, value: Any
+) -> None:
+    assert getattr(getattr(load(environ={env: raw}), section), field) == value
+    assert getattr(getattr(load([arg, raw]), section), field) == value
+
+
+def test_a_flag_beats_env_beats_the_file(tmp_path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("hub:\n  max_wait: 50\n")
+    file = {"CONFIG_FILE": str(path)}
+    assert load(environ=file).hub.max_wait == 50
+    both = {**file, "HUB_MAX_WAIT": "60"}
+    assert load(environ=both).hub.max_wait == 60
+    assert load(["--hub-max-wait", "70"], both).hub.max_wait == 70
+
+
+def test_every_section_forbids_unknown_keys_and_hides_input() -> None:
+    for model in (HotlineConfig, HubSettings, A2ASettings):
+        assert model.model_config["extra"] == "forbid", model
+        assert model.model_config["hide_input_in_errors"] is True, model
+
+
+def test_an_unknown_key_fails_naming_it_and_no_value_is_echoed(tmp_path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("hub:\n  task_tll: 5\n  poll_interval: s3cr3t-value\n")
+    with pytest.raises(ValueError, match="task_tll") as info:
+        load(environ={"CONFIG_FILE": str(path)})
+    assert "hub.poll_interval" in str(info.value)
+    assert "s3cr3t-value" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("env", "field", "raw"),
+    [
+        ("HUB_TASK_TTL", "task_ttl", "0"),
+        ("HUB_CONTEXT_TTL", "context_ttl", "-1"),
+        ("HUB_POLL_INTERVAL", "poll_interval", "0"),
+        ("HUB_DEFAULT_WAIT", "default_wait", "-0.5"),
+    ],
+)
+def test_an_out_of_range_hub_value_fails_naming_its_item(
+    env: str, field: str, raw: str
+) -> None:
+    with pytest.raises(ValueError, match=rf"hub\.{field} \(env {env}\)"):
+        load(environ={env: raw})
+
+
+@pytest.mark.parametrize(
+    "hub",
+    [{"default_wait": 100}, {"max_wait": 10}, {"default_wait": 5, "max_wait": 4}],
+)
+def test_max_wait_below_default_wait_fails(hub: dict) -> None:
+    with pytest.raises(ValueError, match="max_wait must be at least default_wait"):
+        create_app({"hub": hub})
+
+
+def test_max_wait_may_equal_default_wait() -> None:
+    config = create_app({"hub": {"default_wait": 45, "max_wait": 45}}).config
+    assert (config.hub.default_wait, config.hub.max_wait) == (45, 45)
+
+
+def test_an_address_is_namespace_and_name() -> None:
+    assert address("assistant") == ("default", "assistant")
+    assert address("ops/assistant") == ("ops", "assistant")
+
+
+def test_default_agent_is_an_address() -> None:
+    missing = r"a2a\.default_agent names no configured agent"
+    with pytest.raises(ValueError, match=missing):
+        agents(AGENT, a2a={"default_agent": "nobody"})
+    with pytest.raises(ValueError, match=missing):
+        load(environ={"A2A_DEFAULT_AGENT": "assistant"})
+    for wanted in ("assistant", "default/assistant"):
+        config = agents(AGENT, a2a={"default_agent": wanted})
+        assert config.a2a.default_agent == wanted
+    ops = {**AGENT, "namespace": "ops"}
+    assert agents(ops, a2a={"default_agent": "ops/assistant"}).a2a.enabled
+    with pytest.raises(ValueError, match=missing):
+        agents(ops, a2a={"default_agent": "assistant"})
