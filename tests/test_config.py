@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -26,6 +27,8 @@ from kubed.hotline.config import A2ASettings, HotlineConfig, HubSettings, addres
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
+
+EXAMPLE = pathlib.Path(__file__).resolve().parent.parent / "examples" / "config.yaml"
 
 BACKEND: dict[str, Any] = {
     "name": "main",
@@ -527,3 +530,34 @@ def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
     with pytest.raises(ValueError, match=r"backends\[0\]\.url") as info:
         agents(AGENT, backends=[{**BACKEND, "url": url}])
     assert "hunter2" not in str(info.value)
+
+
+def test_the_example_config_loads(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "b")
+    config = load(["--config-file", str(EXAMPLE)])
+    assert config.transport == "http"
+    assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
+    by_name = {b.name: b for b in config.backends}
+    assert set(by_name) == {"n8n", "openai"}
+    n8n, openai = by_name["n8n"], by_name["openai"]
+    assert n8n.continuity == "conversation"
+    assert n8n.auth.token.get_secret_value() == "a"
+    assert openai.conversations_url.endswith("/v1/conversations")
+    assert [(a.namespace, a.name) for a in config.agents] == [
+        ("default", "assistant"),
+        ("default", "ops"),
+        ("default", "researcher"),
+    ]
+    resolved = {a.name: resolve(a, by_name[a.backend]) for a in config.agents}
+    assert resolved["assistant"].approvals_url.endswith("/abc123/approvals")
+    assert resolved["ops"].url.endswith("/def456/responses")
+    researcher = resolved["researcher"]
+    assert (researcher.model, researcher.body["tools"]) == ("gpt-5", [])
+    assert config.a2a.public_url == "https://hotline.example.com"
+
+
+def test_hotline_check_loads_the_example(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "b")
+    assert cli(["check", "--config-file", str(EXAMPLE)], {}) == 0

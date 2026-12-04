@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import subprocess
 import sys
 
@@ -13,6 +14,8 @@ from kubed.hotline.main import cli, create_app
 from kubed.hotline.names import package_version
 
 pytestmark = pytest.mark.unit
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
 
 
 def test_schema_prints_the_composed_config(capsys) -> None:
@@ -93,3 +96,21 @@ def test_schema_loads_no_fastmcp() -> None:
         "sys.exit(1 if 'fastmcp' in sys.modules else 0)\n"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_generated_is_current() -> None:
+    from kubed.mcp.generate import main as generate
+
+    out = str(REPO / "generated")
+    assert generate(["kubed.hotline.main:create_app", "--check", "--out", out]) == 0, (
+        "generated/ is stale: run "
+        "`python -m kubed.mcp.generate kubed.hotline.main:create_app --write`"
+    )
+
+
+def test_serve_is_the_default_command(capsys) -> None:
+    assert cli(["serve", "--port", "nine"], {}) == 2
+    named = capsys.readouterr().err
+    assert cli(["--port", "nine"], {}) == 2
+    assert capsys.readouterr().err == named
+    assert "server.port (arg --port)" in named

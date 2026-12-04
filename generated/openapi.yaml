@@ -1,0 +1,332 @@
+openapi: 3.1.0
+info:
+  title: hotline
+  version: 0.0.0
+paths:
+  /config.schema.json:
+    get:
+      operationId: config_schema_json
+      summary: The config's JSON Schema, with the server's components' sections.
+      responses:
+        '200':
+          description: The config's JSON Schema, with the server's components' sections.
+          content:
+            application/schema+json:
+              schema:
+                type: object
+  /health:
+    get:
+      operationId: health
+      summary: What each component reports; 200 for as long as the server serves.
+      tags:
+      - probes
+      responses:
+        '200':
+          description: What each component reports; 200 for as long as the server serves.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /openapi.json:
+    get:
+      operationId: openapi_json
+      summary: The OpenAPI document, as JSON.
+      responses:
+        '200':
+          description: The OpenAPI document, as JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+  /openapi.yaml:
+    get:
+      operationId: openapi_yaml
+      summary: The OpenAPI document, as YAML.
+      responses:
+        '200':
+          description: The OpenAPI document, as YAML.
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /ready:
+    get:
+      operationId: ready
+      summary: 'Whether every component can serve now: 503 when one has failed.'
+      tags:
+      - probes
+      responses:
+        '200':
+          description: 'Whether every component can serve now: 503 when one has failed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+  /started:
+    get:
+      operationId: started
+      summary: 'Whether every component has started: 503 until it has.'
+      tags:
+      - probes
+      responses:
+        '200':
+          description: 'Whether every component has started: 503 until it has.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Started'
+        '503':
+          description: Starting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Started'
+security: []
+components:
+  schemas:
+    ComponentFailed:
+      description: What ``/health`` reports for a component whose ``health()`` failed.
+      properties:
+        status:
+          const: failed
+          title: Status
+          type: string
+        detail:
+          default: null
+          title: Detail
+          type: 'null'
+      required:
+      - status
+      title: ComponentFailed
+      type: object
+    Error:
+      description: The body of an answer a route's ``errors`` describe.
+      properties:
+        error:
+          title: Error
+          type: string
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Detail
+      required:
+      - error
+      title: Error
+      type: object
+    Health:
+      properties:
+        status:
+          const: ok
+          title: Status
+          type: string
+        name:
+          title: Name
+          type: string
+        version:
+          title: Version
+          type: string
+        components:
+          $ref: '#/components/schemas/HealthComponents'
+      required:
+      - status
+      - name
+      - version
+      - components
+      title: Health
+      type: object
+    HealthComponents:
+      properties:
+        server:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Server
+        telemetry:
+          anyOf:
+          - $ref: '#/components/schemas/TelemetryHealth'
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Telemetry
+        delivery:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Delivery
+        logging:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Logging
+        openapi:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Openapi
+        health:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Health
+        redis:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Redis
+        store:
+          anyOf:
+          - $ref: '#/components/schemas/StoreHealth'
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Store
+        agents:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Agents
+        hub:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Hub
+        McpComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Mcpcomponent
+        a2a:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: A2A
+        HttpComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Httpcomponent
+      title: HealthComponents
+      type: object
+    Readiness:
+      description: 'Whether a component can serve now: ``ok``, ``degraded`` or ``failed``.'
+      properties:
+        status:
+          enum:
+          - ok
+          - degraded
+          - failed
+          title: Status
+          type: string
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Detail
+      required:
+      - status
+      title: Readiness
+      type: object
+    Ready:
+      description: Each component's readiness and the worst of them.
+      properties:
+        status:
+          enum:
+          - ok
+          - degraded
+          - failed
+          title: Status
+          type: string
+        components:
+          additionalProperties:
+            $ref: '#/components/schemas/Readiness'
+          title: Components
+          type: object
+      required:
+      - status
+      - components
+      title: Ready
+      type: object
+    Started:
+      description: Whether every component has started.
+      properties:
+        status:
+          enum:
+          - starting
+          - started
+          title: Status
+          type: string
+      required:
+      - status
+      title: Started
+      type: object
+    StoreHealth:
+      description: The store's engine and the prefix of every key it writes.
+      properties:
+        engine:
+          title: Engine
+          type: string
+        prefix:
+          title: Prefix
+          type: string
+      required:
+      - engine
+      - prefix
+      title: StoreHealth
+      type: object
+    TelemetryHealth:
+      description: The signals that are on.
+      properties:
+        signals:
+          items:
+            enum:
+            - profiles
+            - otel
+            type: string
+          title: Signals
+          type: array
+      required:
+      - signals
+      title: TelemetryHealth
+      type: object

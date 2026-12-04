@@ -19,7 +19,7 @@ is the overview.
 |---|---|
 | `kubed/hotline/main.py` | The whole composition: `components()`, `build`, the `cli` console script |
 | `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
-| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, and the root's `agents`) |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, and the root's `backends` and `agents`) |
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
@@ -30,6 +30,8 @@ is the overview.
 | `kubed/hotline/upstream/` | Stand-ins for unreleased `kubed-mcp` features; each names the issue that deletes it |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
+| `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
+| `examples/config.yaml` | An example config that loads. A test holds it |
 | `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
 | `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`); the spec is `wiki/superpowers/specs/` |
 
@@ -58,6 +60,7 @@ pip install -e ".[test,build]"
 ruff check .
 pytest
 python scripts/generate_wiki.py --check
+python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 ```
 
 ## Learned invariants
@@ -83,3 +86,7 @@ python scripts/generate_wiki.py --check
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
   default); the container serves http.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
+- **A config check is a validator that quotes no value.** It goes on the model that owns the field and raises `ValueError`; kubed-mcp keeps its text as written. A check that reads two sections or two entries goes on the root section, which the composed config subclasses, and stays idempotent: kubed-mcp may validate it twice. An `{env: NAME}` reference reads `os.environ`, so a test sets it with `monkeypatch.setenv`.
+- **A backend's methods get the resolved config, never an entry.** `resolve(entry, backend)` (BCK-27) fills the placeholders and applies the agent's `agent_fields`; the root validator runs it at load, so an unresolvable agent never boots.
+- **A test never serves.** `cli([...])` with a config that loads runs the server and never returns, unless the command is `check` or `schema`. Load with `create_app({...})`, or with `load_config(...)` as `Cli` calls it.
+- **A change to a route or to the config regenerates `generated/` in the same PR** (`python -m kubed.mcp.generate kubed.hotline.main:create_app --write`).
