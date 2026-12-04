@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 
 import pytest
-from mock_backends import n8n_agent, openai_agent
+from mock_backends import n8n_agent, openai_agent, text
 
-from kubed.hotline.backends.mapping import map_error, map_response
+from kubed.hotline.backends.mapping import approval_path, map_error, map_response
 from kubed.hotline.domain import TaskState, TextPart
 
 pytestmark = pytest.mark.unit
@@ -146,3 +146,120 @@ def test_a_non_json_error_names_the_status() -> None:
         TaskState.FAILED,
         "the agent answered HTTP 502",
     )
+
+
+OPENAI_ITEM = {
+    "type": "mcp_approval_request",
+    "id": "mcpr_1",
+    "name": "deploy",
+    "arguments": '{"env": "prod"}',
+    "server_label": "ops",
+}
+PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
+
+
+def n8n_item(i: int, url: str | None = None) -> dict:
+    return {
+        "type": "approval_request",
+        "id": f"call-{i}",
+        "name": "send_email",
+        "display_name": "Send email",
+        "arguments": {"to": "ana@example.com"},
+        "supports_session_approval": True,
+        "url": url or f"{PUBLIC}/run-7/call-{i}",
+    }
+
+
+def test_each_n8n_approval_is_a_pending_input_and_the_message_is_kept() -> None:
+    data = resp(output=[MSG, n8n_item(1), n8n_item(2)], conversation={"id": "conv_1"})
+    result = map_response(n8n_agent(), data, {})
+    assert result.state is TaskState.INPUT_REQUIRED
+    assert text(result) == "Hello"
+    assert result.artifacts == []
+    first, second = result.pending_inputs
+    assert (first.input_id, second.input_id) == ("call-1", "call-2")
+    assert (first.kind, first.options) == ("approval", ["approve", "reject"])
+    assert first.prompt == (
+        'Assistant asks to run `Send email` with {"to": "ana@example.com"}'
+    )
+    assert first.metadata == {"tool": "send_email", "session_scope": True}
+    assert result.backend_state["approvals"] == {
+        "call-1": {"kind": "n8n", "path": "run-7/call-1"},
+        "call-2": {"kind": "n8n", "path": "run-7/call-2"},
+    }
+
+
+def test_an_openai_approval_shows_its_json_arguments_as_written() -> None:
+    result = map_response(openai_agent(), resp(output=[OPENAI_ITEM]), {})
+    (pending,) = result.pending_inputs
+    assert pending.prompt == 'Assistant asks to run `deploy` with {"env": "prod"}'
+    assert pending.metadata == {"tool": "deploy"}
+    assert result.backend_state["approvals"] == {
+        "mcpr_1": {"kind": "openai", "path": None}
+    }
+    bare = resp(output=[{**OPENAI_ITEM, "arguments": ""}])
+    (pending,) = map_response(openai_agent(), bare, {}).pending_inputs
+    assert pending.prompt == "Assistant asks to run `deploy`"
+
+
+def test_a_prompt_names_the_agent_by_its_name_without_a_title() -> None:
+    untitled = openai_agent(name="ops-bot", title=None)
+    (pending,) = map_response(untitled, resp(output=[OPENAI_ITEM]), {}).pending_inputs
+    assert pending.prompt.startswith("ops-bot asks to run `deploy`")
+
+
+def test_approvals_come_before_incomplete() -> None:
+    data = resp("incomplete", output=[OPENAI_ITEM], incomplete_details={"reason": "x"})
+    assert map_response(openai_agent(), data, {}).state is TaskState.INPUT_REQUIRED
+
+
+def test_an_n8n_approval_without_approvals_url_fails_naming_the_setting() -> None:
+    result = map_response(openai_agent(), resp(output=[n8n_item(1)]), {})
+    assert result.state is TaskState.FAILED
+    assert "approvals_url" in result.status_message
+    assert result.pending_inputs == []
+    assert result.backend_state["approvals"] == {}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://n8n-public.example.com/agent-webhook/assistant/run-7/call-1",
+        "https://n8n.example.com/approvals/",
+        "https://n8n.example.com/approvals/run-7/../../admin",
+        "https://n8n.example.com/approvals/run-7/%2e%2e/admin",
+    ],
+)
+def test_an_approval_url_without_a_usable_path_fails(url: str) -> None:
+    result = map_response(n8n_agent(), resp(output=[n8n_item(1, url)]), {})
+    assert result.state is TaskState.FAILED
+    assert "call-1" in result.status_message
+    assert result.pending_inputs == []
+
+
+def test_approval_path() -> None:
+    base = "https://x.example.com"
+    assert approval_path(f"{base}/agent-webhook/a/approvals/run-7/call-1") == (
+        "run-7/call-1"
+    )
+    assert approval_path(f"{base}/approvals/run/c?sig=1") == "run/c?sig=1"
+    assert approval_path(f"{base}/a/run") is None
+    assert approval_path(f"{base}/approvals/?sig=1") is None
+    assert approval_path(f"{base}/approvals/run/../../x") is None
+
+
+@pytest.mark.parametrize(
+    "agent, item",
+    [
+        (openai_agent(), {k: v for k, v in OPENAI_ITEM.items() if k != "id"}),
+        (n8n_agent(), {k: v for k, v in n8n_item(1).items() if k != "id"}),
+        (openai_agent(), {**OPENAI_ITEM, "id": ""}),
+        (n8n_agent(), {**n8n_item(1), "id": 7}),
+    ],
+)
+def test_an_approval_without_an_id_fails(agent, item: dict) -> None:
+    result = map_response(agent, resp(output=[item]), {})
+    assert result.state is TaskState.FAILED
+    assert result.status_message == "an approval request has no id"
+    assert result.pending_inputs == []
+    assert result.backend_state["approvals"] == {}

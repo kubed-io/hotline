@@ -12,8 +12,16 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
-from ..domain import Artifact, DataPart, TaskState, agent_message, new_id
+from ..domain import (
+    Artifact,
+    DataPart,
+    PendingInput,
+    TaskState,
+    agent_message,
+    new_id,
+)
 from .base import TurnResult
 
 if TYPE_CHECKING:  # openai_responses imports this module
@@ -27,15 +35,8 @@ _STATES = {
 
 # Items that are not artifacts: text is read from messages, the rest is the agent's
 # own bookkeeping. Approval items (BCK-7) are a pending input, never an artifact.
-_NOT_ARTIFACTS = frozenset(
-    {
-        "message",
-        "reasoning",
-        "mcp_list_tools",
-        "mcp_approval_request",
-        "approval_request",
-    }
-)
+_APPROVALS = frozenset({"mcp_approval_request", "approval_request"})
+_NOT_ARTIFACTS = _APPROVALS | {"message", "reasoning", "mcp_list_tools"}
 
 
 def failed(prior: Mapping[str, Any], message: str) -> TurnResult:
@@ -64,7 +65,7 @@ def _state(
     agent: OpenAIResponsesConfig, data: Mapping[str, Any], prior: Mapping[str, Any]
 ) -> dict[str, Any]:
     """``prior`` with this body's ids, the cursor, and the approvals of this result
-    (none here: BCK-7 fills them)."""
+    (none until BCK-7 fills them)."""
     state = dict(prior)
     response_id = data.get("id")
     if isinstance(response_id, str) and response_id:
@@ -81,6 +82,76 @@ def _state(
         state["cursor"] = named
     state["approvals"] = {}
     return state
+
+
+def approval_path(url: str) -> str | None:
+    """BCK-9: what follows the first ``/approvals/`` of an n8n item's ``url``, query
+    included. ``None`` when there is no such segment, nothing follows it, or a path
+    segment is ``..`` (however it is encoded): the url itself is never called."""
+    _, found, rest = url.partition("/approvals/")
+    if not found:
+        return None
+    path = rest.split("?", 1)[0].split("#", 1)[0]
+    if not path:
+        return None
+    decoded = unquote(path).replace("\\", "/")
+    if ".." in decoded.split("/"):
+        return None
+    return rest
+
+
+def _prompt(agent: OpenAIResponsesConfig, item: Mapping[str, Any]) -> str:
+    shown = item.get("display_name") or item.get("name")
+    prompt = f"{agent.title or agent.name} asks to run `{shown}`"
+    arguments = item.get("arguments")
+    if not arguments:
+        return prompt
+    args = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    return f"{prompt} with {args}"
+
+
+def _approvals(
+    agent: OpenAIResponsesConfig, items: list[Mapping[str, Any]]
+) -> tuple[list[PendingInput], dict[str, Any], str | None]:
+    """BCK-7 to BCK-9: the pending inputs of the approval items, what answering them
+    needs, and the failure that stops them, if any."""
+    pending: list[PendingInput] = []
+    approvals: dict[str, Any] = {}
+    for item in items:
+        input_id = item.get("id")
+        if not isinstance(input_id, str) or not input_id:
+            return [], {}, "an approval request has no id"
+        metadata: dict[str, Any] = {"tool": item.get("name")}
+        if item.get("type") == "approval_request":
+            if not agent.approvals_url:
+                return (
+                    [],
+                    {},
+                    f"agent {agent.name} sent an approval request but has no "
+                    "approvals_url to answer it on",
+                )
+            url = item.get("url")
+            path = approval_path(url) if isinstance(url, str) else None
+            if path is None:
+                return (
+                    [],
+                    {},
+                    f"approval request {input_id} has no usable /approvals/ path",
+                )
+            metadata["session_scope"] = item.get("supports_session_approval")
+            approvals[input_id] = {"kind": "n8n", "path": path}
+        else:
+            approvals[input_id] = {"kind": "openai", "path": None}
+        pending.append(
+            PendingInput(
+                input_id=input_id,
+                kind="approval",
+                prompt=_prompt(agent, item),
+                options=["approve", "reject"],
+                metadata=metadata,
+            )
+        )
+    return pending, approvals, None
 
 
 def _text(item: Mapping[str, Any]) -> str:
@@ -117,20 +188,17 @@ def map_response(
             if isinstance(message, str) and message
             else "the agent's response failed",
         )
-    if status == "incomplete":
-        reason = _dict(data.get("incomplete_details")).get("reason")
-        return result(TaskState.FAILED, status_message=f"incomplete: {reason}")
-    if status != "completed":
+    if status not in ("completed", "incomplete"):
         return result(
             TaskState.FAILED,
             status_message="the agent's response has no known status",
         )
 
+    items = [i for i in data.get("output") or () if isinstance(i, Mapping)]
+    asks = [i for i in items if i.get("type") in _APPROVALS]
     texts: list[str] = []
     artifacts: list[Artifact] = []
-    for item in data.get("output") or ():
-        if not isinstance(item, Mapping):
-            continue
+    for item in items:
         kind = item.get("type")
         if kind == "message":
             if text := _text(item):
@@ -145,6 +213,15 @@ def map_response(
                 )
             )
     message = agent_message("\n\n".join(texts)) if texts else None
+    if asks:
+        pending, approvals, failure = _approvals(agent, asks)
+        if failure:
+            return result(TaskState.FAILED, status_message=failure)
+        state["approvals"] = approvals
+        return result(TaskState.INPUT_REQUIRED, message=message, pending_inputs=pending)
+    if status == "incomplete":
+        reason = _dict(data.get("incomplete_details")).get("reason")
+        return result(TaskState.FAILED, status_message=f"incomplete: {reason}")
     return result(TaskState.COMPLETED, message=message, artifacts=artifacts)
 
 
