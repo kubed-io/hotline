@@ -43,7 +43,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
   - `Hub.list_tasks`, and #32's follow-up (a cancel after a failed background turn).
 - **Out:**
   - MCP-23 to MCP-28, and the `agents` parts of MCP-4, MCP-11 and MCP-20, go to **#33**. Each `agents` branch here is `NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")`.
-  - `agent://` and the A2A routes go to #7. `agent://` keeps its blank, renamed to `NotImplementedError("MCP-19, A2A-5: kubed-io/hotline#7")`.
+  - `agent://` and the A2A routes go to #7. `agent://` isn't served in this PR: kubed-mcp's PLUG-72 reserves it for plugins (Task 1). Its blank stays, unregistered, renamed to `NotImplementedError("MCP-19, A2A-5: kubed-io/hotline#7")`, and the card's scheme is Dr K's or #7's to pick.
   - `check_inbox` is Epic 2's.
   - The two-replica end-to-end run is #8's.
 
@@ -220,7 +220,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 - **`deliver(hub, caller, ctx, request, *, wait_seconds, via) -> TaskView`**, in `mcp/tools.py`, is `send_message`'s whole body. An agent tool (#33) will call it with its own name as `via` and a bound `to`.
   - **Path A** (the call runs as an MCP task, detected by Task 1's `in_task(ctx)`):
     - `request_id = carried_task() or new_id("tsk")`. On stdio there is no carry, so the id is minted here; a single process redelivers nothing.
-    - `runner` is the execution's Docket key (Branch 1) or `"mcp:" + request_id` (Branch 2).
+    - `runner` is `"mcp:" + request_id` (Branch 2, per Task 1's findings).
     - Inside `heartbeat(ctx, every=5, message=<callable>)`, it runs `a = await hub.accept(caller.agent, request, task_id=request_id)`, then `record = await hub.run_turn(a.record.task_id, a.turn, runner=runner, progress=<beat reporter>)`.
     - While `record.state == working` (another runner held it), it loops `record = await hub.wait(caller.agent, id, after=record.version, timeout=hub.settings.max_wait)`. Path A has no foreground cap.
     - It never enqueues (QUE-10).
@@ -229,10 +229,8 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - **It returns** `TaskView.of(record, via=via)`. When path B's record is still `working`, `status_message` is `f"Still working; call get_task(task_id='{id}') to poll for completion."` (MCP-13).
 - **`carried(request) -> Mapping[str, str | None]`**, in `caller.py`: `{"hotline-carried-agent": caller_of(request).agent, "hotline-carried-task": new_id("tsk")}`. kubed-mcp's carry overwrites any client-sent values (MCP-16).
 - **`carried_task() -> str | None`:** the snapshotted `hotline-carried-task` on a worker, and None otherwise.
-- **Runner key, the fork.** Task 1 settles it:
-  - **Branch 1, the key is readable.** The body reads its execution's Docket key through a **public** `kubed.mcp` or FastMCP-context API. Importing `docket`'s own modules doesn't count: AGENTS.md rule 2 routes FastMCP and Docket through `kubed.mcp`.
-    - `runner_key` is that key, and `Hub.cancel` → `turns.cancel(key)` for path A and path B alike.
-    - A redelivered execution has the same key.
+- **Runner key, the fork.** Task 1 settled it: **Branch 2** (see "Task 1 findings").
+  - ~~Branch 1, the key is readable.~~ *Not taken:* kubed-mcp 0.10 and FastMCP 4.2.7's `Context` expose no public reader of the execution's Docket key.
   - **Branch 2, the key is not readable.** `runner_key = "mcp:" + request_id`. The carried id is in the snapshot, so it is stable across a redelivery, an answer's included.
     - `run_turn`, for an `mcp:` runner, opens `bus.listen(cancel_topic(task_id))` **before the claim**. It runs steps 3 to 7 in a task group with a listener, and a message on the topic cancels that scope.
     - The turn then ends through step 8's cleanup, but `run_turn` returns the cancelled record instead of re-raising: the cancel came from the hub, not from the execution.
@@ -272,28 +270,62 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - It never shows `backend_state`.
   - In `input_required`, `status_message` is `f"Waiting for approval: call send_message(to='{agent}', task_id='{id}', decision='approve'|'reject')."` for `via == "send_message"`, and `f"Waiting for approval: call {via}(task_id='{id}', decision='approve'|'reject')."` otherwise.
 - **`task://{task_id}` (MCP-19):** `(await hub.get(caller.agent, task_id)).model_dump(mode="json", exclude={"backend_state"})`. `TaskNotFound` is raised as the not-found error kubed-mcp gives resources (Task 1 names it), with the same text.
-- **MCP-21:** `kubed/hotline/plugin/skills/hotline/SKILL.md`, added with `mcp.add_plugin(<that plugin directory>)` in `McpComponent`. It ships as package data (`"kubed.hotline" = ["py.typed", "plugin/**/*"]`).
+- **MCP-21:** `kubed/hotline/plugin/skills/hotline/SKILL.md`, added with `mcp.add_plugin(<that plugin directory>)` in `McpComponent`, and served at `skill://hotline/hotline/SKILL.md`. It ships as package data (`"kubed.hotline" = ["py.typed", "plugin/**/*"]`).
+  - `McpComponent` no longer registers `agent://{name}`: with a plugin, kubed-mcp's PLUG-72 reserves `agent://` for plugins (Task 1), so #7 serves the card under another scheme.
 - **MCP-22:** every refusal goes through `refusals()`. A backend failure is a `failed` task returned, never a tool error.
 
 ### Wiring (CFG-5, STA-8, STA-12, STA-14)
 
-- `main.components()` gains `TasksComponent(concurrency=20, work=WORK, before_drain=(stop_hub,), carry=carried)`, at the position Task 1 finds puts `HotlineVisibility` before the tasks extension.
+- `main.components()` gains `TasksComponent(concurrency=20, work=WORK, before_drain=(stop_hub,), carry=carried)`, **last**, after `McpComponent`, so `HotlineVisibility` runs before `_Carry` (Task 1). Every component's middleware is before the tasks extension wherever it sits.
 - `hub/work.py` gains `async def stop_hub(hub: Inject[Hub]) -> None: await hub.stop()`.
 - `HubComponent` drops `register_awaited`, and `kubed/hotline/upstream/state.py` is deleted. `upstream/` keeps only `routes.py`, which is #7's.
 - No config section is added, so `generated/` is unchanged (`--check`).
 
 ### Task 1 findings
 
-*(Task 1 fills this section in, then commits it with its pins. Later tasks read their facts from here.)*
+Probed on kubed-mcp 0.10.0, FastMCP and fastmcp-tasks 4.2.7, pydocket 0.33.2. Each line has a pin in `tests/test_upstream_pins.py`, except those marked *(observed)*: seen at runtime or in the source, and not pinned.
 
-- Runner key: Branch … (1 or 2), with how the key is read or why it can't be.
-- `in_task(ctx)`: …
-- `on_worker()`: …
-- Middleware order, and the field MCP-5 strips: …
-- Where a client's declared extensions are read: …
-- The in-process client for tests that need the lifespan (path A, a real Docket): …
-- `add_plugin`'s argument, and the skill's resource URI: …
-- The resource not-found error: …
+- **Runner key: Branch 2.** No public `kubed.mcp` name and no public `Context` attribute gives the execution's Docket key (`test_a_task_tool_body_has_no_public_execution_key`).
+  - *(observed)* It is read only through `docket.dependencies.current_execution` or fastmcp-tasks' private helpers.
+  - `ctx.task_id` is public, but it is the MCP task id (`TSK-…`), not the Docket key; the pin checks it holds no `:`.
+  - *(observed)* The key's shape is `anon:<task id>:tool:tool%3A<name>%40` (`auth:<scope>:…` when authenticated), plus `#leg<n>` on a re-entered leg (`fastmcp_tasks/keys.py`).
+  - *(observed)* `ctx.task_id` is stable across legs: the worker's `Context` takes it from the key with the leg stripped (`fastmcp_tasks/context.py`, `get_task_context`, `make_task_context`).
+- **`in_task(ctx)`** is `ctx.is_background_task`, a public FastMCP `Context` property. It is True only in the worker's run of a tasked call (`test_in_task_is_true_only_in_a_task_execution`).
+- **`on_worker()`** is `WORKER.get() is not None`, with `from kubed.mcp.container import WORKER`. `TasksComponent` sets it for the Docket worker's task and resets it before serving, so a request handler never sees it.
+  - It is a public name of kubed-mcp's `container` module, though no `__all__` lists it. `kubed.mcp.tasks` and `kubed.mcp.inject` import it from there.
+  - Pinned by `test_on_worker_is_false_in_a_request_handler`.
+- **Middleware order.** FastMCP composes every extension's `intercept_tool_call` inside the whole middleware chain (`fastmcp/server/server.py` 1710–1726, `_compose_tool_call_interceptors`). So any component's middleware runs before the tasks extension, wherever its component sits (`test_a_middleware_added_by_a_component_sees_tools_call_before_the_tasks_extension`).
+  - A component's middleware goes in at its component's position, after kubed-mcp's built-ins. `TasksComponent(carry=…)` adds `_Carry` at its own position (`test_a_component_middleware_goes_in_at_its_components_position`, both orders).
+  - **Put `TasksComponent` after `McpComponent`** (last in `components()`). Then `HotlineVisibility` runs before `_Carry` (`test_a_component_middleware_goes_in_at_its_components_position`).
+  - This order matters: `_Carry` turns any exception from `carry`, `caller_of`'s `InvalidRequest` included, into `MCPError(INTERNAL_ERROR, "the request's carried values failed")` (`test_a_carry_that_raises_fails_the_call_as_an_internal_error`). With `HotlineVisibility` first, a bad `Hotline-Agent` is refused with its own text (Task 8 pins this).
+- **The field MCP-5 strips** is `context.fastmcp_context.request_context.meta[types.CLIENT_CAPABILITIES_META_KEY]["extensions"]["io.modelcontextprotocol/tasks"]`, where `from kubed.mcp.protocol import types`.
+  - *(observed)* `request_context.meta` is a mutable dict, a shallow copy of the request's `_meta` (`fastmcp/server/dependencies.py`, `_lift_meta`). The extension reads it through `ctx.client_extension_settings(...)` at the interceptor.
+  - Replace the nested dicts with copies that lack the entry; don't edit the shared nested dicts in place. The call then runs in the foreground.
+  - `context.message.meta` is *not* the field: FastMCP rebuilds the message with only its version meta.
+  - Pinned by `test_the_tasks_setting_lives_at_the_request_contexts_meta`.
+- **Where a client's declared extensions are read:** `ctx.client_extension_settings(TasksExtension.identifier) is not None`, with `from kubed.mcp.protocol import TasksExtension` (`identifier == "io.modelcontextprotocol/tasks"`).
+  - It reads the per-request `_meta`, which is what the extension itself checks, and it works in `on_list_tools` too.
+  - `ctx.client_supports_extension(...)` reads the session's capabilities instead, and stays True after MCP-5's strip (`test_the_tasks_setting_lives_at_the_request_contexts_meta`).
+  - Pinned by `test_a_clients_declared_extensions_are_read_per_request`.
+- **The in-process client** is `fastmcp.Client(mcp.server)`. Built with a `TasksComponent`, it runs the lifespan with a real Docket on `memory://`, and `await mcp.resolve(Docket)` works inside it. kubed-mcp offers no client, so a test imports `fastmcp.Client` directly.
+  - `client.call_tool` runs a tasked call to completion transparently.
+  - For the handle, use `from fastmcp_tasks.client import call_tool_task`. `task = await call_tool_task(client, name, args)` gives `task.task_id` and `await task.result()` (pinned), and `task.status()` and `task.cancel()` (`tasks/cancel`) *(observed, in `fastmcp_tasks/client.py`)*.
+  - There is no `call_tool(..., task=True)`, and no `tasks/result` method: the methods are `tasks/get`, `tasks/update` and `tasks/cancel`. Task 7's path A tests use `call_tool_task` (`test_the_task_methods_are_get_update_and_cancel`).
+  - `call_tool_task` raises `ToolError` ("did not run as a task") when the server runs the call in the foreground, as under MCP-5 (`test_the_tasks_setting_lives_at_the_request_contexts_meta`).
+  - A 2026-07-28 `tools/list` carries no `execution`: only a legacy-era listing (`Client(mcp.server, mode="legacy")`) shows `execution.taskSupport`. The tool's own `task_config.mode` holds it (`test_task_support_is_listed_only_on_the_legacy_era`).
+  - The in-memory transport has no HTTP request, so there is no carry. For a carried value, serve `mcp.server.http_app()` under `asgi.router.lifespan_context(asgi)`, through `StreamableHttpTransport("http://test/mcp", httpx_client_factory=…)` over `httpx2.ASGITransport`. It binds no port.
+  - Pinned by `test_the_in_process_client_runs_the_lifespan_and_a_real_docket`.
+- **The carry.** On the worker, `request_values()` (`kubed.mcp.request`) returns `({}, <snapshotted headers>)`. The headers hold what `carry` wrote, and never the client's value under that name; a `None` value removes the header (`test_a_task_body_reads_the_carried_values_not_the_clients`).
+  - Off HTTP it is `None`, so `carried_task()` is None on stdio (`test_off_http_a_task_body_has_no_request_values`).
+  - `_Carry` also writes on every live HTTP `tools/call`, tasked or not, so a live request does see `hotline-carried-*`. `caller_of` must ignore them unless `on_worker()` (`test_a_live_tools_call_sees_the_carried_values_too`).
+- **`add_plugin`'s argument** is the plugin directory, the one holding `skills/`: `mcp.add_plugin(Path(__file__).parent / "plugin")`, a `str` or `PathLike`. It needs no `plugin.json`.
+  - With no `namespace`, the namespace is the server's name, so the skill's URI is **`skill://hotline/hotline/SKILL.md`**. It adds no tool (`test_add_plugin_serves_a_skill_from_a_directory`).
+  - **Conflict, ruled:** kubed-mcp's PLUG-72 reserves `prompt://`, `agent://` and `rule://` for plugins. On `create_app()` as it is before Task 8, which serves `agent://{name}`, `add_plugin` raises `PluginError("… the server has its own resource at agent://{name}, and prompt://, agent:// and rule:// are the plugins'")`. Registering `agent://…` after a plugin raises `ValueError`. Both are pinned by `test_add_plugin_is_refused_beside_hotlines_agent_resource`.
+  - **Ruling:** MCP-21 stays in this PR, and Task 8 stops registering `agent://{name}` (its blank stays, for #7). #7 serves the card under another scheme.
+- **The resource not-found error.** kubed-mcp's own (FastMCP's) is `MCPError(INVALID_PARAMS, "Resource not found: '<uri>'", data={"uri": <uri>})`, for an unknown URI.
+  - From a resource body, raise `MCPError(INVALID_PARAMS, str(error), data={"uri": uri})`, matching FastMCP's own, with `from kubed.mcp.protocol import INVALID_PARAMS, MCPError`. It reaches the client with code -32602, the text as written and the `data` (`test_a_resource_keeps_its_not_found_text_only_as_an_mcp_error`, `test_an_unknown_uri_is_resource_not_found`).
+  - A `kubed.mcp.NotFoundError` raised in a template's body is rewrapped as `INTERNAL_ERROR` "Error reading resource '<uri>': <text>", so don't use it (`test_a_resource_keeps_its_not_found_text_only_as_an_mcp_error`).
+- **Also found:** `TaskConfig.poll_interval` (`kubed.mcp.protocol.TaskConfig`) is a `timedelta`, so Task 7 passes `timedelta(seconds=settings.poll_interval)` (`test_task_config_poll_interval_is_a_timedelta`).
 
 ## Global Constraints
 
@@ -514,11 +546,11 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - `test_cancel_reaches_a_docket_runner`: a record with `runner_key="turn:tsk_1:1"` gives `fake.cancelled == ["turn:tsk_1:1"]`.
   - `test_cancel_with_no_runner_cancels_the_backend`.
   - `test_a_second_hub_cancels_a_path_a_turn` (the fork's proof). Hub 2 is `Hub(...)`, built over the same app's `settings`, `directory`, `backends`, `records`, `turns` and `bus`: its own instance, the same store and bus.
-    - **Branch 2:** hub 1 runs `run_turn(id, 1, runner="mcp:tsk_1")` against a gated backend. `await hub2.cancel(caller, id)` ends hub 1's call with a `cancelled` record (no exception), and `scripted.cancelled == [id]`.
-    - **Branch 1:** the runner is a Docket key, `fake.cancelled` holds it, and the `FakeDocket`'s task for it is cancelled.
+    - **Branch 2 (taken):** hub 1 runs `run_turn(id, 1, runner="mcp:tsk_1")` against a gated backend. `await hub2.cancel(caller, id)` ends hub 1's call with a `cancelled` record (no exception), and `scripted.cancelled == [id]`.
+    - ~~Branch 1~~ *Not taken (Task 1).*
   - `test_stop_fails_the_turns_running_here`: one running gated turn. After `await hub.stop()`, the record is `failed`, `"the server stopped; send again"`, and the backend got a cancel.
 - [ ] **Step 2: Run them.** `pytest tests/test_hub_cancel.py -v`. Expected: FAIL.
-- [ ] **Step 3: Implement per Design.** In Branch 2, add the bus listener to `run_turn`, opened before the claim.
+- [ ] **Step 3: Implement per Design.** Add the bus listener to `run_turn` (Branch 2, taken), opened before the claim.
 - [ ] **Step 4: Run them.** Expected: PASS on memory and Redis.
 - [ ] **Step 5: Checks.** `ruff check .` and `pytest`.
 - [ ] **Step 6: Commit.** `feat: cancel a task from any replica, and fail ours on stop`
@@ -542,12 +574,12 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - `test_send_message_path_b_returns_the_reply`: `call_tool("send_message", {"to": "assistant", "message": "hi"})` with `Scripted` and a `FakeDocket` that runs the turn gives `structuredContent["reply"] == "hi back"`.
   - `test_send_message_path_b_still_working`: `wait_seconds=0.05`, gated; `status_message` is `STILL_WORKING` with the id.
   - `test_a_refusal_is_a_tool_error_with_its_text`: an unknown agent gives an error with MCP-9's text and no traceback.
-  - `test_send_message_path_a_returns_a_task_and_its_result` (Task 1's in-process client, lifespan running, a real Docket): `call_tool(..., task=True)` gives a `CreateTaskResult`; polling `tasks/result` gives MCP-11's output. `Turns.enqueue` is patched to fail the test, so nothing is enqueued (QUE-10).
+  - `test_send_message_path_a_returns_a_task_and_its_result` (Task 1's in-process client, lifespan running, a real Docket): `task = await call_tool_task(client, "send_message", {...})` gives a task id, and `await task.result()` gives MCP-11's output. `Turns.enqueue` is patched to fail the test, so nothing is enqueued (QUE-10).
   - `test_path_a_input_required_ends_the_leg` (MCP-15).
-  - `test_tasks_cancel_cancels_a_path_a_turn` (MCP-17): the record is `cancelled`, and the backend got a cancel.
+  - `test_tasks_cancel_cancels_a_path_a_turn` (MCP-17): `await task.cancel()` (`tasks/cancel`); the record is `cancelled`, and the backend got a cancel.
   - `test_get_task_waits_after_the_version_it_read` (MCP-18): with `wait_seconds=1`, on a `working` task that is written 0.1 s later, it returns the new state in under 1 s.
   - `test_get_task_cancel`.
-  - `test_send_message_declares_optional_task_support`: `tools/list` shows `execution.taskSupport == "optional"`.
+  - `test_send_message_declares_optional_task_support`: `(await mcp.get_tool("send_message")).task_config.mode == "optional"`. A 2026-07-28 `tools/list` carries no `execution`; only a legacy-era listing shows `execution.taskSupport` (Task 1).
 - [ ] **Step 2: Run them.** `pytest tests/test_tools.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement per Design** ("Path A, path B and the runner key"). `send_message` builds the `SendRequest` and returns `await deliver(..., via="send_message")` inside `refusals()`. `get_task` reads with `hub.get`, then with `wait_seconds` calls `hub.wait(after=record.version, timeout=hub.clamp_wait(wait_seconds))`. Delete the two TODOs.
 - [ ] **Step 4: Run them.** Expected: PASS.
@@ -560,9 +592,9 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 ### Task 8: Visibility, instructions, `task://` and the skill
 
 **Files:**
-- Modify: `kubed/hotline/mcp/visibility.py`, `mcp/instructions.py`, `mcp/resources.py`, `components.py` (`add_plugin`), `pyproject.toml` (package-data)
+- Modify: `kubed/hotline/mcp/visibility.py`, `mcp/instructions.py`, `mcp/resources.py` (`agent://{name}` unregistered), `components.py` (`add_plugin`), `pyproject.toml` (package-data)
 - Create: `kubed/hotline/plugin/skills/hotline/SKILL.md`
-- Test: `tests/test_visibility.py`
+- Test: `tests/test_visibility.py`, `tests/test_skeleton.py` (`test_the_resource_templates` loses `agent://{name}`)
 
 **Interfaces:**
 - Consumes: Task 3's `Caller` and Task 7's view.
@@ -578,11 +610,12 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - `test_off_lists_none_but_every_tool_still_runs`: with `Hotline-Tools: off`, `tools/list` is empty and `list_agents` still runs.
   - `test_a_tasks_client_is_not_shown_get_task`, and `test_a_tasks_client_with_tasks_off_is_shown_get_task`.
   - `test_agents_mode_is_the_33_blank`: the error names `kubed-io/hotline#33`.
-  - `test_tasks_off_runs_path_b`: a tasks-capable client sends `task` metadata with `Hotline-Tasks: off` and gets a plain result, not a `CreateTaskResult` (MCP-5).
+  - `test_tasks_off_runs_path_b`: a tasks client (FastMCP's `Client` declares the extension in each request's `_meta`) with `Hotline-Tasks: off` gets a plain result: `call_tool_task(client, "send_message", {...})` raises `ToolError` ("did not run as a task") (MCP-5).
   - `test_visibility_runs_before_the_tasks_extension`: it pins the order and the field Task 1 found, and fails if FastMCP moves it.
   - `test_instructions_per_mode`: `directory` names the caller and both tools, in under 800 characters; `off` is the exact sentence.
   - `test_task_resource_hides_backend_state`, and `test_task_resource_is_not_found_for_another_caller`.
-  - `test_the_hotline_skill_is_served`: its text mentions `context_id`, `decision` and `get_task`.
+  - `test_the_hotline_skill_is_served`: `skill://hotline/hotline/SKILL.md` mentions `context_id`, `decision` and `get_task`.
+  - `test_agent_uri_is_not_served_beside_the_plugin`: no resource or template is under `agent://`.
 - [ ] **Step 2: Run them.** `pytest tests/test_visibility.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement per Design** ("Visibility, instructions, views, resources, skill").
   - The skill is about 40 lines:
@@ -590,7 +623,8 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
     - answer `input_required` with `send_message(task_id, decision, input_id)`;
     - poll a working task with `get_task(wait_seconds=…)` instead of in a tight loop;
     - never resend a message after a timeout: poll its task.
-  - Rename the `agent()` blank to #7.
+  - Unregister `agent://{name}` in `resources.register`, then call `add_plugin`. The `agent()` blank stays, renamed to `NotImplementedError("MCP-19, A2A-5: kubed-io/hotline#7")`, its docstring saying PLUG-72 reserves `agent://` for plugins, so #7 serves the card under another scheme.
+  - `tests/test_skeleton.py::test_the_resource_templates` loses `agent://{name}`.
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Checks.** `ruff check .`, `pytest` (including `test_packaging`), `python scripts/generate_wiki.py --check` and the generator `--check`.
 - [ ] **Step 6: Commit.** `feat: tool modes, instructions, task:// and the hotline skill`
@@ -619,10 +653,12 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - The hub writes a context only through `claim_context`, a compare-and-set from the latest task it read, made before the task is created, and `set_cursor`. Never with `put_context`, which is a blind write for test setup.
   - An agent tool goes through `mcp/tools.py`'s `deliver()`.
   - Docket resolves only while serving: `Turns` resolves it per use, and nothing else takes `Docket` at construction.
+  - Tests may import `fastmcp.Client`, `fastmcp.client.transports` and `fastmcp_tasks.client` directly, for the in-process client only: kubed-mcp ships no client. Production code still goes through `kubed.mcp`.
 - [ ] **Step 3: Wiki.** The job commits these to the wiki's `issue-6` branch.
   - **Drop *(proposed)*** from STA-6 to STA-15, CFG-5, DOM-10, MCP-2, MCP-5 to MCP-10, MCP-12 to MCP-18, MCP-21, MCP-22 and BCK-15/17/19.
   - **Keep it on MCP-1, MCP-3, MCP-4, MCP-11, MCP-19 and MCP-20**, each with a one-line note naming the part #33 or #7 owns.
-  - **STA-9:** the runner's key is path B's Docket key, or path A's (Task 1's branch).
+  - **MCP-19's note:** `agent://` is reserved by kubed-mcp's PLUG-72 in a server with a plugin, so #7 picks the card's scheme.
+  - **STA-9:** the runner's key is path B's Docket key, or path A's `mcp:<request id>` (Task 1: Branch 2).
   - **STA-11:** a redelivered request finds its own message by id.
   - **The skeleton plan:** its four left-out items are marked built by #6.
 - [ ] **Step 4: Checks.** `ruff check .`, `pytest`, `python scripts/generate_wiki.py --check`, and `python -m kubed.mcp.generate kubed.hotline.main:create_app --check`. All pass; `grep -rn NotImplementedError kubed/` shows only #33's and #7's blanks.
