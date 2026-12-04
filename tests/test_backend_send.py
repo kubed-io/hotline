@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx2
 import pytest
 from mock_backends import (
@@ -257,6 +259,80 @@ async def test_an_unreachable_agent_fails_without_leaking_userinfo() -> None:
     assert result.state is TaskState.FAILED
     assert result.status_message.startswith("could not reach the agent: ")
     assert "hunter2" not in result.status_message
+
+
+def _gzip_app(answer: bytes) -> Any:
+    """An ASGI app that says its every answer is gzip, and sends ``answer`` raw."""
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-encoding", b"gzip"),
+        ]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": answer})
+
+    return app
+
+
+UNREADABLE = "the agent's response could not be read: "
+
+
+async def test_a_body_that_cannot_be_decoded_fails_naming_the_error_only() -> None:
+    agent = openai_agent(model="gpt-5", timeout=2)
+    async with client_for(_gzip_app(b"sk-test is not gzip")) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        UNREADABLE + "DecodingError",
+    )
+
+
+async def test_a_conversation_that_cannot_be_decoded_fails_the_turn() -> None:
+    agent = openai_agent(
+        model="gpt-5",
+        timeout=2,
+        continuity="conversation",
+        conversations_url="http://openai.example.com/v1/conversations",
+    )
+    async with client_for(_gzip_app(b"not gzip")) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        UNREADABLE + "DecodingError",
+    )
+
+
+async def test_a_url_the_client_refuses_fails_naming_the_error_only() -> None:
+    """A NUL in the host passes the config's check, and httpx2 refuses it."""
+    mock = OpenAIMock()
+    agent = openai_agent(
+        model="gpt-5", timeout=2, url="http://open\x00ai.example.com/v1"
+    )
+    async with client_for(mock.app) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        UNREADABLE + "InvalidURL",
+    )
+    assert mock.requests == []
+
+
+async def test_a_conversations_url_the_client_refuses_fails_the_turn() -> None:
+    mock = OpenAIMock()
+    agent = openai_agent(
+        model="gpt-5",
+        timeout=2,
+        continuity="conversation",
+        conversations_url="http://open\x00ai.example.com/v1/conversations",
+    )
+    async with client_for(mock.app) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        UNREADABLE + "InvalidURL",
+    )
+    assert mock.requests == []
 
 
 async def test_an_error_echoing_the_token_is_redacted() -> None:

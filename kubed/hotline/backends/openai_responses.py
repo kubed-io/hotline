@@ -292,11 +292,14 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         if prior is None:
             prior = task.backend_state
         seen = _Seen()
+        # The latest result's state: a failure keeps a response id it learned.
+        latest: Mapping[str, Any] = prior
         try:
             with anyio.fail_after(agent.timeout):
                 result = await self._request(
                     agent, "POST", url, body, prior, progress, seen
                 )
+                latest = result.backend_state
                 # BCK-18: a response still running is polled until it finishes.
                 # Only the response this turn started is followed.
                 polled = body.get("stream") is not True and seen.response_id
@@ -304,20 +307,35 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     poll = _response_url(agent, seen.response_id)
                     if poll is None:
                         result = failed(
-                            result.backend_state,
-                            "the agent's response id cannot be polled",
+                            latest, "the agent's response id cannot be polled"
                         )
                         break
                     await anyio.sleep(POLL_INTERVAL)
                     result = await self._request(
-                        agent, "GET", poll, None, result.backend_state, None, seen
+                        agent, "GET", poll, None, latest, None, seen
+                    )
+                    latest = result.backend_state
+                if result.state in _UNFINISHED:
+                    # Nothing will follow it: no id, or a streamed response.
+                    result = failed(
+                        latest,
+                        "the agent's response is unfinished and has no id to follow",
                     )
         except TimeoutError:
             result = failed(
-                prior, f"the agent did not answer within {agent.timeout:g} s"
+                latest, f"the agent did not answer within {agent.timeout:g} s"
             )
+            # BCK-16, BCK-18: a background response left running is cancelled.
+            if agent.body.get("background") is True and seen.response_id:
+                with anyio.CancelScope(shield=True):
+                    await self._post_cancel(agent, seen.response_id)
         except httpx2.TransportError as exc:
-            result = failed(prior, f"could not reach the agent: {exc}")
+            result = failed(latest, f"could not reach the agent: {exc}")
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+            # Only the type: the text may quote the URL or the body.
+            result = failed(
+                latest, f"the agent's response could not be read: {type(exc).__name__}"
+            )
         except anyio.get_cancelled_exc_class():
             # BCK-16. _request's finally has already closed the request.
             if agent.body.get("background") is True and seen.response_id:
@@ -344,6 +362,9 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             return _scrub(agent, failed(prior, wait))
         except httpx2.TransportError as exc:
             return _scrub(agent, failed(prior, f"could not reach the agent: {exc}"))
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+            unread = f"the agent's response could not be read: {type(exc).__name__}"
+            return _scrub(agent, failed(prior, unread))
         if response.status_code >= 400:
             return _scrub(
                 agent, map_error(response.status_code, response.content, prior)
@@ -353,7 +374,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         except (ValueError, AttributeError):
             made = None
         if not isinstance(made, str) or not made:
-            return failed(prior, "the agent's conversation has no id")
+            return _scrub(agent, failed(prior, "the agent's conversation has no id"))
         return made
 
     async def _request(
@@ -408,6 +429,8 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         items: list[Any] = []
         async for event in _events(response):
             kind = event.get("type")
+            if not isinstance(kind, str):
+                kind = None  # skipped, as an unknown type is
             sequence = event.get("sequence_number")
             if isinstance(sequence, int):
                 # The cursor for resuming a stream (BCK-5): kept on every result.
@@ -418,7 +441,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 if isinstance(started_id, str) and started_id:
                     seen.response_id = started_id
             elif kind == "response.output_text.delta":
-                so_far += event.get("delta") or ""
+                delta = event.get("delta")
+                if not isinstance(delta, str):
+                    continue
+                so_far += delta
                 if progress is not None:
                     await progress(so_far)
             elif kind == "response.output_item.done":

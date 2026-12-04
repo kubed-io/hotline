@@ -94,6 +94,67 @@ def test_an_unknown_status_fails() -> None:
     )
 
 
+@pytest.mark.parametrize("status", [{"x": 1}, ["completed"], 7, None])
+def test_a_status_that_is_not_text_is_unknown(status) -> None:
+    result = map_response(openai_agent(), {**resp(), "status": status}, {})
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent's response has no known status",
+    )
+
+
+@pytest.mark.parametrize("kind", [None, "", 5, ["mcp_call"], {"x": 1}])
+def test_an_item_whose_type_is_not_text_is_skipped(kind) -> None:
+    item = {"id": "it_1", "name": "x"}
+    if kind is not None:
+        item["type"] = kind
+    result = map_response(openai_agent(), resp(output=[item, MSG]), {})
+    assert result.state is TaskState.COMPLETED
+    assert text(result) == "Hello"
+    assert result.artifacts == []
+    assert result.pending_inputs == []
+
+
+@pytest.mark.parametrize("item_id", [None, "", 7, ["a"]])
+def test_an_artifact_without_a_text_id_gets_a_fresh_one(item_id) -> None:
+    item = {"type": "mcp_call", "name": "deploy"}
+    if item_id is not None:
+        item["id"] = item_id
+    result = map_response(openai_agent(), resp(output=[item]), {})
+    assert result.state is TaskState.COMPLETED
+    (artifact,) = result.artifacts
+    assert artifact.artifact_id.startswith("art_")
+    assert artifact.name == "mcp_call"
+
+
+@pytest.mark.parametrize("output", [5, {"type": "message"}, True])
+def test_an_output_that_is_not_a_list_has_no_items(output) -> None:
+    result = map_response(openai_agent(), {**resp(), "output": output}, {})
+    assert result.state is TaskState.COMPLETED
+    assert (result.message, result.artifacts) == (None, [])
+
+
+@pytest.mark.parametrize("content", [5, True, {"type": "output_text"}])
+def test_a_message_whose_content_is_not_a_list_has_no_text(content) -> None:
+    item = {**MSG, "content": content}
+    result = map_response(openai_agent(), resp(output=[item]), {})
+    assert result.state is TaskState.COMPLETED
+    assert result.message is None
+
+
+def test_incomplete_without_a_reason_says_so() -> None:
+    for details in ({}, {"reason": None}, {"reason": ""}, {"reason": 3}, "x"):
+        result = map_response(
+            openai_agent(), resp("incomplete", incomplete_details=details), {}
+        )
+        assert (result.state, result.status_message) == (
+            TaskState.FAILED,
+            "the agent's response is incomplete",
+        )
+    bare = map_response(openai_agent(), resp("incomplete"), {})
+    assert bare.status_message == "the agent's response is incomplete"
+
+
 def test_the_cursor_follows_continuity() -> None:
     data = resp(output=[MSG], conversation={"id": "conv_1"})
     stale = {"approvals": {"old": {"kind": "openai", "path": None}}}
@@ -228,6 +289,12 @@ def test_an_n8n_approval_without_approvals_url_fails_naming_the_setting() -> Non
         "https://n8n.example.com/approvals/",
         "https://n8n.example.com/approvals/run-7/../../admin",
         "https://n8n.example.com/approvals/run-7/%2e%2e/admin",
+        "https://n8n.example.com/approvals/run-7/call-1\nX-Injected: 1",
+        "https://n8n.example.com/approvals/run-7/call-1%0d%0aX-Injected: 1",
+        "https://n8n.example.com/approvals/run-7/call-1?sig=%00",
+        "https://n8n.example.com/approvals/run-7/call-1\x7f",
+        "https://n8n.example.com/approvals/run-7/call-1%7F",
+        "https://n8n.example.com/approvals/run-7/call\t1",
     ],
 )
 def test_an_approval_url_without_a_usable_path_fails(url: str) -> None:
@@ -246,6 +313,10 @@ def test_approval_path() -> None:
     assert approval_path(f"{base}/a/run") is None
     assert approval_path(f"{base}/approvals/?sig=1") is None
     assert approval_path(f"{base}/approvals/run/../../x") is None
+    assert approval_path(f"{base}/approvals/run/c%0aX: 1") is None
+    assert approval_path(f"{base}/approvals/run/c?sig=\x1f") is None
+    assert approval_path(f"{base}/approvals/run/c?sig=%7f") is None
+    assert approval_path(f"{base}/approvals/run/c%20d") == "run/c%20d"
 
 
 @pytest.mark.parametrize(

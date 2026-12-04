@@ -106,6 +106,75 @@ async def test_a_final_event_whose_response_is_not_an_object_fails(
     )
 
 
+FINISHED = {
+    "type": "response.completed",
+    "response": {
+        "id": "resp_1",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Hi"}],
+            }
+        ],
+    },
+}
+
+
+async def test_an_event_whose_type_is_not_text_is_skipped() -> None:
+    agent = openai_agent(model="gpt-5", stream=True, timeout=2)
+    app = _sse_app(
+        {"type": ["response.completed"]},
+        {"type": {"x": 1}},
+        {"type": 5, "sequence_number": 4},
+        FINISHED,
+    )
+    async with client_for(app, streaming=True) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert result.state is TaskState.COMPLETED
+    assert text(result) == "Hi"
+    assert result.backend_state["sequence_number"] == 4
+
+
+async def test_a_delta_that_is_not_text_is_ignored() -> None:
+    agent = openai_agent(model="gpt-5", stream=True, timeout=2)
+    delta = "response.output_text.delta"
+    app = _sse_app(
+        {"type": delta, "delta": 5},
+        {"type": delta, "delta": None},
+        {"type": delta, "delta": ["x"]},
+        {"type": delta, "delta": "Hi"},
+        {"type": delta, "delta": {"t": "x"}},
+        FINISHED,
+    )
+    seen: list[str] = []
+
+    async def progress(so_far: str) -> None:
+        seen.append(so_far)
+
+    async with client_for(app, streaming=True) as client:
+        backend = OpenAIResponsesBackend(client)
+        result = await backend.send(agent, FakeTask(), "hi", progress=progress)
+    assert seen == ["Hi"]
+    assert result.state is TaskState.COMPLETED
+    assert text(result) == "Hi"
+
+
+async def test_a_streamed_response_left_unfinished_fails_the_turn() -> None:
+    """Nothing follows a streamed response, so one still running fails (F3)."""
+    agent = openai_agent(model="gpt-5", stream=True, timeout=0.5)
+    for status in ("queued", "in_progress"):
+        unfinished = {"id": "resp_1", "status": status, "output": []}
+        app = _sse_app({"type": "response.completed", "response": unfinished})
+        async with client_for(app, streaming=True) as client:
+            result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+        assert (result.state, result.status_message) == (
+            TaskState.FAILED,
+            "the agent's response is unfinished and has no id to follow",
+        )
+        assert result.backend_state["response_id"] == "resp_1"
+
+
 async def test_an_error_event_with_a_non_text_message_fails_with_the_default() -> None:
     agent = openai_agent(model="gpt-5", stream=True)
     app = _sse_app({"type": "error", "code": 5, "message": {"x": 1}})

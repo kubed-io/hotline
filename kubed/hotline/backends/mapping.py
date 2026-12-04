@@ -84,12 +84,17 @@ def _state(
     return state
 
 
+def _has_control(text: str) -> bool:
+    return any(ord(char) < 0x20 or ord(char) == 0x7F for char in text)
+
+
 def approval_path(url: str) -> str | None:
     """BCK-9: what follows the first ``/approvals/`` of an n8n item's ``url``, query
-    included. ``None`` when there is no such segment, nothing follows it, or a path
-    segment is ``..`` (however it is encoded): the url itself is never called."""
+    included. ``None`` when there is no such segment, nothing follows it, a path
+    segment is ``..`` (however it is encoded), or it holds a control character, raw
+    or percent-encoded: the url itself is never called."""
     _, found, rest = url.partition("/approvals/")
-    if not found:
+    if not found or _has_control(rest) or _has_control(unquote(rest)):
         return None
     path = rest.split("?", 1)[0].split("#", 1)[0]
     if not path:
@@ -154,10 +159,20 @@ def _approvals(
     return pending, approvals, None
 
 
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _kind(item: Mapping[str, Any]) -> str | None:
+    """An item's ``type``, or None when it is not a non-empty string."""
+    kind = item.get("type")
+    return kind if isinstance(kind, str) and kind else None
+
+
 def _text(item: Mapping[str, Any]) -> str:
     return "".join(
         chunk["text"]
-        for chunk in item.get("content") or ()
+        for chunk in _list(item.get("content"))
         if isinstance(chunk, Mapping)
         and chunk.get("type") == "output_text"
         and isinstance(chunk.get("text"), str)
@@ -178,6 +193,8 @@ def map_response(
         )
 
     status = data.get("status")
+    if not isinstance(status, str):
+        status = None  # not a status at all: unknown, below
     if status in _STATES:
         return result(_STATES[status])
     if status == "failed":
@@ -194,19 +211,25 @@ def map_response(
             status_message="the agent's response has no known status",
         )
 
-    items = [i for i in data.get("output") or () if isinstance(i, Mapping)]
-    asks = [i for i in items if i.get("type") in _APPROVALS]
+    # An item with no usable type is neither text, an artifact nor an approval.
+    items = [
+        i for i in _list(data.get("output")) if isinstance(i, Mapping) and _kind(i)
+    ]
+    asks = [i for i in items if _kind(i) in _APPROVALS]
     texts: list[str] = []
     artifacts: list[Artifact] = []
     for item in items:
-        kind = item.get("type")
+        kind = _kind(item)
         if kind == "message":
             if text := _text(item):
                 texts.append(text)
         elif kind not in _NOT_ARTIFACTS:
+            item_id = item.get("id")
             artifacts.append(
                 Artifact(
-                    artifact_id=item.get("id") or new_id("art"),
+                    artifact_id=item_id
+                    if isinstance(item_id, str) and item_id
+                    else new_id("art"),
                     name=kind,
                     parts=[DataPart(data=item, mime_type="application/json")],
                     metadata={"type": kind},
@@ -221,7 +244,12 @@ def map_response(
         return result(TaskState.INPUT_REQUIRED, message=message, pending_inputs=pending)
     if status == "incomplete":
         reason = _dict(data.get("incomplete_details")).get("reason")
-        return result(TaskState.FAILED, status_message=f"incomplete: {reason}")
+        return result(
+            TaskState.FAILED,
+            status_message=f"incomplete: {reason}"
+            if isinstance(reason, str) and reason
+            else "the agent's response is incomplete",
+        )
     return result(TaskState.COMPLETED, message=message, artifacts=artifacts)
 
 
