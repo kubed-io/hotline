@@ -4,6 +4,9 @@ STA-5). The only module that knows a key or a TTL.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -15,14 +18,13 @@ from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
     ContextRecord,
+    InvalidRequest,
     TaskPage,
     TaskQuery,
     TaskRecord,
     TaskState,
     utc_now,
 )
-
-_ISSUE = "kubed-io/hotline#4"
 
 # How many entries an index keeps (STA-1).
 CALLER_INDEX_MAX = 500
@@ -43,6 +45,27 @@ def caller_index_key(caller: str) -> str:
 
 def context_index_key(caller: str, agent: str, context_id: str) -> str:
     return f"idx:ctx:{caller}:{agent}:{context_id}"
+
+
+def _token(record: TaskRecord) -> str:
+    """The opaque page token that names ``record``'s place in the sort order."""
+    raw = json.dumps([record.created_at, record.task_id])
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _after(token: str) -> tuple[str, str]:
+    """The ``(created_at, task_id)`` a page token names."""
+    try:
+        key = json.loads(base64.urlsafe_b64decode(token.encode()).decode())
+    except (binascii.Error, ValueError, TypeError, RecursionError):
+        key = None
+    if (
+        not isinstance(key, list)
+        or len(key) != 2
+        or not all(isinstance(part, str) for part in key)
+    ):
+        raise InvalidRequest("page_token is not one this server issued")
+    return key[0], key[1]
 
 
 def changed_topic(task_id: str) -> str:
@@ -177,7 +200,35 @@ class TaskRecords:
 
     async def list(self, caller: str, query: TaskQuery) -> TaskPage:
         """A caller's tasks from its index, newest first (STA-1, STA-3)."""
-        raise NotImplementedError(f"STA-3: {_ISSUE}")
+        agent = canonical(query.agent)
+        after = _after(query.page_token) if query.page_token else None
+        if query.context_id is None:
+            entries = await self._store.get(caller_index_key(caller)) or []
+            ids = [entry[0] for entry in entries]
+        else:
+            key = context_index_key(caller, agent, query.context_id)
+            ids = await self._store.get(key) or []
+        found = await self._store.get_many(task_key(i) for i in ids)
+        matches = [
+            record
+            for record in (TaskRecord.model_validate(v) for v in found if v is not None)
+            if record.caller == caller
+            and record.agent == agent
+            and (query.context_id is None or record.context_id == query.context_id)
+            and (query.state is None or record.state == query.state)
+        ]
+        matches.sort(key=lambda r: (r.created_at, r.task_id), reverse=True)
+        size = max(1, min(query.page_size, CALLER_INDEX_MAX))
+        rest = [
+            r for r in matches if after is None or (r.created_at, r.task_id) < after
+        ]
+        served = rest[:size]
+        more = len(rest) > size
+        return TaskPage(
+            tasks=served,
+            next_page_token=_token(served[-1]) if more else "",
+            total=len(matches),
+        )
 
     async def context(
         self, caller: str, agent: str, context_id: str

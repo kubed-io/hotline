@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import time
 from pathlib import Path
@@ -10,7 +11,15 @@ from typing import Any
 
 import pytest
 
-from kubed.hotline.domain import ContextRecord, TaskRecord, TaskState, new_id, utc_now
+from kubed.hotline.domain import (
+    ContextRecord,
+    InvalidRequest,
+    TaskQuery,
+    TaskRecord,
+    TaskState,
+    new_id,
+    utc_now,
+)
 from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import (
     caller_index_key,
@@ -275,6 +284,145 @@ async def test_wait_returns_at_once_when_there_is_nothing_to_wait_for(
     got = await records.wait(task_id, after=after, timeout=5)
     assert time.monotonic() - start < 0.5
     assert got == expected
+
+
+def at(n: int) -> str:
+    return f"2026-01-01T00:00:{n:02d}.000000Z"
+
+
+async def seeded(records) -> dict[str, TaskRecord]:
+    """Alice's five tasks, oldest first, and one of bob's."""
+    made = {
+        "a1": task(created_at=at(1), context_id="ctx_1"),
+        "a2": task(created_at=at(2), context_id="ctx_2"),
+        "ops": task(created_at=at(3), agent="ops/assistant"),
+        "a3": task(created_at=at(4), context_id="ctx_1"),
+        "done": task(created_at=at(5), state=TaskState.COMPLETED, context_id="ctx_2"),
+        "bob": task(created_at=at(6), caller="bob"),
+    }
+    for t in made.values():
+        await records.create(t)
+    return made
+
+
+def ids(page) -> list[str]:
+    return [t.task_id for t in page.tasks]
+
+
+async def test_list_is_newest_first_and_counts_every_match(records) -> None:
+    m = await seeded(records)
+    page = await records.list("alice", TaskQuery(agent="assistant"))
+    assert ids(page) == [m[k].task_id for k in ("done", "a3", "a2", "a1")]
+    assert page.total == 4
+    assert page.next_page_token == ""
+    assert m["bob"].task_id not in ids(page)
+
+
+async def test_list_filters_by_context_and_state(records) -> None:
+    m = await seeded(records)
+    page = await records.list("alice", TaskQuery(agent="assistant", context_id="ctx_1"))
+    assert ids(page) == [m["a3"].task_id, m["a1"].task_id]
+    assert page.total == 2
+    page = await records.list(
+        "alice", TaskQuery(agent="assistant", state=TaskState.COMPLETED)
+    )
+    assert ids(page) == [m["done"].task_id]
+    assert page.total == 1
+
+
+async def test_list_takes_a_bare_or_a_qualified_agent(records) -> None:
+    m = await seeded(records)
+    bare = await records.list("alice", TaskQuery(agent="assistant"))
+    qualified = await records.list("alice", TaskQuery(agent="default/assistant"))
+    assert bare == qualified
+    ops = await records.list("alice", TaskQuery(agent="ops/assistant"))
+    assert ids(ops) == [m["ops"].task_id]
+
+
+async def test_list_breaks_a_tie_by_task_id(records) -> None:
+    made = [task(created_at=at(1), task_id=f"tsk_{c}") for c in "bca"]
+    for t in made:
+        await records.create(t)
+    page = await records.list("alice", TaskQuery(agent="assistant"))
+    assert ids(page) == ["tsk_c", "tsk_b", "tsk_a"]
+
+
+async def five(records) -> list[TaskRecord]:
+    """Carol's five tasks for assistant, newest first."""
+    made = [task(caller="carol", created_at=at(n)) for n in range(1, 6)]
+    for t in made:
+        await records.create(t)
+    return made[::-1]
+
+
+async def test_list_pages_by_token(records) -> None:
+    expected = await five(records)
+    seen: list[str] = []
+    sizes: list[int] = []
+    token = ""
+    while True:
+        page = await records.list(
+            "carol", TaskQuery(agent="assistant", page_size=2, page_token=token)
+        )
+        assert page.total == 5
+        sizes.append(len(page.tasks))
+        seen += ids(page)
+        token = page.next_page_token
+        if not token:
+            break
+    assert sizes == [2, 2, 1]
+    assert seen == [t.task_id for t in expected]
+
+
+async def test_a_page_continues_past_an_expired_task(records, store) -> None:
+    expected = await five(records)
+    first = await records.list("carol", TaskQuery(agent="assistant", page_size=2))
+    assert first.next_page_token != ""
+    await store.delete(task_key(first.tasks[-1].task_id))
+    second = await records.list(
+        "carol",
+        TaskQuery(agent="assistant", page_size=2, page_token=first.next_page_token),
+    )
+    assert ids(second) == [expected[2].task_id, expected[3].task_id]
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "nope",
+        base64.urlsafe_b64encode(b"not json").decode(),
+        base64.urlsafe_b64encode(b"\xff\xfe").decode(),
+        base64.urlsafe_b64encode(b'{"a": 1}').decode(),
+        base64.urlsafe_b64encode(b'["a"]').decode(),
+        base64.urlsafe_b64encode(b'["a", "b", "c"]').decode(),
+        base64.urlsafe_b64encode(b'["a", 1]').decode(),
+        base64.urlsafe_b64encode(b"[" * 100_000).decode(),
+    ],
+)
+async def test_a_forged_page_token_is_refused(records, token: str) -> None:
+    await seeded(records)
+    with pytest.raises(
+        InvalidRequest, match="page_token is not one this server issued"
+    ):
+        await records.list("alice", TaskQuery(agent="assistant", page_token=token))
+
+
+async def test_page_size_is_clamped(records, monkeypatch) -> None:
+    await five(records)
+    one = await records.list("carol", TaskQuery(agent="assistant", page_size=0))
+    assert len(one.tasks) == 1 and one.total == 5
+    monkeypatch.setattr(records_module, "CALLER_INDEX_MAX", 3)
+    capped = await records.list("carol", TaskQuery(agent="assistant", page_size=99))
+    assert len(capped.tasks) == 3 and capped.total == 5
+
+
+async def test_list_reads_a_missing_index_as_empty(records) -> None:
+    page = await records.list("nobody", TaskQuery(agent="assistant"))
+    assert (page.tasks, page.total, page.next_page_token) == ([], 0, "")
+    page = await records.list(
+        "nobody", TaskQuery(agent="assistant", context_id="ctx_9")
+    )
+    assert page.total == 0
 
 
 def test_no_module_lists_store_keys() -> None:
