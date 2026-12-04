@@ -50,8 +50,11 @@ ENV PATH=/opt/venv/bin:$PATH
 # Fail the build if any dependency or telemetry wheel cannot load on -slim.
 RUN python -c "import pyroscope, opentelemetry.sdk; from kubed.hotline.main import cli"
 
-# No TRANSPORT, HOST or PORT here: env beats a mounted config.yaml, so a baked
-# default would shadow the file. The defaults are the serving section's (PKG-10).
+# A plain `hotline` serves stdio (kubed-mcp 0.10's default); the image serves http.
+ENV TRANSPORT=http \
+    HOST=0.0.0.0 \
+    PORT=8000
+
 EXPOSE 8000
 # Numeric UID so Kubernetes runAsNonRoot can verify the container without lookup.
 USER 65534

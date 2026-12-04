@@ -80,5 +80,6 @@ python scripts/generate_wiki.py --check
   once the package is installed: use `pip install -e .`, never a bare `PYTHONPATH`.
 - **`upstream/` only shrinks.** It mirrors a `kubed-mcp` call shape and adds no feature. When
   the release ships, delete the stand-in and import from `kubed.mcp`.
-- **The image sets no `TRANSPORT`, `HOST` or `PORT`.** Env beats a mounted config file, so
-  the defaults live in `config.HotlineServing`.
+- **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
+  default); the container serves http.
+- Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
