@@ -13,7 +13,14 @@ from typing import Any, ClassVar, Literal
 import httpx2
 from pydantic import Field
 
-from .base import Backend, BackendTask, HttpBackendConfig, Progress, TurnResult
+from .base import (
+    AgentUrl,
+    Backend,
+    BackendTask,
+    HttpBackendConfig,
+    Progress,
+    TurnResult,
+)
 
 Continuity = Literal["previous_response_id", "conversation"]
 
@@ -30,10 +37,10 @@ class OpenAIResponsesConfig(HttpBackendConfig):
         description="Which cursor continues a conversation (BCK-4). n8n needs "
         "conversation.",
     )
-    approvals_url: str | None = Field(
+    approvals_url: AgentUrl | None = Field(
         None, description="Where an n8n approval is answered (BCK-9)."
     )
-    conversations_url: str | None = Field(
+    conversations_url: AgentUrl | None = Field(
         None,
         description="Where a first turn makes a conversation (BCK-4): OpenAI's "
         "/v1/conversations. n8n needs none.",

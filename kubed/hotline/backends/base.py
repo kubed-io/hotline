@@ -23,17 +23,30 @@ it the part of a task it needs and stores what comes back.
 
 from __future__ import annotations
 
+import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, ClassVar, Generic, Literal, Protocol, TypeVar, runtime_checkable
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
+from urllib.parse import urlsplit
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     SecretStr,
     ValidationInfo,
+    field_validator,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
@@ -58,6 +71,27 @@ SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 AuthType = Literal["none", "bearer", "header"]
+
+
+def _http_url(value: str) -> str:
+    """CFG-3: an http or https URL with a host and no userinfo. Each ``{key}``
+    placeholder reads as ``x``, so a placeholder may stand in the host. The message
+    never quotes the value."""
+    try:  # urllib's own messages quote the netloc, userinfo included
+        parts = urlsplit(_PLACEHOLDER.sub("x", value))
+        host = parts.hostname
+    except ValueError:
+        raise ValueError("must be an http or https URL") from None
+    if "@" in parts.netloc:
+        raise ValueError("must not embed a credential: put it in auth")
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("must be an http or https URL")
+    return value
+
+
+AgentUrl = Annotated[str, AfterValidator(_http_url)]
+"""A URL field of a backend: checked with its placeholders read as ``x``, and again
+filled when an agent resolves (CFG-3)."""
 
 
 class BackendConfig(BaseModel):
@@ -126,20 +160,39 @@ class AgentAuth(BaseModel):
     token: SecretStr | EnvRef | None = Field(
         None, description="Required unless type is none. A SecretStr once loaded."
     )
-    # TODO(kubed-io/hotline#3): CFG-2, resolve an EnvRef at load; an unset or empty
-    # variable fails the load naming it. A token is required unless type is none.
+
+    @field_validator("token")
+    @classmethod
+    def _resolve(cls, token: SecretStr | EnvRef | None) -> SecretStr | None:
+        """CFG-2: an ``EnvRef`` becomes the variable's value. It reads ``os.environ``
+        because kubed-mcp hands a validator no environ. A ``SecretStr`` (a literal,
+        or an earlier validation) is returned unchanged."""
+        if not isinstance(token, EnvRef):
+            return token
+        if token.env not in os.environ:
+            raise ValueError(f"environment variable {token.env} is not set")
+        value = os.environ[token.env]
+        if not value.strip():
+            raise ValueError(f"environment variable {token.env} is empty")
+        return SecretStr(value)
+
+    @model_validator(mode="after")
+    def _a_type_needs_its_token(self) -> AgentAuth:
+        if self.type != "none" and (
+            self.token is None or not self.token.get_secret_value().strip()
+        ):
+            raise ValueError(f"auth type {self.type} needs a token")
+        return self
 
 
 class HttpBackendConfig(BackendConfig):
     """A connection over HTTP: the base most backends' entries subclass."""
 
-    url: str = Field(description="The agent's endpoint.")
+    url: AgentUrl = Field(description="The agent's endpoint.")
     auth: AgentAuth = Field(default_factory=AgentAuth)
     timeout: float = Field(300, gt=0, description="Seconds per outbound exchange.")
 
     url_fields: ClassVar[tuple[str, ...]] = ("url",)
-    # TODO(kubed-io/hotline#3): CFG-3, a url with userinfo, no scheme or a non-HTTP
-    # one fails the load: credentials go in auth.
 
 
 def _agent_properties(schema: dict[str, Any]) -> None:

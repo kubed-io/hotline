@@ -9,6 +9,7 @@ from typing import Any
 import anyio
 import pytest
 from kubed.mcp import load_config
+from pydantic import SecretStr
 
 from kubed.hotline.backends import (
     AgentAuth,
@@ -41,11 +42,19 @@ N8N: dict[str, Any] = {
     "continuity": "conversation",
 }
 
+BEARER_REF = {"type": "bearer", "token": {"env": "ASSISTANT_TOKEN"}}
+URL_FIELDS = ["url", "approvals_url", "conversations_url"]
+CONVERSATIONS = "https://openai.example.com/v1/conversations"
+
 AGENT: dict[str, Any] = {
     "name": "assistant",
     "description": "General help.",
     "backend": "main",
 }
+
+
+def with_auth(auth: dict[str, Any]) -> dict[str, Any]:
+    return {**BACKEND, "auth": auth}
 
 
 def load(argv: Sequence[str] = (), environ: Mapping[str, str] | None = None):
@@ -236,7 +245,6 @@ def test_a_params_key_no_placeholder_uses_fails_naming_it() -> None:
         agents({**AGENT, "params": {"team": "ops"}})
 
 
-@pytest.mark.xfail(strict=True, reason="CFG-3: Task 4")
 def test_the_filled_url_is_checked_and_never_echoed() -> None:
     backend = {**BACKEND, "url": "https://{host}/responses"}
     agent = {**AGENT, "params": {"host": "bot:hunter2@agents.example.com"}}
@@ -408,3 +416,114 @@ def test_default_agent_is_an_address() -> None:
     assert agents(ops, a2a={"default_agent": "ops/assistant"}).a2a.enabled
     with pytest.raises(ValueError, match=missing):
         agents(ops, a2a={"default_agent": "assistant"})
+
+
+def test_an_env_reference_resolves_and_never_shows(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
+    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
+    token = config.backends[0].auth.token
+    assert isinstance(token, SecretStr)
+    assert token.get_secret_value() == "tok-123"
+    assert "tok-123" not in repr(config)
+    assert "tok-123" not in config.model_dump_json()
+
+
+def test_an_env_reference_in_hotline_backends_resolves(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
+    backends = json.dumps([with_auth(BEARER_REF)])
+    config = load(environ={"HOTLINE_BACKENDS": backends})
+    assert config.backends[0].auth.token.get_secret_value() == "tok-123"
+
+
+def test_a_resolved_agent_keeps_the_secret(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
+    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
+    resolved = resolve(config.agents[0], config.backends[0])
+    assert resolved.auth.token.get_secret_value() == "tok-123"
+
+
+def test_a_literal_token_is_a_secret() -> None:
+    auth = {"type": "header", "header": "X-Api-Key", "token": "tok-456"}
+    token = agents(AGENT, backends=[with_auth(auth)]).backends[0].auth.token
+    assert isinstance(token, SecretStr)
+    assert token.get_secret_value() == "tok-456"
+
+
+def test_an_unset_env_reference_fails_naming_the_variable(monkeypatch) -> None:
+    monkeypatch.delenv("ASSISTANT_TOKEN", raising=False)
+    with pytest.raises(
+        ValueError, match="environment variable ASSISTANT_TOKEN is not set"
+    ):
+        agents(AGENT, backends=[with_auth(BEARER_REF)])
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_env_reference_fails(monkeypatch, value: str) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", value)
+    with pytest.raises(
+        ValueError, match="environment variable ASSISTANT_TOKEN is empty"
+    ):
+        agents(AGENT, backends=[with_auth(BEARER_REF)])
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"type": "bearer"},
+        {"type": "header"},
+        {"type": "bearer", "token": ""},
+        {"type": "bearer", "token": "  "},
+    ],
+)
+def test_bearer_and_header_need_a_token(auth: dict) -> None:
+    with pytest.raises(ValueError, match=r"backends\[0\]\.auth.*needs a token"):
+        agents(AGENT, backends=[with_auth(auth)])
+
+
+@pytest.mark.parametrize("field", URL_FIELDS)
+def test_a_url_with_userinfo_fails_without_echoing_it(field: str) -> None:
+    url = "https://bot:hunter2@agents.example.com/x"
+    with pytest.raises(ValueError, match="put it in auth") as info:
+        agents(AGENT, backends=[{**BACKEND, field: url}])
+    assert f"backends[0].{field}" in str(info.value)
+    assert "hunter2" not in str(info.value)
+
+
+@pytest.mark.parametrize("field", URL_FIELDS)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "agents.example.com/responses",
+        "ftp://agents.example.com/r",
+        "https:///responses",
+    ],
+)
+def test_a_url_that_is_not_http_fails(field: str, url: str) -> None:
+    with pytest.raises(ValueError, match="must be an http or https URL") as info:
+        agents(AGENT, backends=[{**BACKEND, field: url}])
+    assert f"backends[0].{field}" in str(info.value)
+
+
+def test_a_placeholder_is_fine_in_a_url_field_and_in_the_host() -> None:
+    url = "https://{agent_id}.example.com/{agent_id}/r"
+    config = agents(backends=[{**BACKEND, "url": url}])
+    assert config.backends[0].url == url
+
+
+def test_a_conversations_url_is_a_backend_setting_not_an_agents() -> None:
+    backend = {**BACKEND, "conversations_url": CONVERSATIONS}
+    config = agents(AGENT, backends=[backend])
+    assert (
+        resolve(config.agents[0], config.backends[0]).conversations_url == CONVERSATIONS
+    )
+    with pytest.raises(
+        ValueError, match="conversations_url is not a per-agent setting"
+    ):
+        agents({**AGENT, "conversations_url": CONVERSATIONS})
+
+
+def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
+    url = "https://bot:hunter2\uff03@agents.example.com/x"
+    with pytest.raises(ValueError, match=r"backends\[0\]\.url") as info:
+        agents(AGENT, backends=[{**BACKEND, "url": url}])
+    assert "hunter2" not in str(info.value)
