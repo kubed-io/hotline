@@ -11,7 +11,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 from starlette.requests import Request
@@ -20,7 +20,6 @@ from starlette.responses import JSONResponse, Response
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
 
-T = TypeVar("T")
 Handler = Callable[[Request], Awaitable[Response]]
 
 
@@ -115,17 +114,3 @@ def route(
         return fn
 
     return decorate
-
-
-async def resolve(mcp: QuickMCP, key: type[T]) -> T:
-    """What ``Inject[key]`` would hand a tool, for code that isn't a tool.
-
-    A route handler runs outside an MCP call, and a backend's class is only known
-    once the config is read, so neither can take ``Inject[T]``. kubed-mcp has no
-    public way to ask its container for a type, so this reads ``mcp._container``:
-    the one place Hotline touches it. Singletons only: outside a call nothing ends a
-    transient.
-
-    It becomes ``await mcp.resolve(T)`` (kubed-mcp DI-18, kubed-io/quick-mcp#110).
-    """
-    return await mcp._container.resolve(key)

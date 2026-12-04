@@ -19,7 +19,7 @@ is the overview.
 |---|---|
 | `kubed/hotline/main.py` | The whole composition: `components()`, `build`, the `cli` console script |
 | `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
-| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `serving`, and the root's `agents`) |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, and the root's `agents`) |
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |

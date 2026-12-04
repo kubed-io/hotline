@@ -17,7 +17,8 @@ from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
-from kubed.hotline.upstream.routes import declared, resolve
+from kubed.hotline.names import package_version
+from kubed.hotline.upstream.routes import declared
 from kubed.hotline.views import AgentList, TaskView
 
 pytestmark = pytest.mark.unit
@@ -108,7 +109,6 @@ async def test_the_resource_templates(mcp) -> None:
 async def test_every_route_is_declared_with_its_models(mcp) -> None:
     routes = {(r.method, r.path): r for r in declared(mcp)}
     assert set(routes) == {
-        ("GET", "/health"),
         ("GET", "/agents"),
         ("GET", "/.well-known/agent-card.json"),
         ("GET", "/agents/{name}/.well-known/agent-card.json"),
@@ -127,7 +127,7 @@ async def test_a2a_off_serves_no_a2a_route() -> None:
     from kubed.hotline.main import create_app
 
     off = create_app({"a2a": {"enabled": False}})
-    assert {r.path for r in declared(off)} == {"/health", "/agents"}
+    assert {r.path for r in declared(off)} == {"/agents"}
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:
@@ -175,17 +175,22 @@ def test_a2a_wire_models_write_camel_case() -> None:
 async def test_everything_the_container_builds_resolves(mcp) -> None:
     """The whole graph, with nothing passed by hand."""
     for key in (BackendRegistry, TaskRecords, Turns, Directory, Hub, A2A):
-        assert isinstance(await resolve(mcp, key), key)
+        assert isinstance(await mcp.resolve(key), key)
 
 
 async def test_health_reports_what_each_component_reports(http) -> None:
     body = (await http.get("/health")).json()
-    assert (body["status"], body["name"]) == ("ok", "hotline")
+    assert (body["status"], body["name"], body["version"]) == (
+        "ok",
+        "hotline",
+        package_version(),
+    )
     assert body["components"]["agents"] == {
         "assistant": {"kind": "openai_responses", "status": "online"},
         "reviewer": {"kind": "openai_responses", "status": "offline"},
     }
     assert body["components"]["a2a"] == {"enabled": True}
+    assert "store" in body["components"], "kubed-mcp's own report"
 
 
 async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:

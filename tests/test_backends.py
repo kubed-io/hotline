@@ -26,7 +26,6 @@ from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import create_app
-from kubed.hotline.upstream.routes import resolve
 
 pytestmark = pytest.mark.unit
 
@@ -107,7 +106,7 @@ async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> N
         shout=True,
     )
     registry = BackendRegistry(
-        [agent], {"echo": EchoBackend}, lambda cls: resolve(mcp, cls)
+        [agent], {"echo": EchoBackend}, lambda cls: mcp.resolve(cls)
     )
 
     line = await registry.line("echo")
@@ -120,7 +119,7 @@ async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> N
 
 
 async def test_a_configured_agent_reaches_its_backend(mcp) -> None:
-    registry = await resolve(mcp, BackendRegistry)
+    registry = await mcp.resolve(BackendRegistry)
     line = await registry.line("assistant")
     assert isinstance(line.backend, OpenAIResponsesBackend)
     assert line.agent.name == "assistant"
@@ -131,5 +130,5 @@ async def test_a_configured_agent_reaches_its_backend(mcp) -> None:
 async def test_a_test_replaces_a_backend_with_an_override(mcp) -> None:
     fake = EchoBackend.__new__(EchoBackend)
     mcp.override(OpenAIResponsesBackend, fake)
-    registry = await resolve(mcp, BackendRegistry)
+    registry = await mcp.resolve(BackendRegistry)
     assert (await registry.line("assistant")).backend is fake

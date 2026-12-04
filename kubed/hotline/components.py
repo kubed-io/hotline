@@ -45,7 +45,6 @@ class BackendsComponent(Component):
         import httpx2
 
         from .backends import BackendRegistry, discover
-        from .upstream.routes import resolve
 
         kinds = discover()
         agents = tuple(getattr(section, "agents", ()))
@@ -58,7 +57,7 @@ class BackendsComponent(Component):
             mcp.singleton(backend)
         mcp.singleton(
             BackendRegistry,
-            lambda: BackendRegistry(agents, kinds, lambda cls: resolve(mcp, cls)),
+            lambda: BackendRegistry(agents, kinds, lambda cls: mcp.resolve(cls)),
         )
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:

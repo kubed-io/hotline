@@ -5,40 +5,21 @@ is how it joins the config: nothing lists the sections in one place but ``main``
 The root section holds ``agents``, each entry typed by the installed backend its
 ``kind`` names (``backends.discover``). Loading, precedence (flag > env > file >
 default), the schema and the boot line are ``kubed.mcp.load_config``'s.
+The composed config also holds kubed-mcp's own ``server``, ``transport``,
+``telemetry``, ``delivery``, ``logging``, ``store`` and ``redis``.
 
 This module imports no FastMCP, so ``hotline schema`` loads none.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Union
 
 from kubed.mcp import Field as Item
-from kubed.mcp import ServingSettings, config
+from kubed.mcp import config
 from pydantic import BaseModel, Field
 
 from .backends import STRICT, discover
-
-
-@config("serving")
-class HotlineServing(ServingSettings):
-    """kubed-mcp's ``serving``, with a server's defaults in place of a library's.
-
-    The image bakes no ``TRANSPORT``, ``HOST`` or ``PORT`` (PKG-10), so they live here.
-    """
-
-    transport: Literal["stdio", "http", "sse", "streamable-http"] = Item(
-        "http",
-        doc="The transport FastMCP serves on.",
-        env="TRANSPORT",
-        arg="--transport",
-    )
-    host: str = Item(
-        "0.0.0.0",
-        doc="The address an HTTP transport listens on.",
-        env="HOST",
-        arg="--host",
-    )
 
 
 @config("hub")
@@ -140,7 +121,3 @@ class HotlineConfig(BaseModel):
     # TODO(kubed-io/hotline#3): CFG-7, an a2a.default_agent that names no agent
     # fails the load. It reads another section, so it is a validator on this root
     # section, which kubed-mcp runs on the composed config.
-
-
-# The sections no component takes: a built-in's subclass replaces it by its key.
-SECTIONS: tuple[type[BaseModel], ...] = (HotlineServing,)
