@@ -21,10 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml`.
+- `hotline check` and `hotline schema` commands, and logging, health and telemetry flags (see `hotline --help`).
 
 ### Changed
 
 - `/health` reports `name` in place of `service`, and each component's status under `components`.
+- A plain `hotline` serves stdio on 127.0.0.1; pass `--transport http` (the image still serves http on 0.0.0.0:8000).
 
 ## [0.1.0] - 2026-12-02
 

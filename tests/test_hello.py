@@ -1,6 +1,8 @@
-"""Unit tests for the bootstrap hello-world MCP server and CLI."""
+"""Unit tests for the hotline app (hello-world tool, probes, config) and its kubed.mcp.Cli."""
 
 from __future__ import annotations
+
+import logging
 
 import httpx
 import pytest
@@ -8,9 +10,18 @@ from kubed.mcp import load_config
 
 from kubed.hotline import create_app
 from kubed.hotline.app import package_version
-from kubed.hotline.main import build_parser
+from kubed.hotline.main import cli
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_logging():
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)
 
 
 @pytest.fixture
@@ -69,9 +80,40 @@ async def test_probes_once_started(app) -> None:
                 assert response.status_code == 200, f"GET {path}: {response.status_code} {response.text}"
 
 
-def test_cli_defaults() -> None:
-    args = build_parser().parse_args([])
-    assert args.transport == "http"
-    assert args.host == "0.0.0.0"
-    assert args.port == 8000
-    assert args.log_level == "INFO"
+def test_cli_version(capsys) -> None:
+    assert cli(["--version"]) == 0
+    assert capsys.readouterr().out == f"hotline {package_version()}\n"
+
+
+def test_cli_help(capsys) -> None:
+    assert cli(["--help"]) == 0
+    out = capsys.readouterr().out
+    for flag, env in (
+        ("--transport", "TRANSPORT"),
+        ("--host", "HOST"),
+        ("--port", "PORT"),
+        ("--log-level", "LOG_LEVEL"),
+    ):
+        assert flag in out, flag
+        assert env in out, env
+
+
+def test_cli_check_container_env() -> None:
+    assert cli(["check"], environ={"TRANSPORT": "http", "HOST": "0.0.0.0", "PORT": "8000"}) == 0
+
+
+def test_cli_check_rejects_bad_transport(capsys) -> None:
+    assert cli(["check"], environ={"TRANSPORT": "bogus"}) == 2
+    assert "transport" in capsys.readouterr().err
+
+
+def test_cli_refuses_leftover_store_url(capsys) -> None:
+    assert cli(["check"], environ={"STORE_URL": "redis://example.com:6379/0"}) == 2
+    err = capsys.readouterr().err
+    assert "STORE_URL" in err
+    assert "Traceback" not in err
+
+
+def test_cli_unknown_command(capsys) -> None:
+    assert cli(["serv"]) == 2
+    assert "unknown command 'serv'" in capsys.readouterr().err

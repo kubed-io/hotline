@@ -65,7 +65,7 @@ Issues = "https://github.com/kubed-io/hotline/issues"
 Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 
 [project.scripts]
-hotline = "kubed.hotline.main:main"
+hotline = "kubed.hotline.main:cli"
 
 [tool.setuptools_scm]
 

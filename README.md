@@ -58,13 +58,13 @@ Run it with Docker:
 docker run --rm -p 8000:8000 kubed/hotline:latest
 ```
 
-Or install from source:
+Or install from source. A plain `hotline` serves stdio, and `hotline --help` lists every flag and env var:
 
 ```sh
 git clone --recurse-submodules git@github.com:kubed-io/hotline.git
 cd hotline
 pip install -e .
-hotline --host 127.0.0.1 --port 8000
+hotline --transport http --host 127.0.0.1 --port 8000
 ```
 
 Check the readiness probe:
