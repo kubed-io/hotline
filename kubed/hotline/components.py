@@ -54,8 +54,12 @@ class BackendsComponent(Component):
 
         # An async context manager, so the container enters it and closes it with
         # the server. A lambda: the container evaluates a factory's annotations in
-        # this module, where nothing imported inside register is a name.
-        mcp.singleton(httpx2.AsyncClient, lambda: httpx2.AsyncClient())
+        # this module, where nothing imported inside register is a name. Redirects
+        # are never followed (BCK-14): httpx2 strips only Authorization on a
+        # cross-origin redirect, so a custom auth.header (Azure's api-key) would go.
+        mcp.singleton(
+            httpx2.AsyncClient, lambda: httpx2.AsyncClient(follow_redirects=False)
+        )
         mcp.add_group(BACKENDS)
 
         # Never handed to the container as a factory, so its annotations are never

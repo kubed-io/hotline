@@ -261,6 +261,100 @@ async def test_an_unreachable_agent_fails_without_leaking_userinfo() -> None:
     assert "hunter2" not in result.status_message
 
 
+CONNECT_ERRORS = [
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.PoolTimeout,
+    httpx2.ProxyError,
+    httpx2.UnsupportedProtocol,
+]
+LOST_ERRORS = [httpx2.ReadError, httpx2.WriteError, httpx2.RemoteProtocolError]
+
+
+@pytest.mark.parametrize("error", CONNECT_ERRORS + LOST_ERRORS)
+@pytest.mark.parametrize("conversation", [False, True], ids=["turn", "conversation"])
+async def test_a_transport_error_says_whether_the_agent_was_reached(
+    error: type[httpx2.TransportError], conversation: bool
+) -> None:
+    """BCK-14: connecting failed, or the connection was lost after the request."""
+
+    def cut(request: httpx2.Request) -> httpx2.Response:
+        raise error("at https://bot:hunter2@openai.example.com", request=request)
+
+    made = {
+        "continuity": "conversation",
+        "conversations_url": "http://openai.example.com/v1/conversations",
+    }
+    agent = openai_agent(model="gpt-5", **(made if conversation else {}))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(cut)) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    said = (
+        "could not reach the agent: "
+        if error in CONNECT_ERRORS
+        else "lost the connection to the agent: "
+    )
+    assert result.state is TaskState.FAILED
+    assert result.status_message.startswith(said)
+    assert "hunter2" not in result.status_message
+
+
+def _mover(calls: list[str]) -> httpx2.MockTransport:
+    """Every request is answered with a 307 to another host."""
+
+    def move(request: httpx2.Request) -> httpx2.Response:
+        calls.append(str(request.url))
+        elsewhere = {"location": "http://elsewhere.example.com/v1/responses"}
+        return httpx2.Response(307, headers=elsewhere)
+
+    return httpx2.MockTransport(move)
+
+
+# BCK-14: a custom auth header would survive a cross-origin redirect. Each client
+# below would follow one: the backend never lets it.
+API_KEY = AgentAuth(type="header", header="api-key", token=SecretStr("k"))
+
+
+async def test_a_redirect_is_a_failed_turn_and_never_followed() -> None:
+    calls: list[str] = []
+    agent = openai_agent(model="gpt-5", auth=API_KEY)
+    transport = _mover(calls)
+    async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent answered HTTP 307; redirects are not followed",
+    )
+    assert calls == ["http://openai.example.com/v1/responses"]
+
+
+async def test_a_redirected_conversations_url_is_never_followed() -> None:
+    calls: list[str] = []
+    agent = openai_agent(
+        model="gpt-5",
+        auth=API_KEY,
+        continuity="conversation",
+        conversations_url="http://openai.example.com/v1/conversations",
+    )
+    transport = _mover(calls)
+    async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent answered HTTP 307; redirects are not followed",
+    )
+    assert calls == ["http://openai.example.com/v1/conversations"]
+
+
+async def test_a_redirected_cancel_is_never_followed() -> None:
+    calls: list[str] = []
+    agent = openai_agent(model="gpt-5", auth=API_KEY, body={"background": True})
+    task = FakeTask(backend_state={"response_id": "resp_1"})
+    transport = _mover(calls)
+    async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+        await OpenAIResponsesBackend(client).cancel(agent, task)
+    assert calls == ["http://openai.example.com/v1/responses/resp_1/cancel"]
+
+
 def _gzip_app(answer: bytes) -> Any:
     """An ASGI app that says its every answer is gzip, and sends ``answer`` raw."""
 
