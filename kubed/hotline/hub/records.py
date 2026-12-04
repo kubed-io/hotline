@@ -74,8 +74,9 @@ def changed_topic(task_id: str) -> str:
 
 
 class TaskRecords:
-    """Every write goes through ``Store.update`` with ``notify=True`` and raises
-    ``version`` (STA-2, STA-5). No method lists keys (STA-4)."""
+    """Every write is a ``Store.update``, except that a forgotten context is deleted.
+    Only task writes notify and raise ``version`` (STA-2, STA-5). No method lists
+    keys (STA-4)."""
 
     def __init__(self, store: Store, bus: Bus, settings: HubSettings) -> None:
         self._store = store

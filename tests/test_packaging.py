@@ -140,3 +140,14 @@ def test_the_image_serves_http_on_every_address() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     for setting in ("TRANSPORT=http", "HOST=0.0.0.0", "PORT=8000"):
         assert re.search(rf"\b{re.escape(setting)}\b", text), setting
+
+
+def test_ci_runs_the_record_tests_on_redis() -> None:
+    """A dropped Redis leg goes red here instead of skipping quietly."""
+    test = yaml.safe_load(TEST_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["test"]
+    redis = test.get("services", {}).get("redis", {})
+    assert str(redis.get("image", "")).startswith("redis:8"), "test.yml runs no redis:8"
+    step = next(s for s in test["steps"] if s.get("name") == "Test")
+    env = step.get("env", {})
+    for name in ("HOTLINE_TEST_REDIS_HOST", "HOTLINE_TEST_REDIS_PORT"):
+        assert name in env, f"test.yml's Test step does not set {name}"
