@@ -50,12 +50,12 @@ CAPS = types.CLIENT_CAPABILITIES_META_KEY
 
 
 def _app(*extra: Component, carry: Any = None) -> QuickMCP:
-    """``create_app({})`` with a ``TasksComponent`` last, after ``McpComponent``, as
-    Task 2 wires it."""
-    loaded = load_config(
-        components=(*components(), TasksComponent(carry=carry), *extra), config={}
-    )
-    return build(loaded)
+    """``create_app({})``: ``components()`` holds the ``TasksComponent``, last, after
+    ``McpComponent``. A ``carry`` replaces it with one that carries that."""
+    parts = components()
+    if carry is not None:
+        parts = (*parts[:-1], TasksComponent(carry=carry))
+    return build(load_config(components=(*parts, *extra), config={}))
 
 
 class _Added(Component):
@@ -164,9 +164,7 @@ async def test_a_middleware_added_by_a_component_sees_tools_call_before_the_task
 
     added = _Added(Seen())
     if before:
-        mcp = build(
-            load_config(components=(added, *components(), TasksComponent()), config={})
-        )
+        mcp = build(load_config(components=(added, *components()), config={}))
     else:
         mcp = _app(added)
 
@@ -189,7 +187,8 @@ def test_a_component_middleware_goes_in_at_its_components_position(
     """Middleware order: with ``TasksComponent`` after ``McpComponent``,
     ``HotlineVisibility`` runs before the carry, and first, after it ("Wiring")."""
     tasks = TasksComponent(carry=lambda request: {})
-    parts = (*components(), tasks) if tasks_last else (tasks, *components())
+    others = components()[:-1]  # without the composed TasksComponent
+    parts = (*others, tasks) if tasks_last else (tasks, *others)
     mcp = build(load_config(components=parts, config={}))
     names = [type(m).__name__ for m in mcp.server.middleware]
     visibility_first = names.index("HotlineVisibility") < names.index("_Carry")

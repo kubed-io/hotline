@@ -7,10 +7,13 @@ it from its own request, so no tool has an identity argument.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 from starlette.requests import Request
+
+from .domain import new_id
 
 ANONYMOUS = "anonymous"
 # The caller of an A2A request that names none (A2A-8).
@@ -58,3 +61,12 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tasks="off" if read(TASKS) == "off" else "auto",
         tools="off" if read(TOOLS) == "off" else "on",
     )
+
+
+def carried(request: Request) -> Mapping[str, str | None]:
+    """What kubed-mcp's carry snapshots for a tasked call's worker (MCP-16): the
+    caller, and the task id the hub will use. Overwrites any value the client sent."""
+    return {
+        "hotline-carried-agent": caller_of(request).agent,
+        "hotline-carried-task": new_id("tsk"),
+    }

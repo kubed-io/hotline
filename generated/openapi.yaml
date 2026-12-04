@@ -246,6 +246,14 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
+        TasksComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Taskscomponent
       title: HealthComponents
       type: object
     Readiness:

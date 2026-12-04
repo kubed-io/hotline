@@ -73,6 +73,11 @@ def changed_topic(task_id: str) -> str:
     return f"changed:{task_key(task_id)}"
 
 
+def cancel_topic(task_id: str) -> str:
+    """The bus topic that asks the replica running a task's turn to stop (STA-13)."""
+    return f"cancel:task:{task_id}"
+
+
 class TaskRecords:
     """Every write is a ``Store.update``, except that a forgotten context is deleted.
     Only task writes notify and raise ``version`` (STA-2, STA-5). No method lists
