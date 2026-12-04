@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from functools import partial
 from typing import Any
 
@@ -159,16 +161,21 @@ QUEUED = json.dumps({"id": "resp_new", "status": "queued", "output": []}).encode
 JSON = "application/json"
 
 
+POLLED = [("POST", "/v1/responses"), ("GET", "/v1/responses/resp_new")]
+CANCELLED = [*POLLED, ("POST", "/v1/responses/resp_new/cancel")]
+
+
 @pytest.mark.parametrize(
-    ("status", "body", "kind", "message"),
+    ("status", "body", "kind", "message", "expected"),
     [
         (
             500,
             json.dumps({"error": {"code": "server_error", "message": "boom"}}).encode(),
             JSON,
             "server_error: boom",
+            CANCELLED,
         ),
-        (200, b"not json", "text/plain", "the agent's response is not JSON"),
+        (200, b"not json", "text/plain", "the agent's response is not JSON", CANCELLED),
         (
             200,
             json.dumps(
@@ -176,6 +183,7 @@ JSON = "application/json"
             ).encode(),
             JSON,
             "boom",
+            POLLED,
         ),
         (
             200,
@@ -188,13 +196,21 @@ JSON = "application/json"
             ).encode(),
             JSON,
             "incomplete: max_output_tokens",
+            POLLED,
         ),
     ],
     ids=["http-500", "not-json", "failed", "incomplete"],
 )
 async def test_a_poll_that_ends_badly_fails_and_keeps_the_new_id(
-    monkeypatch, status: int, body: bytes, kind: str, message: str
+    monkeypatch,
+    status: int,
+    body: bytes,
+    kind: str,
+    message: str,
+    expected: list[tuple[str, str]],
 ) -> None:
+    """BCK-16, BCK-18: a response the poll could not see finish is cancelled; one
+    that finished, failed or incomplete, is not."""
     monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
     calls: list[tuple[str, str]] = []
     app = _polled_app(status, body, calls, kind)
@@ -204,15 +220,17 @@ async def test_a_poll_that_ends_badly_fails_and_keeps_the_new_id(
         result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
     assert (result.state, result.status_message) == (TaskState.FAILED, message)
     assert result.backend_state["response_id"] == "resp_new"
-    assert calls == [("POST", "/v1/responses"), ("GET", "/v1/responses/resp_new")]
+    assert calls == expected
 
 
 async def test_a_poll_that_cannot_reach_the_agent_keeps_the_new_id(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    calls: list[tuple[str, str]] = []
 
     def answer(request: httpx2.Request) -> httpx2.Response:
+        calls.append((request.method, request.url.path))
         if request.method == "POST":
             return httpx2.Response(200, content=QUEUED)
         raise httpx2.ConnectError("connection refused", request=request)
@@ -224,3 +242,139 @@ async def test_a_poll_that_cannot_reach_the_agent_keeps_the_new_id(
     assert result.state is TaskState.FAILED
     assert result.status_message.startswith("could not reach the agent: ")
     assert result.backend_state["response_id"] == "resp_new"
+    assert calls == CANCELLED
+
+
+async def test_a_poll_that_loses_the_connection_cancels_the_response(
+    monkeypatch,
+) -> None:
+    """BCK-14, BCK-16: a gateway cutting the poll leaves the response running."""
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    calls: list[tuple[str, str]] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx2.Response(200, content=QUEUED)
+        raise httpx2.ReadError("connection reset", request=request)
+
+    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
+    task = FakeTask(backend_state={"response_id": "resp_old", "cursor": "resp_old"})
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
+    assert result.state is TaskState.FAILED
+    assert result.status_message.startswith("lost the connection to the agent: ")
+    assert result.backend_state["response_id"] == "resp_new"
+    assert calls == CANCELLED
+
+
+DONE = json.dumps({"id": "resp_new", "status": "completed", "output": []}).encode()
+
+
+def _scripted(
+    calls: list[tuple[str, str]], *polls: httpx2.Response
+) -> httpx2.MockTransport:
+    """The POST starts ``resp_new`` queued, each GET answers the next of ``polls``,
+    and a cancel is answered."""
+    answers = iter(polls)
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return next(answers)
+        if request.url.path.endswith("/cancel"):
+            return httpx2.Response(200, content=b"{}")
+        return httpx2.Response(200, content=QUEUED)
+
+    return httpx2.MockTransport(handle)
+
+
+def _busy(retry_after: str | None) -> httpx2.Response:
+    headers = {} if retry_after is None else {"retry-after": retry_after}
+    return httpx2.Response(429, headers=headers, content=b"{}")
+
+
+@pytest.mark.parametrize(
+    "retry_after", ["0", "Wed, 21 Oct 2015 07:28:00 GMT", None, "soon"]
+)
+async def test_a_poll_answered_429_waits_and_polls_again(
+    monkeypatch, retry_after: str | None
+) -> None:
+    """BCK-18: a busy agent is no failure; a past date waits nothing."""
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    calls: list[tuple[str, str]] = []
+    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
+    transport = _scripted(calls, _busy(retry_after), httpx2.Response(200, content=DONE))
+    async with httpx2.AsyncClient(transport=transport) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
+    assert result.state is TaskState.COMPLETED
+    assert calls == [*POLLED, ("GET", "/v1/responses/resp_new")]
+
+
+@pytest.mark.parametrize("retry_after", ["60", "9" * 400], ids=["60", "huge"])
+async def test_a_429_wait_past_the_deadline_times_out_and_cancels(
+    monkeypatch, retry_after: str
+) -> None:
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    monkeypatch.setattr(openai_responses, "CANCEL_TIMEOUT", 0.5)
+    calls: list[tuple[str, str]] = []
+    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
+    transport = _scripted(calls, _busy(retry_after))
+    async with httpx2.AsyncClient(transport=transport) as client:
+        with anyio.fail_after(5):
+            result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent did not answer within 0.5 s",
+    )
+    assert result.backend_state["response_id"] == "resp_new"
+    assert calls == CANCELLED
+
+
+async def test_a_429_on_the_first_post_fails_without_polling(monkeypatch) -> None:
+    """Nothing runs yet, so there is nothing to wait for (BCK-17)."""
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    calls: list[tuple[str, str]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append((request.method, request.url.path))
+        return _busy("0")
+
+    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent answered HTTP 429",
+    )
+    assert calls == [("POST", "/v1/responses")]
+
+
+@pytest.mark.parametrize(
+    ("value", "wait"),
+    [
+        ("0", 0),
+        ("7", 7),
+        ("9" * 400, float("inf")),
+        (" 7 ", 7),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0),
+        ("Wed, 21 Oct 99999999999999999999 07:28:00 GMT", 3),  # 3.11: Overflow
+        (None, 3),
+        ("", 3),
+        ("-1", 3),
+        ("1.5", 3),
+        ("soon", 3),
+        ("٣", 3),  # a digit, but not an ASCII one
+    ],
+)
+def test_retry_after_is_seconds_or_a_date_else_the_poll_interval(
+    monkeypatch, value: str | None, wait: float
+) -> None:
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 3)
+    assert openai_responses._retry_after(value) == wait
+
+
+def test_a_future_retry_after_date_waits_until_then() -> None:
+    later = datetime.now(UTC) + timedelta(seconds=30)
+    wait = openai_responses._retry_after(format_datetime(later, usegmt=True))
+    assert 25 < wait <= 30

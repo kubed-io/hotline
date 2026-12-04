@@ -94,4 +94,5 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **Records live in `hub/records.py`.** Only it builds a key or reads a TTL, every task, context and index write is a `Store.update` (a forgotten context is a `Store.delete`), and no module calls `Store.keys()`.
 - **Hotline never registers `Store` or `Bus`.** kubed-mcp's store built-in does. Import them from `kubed.mcp.store` and `kubed.mcp.bus`. A record test takes the `engine` fixture, so it runs on memory and, in CI, on Redis.
 - **A race test on the memory engine takes the `racy` fixture.** burner-redis never yields to the event loop, so without it concurrent writers never interleave and a missing compare-and-set passes.
+- **`openai_responses` builds a URL under a configured one only with `_join`**, which keeps the configured query (Azure's `?api-version=`) at the end, and a failed turn's background cancel is `_exchange`'s one shielded cancel step: never a second `_post_cancel` in a new branch.
 - **An address is canonicalised only through `config.address()`** (`canonical`, `display`). Records and keys hold `<namespace>/<name>`. Messages and `/health` show `display`.

@@ -13,8 +13,10 @@ import json
 import logging
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import anyio
 import httpx2
@@ -44,6 +46,9 @@ _STARTED = frozenset({"response.created", "response.queued", "response.in_progre
 # The states a polled response is still in (BCK-18).
 _UNFINISHED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
+# The statuses of a response that runs no more: nothing is left to cancel (BCK-16).
+_TERMINAL = frozenset({"completed", "incomplete", "failed", "cancelled"})
+
 log = logging.getLogger(__name__)
 
 # Seconds a best-effort cancel of a background response may take (BCK-16). A
@@ -54,18 +59,66 @@ CANCEL_TIMEOUT: float = 2.0
 POLL_INTERVAL: float = 2.0
 
 
+def _retry_after(value: str | None) -> float:
+    """BCK-18: the seconds a 429's ``Retry-After`` asks for: whole seconds, or an
+    HTTP date from now (a past one waits nothing). Else the poll interval."""
+    value = (value or "").strip()
+    if value.isascii() and value.isdigit():
+        return float(value)  # too many digits is inf, which fail_after cuts
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return POLL_INTERVAL  # 3.11 raises OverflowError for a huge year
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)  # "-0000": a date in UTC
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _join(base: str, tail: str) -> str:
+    """``tail``'s path appended to ``base``'s, before both queries (BCK-9, BCK-16,
+    BCK-18): ``…/responses?api-version=X`` keeps its query at the end. The tail is
+    split by hand: ``urlsplit`` would read ``run:1/c`` as a scheme. No fragment."""
+    url = urlsplit(base)
+    path, _, query = tail.partition("#")[0].partition("?")
+    queries = "&".join(q for q in (url.query, query) if q)
+    joined = f"{url.path.rstrip('/')}/{path}"
+    return urlunsplit((url.scheme, url.netloc, joined, queries, ""))
+
+
 def _response_url(agent: OpenAIResponsesConfig, response_id: str) -> str | None:
     """The URL of one response, or None for an id a dot segment would swallow."""
     if response_id in (".", ".."):
         return None
-    return f"{agent.url.rstrip('/')}/{quote(response_id, safe='')}"
+    return _join(agent.url, quote(response_id, safe=""))
 
 
 @dataclass
 class _Seen:
-    """The response id an exchange has learned, for a cancel that comes mid-way."""
+    """What an exchange has learned of its response, for a cancel that comes mid-way
+    and for a failure that keeps it."""
 
     response_id: str | None = None
+    # A body or a final event said the response runs no more (BCK-16).
+    finished: bool = False
+    # The last stream event's sequence_number (BCK-5).
+    sequence_number: int | None = None
+    # Seconds a poll answered 429 asks to wait (BCK-18).
+    retry_after: float | None = None
+
+    def read(self, body: Any) -> None:
+        """Note a response body's status: a terminal one finishes the response."""
+        if isinstance(body, Mapping) and body.get("status") in _TERMINAL:
+            self.finished = True
+
+    def kept(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """``state`` with the response id and the stream's sequence learned so far:
+        a failed turn loses neither (BCK-5). The cursor is the state's own."""
+        kept = dict(state)
+        if self.response_id:
+            kept["response_id"] = self.response_id
+        if self.sequence_number is not None:
+            kept["sequence_number"] = self.sequence_number
+        return kept
 
 
 class OpenAIResponsesConfig(HttpBackendConfig):
@@ -139,6 +192,23 @@ def _scrub(agent: OpenAIResponsesConfig, result: TurnResult) -> TurnResult:
     secrets = [secret for secret in (_token(agent),) if secret]
     clean = redact(result.status_message, secrets)
     return result.model_copy(update={"status_message": clean})
+
+
+# The transport errors raised before the request reached the agent (BCK-14).
+_UNREACHED = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.PoolTimeout,
+    httpx2.ProxyError,
+    httpx2.UnsupportedProtocol,
+)
+
+
+def _transport_failure(exc: httpx2.TransportError) -> str:
+    """BCK-14: a connect that failed, or a connection lost after the request."""
+    if isinstance(exc, _UNREACHED):
+        return f"could not reach the agent: {exc}"
+    return f"lost the connection to the agent: {exc}"
 
 
 async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
@@ -216,7 +286,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                         f"agent {agent.name} has no approvals_url to answer on",
                     ),
                 )
-            url = f"{agent.approvals_url.rstrip('/')}/{entry['path']}"
+            url = _join(agent.approvals_url, entry["path"])
             body: dict[str, Any] = {"approved": approve}
             if not approve and reason:
                 body["reason"] = reason  # BCK-11; BCK-13: never a scope
@@ -307,10 +377,14 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     poll = _response_url(agent, seen.response_id)
                     if poll is None:
                         result = failed(
-                            latest, "the agent's response id cannot be polled"
+                            seen.kept(latest),
+                            "the agent's response id cannot be polled",
                         )
                         break
-                    await anyio.sleep(POLL_INTERVAL)
+                    # A poll answered 429 waits as asked; fail_after cuts a wait
+                    # past the deadline.
+                    wait, seen.retry_after = seen.retry_after, None
+                    await anyio.sleep(POLL_INTERVAL if wait is None else wait)
                     result = await self._request(
                         agent, "GET", poll, None, latest, None, seen
                     )
@@ -318,23 +392,21 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 if result.state in _UNFINISHED:
                     # Nothing will follow it: no id, or a streamed response.
                     result = failed(
-                        latest,
+                        seen.kept(latest),
                         "the agent's response is unfinished and has no id to follow",
                     )
         except TimeoutError:
             result = failed(
-                latest, f"the agent did not answer within {agent.timeout:g} s"
+                seen.kept(latest),
+                f"the agent did not answer within {agent.timeout:g} s",
             )
-            # BCK-16, BCK-18: a background response left running is cancelled.
-            if agent.body.get("background") is True and seen.response_id:
-                with anyio.CancelScope(shield=True):
-                    await self._post_cancel(agent, seen.response_id)
         except httpx2.TransportError as exc:
-            result = failed(latest, f"could not reach the agent: {exc}")
+            result = failed(seen.kept(latest), _transport_failure(exc))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             # Only the type: the text may quote the URL or the body.
             result = failed(
-                latest, f"the agent's response could not be read: {type(exc).__name__}"
+                seen.kept(latest),
+                f"the agent's response could not be read: {type(exc).__name__}",
             )
         except anyio.get_cancelled_exc_class():
             # BCK-16. _request's finally has already closed the request.
@@ -342,6 +414,15 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 with anyio.CancelScope(shield=True):
                     await self._post_cancel(agent, seen.response_id)
             raise
+        # BCK-16, BCK-18: a failed turn leaves no background response running.
+        if (
+            result.state is TaskState.FAILED
+            and agent.body.get("background") is True
+            and seen.response_id
+            and not seen.finished
+        ):
+            with anyio.CancelScope(shield=True):
+                await self._post_cancel(agent, seen.response_id)
         return _scrub(agent, result)
 
     async def _create_conversation(
@@ -356,15 +437,20 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     json={},
                     headers=auth_headers(agent),
                     timeout=agent.timeout,
+                    follow_redirects=False,  # BCK-14, whatever the client says
                 )
         except TimeoutError:
             wait = f"the agent did not answer within {agent.timeout:g} s"
             return _scrub(agent, failed(prior, wait))
         except httpx2.TransportError as exc:
-            return _scrub(agent, failed(prior, f"could not reach the agent: {exc}"))
+            return _scrub(agent, failed(prior, _transport_failure(exc)))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             unread = f"the agent's response could not be read: {type(exc).__name__}"
             return _scrub(agent, failed(prior, unread))
+        if 300 <= response.status_code < 400:
+            # BCK-14: never followed.
+            why = f"the agent answered HTTP {response.status_code}"
+            return _scrub(agent, failed(prior, f"{why}; redirects are not followed"))
         if response.status_code >= 400:
             return _scrub(
                 agent, map_error(response.status_code, response.content, prior)
@@ -394,8 +480,22 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         request = self._client.build_request(
             method, url, json=body, headers=headers, timeout=agent.timeout
         )
-        response = await self._client.send(request, stream=True)
+        # BCK-14: never followed, whatever the client says.
+        response = await self._client.send(request, stream=True, follow_redirects=False)
         try:
+            if 300 <= response.status_code < 400:
+                # BCK-14: never followed, so no credential goes to another host.
+                why = f"the agent answered HTTP {response.status_code}"
+                return failed(prior, f"{why}; redirects are not followed")
+            if method == "GET" and response.status_code == 429:
+                # BCK-18: a busy agent is no failure. The response is unfinished
+                # still, and the poll waits as asked.
+                seen.retry_after = _retry_after(response.headers.get("retry-after"))
+                return TurnResult(
+                    state=TaskState.WORKING,
+                    backend_state=dict(prior),
+                    cursor=prior.get("cursor"),
+                )
             if response.status_code >= 400:
                 return map_error(response.status_code, await response.aread(), prior)
             if stream:
@@ -407,6 +507,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if not isinstance(data, dict):
                 return failed(prior, "the agent's response is not JSON")
             result = map_response(agent, data, prior)
+            seen.read(data)
             # The body's own id: backend_state may still hold the previous turn's.
             if isinstance(data.get("id"), str) and data["id"]:
                 seen.response_id = data["id"]
@@ -435,11 +536,13 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if isinstance(sequence, int):
                 # The cursor for resuming a stream (BCK-5): kept on every result.
                 prior = {**prior, "sequence_number": sequence}
+                seen.sequence_number = sequence
             if kind in _STARTED:
                 started = event.get("response")
                 started_id = started.get("id") if isinstance(started, Mapping) else None
                 if isinstance(started_id, str) and started_id:
                     seen.response_id = started_id
+                seen.read(started)
             elif kind == "response.output_text.delta":
                 delta = event.get("delta")
                 if not isinstance(delta, str):
@@ -457,15 +560,19 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     else "the agent's stream reported an error"
                 )
                 has_code = isinstance(code, str) and code
-                return failed(prior, f"{code}: {why}" if has_code else why)
+                return failed(seen.kept(prior), f"{code}: {why}" if has_code else why)
             elif kind in _FINAL:
                 body = event.get("response")
+                # The event itself says the response is done, whatever its body.
+                seen.finished = True
                 final = dict(body) if isinstance(body, Mapping) else {}
                 if not final.get("output"):
                     final["output"] = items
                 return map_response(agent, final, prior)
             # Any other event: nothing to keep but the sequence.
-        return failed(prior, "the agent's stream ended before the response finished")
+        return failed(
+            seen.kept(prior), "the agent's stream ended before the response finished"
+        )
 
     async def _post_cancel(
         self, agent: OpenAIResponsesConfig, response_id: str
@@ -476,11 +583,14 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             # A dot segment would be normalized out of the responses path.
             log.debug("cancel of %r skipped: not a response id", response_id)
             return
-        url = f"{base}/cancel"
+        url = _join(base, "cancel")
         try:
             with anyio.fail_after(CANCEL_TIMEOUT):
                 response = await self._client.post(
-                    url, headers=auth_headers(agent), timeout=CANCEL_TIMEOUT
+                    url,
+                    headers=auth_headers(agent),
+                    timeout=CANCEL_TIMEOUT,
+                    follow_redirects=False,  # BCK-14, whatever the client says
                 )
             log.debug("cancel of %s answered %s", response_id, response.status_code)
         except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as exc:

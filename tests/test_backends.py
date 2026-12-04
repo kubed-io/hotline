@@ -181,6 +181,7 @@ async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> N
     line = await registry.line("echo")
 
     assert isinstance(line.backend.client, httpx2.AsyncClient)
+    assert line.backend.client.follow_redirects is False
     assert line.backend.hub is mcp.config.hub
     assert isinstance(Task(), BackendTask)
     assert (await line.send(Task(), "hi")).status_message == "HI"
