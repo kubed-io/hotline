@@ -90,8 +90,8 @@ class BackendsComponent(Component):
 class HubComponent(Component):
     """The hub and what it keeps: the directory, the records, the turns.
 
-    Until kubed-mcp ships them, it also registers the placeholders for ``Store``,
-    ``Bus`` and ``Docket`` (``upstream.state``).
+    The ``Store`` and ``Bus`` are kubed-mcp's store built-in's. Until #6, the
+    component registers only ``Docket``'s placeholder (``upstream.state``).
     """
 
     section = HubSettings

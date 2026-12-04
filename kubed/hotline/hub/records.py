@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from kubed.mcp.bus import Bus
+from kubed.mcp.store import Store
+
 from ..config import HubSettings
 from ..domain import ContextRecord, TaskPage, TaskQuery, TaskRecord
-from ..upstream.state import Bus, Store
 
 _ISSUE = "kubed-io/hotline#4"
 

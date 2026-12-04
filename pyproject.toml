@@ -28,7 +28,8 @@ maintainers = [{ name = "kubed-io" }]
 dependencies = [
   # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
   # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
-  "kubed-mcp>=0.10.0,<0.11",
+  # The store engines and Docket come with the tasks and store extras (PKG-5).
+  "kubed-mcp[tasks,store]>=0.10.0,<0.11",
   # Every config section, domain record and wire model is a pydantic model.
   "pydantic>=2.12,<3",
   # The backends call it directly. It is the client the MCP SDK under FastMCP
