@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from importlib.metadata import metadata
 
 import httpx
 import pytest
@@ -66,7 +67,17 @@ async def test_health_endpoint(app) -> None:
     assert body["status"] == "ok"
     assert body["name"] == "hotline"
     assert body["version"] == package_version()
+    assert body["components"]["store"] == {"engine": "memory", "prefix": "hotline"}
     assert "service" not in body
+
+
+async def test_openapi_describes_hotline(app) -> None:
+    transport = httpx.ASGITransport(app=app.server.http_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        info = (await client.get("/openapi.json")).json()["info"]
+    assert info["title"] == "hotline"
+    assert info["version"] == package_version()
+    assert info["description"] == metadata("kubed-hotline")["Summary"]
 
 
 async def test_started_is_503_before_lifespan(app) -> None:

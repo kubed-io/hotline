@@ -13,12 +13,13 @@ from importlib.metadata import PackageNotFoundError, version
 from kubed.mcp import LoadedConfig, QuickMCP
 
 SERVER_NAME = "hotline"
+DISTRIBUTION = "kubed-hotline"
 
 
 def package_version() -> str:
     """Installed distribution version, or a dev placeholder in an uninstalled tree."""
     try:
-        return version("kubed-hotline")
+        return version(DISTRIBUTION)
     except PackageNotFoundError:
         return "0.0.0.dev0"
 
@@ -31,7 +32,7 @@ def create_app(loaded: LoadedConfig | None = None) -> QuickMCP:
     from ``sys.argv``.
     """
     ver = package_version()
-    mcp = QuickMCP(SERVER_NAME, loaded=loaded, version=ver)
+    mcp = QuickMCP(SERVER_NAME, loaded=loaded, version=ver, distribution=DISTRIBUTION)
 
     @mcp.tool(name="hello-world")
     def hello_world(name: str = "world") -> str:
