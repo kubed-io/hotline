@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+from pydantic import BaseModel, SecretStr
 
 # The userinfo of a URL: everything between ``://`` and the ``@`` before the host.
 USERINFO = re.compile(r"(?<=://)[^/\s'\"]+@")
@@ -15,3 +18,27 @@ def redact(text: str, secrets: Iterable[str] = ()) -> str:
     for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
         text = text.replace(secret, "***")
     return text
+
+
+def secrets_of(config: BaseModel) -> list[str]:
+    """Every ``SecretStr`` value in ``config``, through its nested models, lists and
+    dicts, once each and in order: what ``redact`` takes out for any backend."""
+    found: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, SecretStr):
+            secret = value.get_secret_value()
+            if secret and secret not in found:
+                found.append(secret)
+        elif isinstance(value, BaseModel):
+            for name in type(value).model_fields:
+                walk(getattr(value, name))
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                walk(item)
+
+    walk(config)
+    return found

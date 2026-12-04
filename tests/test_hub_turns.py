@@ -1,0 +1,580 @@
+"""The hub runs a turn once, claimed, and stores its result (STA-9, STA-11, BCK-15,
+BCK-17, BCK-19, #32), and ``send`` accepts, starts and waits (STA-7, MCP-13)."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from typing import Any
+from uuid import uuid4
+
+import anyio
+import pytest
+
+from kubed.hotline.backends import TurnResult
+from kubed.hotline.domain import (
+    Message,
+    PendingInput,
+    SendRequest,
+    TaskRecord,
+    TaskState,
+    TextPart,
+    agent_message,
+    utc_now,
+)
+from kubed.hotline.hub import Hub, turn_key
+from kubed.hotline.main import create_app
+from tests.conftest import AGENTS
+from tests.fakes import FakeDocket, Scripted
+
+pytestmark = pytest.mark.unit
+
+
+class Crash(BaseException):
+    """Stands for the process dying while the backend is sending."""
+
+
+def pending(*ids: str) -> list[PendingInput]:
+    return [PendingInput(input_id=i, kind="approval", prompt="May I?") for i in ids]
+
+
+def carried() -> str:
+    return f"tsk_{uuid4().hex}"
+
+
+async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
+    """A submitted task, as ``accept`` leaves it."""
+    accepted = await hub.accept("alice", SendRequest(to="assistant", message=text))
+    return accepted.record
+
+
+async def run(hub: Hub, task_id: str, number: int = 1, **kwargs: Any) -> TaskRecord:
+    return await hub.run_turn(
+        task_id,
+        number,
+        runner=kwargs.pop("runner", turn_key(task_id, number)),
+        **kwargs,
+    )
+
+
+async def until(condition, *, timeout: float = 2.0) -> None:
+    """Yields until ``condition()`` holds; it may be a coroutine function."""
+    async with asyncio.timeout(timeout):
+        while True:
+            held = condition()
+            if inspect.isawaitable(held):
+                held = await held
+            if held:
+                return
+            await asyncio.sleep(0.001)
+
+
+def completed(text: str = "hi", **fields: Any) -> TurnResult:
+    return TurnResult(state=TaskState.COMPLETED, message=agent_message(text), **fields)
+
+
+# One turn.
+
+
+async def test_a_turn_claims_sends_once_and_applies(hub, records, scripted) -> None:
+    scripted.results = [
+        completed(backend_state={"response_id": "r1"}, cursor="r1"),
+    ]
+    record = await new_task(hub)
+    done = await run(hub, record.task_id)
+    assert done.state == TaskState.COMPLETED
+    assert done.runner_key is None
+    assert done.turn == 1
+    assert "sent_turn" not in done.backend_state
+    assert done.backend_state == {"response_id": "r1"}
+    assert done.messages[-1].role == "agent"
+    assert scripted.sent == ["hello"]
+    assert await records.get(record.task_id) == done
+    ctx = await records.context("alice", "assistant", record.context_id)
+    assert ctx is not None and ctx.backend_cursor == "r1"
+    assert ctx.latest_task_id == record.task_id
+    assert hub._running == {}
+
+
+async def test_the_context_is_written_before_the_result_is_applied(
+    hub, records, scripted, monkeypatch
+) -> None:
+    """While the cursor is written the task is still working, so its context is
+    still busy: no send can start on it and copy the previous cursor (BCK-19)."""
+    scripted.results = [completed(cursor="r1")]
+    record = await new_task(hub)
+    seen: list[TaskState] = []
+    real = records.set_cursor
+
+    async def watched(*args: Any, **kwargs: Any) -> None:
+        stored = await records.get(record.task_id)
+        assert stored is not None
+        seen.append(stored.state)
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(records, "set_cursor", watched)
+    done = await run(hub, record.task_id)
+    assert seen == [TaskState.WORKING]
+    assert done.state == TaskState.COMPLETED
+    # A send right after the turn continues from the new cursor.
+    follow = await hub.accept(
+        "alice",
+        SendRequest(to="assistant", message="more", context_id=record.context_id),
+    )
+    assert follow.record.backend_state == {"cursor": "r1"}
+
+
+async def test_pending_inputs_are_replaced(hub, records, scripted) -> None:
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("a", "b")),
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("c")),
+    ]
+    record = await new_task(hub)
+    first = await run(hub, record.task_id)
+    assert [p.input_id for p in first.pending_inputs] == ["a", "b"]
+    answer = await hub.accept(
+        "alice",
+        SendRequest(
+            to="assistant", task_id=record.task_id, decision="approve", input_id="a"
+        ),
+    )
+    assert answer.turn == 2
+    second = await run(hub, record.task_id, 2)
+    assert second.state == TaskState.INPUT_REQUIRED
+    assert [p.input_id for p in second.pending_inputs] == ["c"]
+    assert scripted.answered == [("a", True, None)]
+
+
+async def test_forget_context_drops_the_context(hub, records, scripted) -> None:
+    scripted.results = [completed(forget_context=True, cursor="ignored")]
+    record = await new_task(hub)
+    assert await records.context("alice", "assistant", record.context_id) is not None
+    await run(hub, record.task_id)
+    assert await records.context("alice", "assistant", record.context_id) is None
+
+
+async def test_a_failed_background_turn_is_cancelled_once(
+    hub, scripted, monkeypatch
+) -> None:
+    """#32: a failed turn that left a background response behind is cancelled."""
+    failed = TurnResult(
+        state=TaskState.FAILED,
+        status_message="timed out",
+        backend_state={"response_id": "r1"},
+    )
+    scripted.results = [failed, failed]
+    record = await new_task(hub)
+    done = await run(hub, record.task_id)
+    assert done.state == TaskState.FAILED
+    assert scripted.cancelled == [record.task_id]
+
+    async def broken(agent: Any, task: Any) -> None:
+        raise RuntimeError("cancel failed")
+
+    monkeypatch.setattr(scripted, "cancel", broken)
+    other = await new_task(hub, "again")
+    assert (await run(hub, other.task_id)).state == TaskState.FAILED
+
+
+async def test_a_completed_turn_is_not_cancelled(hub, scripted) -> None:
+    scripted.results = [completed(backend_state={"response_id": "r1"})]
+    record = await new_task(hub)
+    await run(hub, record.task_id)
+    assert scripted.cancelled == []
+
+
+# Redelivery (STA-9, STA-11).
+
+
+async def test_a_redelivered_turn_after_its_send_fails_without_resending(
+    hub, records, scripted
+) -> None:
+    record = await new_task(hub)
+    tid = record.task_id
+    await records.update(
+        tid,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.WORKING,
+                "turn": 1,
+                "runner_key": turn_key(tid, 1),
+                "backend_state": {"sent_turn": 1},
+            }
+        ),
+    )
+    done = await run(hub, tid)
+    assert done.state == TaskState.FAILED
+    assert done.status_message == "interrupted by a restart; send again"
+    assert done.runner_key is None
+    assert scripted.sent == []
+    assert await records.get(tid) == done
+
+
+async def test_a_redelivered_answer_after_its_send_fails_without_resending(
+    hub, records, scripted
+) -> None:
+    """Review Focus 1: the answer's first delivery sent it, then the process died. Its
+    redelivery is accepted as it is, never refused as working, and never resent."""
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
+    ]
+    record = await new_task(hub)
+    tid = record.task_id
+    await run(hub, tid)
+    request_id = carried()
+    request = SendRequest(to="assistant", task_id=tid, decision="approve")
+    runner = "mcp:" + request_id
+    first = await hub.accept("alice", request, task_id=request_id)
+    assert first.turn == 2
+    scripted.raises = Crash()
+    with pytest.raises(Crash):
+        await hub.run_turn(tid, first.turn, runner=runner)
+    assert scripted.answered == [("call-1", True, None)]
+
+    again = await hub.accept("alice", request, task_id=request_id)
+    assert again.turn == 2
+    assert again.record.state == TaskState.WORKING
+    scripted.raises = None
+    done = await hub.run_turn(tid, again.turn, runner=runner)
+    assert done.state == TaskState.FAILED
+    assert done.status_message == "interrupted by a restart; send again"
+    assert done.runner_key is None
+    assert scripted.answered == [("call-1", True, None)], "never answered twice"
+
+
+async def test_a_turn_not_yet_sent_is_sent(hub, records, scripted) -> None:
+    """A turn claimed by a runner that died before it sent: ``sent_turn`` is behind
+    the turn, so the redelivery sends it."""
+    scripted.results = [completed("done")]
+    record = await new_task(hub)
+    tid = record.task_id
+    answer = Message(
+        message_id="msg_answer",
+        role="user",
+        parts=[TextPart(text="why not")],
+        created_at=utc_now(),
+    )
+    await records.update(
+        tid,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.WORKING,
+                "turn": 2,
+                "runner_key": turn_key(tid, 2),
+                "messages": [*old.messages, agent_message("?"), answer],
+                "backend_state": {"sent_turn": 1},
+            }
+        ),
+    )
+    done = await run(hub, tid, 2)
+    assert done.state == TaskState.COMPLETED
+    assert scripted.sent == ["why not"]
+
+
+async def test_a_done_turn_is_returned_unchanged(hub, records, scripted) -> None:
+    scripted.results = [completed()]
+    record = await new_task(hub)
+    done = await run(hub, record.task_id)
+    again = await run(hub, record.task_id)
+    assert again == done
+    assert await records.get(record.task_id) == done
+    assert scripted.sent == ["hello"]
+
+
+async def test_two_runners_one_send(hub, records, scripted, racy) -> None:
+    """Review Focus 3: two runners claim one turn at once, and exactly one sends."""
+    scripted.results = [completed(), completed()]
+    record = await new_task(hub)
+    await asyncio.gather(
+        hub.run_turn(record.task_id, 1, runner="a"),
+        hub.run_turn(record.task_id, 1, runner="b"),
+    )
+    assert len(scripted.sent) == 1
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert stored.runner_key is None
+
+
+async def test_a_result_after_a_cancel_leaves_it_cancelled(
+    hub, records, scripted
+) -> None:
+    """Review Focus 2: a cancel written while the turn is sending wins over the
+    result that comes after it."""
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("too late")]
+    record = await new_task(hub)
+    turn = asyncio.ensure_future(run(hub, record.task_id))
+    await until(lambda: scripted.sent)
+    await records.update(
+        record.task_id,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.CANCELLED,
+                "status_message": "cancelled by the caller",
+            }
+        ),
+    )
+    scripted.gate.set()
+    done = await turn
+    assert done.state == TaskState.CANCELLED
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert [m.role for m in stored.messages] == ["user"], "the result isn't applied"
+
+
+async def test_cancelling_the_runner_marks_cancelled_and_cancels_the_backend(
+    hub, records, scripted
+) -> None:
+    scripted.gate = asyncio.Event()
+    record = await new_task(hub)
+    turn = asyncio.ensure_future(run(hub, record.task_id))
+    await until(lambda: scripted.sent)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.runner_key is None
+    assert scripted.cancelled == [record.task_id]
+    assert hub._running == {}
+
+
+# What a caller reads (BCK-15, MCP-22).
+
+
+@pytest.fixture
+async def guarded(engine, scripted: Scripted) -> Hub:
+    """A hub whose agent's backend holds the token ``sk-1``."""
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app = create_app(
+        {
+            **engine,
+            "backends": [
+                {
+                    "name": "main",
+                    "kind": "openai_responses",
+                    "url": "http://agents.example.com/{name}/responses",
+                    "auth": {"type": "bearer", "token": "sk-1"},
+                }
+            ],
+            "agents": AGENTS,
+        }
+    )
+    app.override(OpenAIResponsesBackend, scripted)
+    app.override(Docket, FakeDocket())
+    return await app.resolve(Hub)
+
+
+async def test_status_message_is_redacted_for_any_backend(guarded, scripted) -> None:
+    scripted.results = [
+        TurnResult(
+            state=TaskState.FAILED,
+            status_message="failed: https://u:p@x.example.com sk-1",
+        )
+    ]
+    record = await new_task(guarded)
+    done = await run(guarded, record.task_id)
+    assert done.status_message == "failed: https://***@x.example.com ***"
+
+
+async def test_a_raising_backend_fails_the_task_safely(guarded, scripted) -> None:
+    """Review Focus 4: the exception's text never reaches the record."""
+    scripted.raises = RuntimeError("https://u:p@h sk-1")
+    record = await new_task(guarded)
+    done = await run(guarded, record.task_id)
+    assert done.state == TaskState.FAILED
+    assert done.status_message == "the agent's backend failed (RuntimeError)"
+    assert done.runner_key is None
+
+
+async def test_an_unknown_input_fails_the_turn(hub, records, scripted) -> None:
+    from kubed.hotline.backends import UnknownInputError
+
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
+    ]
+    record = await new_task(hub)
+    await run(hub, record.task_id)
+    await hub.accept(
+        "alice",
+        SendRequest(to="assistant", task_id=record.task_id, decision="reject"),
+    )
+    scripted.raises = UnknownInputError("call-1")
+    done = await run(hub, record.task_id, 2)
+    assert done.state == TaskState.FAILED
+    assert done.status_message == "that input is no longer pending; send again"
+
+
+# Progress (ruling 2).
+
+
+def streaming(scripted: Scripted, *texts: str):
+    """A ``send`` for ``scripted`` that reports each of ``texts`` before it answers."""
+
+    async def send(agent: Any, task: Any, text: str, *, progress=None) -> TurnResult:
+        scripted.sent.append(text)
+        for chunk in texts:
+            assert progress is not None
+            await progress(chunk)
+        return await scripted._next()
+
+    return send
+
+
+async def test_progress_sets_status_message_while_working(
+    guarded, scripted, monkeypatch
+) -> None:
+    records = guarded._records
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("done")]
+    monkeypatch.setattr(scripted, "send", streaming(scripted, "so far sk-1"))
+    heard: list[str] = []
+
+    async def heartbeat(text: str) -> None:
+        heard.append(text)
+
+    record = await new_task(guarded)
+    turn = asyncio.ensure_future(run(guarded, record.task_id, progress=heartbeat))
+
+    async def reported() -> bool:
+        stored = await records.get(record.task_id)
+        return stored is not None and stored.status_message is not None
+
+    await until(reported)
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.status_message) == (TaskState.WORKING, "so far ***")
+    assert heard == ["so far ***"]
+    scripted.gate.set()
+    assert (await turn).state == TaskState.COMPLETED
+
+
+async def test_a_raising_progress_callback_is_logged(
+    hub, scripted, monkeypatch, caplog
+) -> None:
+    scripted.results = [completed("done")]
+    monkeypatch.setattr(scripted, "send", streaming(scripted, "partial"))
+
+    async def broken(text: str) -> None:
+        raise RuntimeError("heartbeat lost")
+
+    record = await new_task(hub)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        done = await run(hub, record.task_id, progress=broken)
+    assert done.state == TaskState.COMPLETED
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+# start and send (STA-7, MCP-13).
+
+
+async def test_start_queues_the_turn_under_its_key(hub, docket) -> None:
+    record = await new_task(hub)
+    key = await hub.start(record.task_id, 1)
+    assert key == turn_key(record.task_id, 1)
+    assert docket.added == [(key, (record.task_id, 1))]
+
+
+def wire(docket: FakeDocket, hub: Hub) -> None:
+    """``docket`` runs each queued turn on ``hub``, as a worker does."""
+
+    async def turn(task_id: str, number: int, key: str) -> None:
+        await hub.run_turn(task_id, number, runner=key)
+
+    docket._run = turn
+
+
+async def test_send_returns_a_working_task_after_the_wait(
+    hub, scripted, docket
+) -> None:
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    record = await hub.send(
+        "alice", SendRequest(to="assistant", message="hello"), wait=0.05
+    )
+    assert record.state == TaskState.WORKING
+    scripted.gate.set()
+    await asyncio.gather(*docket.tasks.values())
+
+
+async def test_send_returns_the_reply_in_time(hub, scripted, docket) -> None:
+    """The claim changes the task first; ``send`` waits on past it for the reply."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("hi there")]
+    asyncio.get_running_loop().call_later(0.05, scripted.gate.set)
+    seen: list[str] = []
+    record = await hub.send(
+        "alice",
+        SendRequest(to="assistant", message="hello"),
+        wait=5,
+        accepted=lambda r: seen.append(r.task_id),
+    )
+    assert record.state == TaskState.COMPLETED
+    assert record.messages[-1].parts == [TextPart(text="hi there")]
+    assert seen == [record.task_id]
+    assert docket.added == [(turn_key(record.task_id, 1), (record.task_id, 1))]
+
+
+async def test_a_stale_runner_never_reclaims_an_answered_task(
+    hub, records, scripted
+) -> None:
+    """STA-9: once turn 1's answer is accepted, a redelivered turn-1 runner finds a
+    later user message and leaves the task to turn 2's runner."""
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
+    ]
+    record = await new_task(hub)
+    tid = record.task_id
+    await run(hub, tid)
+    answered = await hub.accept(
+        "alice", SendRequest(to="assistant", task_id=tid, decision="approve")
+    )
+    stale = await run(hub, tid, 1)
+    assert stale == answered.record
+    assert await records.get(tid) == answered.record
+    assert stale.runner_key is None
+    assert scripted.sent == ["hello"]
+
+
+async def test_a_raising_backends_log_is_redacted(guarded, scripted, caplog) -> None:
+    """CFG-2: the traceback is logged, without the agent's secrets or userinfo."""
+    scripted.raises = RuntimeError("https://u:p@h sk-1")
+    record = await new_task(guarded)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        await run(guarded, record.task_id)
+    assert "Traceback (most recent call last)" in caplog.text
+    assert 'File "' in caplog.text, "the frame lines are kept"
+    assert "RuntimeError: https://***@h ***" in caplog.text
+    assert "sk-1" not in caplog.text
+    assert "u:p@" not in caplog.text
+
+
+async def test_a_cancelled_scope_still_cleans_up(hub, records, scripted, racy) -> None:
+    """anyio's cancellation is level-triggered: every await in a cancelled scope is
+    cancelled again, so the cleanup's store round trips need the shield."""
+    scripted.gate = asyncio.Event()
+    record = await new_task(hub)
+    with anyio.CancelScope() as scope:
+
+        async def cancel_once_sent() -> None:
+            await until(lambda: scripted.sent)
+            scope.cancel()
+
+        watcher = asyncio.ensure_future(cancel_once_sent())
+        await run(hub, record.task_id)
+    await watcher
+    assert scope.cancelled_caught
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.runner_key is None
+    assert scripted.cancelled == [record.task_id]

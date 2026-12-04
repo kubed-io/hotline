@@ -151,6 +151,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
 
 1. **Claim.** This is one `records.update`. The change leaves the record as it is (and nothing is sent) when:
    - the record is terminal; or
+   - a later user message exists (this turn was answered), so a stale runner of an earlier turn never resends it (STA-9); or
    - `runner_key` is neither None nor `runner` (another runner holds it); or
    - `record.turn >= number` and the state isn't `working` (this turn is done already).
 
@@ -159,11 +160,14 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
    - `state=failed`, `status_message="interrupted by a restart; send again"`, `runner_key=None`;
    - written only while the record is still `working` under `runner`.
 3. **Mark sent.** One update sets `backend_state["sent_turn"] = number`, only while the record is `working` under `runner`. When that doesn't hold (a cancel came first), it returns the record and sends nothing.
-4. **Send.** `line = await backends.line(*address(record.agent))`. The turn's input is user message number `number`:
+4. **Send.** `namespace, name = address(record.agent)`, then `line = await backends.line(name, namespace)` (`line` takes the name first). The turn's input is user message number `number`:
    - **An answer** (a `DataPart` with `decision`) calls `line.answer(task, input_id, decision == "approve", text or None, progress=p)`.
    - **Otherwise** it calls `line.send(task, text, progress=p)`.
-   - **Failures.** `UnknownInputError` becomes `TurnResult(state=failed, status_message="that input is no longer pending; send again")`. Any other `Exception` is logged with its traceback, and becomes `TurnResult(state=failed, status_message=f"the agent's backend failed ({type(exc).__name__})")` (MCP-22).
-5. **Apply.** One update, only while the record is `working` under `runner`; otherwise a cancel won, and it writes nothing. It sets:
+   - **Failures.** `UnknownInputError` becomes `TurnResult(state=failed, status_message="that input is no longer pending; send again")`. Any other `Exception` is logged with its traceback, redacted with the agent's secrets (CFG-2), and becomes `TurnResult(state=failed, status_message=f"the agent's backend failed ({type(exc).__name__})")` (MCP-22).
+5. **Context (BCK-17/19), before Apply:** Apply makes the task terminal, which frees the context, so a send in between would copy the previous cursor.
+   - `result.forget_context` → `records.forget_context(caller, agent, context_id)`.
+   - Otherwise, when `result.cursor is not None`, it calls `records.set_cursor(caller, agent, context_id, result.cursor, task_id=task_id)`. That is a compare-and-set that changes only `backend_cursor`, so it never undoes a newer task's claim.
+6. **Apply.** One update, only while the record is `working` under `runner`; otherwise a cancel won, and it writes nothing. It sets:
    - `state=result.state`;
    - `messages += [result.message]` when there is one;
    - `artifacts += result.artifacts`;
@@ -171,9 +175,6 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
    - `status_message = redact(result.status_message, secrets_of(line.agent))`, when there is one;
    - `backend_state = result.backend_state` without `sent_turn`;
    - `runner_key=None`.
-6. **Context (BCK-17/19).**
-   - `result.forget_context` → `records.forget_context(caller, agent, context_id)`.
-   - Otherwise, when `result.cursor is not None`, it calls `records.set_cursor(caller, agent, context_id, result.cursor, task_id=task_id)`. That is a compare-and-set that changes only `backend_cursor`, so it never undoes a newer task's claim.
 7. **#32's follow-up.** A `failed` result whose `backend_state` has a `response_id` gets one `line.cancel(applied)`, in `try/except Exception` with a log line.
    - **Found:** `openai_responses` already cancelled in `_exchange`, so it receives a second `/cancel`. That is harmless and best effort.
    - The hub's call is for third-party backends. AGENTS.md's `_exchange` invariant is about the backend's own code and is not touched.
@@ -189,7 +190,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
 
 **`send(caller, request, *, wait=None, accepted=None) -> TaskRecord` (MCP-13):**
 - It runs `a = await accept(...)`, calls `accepted(a.record)` when given (the heartbeat's message reads the id from it), then `await start(a.record.task_id, a.turn)`.
-- It returns `await records.wait(a.record.task_id, after=a.record.version, timeout=clamp_wait(wait))`.
+- It waits until the task is settled (terminal or `input_required`) or `clamp_wait(wait)` runs out, calling `records.wait(..., after=<the version it last saw>)` in a loop. **Found (Task 5):** a single wait wakes on the claim's own write, and would return `working` at once.
 - A task still `working` is returned as it is.
 
 **`get(caller, task_id)` (MCP-18):** a missing record, or `record.caller != caller`, raises `TaskNotFound(f"Task '{task_id}' not found.")`.

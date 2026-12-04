@@ -31,6 +31,11 @@ CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
 
+# A waiter returns on these whatever the version: the task needs nothing more from
+# the backend until the caller acts.
+SETTLED = TERMINAL_STATES | INTERRUPTED_STATES
+
+
 def task_key(task_id: str) -> str:
     return f"task:{task_id}"
 
@@ -181,13 +186,12 @@ class TaskRecords:
         ``input_required``; the record as it is after ``timeout`` seconds (STA-5)."""
         if await self.get(task_id) is None:
             return None
-        settled = TERMINAL_STATES | INTERRUPTED_STATES
 
         async def check() -> TaskRecord | None:
             record = await self.get(task_id)
             if record is None:
                 return None
-            if record.version > after or record.state in settled:
+            if record.version > after or record.state in SETTLED:
                 return record
             return None
 
