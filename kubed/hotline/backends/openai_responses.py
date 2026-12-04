@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
+from urllib.parse import quote
 
 import anyio
 import httpx2
@@ -38,7 +41,18 @@ _FINAL = frozenset({"response.completed", "response.incomplete", "response.faile
 # type, and any keepalive line, is skipped.
 _STARTED = frozenset({"response.created", "response.queued", "response.in_progress"})
 
-_ISSUE = "kubed-io/hotline#5"
+log = logging.getLogger(__name__)
+
+# Seconds a best-effort cancel of a background response may take (BCK-16). A
+# module constant, so a test can shorten it.
+CANCEL_TIMEOUT: float = 2.0
+
+
+@dataclass
+class _Seen:
+    """The response id an exchange has learned, for a cancel that comes mid-way."""
+
+    response_id: str | None = None
 
 
 class OpenAIResponsesConfig(HttpBackendConfig):
@@ -242,7 +256,9 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         return result
 
     async def cancel(self, agent: OpenAIResponsesConfig, task: BackendTask) -> None:
-        raise NotImplementedError(f"BCK-16: {_ISSUE}")
+        response_id = task.backend_state.get("response_id")
+        if agent.body.get("background") is True and response_id:
+            await self._post_cancel(agent, response_id)
 
     async def _exchange(
         self,
@@ -262,15 +278,24 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         """
         if prior is None:
             prior = task.backend_state
+        seen = _Seen()
         try:
             with anyio.fail_after(agent.timeout):
-                result = await self._request(agent, "POST", url, body, prior, progress)
+                result = await self._request(
+                    agent, "POST", url, body, prior, progress, seen
+                )
         except TimeoutError:
             result = failed(
                 prior, f"the agent did not answer within {agent.timeout:g} s"
             )
         except httpx2.TransportError as exc:
             result = failed(prior, f"could not reach the agent: {exc}")
+        except anyio.get_cancelled_exc_class():
+            # BCK-16. _request's finally has already closed the request.
+            if agent.body.get("background") is True and seen.response_id:
+                with anyio.CancelScope(shield=True):
+                    await self._post_cancel(agent, seen.response_id)
+            raise
         return _scrub(agent, result)
 
     async def _create_conversation(
@@ -311,6 +336,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         body: dict[str, Any] | None,
         prior: Mapping[str, Any],
         progress: Progress | None,
+        seen: _Seen,
     ) -> TurnResult:
         stream = body is not None and body.get("stream") is True
         headers = auth_headers(agent)
@@ -324,14 +350,16 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if response.status_code >= 400:
                 return map_error(response.status_code, await response.aread(), prior)
             if stream:
-                return await self._read_stream(agent, response, prior, progress)
+                return await self._read_stream(agent, response, prior, progress, seen)
             try:
                 data = json.loads(await response.aread())
             except ValueError:
                 data = None
             if not isinstance(data, dict):
                 return failed(prior, "the agent's response is not JSON")
-            return map_response(agent, data, prior)
+            result = map_response(agent, data, prior)
+            seen.response_id = result.backend_state.get("response_id")
+            return result
         finally:
             # BCK-16: the request is closed even when this task is being cancelled.
             with anyio.CancelScope(shield=True):
@@ -343,6 +371,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         response: httpx2.Response,
         prior: Mapping[str, Any],
         progress: Progress | None,
+        seen: _Seen,
     ) -> TurnResult:
         """BCK-5: the stream's events as one result."""
         so_far = ""
@@ -353,7 +382,12 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if isinstance(sequence, int):
                 # The cursor for resuming a stream (BCK-5): kept on every result.
                 prior = {**prior, "sequence_number": sequence}
-            if kind == "response.output_text.delta":
+            if kind in _STARTED:
+                started = event.get("response")
+                started_id = started.get("id") if isinstance(started, Mapping) else None
+                if isinstance(started_id, str) and started_id:
+                    seen.response_id = started_id
+            elif kind == "response.output_text.delta":
                 so_far += event.get("delta") or ""
                 if progress is not None:
                     await progress(so_far)
@@ -374,5 +408,23 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 if not final.get("output"):
                     final["output"] = items
                 return map_response(agent, final, prior)
-            # _STARTED and any other event: nothing to keep but the sequence.
+            # Any other event: nothing to keep but the sequence.
         return failed(prior, "the agent's stream ended before the response finished")
+
+    async def _post_cancel(
+        self, agent: OpenAIResponsesConfig, response_id: str
+    ) -> None:
+        """Best effort: any status, a transport error and a timeout are swallowed."""
+        if response_id in (".", ".."):
+            # A dot segment would be normalized out of the responses path.
+            log.debug("cancel of %r skipped: not a response id", response_id)
+            return
+        url = f"{agent.url.rstrip('/')}/{quote(response_id, safe='')}/cancel"
+        try:
+            with anyio.fail_after(CANCEL_TIMEOUT):
+                response = await self._client.post(
+                    url, headers=auth_headers(agent), timeout=CANCEL_TIMEOUT
+                )
+            log.debug("cancel of %s answered %s", response_id, response.status_code)
+        except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as exc:
+            log.debug("cancel of %s failed: %s", response_id, type(exc).__name__)
