@@ -8,7 +8,15 @@ from __future__ import annotations
 
 from .cards import AgentCapabilities, AgentCard, AgentSkill, AgentStatus
 from .commands import Decision, SendRequest, TaskQuery
-from .content import Artifact, DataPart, Message, Part, PendingInput, TextPart
+from .content import (
+    Artifact,
+    DataPart,
+    Message,
+    Part,
+    PendingInput,
+    TextPart,
+    agent_message,
+)
 from .errors import (
     AgentOffline,
     ContextBusy,
@@ -21,6 +29,7 @@ from .errors import (
     TaskNotFound,
     UnknownAgent,
 )
+from .ids import new_id, utc_now
 from .records import ContextRecord, TaskPage, TaskRecord
 from .states import (
     A2A_STATE,
@@ -62,4 +71,7 @@ __all__ = [
     "TaskState",
     "TextPart",
     "UnknownAgent",
+    "agent_message",
+    "new_id",
+    "utc_now",
 ]
