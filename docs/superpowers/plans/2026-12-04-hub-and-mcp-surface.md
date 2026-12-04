@@ -116,6 +116,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
      - With an `input_id` that isn't pending, or none while several are pending: `InvalidRequest(f"Task '{id}' has pending inputs {ids}: pass input_id, one of them.")`.
    - **The write.** One `records.update`: while the record is still `input_required`, set `state=working` and `status_message=None`, and append the answer message.
      - A change that finds another state raises `TaskNotAcceptingInput`, with the text above.
+     - The write also requires the answered input to be still pending. A change that finds it isn't refuses with the `InvalidRequest` above, which lists the record's current pending ids.
      - It returns `Accepted(updated, turn)`.
 5. **A new task:**
    - **A carried id that exists.** With `task_id` set and a record under it, it returns `Accepted(record, 1)`, after the caller check. This check comes before the context check, because the task is its own context's latest.

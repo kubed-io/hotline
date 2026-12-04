@@ -243,6 +243,13 @@ async def test_a_blank_tool_fails_naming_its_issue(mcp) -> None:
     from kubed.mcp import ToolError
 
     with pytest.raises(ToolError, match="kubed-io/hotline#6"):
+        await mcp.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+
+
+async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
+    from kubed.mcp import ToolError
+
+    with pytest.raises(ToolError, match=r"^Task 'tsk_1' not found\.$"):
         await mcp.server.call_tool("get_task", {"task_id": "tsk_1"})
 
 

@@ -245,9 +245,77 @@ class TaskRecords:
     async def put_context(
         self, caller: str, agent: str, context_id: str, record: ContextRecord
     ) -> None:
+        """A blind write, for setup. The hub writes a context only through
+        ``claim_context`` and ``set_cursor``."""
         await self._store.update(
             context_key(caller, canonical(agent), context_id),
             lambda _old: record.model_dump(mode="json"),
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
+
+    async def claim_context(
+        self,
+        caller: str,
+        agent: str,
+        context_id: str,
+        *,
+        task_id: str,
+        expected: str | None,
+    ) -> bool:
+        """Makes ``task_id`` the conversation's latest task, keeping its cursor, only
+        while its latest is ``expected``; ``expected=None`` claims a new conversation.
+
+        A compare-and-set, so of two senders that read the same latest task one wins.
+        True when it wrote, or when ``task_id`` is the latest already (a redelivery).
+        """
+        claimed: list[bool] = []
+
+        def claim(stored: Any) -> Any:
+            claimed.clear()
+            old = None if stored is None else ContextRecord.model_validate(stored)
+            if old is not None and old.latest_task_id == task_id:
+                claimed.append(True)
+                return Store.KEEP
+            if (None if old is None else old.latest_task_id) != expected:
+                claimed.append(False)
+                return Store.KEEP
+            claimed.append(True)
+            return ContextRecord(
+                latest_task_id=task_id,
+                backend_cursor=None if old is None else old.backend_cursor,
+                updated_at=utc_now(),
+            ).model_dump(mode="json")
+
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            claim,
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
+        return claimed[0]
+
+    async def set_cursor(
+        self, caller: str, agent: str, context_id: str, cursor: str, *, task_id: str
+    ) -> None:
+        """Stores the backend's cursor on the conversation (BCK-19), and changes
+        nothing else, so it never undoes a newer task's claim. A conversation that
+        is gone is made again with ``task_id`` as its latest."""
+
+        def write(stored: Any) -> Any:
+            if stored is None:
+                record = ContextRecord(
+                    latest_task_id=task_id, backend_cursor=cursor, updated_at=utc_now()
+                )
+            else:
+                record = ContextRecord.model_validate(stored).model_copy(
+                    update={"backend_cursor": cursor, "updated_at": utc_now()}
+                )
+            return record.model_dump(mode="json")
+
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            write,
             create=True,
             ttl=self._settings.context_ttl,
         )
