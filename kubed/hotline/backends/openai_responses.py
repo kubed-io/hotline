@@ -17,6 +17,7 @@ import anyio
 import httpx2
 from pydantic import Field, SecretStr
 
+from ..domain import TaskState
 from .base import (
     AgentUrl,
     Backend,
@@ -24,6 +25,7 @@ from .base import (
     HttpBackendConfig,
     Progress,
     TurnResult,
+    UnknownInputError,
 )
 from .mapping import failed, map_error, map_response
 from .sanitize import redact
@@ -148,7 +150,69 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        raise NotImplementedError(f"BCK-7 to BCK-13: {_ISSUE}")
+        entry = task.backend_state.get("approvals", {}).get(input_id)
+        if entry is None or input_id not in {p.input_id for p in task.pending_inputs}:
+            raise UnknownInputError(input_id)  # before any request
+        if entry["kind"] == "n8n":
+            if agent.approvals_url is None:
+                return _scrub(
+                    agent,
+                    failed(
+                        task.backend_state,
+                        f"agent {agent.name} has no approvals_url to answer on",
+                    ),
+                )
+            url = f"{agent.approvals_url.rstrip('/')}/{entry['path']}"
+            body: dict[str, Any] = {"approved": approve}
+            if not approve and reason:
+                body["reason"] = reason  # BCK-11; BCK-13: never a scope
+        else:
+            item: dict[str, Any] = {
+                "type": "mcp_approval_response",
+                "approval_request_id": input_id,
+                "approve": approve,
+            }
+            if reason:
+                item["reason"] = reason  # BCK-10: the item's own field
+            state = task.backend_state
+            key = "cursor" if agent.continuity == "conversation" else "response_id"
+            cursor = state.get(key)
+            if not isinstance(cursor, str) or not cursor:
+                return _scrub(
+                    agent,
+                    failed(
+                        state,
+                        f"the task has no {agent.continuity} to answer the "
+                        "approval with",
+                    ),
+                )
+            url = agent.url
+            body = request_body(agent, [item], cursor)  # BCK-4: exactly one key
+        result = await self._exchange(agent, task, url, body, progress)
+
+        remaining = [p for p in task.pending_inputs if p.input_id != input_id]
+        if remaining and result.state in (
+            TaskState.COMPLETED,
+            TaskState.INPUT_REQUIRED,
+        ):
+            kept = {p.input_id for p in remaining}
+            fresh = [p for p in result.pending_inputs if p.input_id not in kept]
+            approvals = {
+                key: value
+                for key, value in task.backend_state["approvals"].items()
+                if key in kept
+            }
+            result = result.model_copy(
+                update={
+                    "state": TaskState.INPUT_REQUIRED,
+                    "pending_inputs": remaining + fresh,
+                    "backend_state": {
+                        **result.backend_state,
+                        "approvals": approvals | result.backend_state["approvals"],
+                    },
+                }
+            )
+        return result
 
     async def cancel(self, agent: OpenAIResponsesConfig, task: BackendTask) -> None:
         raise NotImplementedError(f"BCK-16: {_ISSUE}")
