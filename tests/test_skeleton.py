@@ -249,7 +249,7 @@ async def test_a_blank_tool_fails_naming_its_issue(mcp) -> None:
 def test_the_caller_defaults_off_http() -> None:
     from kubed.hotline.caller import caller_of
 
-    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="on")
+    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="directory")
 
 
 def test_every_blank_names_its_rows_and_its_issue() -> None:
