@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
+- `hotline check` and `hotline schema` commands, and logging, store and telemetry flags (see `hotline --help`).
+
+### Changed
+
+- `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
+- A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
+- Per-request access log lines show only at `--log-level DEBUG`.
+- hotline reads kubed-mcp's settings from the environment, `REDIS_*` included: beside a Kubernetes Service named `redis`, set `enableServiceLinks: false` or its injected `REDIS_PORT` stops the boot.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

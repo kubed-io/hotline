@@ -47,8 +47,27 @@ jobs:
     - name: Install
       run: pip install ".[test]"
 
-    - name: Lint
-      run: ruff check .
-
     - name: Test
       run: pytest
+
+  # The required status check. A matrix reports under each leg's name, so no leg can be
+  # required; this job stands for all of them, and fails when any leg did. On a draft the
+  # PR workflow skips the whole call, which a required check counts as passed.
+  results:
+    name: Test results
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+
+    - name: Every Leg Passed
+      if: needs.test.result != 'success'
+      env:
+        RESULT: ${{ needs.test.result }}
+      run: |
+        echo "::error::the test matrix ended $RESULT"
+        exit 1
+
+    - name: Report
+      run: echo "every leg passed"

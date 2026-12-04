@@ -38,13 +38,13 @@ A2A 1.0 clients (HTTP/SSE) ──┘   (MCP + A2A) ├── GitHub Actions / CI
 | 🧩 **Pluggable agentic backends** | Bridges interactive sessions, Redis/KEDA worker queues, GitHub `repository_dispatch`, OpenAI Responses APIs, webhooks, and native A2A peers behind one uniform model |
 | 🪪 **Human-friendly addressing** | Key state by immutable session or task IDs while letting people and agents address peers by readable names |
 | 📬 **Async tasks & live handoffs** | Long-running work returns a handle immediately, tracks status, and delivers replies back to the caller without hanging tool calls |
-| 🔭 **Built for production clusters** | Ships as a non-root container image (`kubed/hotline`), exposes `/health`, and supports optional OpenTelemetry + Pyroscope telemetry via `kubed-mcp[telemetry]` |
+| 🔭 **Built for production clusters** | Ships as a non-root container image (`kubed/hotline`), exposes `/started`, `/health` and `/ready` probes, and supports optional OpenTelemetry + Pyroscope telemetry via `kubed-mcp[telemetry]` |
 
 ---
 
 ## 🚧 Project status
 
-Hotline is currently at its **bootstrap milestone**: a minimal `hello-world` MCP server and `/health` endpoint wired into the full CI, packaging, container build, wiki generation, release, and `agent-flow` pipeline.
+Hotline is currently at its **bootstrap milestone**: a minimal `hello-world` MCP server with health probes wired into the full CI, packaging, container build, wiki generation, release, and `agent-flow` pipeline.
 
 The architecture and roadmap live in the [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) wiki page — new capabilities land incrementally as issues and PRs.
 
@@ -58,16 +58,24 @@ Run it with Docker:
 docker run --rm -p 8000:8000 kubed/hotline:latest
 ```
 
-Or install from source:
+Hotline reads every kubed-mcp setting from the environment (all of them are in `hotline --help`), `REDIS_*` included. In Kubernetes, beside a Service named `redis`, set `enableServiceLinks: false`, or the `REDIS_PORT` Kubernetes injects stops the boot.
+
+Or install from source. A plain `hotline` serves stdio, and `hotline --help` lists every flag and env var:
 
 ```sh
 git clone --recurse-submodules git@github.com:kubed-io/hotline.git
 cd hotline
 pip install -e .
-hotline --host 127.0.0.1 --port 8000
+hotline --transport http --host 127.0.0.1 --port 8000
 ```
 
 Check the readiness probe:
+
+```sh
+curl -s http://127.0.0.1:8000/ready
+```
+
+`/health` reports the server's name, version and components:
 
 ```sh
 curl -s http://127.0.0.1:8000/health
