@@ -25,10 +25,11 @@ from .base import (
     TurnResult,
     UnknownInputError,
 )
-from .discovery import GROUP, BackendError, discover
+from .discovery import BACKENDS, GROUP, BackendError, discover
 from .registry import BackendRegistry, Line, resolve
 
 __all__ = [
+    "BACKENDS",
     "GROUP",
     "STRICT",
     "AgentAuth",

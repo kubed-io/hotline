@@ -14,13 +14,13 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Union
+from typing import Any
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, model_validator
 
-from .backends import STRICT, AgentEntry, discover, resolve
+from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
 
 
 def address(value: str) -> tuple[str, str]:
@@ -109,11 +109,9 @@ class A2ASettings(BaseModel):
 def _backend_entry() -> Any:
     """What one entry of ``backends`` is: the ``config`` of whichever installed
     backend its ``kind`` names, so each kind's own fields are validated and in the
-    schema."""
-    models = tuple(backend.config for backend in discover().values())
-    if len(models) == 1:
-        return models[0]
-    return Annotated[Union[models], Field(discriminator="kind")]  # noqa: UP007
+    schema. Hotline's checks run first, so a bad entry fails with their message."""
+    discover()
+    return BACKENDS.union("config", discriminator="kind")
 
 
 BackendEntry = _backend_entry()

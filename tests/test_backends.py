@@ -9,8 +9,10 @@ from typing import ClassVar, Literal
 
 import httpx2
 import pytest
+from kubed.mcp.entrypoints import Implementations
 
 from kubed.hotline.backends import (
+    BACKENDS,
     GROUP,
     AgentEntry,
     Backend,
@@ -22,7 +24,6 @@ from kubed.hotline.backends import (
     TurnResult,
     discover,
 )
-from kubed.hotline.backends.discovery import _checked
 from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import TaskState
@@ -54,6 +55,10 @@ class EchoBackend(Backend[EchoConfig]):
         )
 
 
+class Unregistered:
+    """Nothing registers it."""
+
+
 class Task:
     task_id = "tsk_1"
     backend_state: ClassVar[dict] = {}
@@ -75,25 +80,92 @@ def test_an_entry_of_the_config_is_typed_by_its_kind(mcp) -> None:
 
 
 def test_discovery_accepts_a_well_formed_backend() -> None:
-    assert _checked("echo", "tests:EchoBackend", EchoBackend) is EchoBackend
+    with BACKENDS.add("echo", EchoBackend):
+        assert discover()["echo"] is EchoBackend
+    assert "echo" not in discover()
 
 
 def test_discovery_refuses_what_is_not_a_backend() -> None:
-    with pytest.raises(BackendError, match="not a Backend subclass"):
-        _checked("echo", "tests:object", object)
+    with pytest.raises(
+        TypeError,
+        match=r"^backends\.hotline\.kubed\.io: 'echo' is not a subclass of Backend "
+        r"\(registered by an addition\)",
+    ):
+        BACKENDS.add("echo", object)
 
 
 def test_discovery_refuses_a_name_that_is_not_the_kind() -> None:
-    with pytest.raises(BackendError, match="must set kind = 'other'"):
-        _checked("other", "tests:EchoBackend", EchoBackend)
+    with pytest.raises(
+        TypeError,
+        match=r"^backends\.hotline\.kubed\.io: 'other' has 'kind' = 'echo', which is "
+        r"not its entry name",
+    ):
+        BACKENDS.add("other", EchoBackend)
 
 
 def test_discovery_refuses_a_config_that_does_not_narrow_kind() -> None:
     class Loose(EchoBackend):
         config = BackendConfig
 
-    with pytest.raises(BackendError, match=r"kind: Literal\['echo'\]"):
-        _checked("echo", "tests:Loose", Loose)
+    with (
+        BACKENDS.add("echo", Loose),
+        pytest.raises(
+            BackendError,
+            match=r"^backend 'echo' \(an added implementation\): BackendConfig must "
+            r"declare kind: Literal\['echo'\]",
+        ),
+    ):
+        discover()
+
+
+def test_discovery_refuses_a_config_that_is_not_a_backend_config() -> None:
+    class Untyped(EchoBackend):
+        config = dict
+
+    with (
+        BACKENDS.add("echo", Untyped),
+        pytest.raises(
+            BackendError,
+            match=r"^backend 'echo' \(an added implementation\): config must subclass "
+            r"BackendConfig$",
+        ),
+    ):
+        discover()
+
+
+def test_discovery_refuses_agent_fields_its_config_lacks() -> None:
+    class Unheard(EchoBackend):
+        agent_fields = ("shout", "volume")
+
+    with (
+        BACKENDS.add("echo", Unheard),
+        pytest.raises(
+            BackendError,
+            match=r"^backend 'echo' \(an added implementation\): agent_fields names "
+            r"volume, which EchoConfig does not have$",
+        ),
+    ):
+        discover()
+
+
+async def test_a_backend_that_cannot_be_built_names_its_group() -> None:
+    class Needy(EchoBackend):
+        kind: ClassVar[str] = "needy"
+
+        def __init__(self, nothing: Unregistered) -> None:
+            self.nothing = nothing
+
+    mcp = create_app()
+    with BACKENDS.add("needy", Needy):
+        implementations = await mcp.resolve(Implementations[Backend])
+        with pytest.raises(
+            TypeError,
+            match=r"^backends\.hotline\.kubed\.io is a singleton group: "
+            r"test_a_backend_that_cannot_be_built_names_its_group\.<locals>\.Needy "
+            r"needs 'nothing', which has no registered type and no default "
+            r"\(an added implementation\)$",
+        ):
+            await implementations.load("needy")
 
 
 async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> None:

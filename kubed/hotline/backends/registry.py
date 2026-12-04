@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from ..domain import AgentCapabilities
 from .base import (
-    _PLACEHOLDER,
+    PLACEHOLDER,
     AgentEntry,
     Backend,
     BackendConfig,
@@ -74,7 +74,7 @@ def resolve(
 
     for field in type(backend).url_fields:
         if isinstance(data.get(field), str):
-            data[field] = _PLACEHOLDER.sub(fill, data[field])
+            data[field] = PLACEHOLDER.sub(fill, data[field])
     for key in entry.params:
         if key not in used:
             raise ValueError(
