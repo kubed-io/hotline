@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, ClassVar, Literal
 
 import anyio
@@ -31,6 +31,12 @@ from .mapping import failed, map_error, map_response
 from .sanitize import redact
 
 Continuity = Literal["previous_response_id", "conversation"]
+
+# The stream events that carry the finished response (BCK-5).
+_FINAL = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# The events that carry the response while it starts and runs (BCK-5). Every other
+# type, and any keepalive line, is skipped.
+_STARTED = frozenset({"response.created", "response.queued", "response.in_progress"})
 
 _ISSUE = "kubed-io/hotline#5"
 
@@ -106,6 +112,27 @@ def _scrub(agent: OpenAIResponsesConfig, result: TurnResult) -> TurnResult:
     secrets = [secret for secret in (_token(agent),) if secret]
     clean = redact(result.status_message, secrets)
     return result.model_copy(update={"status_message": clean})
+
+
+async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
+    """Each SSE event's JSON. The type is the JSON's own ``type``: an ``event:``
+    line is ignored. ``[DONE]`` ends the stream."""
+    data: list[str] = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            data.append(line[5:].strip())
+            continue
+        if line.strip() or not data:
+            continue
+        payload, data = "\n".join(data), []
+        if payload == "[DONE]":
+            return
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
 
 
 class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
@@ -285,7 +312,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         prior: Mapping[str, Any],
         progress: Progress | None,
     ) -> TurnResult:
+        stream = body is not None and body.get("stream") is True
         headers = auth_headers(agent)
+        if stream:
+            headers["Accept"] = "text/event-stream"
         request = self._client.build_request(
             method, url, json=body, headers=headers, timeout=agent.timeout
         )
@@ -293,6 +323,8 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         try:
             if response.status_code >= 400:
                 return map_error(response.status_code, await response.aread(), prior)
+            if stream:
+                return await self._read_stream(agent, response, prior, progress)
             try:
                 data = json.loads(await response.aread())
             except ValueError:
@@ -304,3 +336,43 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             # BCK-16: the request is closed even when this task is being cancelled.
             with anyio.CancelScope(shield=True):
                 await response.aclose()
+
+    async def _read_stream(
+        self,
+        agent: OpenAIResponsesConfig,
+        response: httpx2.Response,
+        prior: Mapping[str, Any],
+        progress: Progress | None,
+    ) -> TurnResult:
+        """BCK-5: the stream's events as one result."""
+        so_far = ""
+        items: list[Any] = []
+        async for event in _events(response):
+            kind = event.get("type")
+            sequence = event.get("sequence_number")
+            if isinstance(sequence, int):
+                # The cursor for resuming a stream (BCK-5): kept on every result.
+                prior = {**prior, "sequence_number": sequence}
+            if kind == "response.output_text.delta":
+                so_far += event.get("delta") or ""
+                if progress is not None:
+                    await progress(so_far)
+            elif kind == "response.output_item.done":
+                items.append(event.get("item"))
+            elif kind == "error":
+                code, message = event.get("code"), event.get("message")
+                why = (
+                    message
+                    if isinstance(message, str) and message
+                    else "the agent's stream reported an error"
+                )
+                has_code = isinstance(code, str) and code
+                return failed(prior, f"{code}: {why}" if has_code else why)
+            elif kind in _FINAL:
+                body = event.get("response")
+                final = dict(body) if isinstance(body, Mapping) else {}
+                if not final.get("output"):
+                    final["output"] = items
+                return map_response(agent, final, prior)
+            # _STARTED and any other event: nothing to keep but the sequence.
+        return failed(prior, "the agent's stream ended before the response finished")
