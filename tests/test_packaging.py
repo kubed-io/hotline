@@ -112,6 +112,16 @@ def _named(deps: list[str], name: str) -> Requirement:
     return next(r for r in map(Requirement, deps) if r.name == name)
 
 
+def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
+    base = _named(_project()["dependencies"], "kubed-mcp")
+    assert {"tasks", "store"} <= base.extras
+
+
+def test_requirements_script_keeps_the_base_extras() -> None:
+    deps = requirements.runtime(requirements.read(PYPROJECT), [])
+    assert "kubed-mcp[tasks,store]>=0.10.0,<0.11" in deps
+
+
 def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
     project = _project()
     base = _named(project["dependencies"], "kubed-mcp")
@@ -130,3 +140,14 @@ def test_the_image_serves_http_on_every_address() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     for setting in ("TRANSPORT=http", "HOST=0.0.0.0", "PORT=8000"):
         assert re.search(rf"\b{re.escape(setting)}\b", text), setting
+
+
+def test_ci_runs_the_record_tests_on_redis() -> None:
+    """A dropped Redis leg goes red here instead of skipping quietly."""
+    test = yaml.safe_load(TEST_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["test"]
+    redis = test.get("services", {}).get("redis", {})
+    assert str(redis.get("image", "")).startswith("redis:8"), "test.yml runs no redis:8"
+    step = next(s for s in test["steps"] if s.get("name") == "Test")
+    env = step.get("env", {})
+    for name in ("HOTLINE_TEST_REDIS_HOST", "HOTLINE_TEST_REDIS_PORT"):
+        assert name in env, f"test.yml's Test step does not set {name}"

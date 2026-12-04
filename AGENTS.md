@@ -91,3 +91,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A backend's methods get the resolved config, never an entry.** `resolve(entry, backend)` (BCK-27) fills the placeholders and applies the agent's `agent_fields`; the root validator runs it at load, so an unresolvable agent never boots.
 - **A test never serves.** `cli([...])` with a config that loads runs the server and never returns, unless the command is `check` or `schema`. Load with `create_app({...})`, or with `load_config(...)` as `Cli` calls it.
 - **A change to a route or to the config regenerates `generated/` in the same PR** (`python -m kubed.mcp.generate kubed.hotline.main:create_app --write`).
+- **Records live in `hub/records.py`.** Only it builds a key or reads a TTL, every task, context and index write is a `Store.update` (a forgotten context is a `Store.delete`), and no module calls `Store.keys()`.
+- **Hotline never registers `Store` or `Bus`.** kubed-mcp's store built-in does. Import them from `kubed.mcp.store` and `kubed.mcp.bus`. A record test takes the `engine` fixture, so it runs on memory and, in CI, on Redis.
+- **A race test on the memory engine takes the `racy` fixture.** burner-redis never yields to the event loop, so without it concurrent writers never interleave and a missing compare-and-set passes.
+- **An address is canonicalised only through `config.address()`** (`canonical`, `display`). Records and keys hold `<namespace>/<name>`. Messages and `/health` show `display`.

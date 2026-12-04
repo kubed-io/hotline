@@ -30,6 +30,16 @@ def address(value: str) -> tuple[str, str]:
     return (namespace if slash else "default", name)
 
 
+def canonical(value: str) -> str:
+    """An address as ``namespace/name``, the form a key and a comparison use."""
+    return "/".join(address(value))
+
+
+def display(namespace: str, name: str) -> str:
+    """An address as a caller reads it: the bare name in ``default``."""
+    return name if namespace == "default" else f"{namespace}/{name}"
+
+
 @config("hub")
 class HubSettings(BaseModel):
     """How long the hub keeps records, and how long a call waits for a turn (CFG-6)."""

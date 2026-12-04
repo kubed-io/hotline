@@ -169,6 +169,11 @@ class BackendRegistry:
         ``KeyError``."""
         return self._kinds[self._agents[(namespace, name)][1].kind]
 
+    def resolved(self, name: str, namespace: str = "default") -> BackendConfig:
+        """The agent's resolved config (BCK-27). Builds nothing; ``KeyError`` for an
+        unknown agent."""
+        return self._agents[(namespace, name)][1]
+
     async def line(self, name: str, namespace: str = "default") -> Line:
         """The agent at ``namespace``/``name`` and its backend, built. ``KeyError``."""
         entry, resolved = self._agents[(namespace, name)]

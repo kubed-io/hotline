@@ -23,7 +23,14 @@ from kubed.hotline.backends import (
     resolve,
 )
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
-from kubed.hotline.config import A2ASettings, HotlineConfig, HubSettings, address
+from kubed.hotline.config import (
+    A2ASettings,
+    HotlineConfig,
+    HubSettings,
+    address,
+    canonical,
+    display,
+)
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
@@ -590,3 +597,22 @@ def test_hotline_check_loads_the_example(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "a")
     monkeypatch.setenv("OPENAI_API_KEY", "b")
     assert cli(["check", "--config-file", str(EXAMPLE)], {}) == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("foo", "default/foo"),
+        ("default/foo", "default/foo"),
+        ("ops/foo", "ops/foo"),
+        ("a/b/c", "a/b/c"),
+        ("", "default/"),
+    ],
+)
+def test_canonical_is_address_joined(value: str, expected: str) -> None:
+    assert canonical(value) == expected
+    assert canonical(canonical(value)) == expected
+
+
+def test_display_drops_only_the_default_namespace() -> None:
+    assert (display("default", "foo"), display("ops", "foo")) == ("foo", "ops/foo")

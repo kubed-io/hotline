@@ -8,7 +8,7 @@ from uuid import uuid4
 
 def utc_now() -> str:
     """Now, as ISO-8601 UTC ending in ``Z``."""
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def new_id(prefix: str) -> str:

@@ -1,68 +1,17 @@
-"""``Store``, ``Bus`` and ``Docket`` as Hotline uses them, until kubed-mcp ships them.
+"""``Docket`` as Hotline uses it, until kubed-mcp's tasks component ships it.
 
-The protocols carry only the methods Hotline calls, with kubed-mcp's signatures
-(STO-4, STO-6, BUS-2, BUS-4, BUS-5, QUE-2). ``register_awaited`` puts a placeholder
-under each key, so everything that depends on them resolves and the first *use* says
-which release it waits for.
+The protocol carries only the methods Hotline calls, with kubed-mcp's signatures
+(QUE-2). ``register_awaited`` puts a placeholder under the key, so everything that
+depends on it resolves and the first *use* says which release it waits for (#6).
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
-
-Json = Any
-
-
-class Store(Protocol):
-    """Records by key, with a compare-and-set (STO-4 to STO-8)."""
-
-    DELETE: ClassVar[Any]
-    KEEP: ClassVar[Any]
-
-    async def get(self, key: str) -> Json | None: ...
-
-    async def get_many(self, keys: Sequence[str]) -> list[Json | None]: ...
-
-    async def put(
-        self, key: str, value: Json, *, ttl: float | None = None, notify: bool = False
-    ) -> None: ...
-
-    async def update(
-        self,
-        key: str,
-        fn: Callable[[Json | None], Json | Awaitable[Json]],
-        *,
-        ttl: float | None = None,
-        create: bool = False,
-        notify: bool = False,
-    ) -> Json | None: ...
-
-    async def delete(self, key: str, *, notify: bool = False) -> bool: ...
-
-    async def touch(self, key: str, ttl: float | None) -> None: ...
-
-
-class Bus(Protocol):
-    """Telling whoever listens now that something changed (BUS-2 to BUS-4)."""
-
-    async def publish(self, topic: str, message: Json) -> int: ...
-
-    def listen(
-        self, topic: str
-    ) -> AbstractAsyncContextManager[AsyncIterator[Json]]: ...
-
-    async def wait_for(
-        self,
-        topic: str,
-        check: Callable[[], Awaitable[Any | None]],
-        *,
-        timeout: float,
-    ) -> Any | None: ...
 
 
 class Docket(Protocol):
@@ -89,6 +38,4 @@ class _Awaited:
 
 def register_awaited(mcp: QuickMCP) -> None:
     """Registers the placeholders. Goes when kubed-mcp registers the real ones."""
-    mcp.singleton(Store, instance=_Awaited("Store", "kubed-io/quick-mcp#110"))
-    mcp.singleton(Bus, instance=_Awaited("Bus", "kubed-io/quick-mcp#112"))
     mcp.singleton(Docket, instance=_Awaited("Docket", "kubed-io/quick-mcp#111"))

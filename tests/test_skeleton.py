@@ -11,6 +11,8 @@ import pathlib
 import re
 
 import pytest
+from kubed.mcp.bus import Bus
+from kubed.mcp.store import Store
 
 from kubed.hotline.a2a import wire
 from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
@@ -174,8 +176,11 @@ def test_a2a_wire_models_write_camel_case() -> None:
 
 async def test_everything_the_container_builds_resolves(mcp) -> None:
     """The whole graph, with nothing passed by hand."""
-    for key in (BackendRegistry, TaskRecords, Turns, Directory, Hub, A2A):
+    for key in (Store, Bus, BackendRegistry, TaskRecords, Turns, Directory, Hub, A2A):
         assert isinstance(await mcp.resolve(key), key)
+    records = await mcp.resolve(TaskRecords)
+    assert records._store is await mcp.resolve(Store)
+    assert records._bus is await mcp.resolve(Bus)
 
 
 async def test_health_reports_what_each_component_reports(http) -> None:
