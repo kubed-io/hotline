@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -213,6 +214,67 @@ async def test_forget_context_drops_the_record_and_its_index(records, store) -> 
     await records.forget_context("alice", "assistant", "ctx_1")
     assert await records.context("alice", "assistant", "ctx_1") is None
     assert await store.get(key) is None
+
+
+async def test_a_write_wakes_a_waiter_through_the_bus(records) -> None:
+    t = task()
+    await records.create(t)
+    start = time.monotonic()
+    waiter = asyncio.create_task(records.wait(t.task_id, after=0, timeout=5))
+    try:
+        await asyncio.sleep(0.2)
+        await records.update(t.task_id, lambda old: old.model_copy(update={"turn": 1}))
+        got = await waiter
+    finally:
+        waiter.cancel()
+    assert got is not None and got.version == 1
+    assert time.monotonic() - start < 2.5
+
+
+async def test_a_wait_times_out_with_the_record_as_it_is(records) -> None:
+    t = task()
+    await records.create(t)
+    start = time.monotonic()
+    got = await records.wait(t.task_id, after=0, timeout=0.5)
+    assert time.monotonic() - start >= 0.5
+    assert got is not None and got.version == 0
+
+
+async def test_a_waiter_ignores_a_write_it_has_seen(records) -> None:
+    t = task(state=TaskState.WORKING)
+    await records.create(t)
+    await records.progress(t.task_id, "first")
+    start = time.monotonic()
+    waiter = asyncio.create_task(records.wait(t.task_id, after=1, timeout=5))
+    try:
+        await asyncio.sleep(0.2)
+        await records.progress(t.task_id, "second")
+        got = await waiter
+    finally:
+        waiter.cancel()
+    assert got is not None and got.version == 2
+    assert time.monotonic() - start < 2.5
+
+
+@pytest.mark.parametrize("case", ["missing", "completed", "input_required", "past"])
+async def test_wait_returns_at_once_when_there_is_nothing_to_wait_for(
+    records, case: str
+) -> None:
+    if case == "missing":
+        task_id, after, expected = "tsk_missing", 0, None
+    else:
+        state = {
+            "completed": TaskState.COMPLETED,
+            "input_required": TaskState.INPUT_REQUIRED,
+            "past": TaskState.WORKING,
+        }[case]
+        t = task(state=state, version=3 if case == "past" else 0)
+        await records.create(t)
+        task_id, after, expected = t.task_id, 2 if case == "past" else 0, t
+    start = time.monotonic()
+    got = await records.wait(task_id, after=after, timeout=5)
+    assert time.monotonic() - start < 0.5
+    assert got == expected
 
 
 def test_no_module_lists_store_keys() -> None:

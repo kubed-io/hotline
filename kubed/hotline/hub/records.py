@@ -12,6 +12,8 @@ from kubed.mcp.store import Store
 
 from ..config import HubSettings, canonical
 from ..domain import (
+    INTERRUPTED_STATES,
+    TERMINAL_STATES,
     ContextRecord,
     TaskPage,
     TaskQuery,
@@ -148,7 +150,20 @@ class TaskRecords:
     ) -> TaskRecord | None:
         """The record once its ``version`` is past ``after`` or it is terminal or
         ``input_required``; the record as it is after ``timeout`` seconds (STA-5)."""
-        raise NotImplementedError(f"STA-5: {_ISSUE}")
+        if await self.get(task_id) is None:
+            return None
+        settled = TERMINAL_STATES | INTERRUPTED_STATES
+
+        async def check() -> TaskRecord | None:
+            record = await self.get(task_id)
+            if record is None:
+                return None
+            if record.version > after or record.state in settled:
+                return record
+            return None
+
+        woken = await self._bus.wait_for(changed_topic(task_id), check, timeout=timeout)
+        return woken if woken is not None else await self.get(task_id)
 
     async def progress(self, task_id: str, text: str) -> None:
         """Sets a working task's ``status_message`` from a backend that streams."""
