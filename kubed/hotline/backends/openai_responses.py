@@ -41,11 +41,24 @@ _FINAL = frozenset({"response.completed", "response.incomplete", "response.faile
 # type, and any keepalive line, is skipped.
 _STARTED = frozenset({"response.created", "response.queued", "response.in_progress"})
 
+# The states a polled response is still in (BCK-18).
+_UNFINISHED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+
 log = logging.getLogger(__name__)
 
 # Seconds a best-effort cancel of a background response may take (BCK-16). A
 # module constant, so a test can shorten it.
 CANCEL_TIMEOUT: float = 2.0
+
+# Seconds between two polls of a background response (BCK-18).
+POLL_INTERVAL: float = 2.0
+
+
+def _response_url(agent: OpenAIResponsesConfig, response_id: str) -> str | None:
+    """The URL of one response, or None for an id a dot segment would swallow."""
+    if response_id in (".", ".."):
+        return None
+    return f"{agent.url.rstrip('/')}/{quote(response_id, safe='')}"
 
 
 @dataclass
@@ -284,6 +297,21 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 result = await self._request(
                     agent, "POST", url, body, prior, progress, seen
                 )
+                # BCK-18: a response still running is polled until it finishes.
+                # Only the response this turn started is followed.
+                polled = body.get("stream") is not True and seen.response_id
+                while polled and result.state in _UNFINISHED:
+                    poll = _response_url(agent, seen.response_id)
+                    if poll is None:
+                        result = failed(
+                            result.backend_state,
+                            "the agent's response id cannot be polled",
+                        )
+                        break
+                    await anyio.sleep(POLL_INTERVAL)
+                    result = await self._request(
+                        agent, "GET", poll, None, result.backend_state, None, seen
+                    )
         except TimeoutError:
             result = failed(
                 prior, f"the agent did not answer within {agent.timeout:g} s"
@@ -358,7 +386,9 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if not isinstance(data, dict):
                 return failed(prior, "the agent's response is not JSON")
             result = map_response(agent, data, prior)
-            seen.response_id = result.backend_state.get("response_id")
+            # The body's own id: backend_state may still hold the previous turn's.
+            if isinstance(data.get("id"), str) and data["id"]:
+                seen.response_id = data["id"]
             return result
         finally:
             # BCK-16: the request is closed even when this task is being cancelled.
@@ -415,11 +445,12 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         self, agent: OpenAIResponsesConfig, response_id: str
     ) -> None:
         """Best effort: any status, a transport error and a timeout are swallowed."""
-        if response_id in (".", ".."):
+        base = _response_url(agent, response_id)
+        if base is None:
             # A dot segment would be normalized out of the responses path.
             log.debug("cancel of %r skipped: not a response id", response_id)
             return
-        url = f"{agent.url.rstrip('/')}/{quote(response_id, safe='')}/cancel"
+        url = f"{base}/cancel"
         try:
             with anyio.fail_after(CANCEL_TIMEOUT):
                 response = await self._client.post(
