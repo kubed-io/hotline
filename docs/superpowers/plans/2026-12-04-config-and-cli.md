@@ -52,6 +52,8 @@ Issue #3's notes are the approved draft (approved by #2 on 2026-12-04). This pla
   - `BackendConfig` and `HttpBackendConfig` replace the skeleton's `AgentConfig` and `HttpAgentConfig`. `OpenAIResponsesConfig` replaces `OpenAIResponsesAgent`. `AgentEntry` is new.
   - The resolved value is flat: a `BackendConfig` also has `title`, `namespace` and `backend`, which only resolution sets. Its `name` is the agent's.
   - `AgentEntry` allows extra keys. The root validator checks them against the kind's `agent_fields`.
+    *Amended in Task 2:* kubed-mcp 0.10 refuses a config model whose `extra` isn't `"forbid"` (`_config.py:510`), which is CFG-1's own rule. So `AgentEntry` forbids extras, a before-validator gathers every undeclared key into a `settings` field hidden from the schema, and `resolve` reads `entry.settings`. The config an operator writes is unchanged.
+  - A backends entry refuses `title`, `namespace` and `backend` (CFG-1): they are hidden from the schema, and only `resolve` sets them, validating with `context={"resolving": True}`.
   - `url_fields` (a `ClassVar`) lists the fields that may hold placeholders.
   - `BackendRegistry.line(name, namespace="default")`.
 - **This PR edits the spec pages (Dr K, 2026-12-04).** Task 6 applies the amendments below. It drops *(proposed)* from the rows this plan builds in full, and marks the wiki plan `2026-12-03-config-and-cli` as replaced. The edits don't go live early:

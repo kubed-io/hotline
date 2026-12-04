@@ -6,7 +6,7 @@ from functools import cache
 from importlib.metadata import entry_points
 from typing import get_args
 
-from .base import AgentConfig, Backend
+from .base import Backend, BackendConfig
 
 # kubed-mcp is to own discovery (its ENT area, kubed-io/quick-mcp#124): this module
 # then becomes Group(GROUP, base=Backend, name_attr="kind", required=True).
@@ -21,8 +21,8 @@ class BackendError(TypeError):
 def discover() -> dict[str, type[Backend]]:
     """Every installed backend class, by its kind, in name order.
 
-    Loaded once per process: the config's ``agents`` is typed from it, so it must not
-    change under a loaded config.
+    Loaded once per process: the config's ``backends`` is typed from it, so it must
+    not change under a loaded config.
 
     Raises:
         BackendError: an entry isn't a ``Backend`` subclass, its name isn't its
@@ -55,11 +55,11 @@ def _checked(name: str, where: str, cls: object) -> type[Backend]:
     if getattr(cls, "kind", None) != name:
         raise BackendError(
             f"backend {name!r} ({where}) must set kind = {name!r}: the entry point's "
-            "name is the kind an agent entry names"
+            "name is the kind a backends entry names"
         )
     model = cls.config
-    if not (isinstance(model, type) and issubclass(model, AgentConfig)):
-        raise BackendError(f"backend {name!r}: config must subclass AgentConfig")
+    if not (isinstance(model, type) and issubclass(model, BackendConfig)):
+        raise BackendError(f"backend {name!r}: config must subclass BackendConfig")
     if get_args(model.model_fields["kind"].annotation) != (name,):
         raise BackendError(
             f"backend {name!r}: {model.__qualname__} must declare "

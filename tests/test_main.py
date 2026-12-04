@@ -19,6 +19,7 @@ def test_schema_prints_the_composed_config(capsys) -> None:
     assert cli(["schema"], {}) == 0
     schema = json.loads(capsys.readouterr().out)
     assert {
+        "backends",
         "agents",
         "transport",
         "server",
@@ -31,7 +32,7 @@ def test_schema_prints_the_composed_config(capsys) -> None:
         "redis",
     } <= set(schema["properties"])
     assert "serving" not in schema["properties"]
-    assert "OpenAIResponsesAgent" in schema["$defs"], "each kind's own fields"
+    assert "OpenAIResponsesConfig" in schema["$defs"], "each kind's own fields"
 
 
 def test_help_lists_every_item_with_its_flag_and_env(capsys) -> None:

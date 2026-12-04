@@ -12,12 +12,13 @@ import pytest
 
 from kubed.hotline.backends import (
     GROUP,
-    AgentConfig,
+    AgentEntry,
     Backend,
+    BackendConfig,
     BackendError,
     BackendRegistry,
     BackendTask,
-    HttpAgentConfig,
+    HttpBackendConfig,
     TurnResult,
     discover,
 )
@@ -32,16 +33,16 @@ pytestmark = pytest.mark.unit
 PYPROJECT = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
-class EchoAgent(HttpAgentConfig):
+class EchoConfig(HttpBackendConfig):
     kind: Literal["echo"]
     shout: bool = False
 
 
-class EchoBackend(Backend[EchoAgent]):
+class EchoBackend(Backend[EchoConfig]):
     """What another distribution would ship: an interface and nothing else."""
 
     kind: ClassVar[str] = "echo"
-    config = EchoAgent
+    config = EchoConfig
 
     def __init__(self, client: httpx2.AsyncClient, hub: HubSettings) -> None:
         self.client, self.hub = client, hub
@@ -68,9 +69,9 @@ def test_the_built_in_is_registered_through_the_group_like_any_other() -> None:
 
 
 def test_an_entry_of_the_config_is_typed_by_its_kind(mcp) -> None:
-    agent = mcp.config.agents[0]
-    assert type(agent) is OpenAIResponsesBackend.config
-    assert agent.continuity == "previous_response_id"
+    backend = mcp.config.backends[0]
+    assert type(backend) is OpenAIResponsesBackend.config
+    assert backend.continuity == "previous_response_id"
 
 
 def test_discovery_accepts_a_well_formed_backend() -> None:
@@ -89,7 +90,7 @@ def test_discovery_refuses_a_name_that_is_not_the_kind() -> None:
 
 def test_discovery_refuses_a_config_that_does_not_narrow_kind() -> None:
     class Loose(EchoBackend):
-        config = AgentConfig
+        config = BackendConfig
 
     with pytest.raises(BackendError, match=r"kind: Literal\['echo'\]"):
         _checked("echo", "tests:Loose", Loose)
@@ -98,15 +99,11 @@ def test_discovery_refuses_a_config_that_does_not_narrow_kind() -> None:
 async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> None:
     mcp = create_app()
     mcp.singleton(EchoBackend)
-    agent = EchoAgent(
-        name="echo",
-        description="d",
-        kind="echo",
-        url="http://x.example.com",
-        shout=True,
-    )
     registry = BackendRegistry(
-        [agent], {"echo": EchoBackend}, lambda cls: mcp.resolve(cls)
+        [EchoConfig(name="echo", kind="echo", url="http://x.example.com", shout=True)],
+        [AgentEntry(name="echo", description="d", backend="echo")],
+        {"echo": EchoBackend},
+        lambda cls: mcp.resolve(cls),
     )
 
     line = await registry.line("echo")
@@ -123,6 +120,7 @@ async def test_a_configured_agent_reaches_its_backend(mcp) -> None:
     line = await registry.line("assistant")
     assert isinstance(line.backend, OpenAIResponsesBackend)
     assert line.agent.name == "assistant"
+    assert line.agent.url == "http://agents.example.com/assistant/responses"
     with pytest.raises(KeyError):
         await registry.line("nobody")
 

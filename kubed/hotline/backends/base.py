@@ -9,11 +9,13 @@ the ``backends.hotline.kubed.io`` entry-point group of its distribution::
 That is the whole registration. Hotline's own ``openai_responses`` is registered the
 same way, in its own ``pyproject.toml``.
 
-A backend is to an agent entry what a kubed-mcp ``Component`` is to a config section:
-it names the model its entries are validated as (``config``), and it is handed the
-loaded entry on every call. One instance serves every agent of its kind. The
-container builds it, so its ``__init__`` takes what it needs by annotation
-(the package docstring lists what Hotline registers) and holds no agent.
+A backend is to a ``backends`` entry what a kubed-mcp ``Component`` is to a config
+section: it names the model its entries are validated as (``config``), a connection.
+An agent names one of those entries, and at load it is resolved into one value of
+that model (BCK-27), which is what the backend is handed on every call. One instance
+serves every agent of its kind. The container builds it, so its ``__init__`` takes
+what it needs by annotation (the package docstring lists what Hotline registers) and
+holds no agent.
 
 It touches no store and knows nothing of callers or contexts (BCK-19): the hub hands
 it the part of a task it needs and stores what comes back.
@@ -21,11 +23,20 @@ it the part of a task it needs and stores what comes back.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, ClassVar, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    model_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 from ..domain import (
     AgentCapabilities,
@@ -43,29 +54,58 @@ STRICT = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 
+# A placeholder in a URL field: ``{key}``, filled when an agent resolves (CFG-16).
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
 AuthType = Literal["none", "bearer", "header"]
 
 
-class AgentConfig(BaseModel):
-    """One entry of the config's ``agents``: what every kind has (CFG-8).
+class BackendConfig(BaseModel):
+    """A connection: one entry of the config's ``backends``, what every kind has
+    (CFG-15).
 
     A backend subclasses it, narrows ``kind`` to a ``Literal`` of its own, and adds
-    its own fields. Keep ``model_config = STRICT`` in the subclass.
+    its own fields. Keep ``model_config = STRICT`` in the subclass. ``url_fields``
+    lists the fields that may hold ``{key}`` placeholders (CFG-16).
+
+    An agent resolves into one value of this model (BCK-27): the entry, with the
+    agent's own settings over it, its placeholders filled, and the agent's
+    ``name``, ``title`` and ``namespace``.
     """
 
     model_config = STRICT
 
-    name: str = Field(pattern=SLUG, description="Unique across the list.")
-    title: str | None = Field(None, description="Display name; the name when unset.")
-    description: str = Field(description="What callers and models route by.")
-    enabled: bool = Field(
-        True, description="A disabled agent is listed offline and refuses messages."
+    name: str = Field(pattern=SLUG, description="Unique across the backends.")
+    kind: str = Field(description="The installed backend this connection is for.")
+    # Not in the schema, and refused on a backends entry: only resolving sets them.
+    title: SkipJsonSchema[str | None] = Field(
+        None, description="Set when an agent resolves it."
     )
-    kind: str = Field(description="The backend that reaches this agent.")
-    skills: list[AgentSkill] = Field(
-        default_factory=list, description="A2A skills; one default when empty."
+    namespace: SkipJsonSchema[str] = Field(
+        "default", description="Set when an agent resolves it."
     )
-    # TODO(kubed-io/hotline#3): title defaults to name once validated.
+    backend: SkipJsonSchema[str | None] = Field(
+        None, description="Set when an agent resolves it."
+    )
+
+    url_fields: ClassVar[tuple[str, ...]] = ()
+    """The fields that may hold placeholders."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _agents_fields_only_by_resolving(cls, data: Any, info: ValidationInfo) -> Any:
+        """An unknown key fails the load (CFG-1), and these three are an agent's: a
+        value other than the default is refused unless ``resolve`` is validating."""
+        if not isinstance(data, Mapping) or (info.context or {}).get("resolving"):
+            return data
+        for key, default in (
+            ("title", None),
+            ("namespace", "default"),
+            ("backend", None),
+        ):
+            if key in data and data[key] != default:
+                raise ValueError(f"{key} is an agent's, not a backend's")
+        return data
 
 
 class EnvRef(BaseModel):
@@ -90,14 +130,86 @@ class AgentAuth(BaseModel):
     # variable fails the load naming it. A token is required unless type is none.
 
 
-class HttpAgentConfig(AgentConfig):
-    """An agent reached over HTTP: the base most backends' entries subclass."""
+class HttpBackendConfig(BackendConfig):
+    """A connection over HTTP: the base most backends' entries subclass."""
 
     url: str = Field(description="The agent's endpoint.")
     auth: AgentAuth = Field(default_factory=AgentAuth)
     timeout: float = Field(300, gt=0, description="Seconds per outbound exchange.")
+
+    url_fields: ClassVar[tuple[str, ...]] = ("url",)
     # TODO(kubed-io/hotline#3): CFG-3, a url with userinfo, no scheme or a non-HTTP
     # one fails the load: credentials go in auth.
+
+
+def _agent_properties(schema: dict[str, Any]) -> None:
+    """Shows each installed kind's ``agent_fields`` on an agent entry (CFG-8)."""
+    from .discovery import discover  # discovery imports this module
+
+    properties = schema.setdefault("properties", {})
+    for backend in discover().values():
+        fields = backend.config.model_json_schema().get("properties", {})
+        for name in backend.agent_fields:
+            properties.setdefault(name, fields[name])
+
+
+class AgentEntry(BaseModel):
+    """One entry of the config's ``agents`` (CFG-8): the agent's card fields, the
+    backend that carries it, and its ``params``.
+
+    Any other key is a per-agent setting, which the backend's kind must list in its
+    ``agent_fields``; resolving the agent checks it (BCK-27).
+    """
+
+    # Undeclared keys are kept in settings: kubed-mcp refuses a config model that
+    # allows unknown keys, so this one forbids them and gathers them before it
+    # validates.
+    model_config = ConfigDict(
+        extra="forbid", hide_input_in_errors=True, json_schema_extra=_agent_properties
+    )
+
+    name: str = Field(pattern=SLUG, description="Unique within its namespace.")
+    title: str | None = Field(None, description="Display name; the name when unset.")
+    description: str = Field(description="What callers and models route by.")
+    enabled: bool = Field(
+        True, description="A disabled agent is listed offline and refuses messages."
+    )
+    namespace: str = Field(
+        "default", pattern=SLUG, description="The address's namespace (MAIL-1)."
+    )
+    backend: str = Field(description="The name of the backends entry that carries it.")
+    params: dict[str, str] = Field(
+        default_factory=dict,
+        description="Values for the backend's {key} placeholders (CFG-16).",
+    )
+    skills: list[AgentSkill] = Field(
+        default_factory=list, description="A2A skills; one default when empty."
+    )
+    # Not in the schema: _agent_properties shows each kind's agent_fields instead.
+    settings: SkipJsonSchema[dict[str, Any]] = Field(
+        default_factory=dict,
+        description="The per-agent settings: every key not declared above.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _gather_settings(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        settings = {k: v for k, v in data.items() if k not in cls.model_fields}
+        if not settings:
+            return data
+        kept = {k: v for k, v in data.items() if k in cls.model_fields}
+        given = kept.get("settings", {})
+        if not isinstance(given, Mapping):
+            return data  # the field's own check names it
+        return {**kept, "settings": {**given, **settings}}
+
+    @model_validator(mode="after")
+    def _title_defaults_to_name(self) -> AgentEntry:
+        if self.title is None:
+            self.title = self.name
+        return self
 
 
 @runtime_checkable
@@ -138,7 +250,7 @@ class UnknownInputError(LookupError):
     """``answer`` was given an ``input_id`` the task has no pending input for."""
 
 
-A = TypeVar("A", bound=AgentConfig)
+A = TypeVar("A", bound=BackendConfig)
 
 
 class Backend(ABC, Generic[A]):
@@ -150,10 +262,15 @@ class Backend(ABC, Generic[A]):
     """
 
     kind: ClassVar[str]
-    """The ``kind`` an agent entry names, and this class's entry-point name."""
+    """The ``kind`` a backends entry names, and this class's entry-point name."""
 
-    config: ClassVar[type[AgentConfig]] = AgentConfig
-    """The model an entry of this kind is validated as."""
+    config: ClassVar[type[BackendConfig]] = BackendConfig
+    """The model a backends entry of this kind, and an agent resolved on it, is
+    validated as."""
+
+    agent_fields: ClassVar[tuple[str, ...]] = ()
+    """The fields of ``config`` an agent entry may set for itself, over its backend
+    entry's (BCK-22)."""
 
     capabilities: ClassVar[AgentCapabilities] = AgentCapabilities()
     """What a caller is told an agent of this kind can do (DOM-3)."""
