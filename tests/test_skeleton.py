@@ -193,6 +193,41 @@ async def test_health_reports_what_each_component_reports(http) -> None:
     assert "store" in body["components"], "kubed-mcp's own report"
 
 
+async def test_health_keys_each_agent_by_its_address() -> None:
+    """Two agents named alike in two namespaces are two reports (MAIL-2)."""
+    import httpx2
+
+    from kubed.hotline.main import create_app
+
+    backend = {
+        "name": "main",
+        "kind": "openai_responses",
+        "url": "http://agents.example.com/{namespace}/{name}/responses",
+    }
+    app = create_app(
+        {
+            "backends": [backend],
+            "agents": [
+                {"name": "a", "description": "A.", "backend": "main"},
+                {
+                    "name": "a",
+                    "namespace": "ops",
+                    "description": "A.",
+                    "backend": "main",
+                    "enabled": False,
+                },
+            ],
+        }
+    )
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as c:
+        body = (await c.get("/health")).json()
+    assert body["components"]["agents"] == {
+        "a": {"kind": "openai_responses", "status": "online"},
+        "ops/a": {"kind": "openai_responses", "status": "offline"},
+    }
+
+
 async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:
     answer = await http.post("/agents/assistant/a2a", json={})
     assert answer.status_code == 501

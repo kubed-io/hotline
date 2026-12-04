@@ -67,6 +67,9 @@ STRICT = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 
+# A ``{key}`` placeholder's key, and so a ``params`` key (CFG-16).
+PARAM_KEY = r"^\w+$"
+
 # A placeholder in a URL field: ``{key}``, filled when an agent resolves (CFG-16).
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
@@ -147,7 +150,9 @@ class EnvRef(BaseModel):
 
     model_config = STRICT
 
-    env: str
+    env: str = Field(
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", description="The variable's name."
+    )
 
 
 class AgentAuth(BaseModel):
@@ -230,10 +235,13 @@ class AgentEntry(BaseModel):
     namespace: str = Field(
         "default", pattern=SLUG, description="The address's namespace (MAIL-1)."
     )
-    backend: str = Field(description="The name of the backends entry that carries it.")
+    backend: str = Field(
+        pattern=SLUG, description="The name of the backends entry that carries it."
+    )
     params: dict[str, str] = Field(
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16).",
+        json_schema_extra={"propertyNames": {"pattern": PARAM_KEY}},
     )
     skills: list[AgentSkill] = Field(
         default_factory=list, description="A2A skills; one default when empty."
@@ -257,6 +265,17 @@ class AgentEntry(BaseModel):
         if not isinstance(given, Mapping):
             return data  # the field's own check names it
         return {**kept, "settings": {**given, **settings}}
+
+    @field_validator("params")
+    @classmethod
+    def _params_keys_are_placeholder_keys(
+        cls, params: dict[str, str]
+    ) -> dict[str, str]:
+        """A key's own pattern error would put the key in its location, so this
+        checks them, and names none: a misplaced secret is never echoed."""
+        if not all(re.fullmatch(PARAM_KEY, key) for key in params):
+            raise ValueError("a params key must be letters, digits or underscores")
+        return params
 
     @model_validator(mode="after")
     def _title_defaults_to_name(self) -> AgentEntry:

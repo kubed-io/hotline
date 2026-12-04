@@ -65,12 +65,18 @@ class BackendsComponent(Component):
         )
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
-        """Each agent's kind, its backend's, and whether it takes messages (HTTP-1)."""
+        """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
+        keyed by its address: the bare name in ``default``, ``namespace/name``
+        otherwise (MAIL-2)."""
         kinds = {
             backend.name: backend.kind for backend in getattr(section, "backends", ())
         }
         return {
-            agent.name: {
+            (
+                agent.name
+                if agent.namespace == "default"
+                else f"{agent.namespace}/{agent.name}"
+            ): {
                 "kind": kinds[agent.backend],
                 "status": "online" if agent.enabled else "offline",
             }

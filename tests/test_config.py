@@ -525,6 +525,28 @@ def test_a_conversations_url_is_a_backend_setting_not_an_agents() -> None:
         agents({**AGENT, "conversations_url": CONVERSATIONS})
 
 
+@pytest.mark.parametrize(
+    ("secret", "agent", "backend"),
+    [
+        (
+            "sk-live-SECRETVALUE123",
+            AGENT,
+            with_auth({"type": "bearer", "token": {"env": "sk-live-SECRETVALUE123"}}),
+        ),
+        ("sk-live-OTHERSECRET", {**AGENT, "backend": "sk-live-OTHERSECRET"}, BACKEND),
+        ("sk-live-KEY!", {**AGENT, "params": {"sk-live-KEY!": "x"}}, BACKEND),
+    ],
+    ids=["env-name", "backend", "params-key"],
+)
+def test_a_misplaced_secret_is_never_echoed(
+    secret: str, agent: dict[str, Any], backend: dict[str, Any]
+) -> None:
+    """A secret written where a name goes fails on its pattern, quoting nothing."""
+    with pytest.raises(ValueError) as info:
+        agents(agent, backends=[backend])
+    assert secret not in str(info.value)
+
+
 def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
     url = "https://bot:hunter2\uff03@agents.example.com/x"
     with pytest.raises(ValueError, match=r"backends\[0\]\.url") as info:
