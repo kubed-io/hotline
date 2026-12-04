@@ -16,7 +16,7 @@ Design context lives in the wiki submodule (`wiki/Architecture.md`).
 
 | Path | Owns |
 |---|---|
-| `kubed/hotline/app.py` | `QuickMCP` server wiring, MCP tools, and HTTP routes (`/health`) |
+| `kubed/hotline/app.py` | `QuickMCP` server wiring and MCP tools (probes come from kubed-mcp) |
 | `kubed/hotline/main.py` | `hotline` CLI entry point, env/flag parsing, logging setup |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
@@ -52,4 +52,4 @@ python scripts/generate_wiki.py --check
 
 ## Learned invariants
 
-- _(Add concise, permanent rules here as the architecture grows.)_
+- Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
