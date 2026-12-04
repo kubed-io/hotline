@@ -1,0 +1,222 @@
+"""Task and context records in the store (STA-1 to STA-3)."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kubed.hotline.domain import ContextRecord, TaskRecord, TaskState, new_id, utc_now
+from kubed.hotline.hub import records as records_module
+from kubed.hotline.hub.records import (
+    caller_index_key,
+    context_index_key,
+    task_key,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def task(**overrides: Any) -> TaskRecord:
+    now = utc_now()
+    fields: dict[str, Any] = {
+        "task_id": new_id("tsk"),
+        "context_id": "ctx_1",
+        "agent": "default/assistant",
+        "caller": "alice",
+        "state": TaskState.SUBMITTED,
+        "created_at": now,
+        "updated_at": now,
+    }
+    return TaskRecord(**{**fields, **overrides})
+
+
+def context(task_id: str = "tsk_1") -> ContextRecord:
+    return ContextRecord(latest_task_id=task_id, updated_at=utc_now())
+
+
+async def test_create_then_get_round_trips(records) -> None:
+    t = task()
+    await records.create(t)
+    assert await records.get(t.task_id) == t
+    assert await records.get("tsk_missing") is None
+
+
+async def test_create_returns_the_record_already_there(records) -> None:
+    first = task()
+    await records.create(first)
+    second = await records.create(first.model_copy(update={"state": TaskState.WORKING}))
+    assert second == first
+    assert second.state == TaskState.SUBMITTED
+    assert second.version == 0
+
+
+@pytest.mark.usefixtures("racy")
+async def test_racing_creates_keep_one_record(records, store) -> None:
+    a = task(caller="alice")
+    b = task(task_id=a.task_id, caller="bob")
+    ra, rb = await asyncio.gather(records.create(a), records.create(b))
+    assert ra == rb
+    assert ra in (a, b)
+    loser = "bob" if ra.caller == "alice" else "alice"
+    winner = ra
+    assert await store.get(caller_index_key(winner.caller)) == [
+        [winner.task_id, winner.created_at]
+    ]
+    assert await store.get(caller_index_key(loser)) is None
+
+
+async def test_update_raises_version_and_updated_at(records) -> None:
+    t = task()
+    await records.create(t)
+    out = await records.update(
+        t.task_id, lambda old: old.model_copy(update={"turn": 1})
+    )
+    assert out is not None
+    assert (out.version, out.turn) == (1, 1)
+    assert out.updated_at > t.updated_at
+    assert await records.get(t.task_id) == out
+
+
+async def test_update_returning_none_writes_nothing(records) -> None:
+    t = task()
+    await records.create(t)
+    out = await records.update(t.task_id, lambda old: None)
+    assert out == t and out.version == 0
+    got = await records.get(t.task_id)
+    assert got is not None and got.version == 0
+
+
+async def test_update_of_a_missing_task_is_none(records) -> None:
+    assert await records.update("tsk_missing", lambda old: old) is None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_racing_writers_lose_no_version(records) -> None:
+    t = task()
+    await records.create(t)
+    await asyncio.gather(
+        *(
+            records.update(
+                t.task_id, lambda old: old.model_copy(update={"turn": old.turn + 1})
+            )
+            for _ in range(8)
+        )
+    )
+    got = await records.get(t.task_id)
+    assert got is not None
+    assert (got.version, got.turn) == (8, 8)
+
+
+async def test_progress_sets_the_message_only_while_working(records) -> None:
+    w = task(state=TaskState.WORKING)
+    done = task(state=TaskState.COMPLETED)
+    await records.create(w)
+    await records.create(done)
+    await records.progress(w.task_id, "half")
+    await records.progress(done.task_id, "half")
+    got = await records.get(w.task_id)
+    assert got is not None
+    assert (got.status_message, got.version) == ("half", 1)
+    assert await records.get(done.task_id) == done
+
+
+async def test_records_expire(state) -> None:
+    from kubed.hotline.hub import TaskRecords
+
+    records = await state(task_ttl=1, context_ttl=1).resolve(TaskRecords)
+    t = task()
+    await records.create(t)
+    await records.put_context("alice", "assistant", "ctx_1", context())
+    assert await records.get(t.task_id) == t
+    await asyncio.sleep(2.5)
+    assert await records.get(t.task_id) is None
+    assert await records.context("alice", "assistant", "ctx_1") is None
+
+
+async def test_the_caller_index_is_capped(records, store, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "CALLER_INDEX_MAX", 3)
+    made = [task() for _ in range(5)]
+    for t in made:
+        await records.create(t)
+    index = await store.get(caller_index_key("alice"))
+    assert [e[0] for e in index] == [t.task_id for t in reversed(made[2:])]
+
+
+async def test_the_context_index_is_capped(records, store, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "CONTEXT_INDEX_MAX", 2)
+    made = [task() for _ in range(5)]
+    for t in made:
+        await records.create(t)
+    key = context_index_key("alice", "default/assistant", "ctx_1")
+    assert await store.get(key) == [t.task_id for t in reversed(made[3:])]
+
+
+async def test_an_expired_task_is_pruned_on_the_next_create(records, store) -> None:
+    a, b = task(), task()
+    await records.create(a)
+    await store.delete(task_key(a.task_id))
+    await records.create(b)
+    index = await store.get(caller_index_key("alice"))
+    assert [e[0] for e in index] == [b.task_id]
+    key = context_index_key("alice", "default/assistant", "ctx_1")
+    assert await store.get(key) == [b.task_id]
+
+
+@pytest.mark.usefixtures("racy")
+async def test_concurrent_creates_lose_no_index_entry(records, store) -> None:
+    made = [task() for _ in range(8)]
+    await asyncio.gather(*(records.create(t) for t in made))
+    index = await store.get(caller_index_key("alice"))
+    assert sorted(e[0] for e in index) == sorted(t.task_id for t in made)
+    key = context_index_key("alice", "default/assistant", "ctx_1")
+    assert sorted(await store.get(key)) == sorted(t.task_id for t in made)
+
+
+async def test_a_found_record_is_indexed_again_under_its_own_caller(
+    records, store
+) -> None:
+    t = task()
+    await store.put(task_key(t.task_id), t.model_dump(mode="json"))
+    assert await records.create(task(task_id=t.task_id, caller="bob")) == t
+    index = await store.get(caller_index_key("alice"))
+    assert [e[0] for e in index] == [t.task_id]
+    assert await store.get(caller_index_key("bob")) is None
+
+
+async def test_contexts_are_per_caller(records) -> None:
+    rec = context()
+    await records.put_context("alice", "assistant", "ctx_1", rec)
+    assert await records.context("bob", "assistant", "ctx_1") is None
+    assert await records.context("alice", "assistant", "ctx_1") == rec
+
+
+async def test_a_bare_name_and_its_default_address_are_one_agent(records) -> None:
+    rec = context()
+    await records.put_context("alice", "assistant", "ctx_1", rec)
+    assert await records.context("alice", "default/assistant", "ctx_1") == rec
+    t = task(agent="assistant")
+    out = await records.create(t)
+    assert out.agent == "default/assistant"
+    got = await records.get(t.task_id)
+    assert got is not None and got.agent == "default/assistant"
+
+
+async def test_forget_context_drops_the_record_and_its_index(records, store) -> None:
+    await records.create(task())
+    await records.put_context("alice", "assistant", "ctx_1", context())
+    key = context_index_key("alice", "default/assistant", "ctx_1")
+    assert await store.get(key) is not None
+    await records.forget_context("alice", "assistant", "ctx_1")
+    assert await records.context("alice", "assistant", "ctx_1") is None
+    assert await store.get(key) is None
+
+
+def test_no_module_lists_store_keys() -> None:
+    root = Path(records_module.__file__).parents[2]
+    pattern = re.compile(r"\.keys\(\s*['\"]|store\.keys\(")
+    hits = [str(p) for p in root.rglob("*.py") if pattern.search(p.read_text())]
+    assert hits == []

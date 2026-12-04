@@ -5,12 +5,20 @@ STA-5). The only module that knows a key or a TTL.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
-from ..config import HubSettings
-from ..domain import ContextRecord, TaskPage, TaskQuery, TaskRecord
+from ..config import HubSettings, canonical
+from ..domain import (
+    ContextRecord,
+    TaskPage,
+    TaskQuery,
+    TaskRecord,
+    TaskState,
+    utc_now,
+)
 
 _ISSUE = "kubed-io/hotline#4"
 
@@ -50,18 +58,90 @@ class TaskRecords:
         self._settings = settings
 
     async def create(self, record: TaskRecord) -> TaskRecord:
-        """Writes a new task, then prepends it to both indexes (STA-3)."""
-        raise NotImplementedError(f"STA-1, STA-3: {_ISSUE}")
+        """Writes a new task, then prepends it to both indexes (STA-3). An id that
+        exists is kept as it is, and its record is the one returned."""
+        record = record.model_copy(update={"agent": canonical(record.agent)})
+        seen: list[TaskRecord] = []
+
+        def write(existing: Any) -> Any:
+            seen.clear()
+            if existing is None:
+                seen.append(record)
+                return record.model_dump(mode="json")
+            seen.append(TaskRecord.model_validate(existing))
+            return Store.KEEP
+
+        ttl = self._settings.task_ttl
+        await self._store.update(
+            task_key(record.task_id), write, create=True, ttl=ttl, notify=True
+        )
+        # The record that is there, never the argument, names the indexes.
+        stored = seen[0]
+        await self._prepend(
+            caller_index_key(stored.caller),
+            [stored.task_id, stored.created_at],
+            task_id=stored.task_id,
+            cap=CALLER_INDEX_MAX,
+            ttl=ttl,
+        )
+        await self._prepend(
+            context_index_key(stored.caller, stored.agent, stored.context_id),
+            stored.task_id,
+            task_id=stored.task_id,
+            cap=CONTEXT_INDEX_MAX,
+            ttl=self._settings.context_ttl,
+        )
+        return stored
+
+    async def _prepend(
+        self, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
+    ) -> None:
+        """Puts ``entry`` first in the index at ``key``, without ``task_id``'s older
+        entry and without the tasks that have expired. Cut to ``cap``."""
+
+        def id_of(item: Any) -> str:
+            return item[0] if isinstance(item, list) else item
+
+        current = await self._store.get(key) or []
+        ids = [id_of(item) for item in current]
+        found = await self._store.get_many(task_key(i) for i in ids)
+        dead = {i for i, value in zip(ids, found, strict=True) if value is None}
+        drop = dead | {task_id}
+
+        def write(index: Any) -> list[Any]:
+            kept = [item for item in index or [] if id_of(item) not in drop]
+            return [entry, *kept][:cap]
+
+        await self._store.update(key, write, create=True, ttl=ttl)
 
     async def get(self, task_id: str) -> TaskRecord | None:
-        raise NotImplementedError(f"STA-1: {_ISSUE}")
+        value = await self._store.get(task_key(task_id))
+        return None if value is None else TaskRecord.model_validate(value)
 
     async def update(
         self, task_id: str, change: Callable[[TaskRecord], TaskRecord | None]
     ) -> TaskRecord | None:
         """A compare-and-set on one task. ``change`` returns the new record, or None
         to leave it as it is. It may run more than once. None when there is no task."""
-        raise NotImplementedError(f"STA-2: {_ISSUE}")
+        seen: list[TaskRecord] = []
+
+        def write(stored: Any) -> Any:
+            seen.clear()
+            old = TaskRecord.model_validate(stored)
+            new = change(old)
+            if new is None:
+                seen.append(old)
+                return Store.KEEP
+            new = new.model_copy(
+                update={"version": old.version + 1, "updated_at": utc_now()}
+            )
+            seen.append(new)
+            return new.model_dump(mode="json")
+
+        result = await self._store.update(
+            task_key(task_id), write, ttl=self._settings.task_ttl, notify=True
+        )
+        return None if result is None else seen[0]
 
     async def wait(
         self, task_id: str, *, after: int, timeout: float
@@ -72,7 +152,13 @@ class TaskRecords:
 
     async def progress(self, task_id: str, text: str) -> None:
         """Sets a working task's ``status_message`` from a backend that streams."""
-        raise NotImplementedError(f"STA-2: {_ISSUE}")
+
+        def set_message(old: TaskRecord) -> TaskRecord | None:
+            if old.state != TaskState.WORKING:
+                return None
+            return old.model_copy(update={"status_message": text})
+
+        await self.update(task_id, set_message)
 
     async def list(self, caller: str, query: TaskQuery) -> TaskPage:
         """A caller's tasks from its index, newest first (STA-1, STA-3)."""
@@ -81,13 +167,21 @@ class TaskRecords:
     async def context(
         self, caller: str, agent: str, context_id: str
     ) -> ContextRecord | None:
-        raise NotImplementedError(f"STA-1: {_ISSUE}")
+        value = await self._store.get(context_key(caller, canonical(agent), context_id))
+        return None if value is None else ContextRecord.model_validate(value)
 
     async def put_context(
         self, caller: str, agent: str, context_id: str, record: ContextRecord
     ) -> None:
-        raise NotImplementedError(f"STA-1: {_ISSUE}")
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            lambda _old: record.model_dump(mode="json"),
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
 
     async def forget_context(self, caller: str, agent: str, context_id: str) -> None:
         """Drops a conversation the backend no longer has (BCK-19)."""
-        raise NotImplementedError(f"BCK-19: {_ISSUE}")
+        agent = canonical(agent)
+        await self._store.delete(context_key(caller, agent, context_id))
+        await self._store.delete(context_index_key(caller, agent, context_id))
