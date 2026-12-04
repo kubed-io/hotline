@@ -60,8 +60,9 @@ one run; drafts run none of them):
 | Check | What it is |
 |---|---|
 | `PR Tasks` | Auto-assigns the author and checks that `CHANGELOG.md` has a new `[Unreleased]` entry (escape hatch: `no changelog` label) |
-| `Test / Test (3.11)` / `Test / Test (3.14)` | `ruff check .` and `pytest` at both ends of the supported Python range |
-| `Lint / Dependency Audit` / `Lint / Dockerfile Lint` | `pip-audit` over runtime dependencies and `hadolint` over `Dockerfile` |
+| `Test / Test (3.11)` / `Test / Test (3.14)` | `pytest` at both ends of the supported Python range |
+| `Test / Test results` | One check standing for every Test leg: it fails when any leg did, and it is the one to require |
+| `Lint / Ruff` / `Lint / Dependency Audit` / `Lint / Dockerfile Lint` | `ruff check .` over the whole checkout, `pip-audit` over runtime dependencies, and `hadolint` over `Dockerfile` |
 | `Package / Package` | Builds sdist + wheel, runs `twine check --strict`, and verifies clean wheel install + `hotline --help` |
 | `Checks` | Collects failures into `checks-report` and, on `agent` PRs, dispatches the review agent |
 | `CodeQL` / `Workflow Audit` | `quality.yml` — CodeQL (Python + Actions) and `zizmor` |
