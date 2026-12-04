@@ -71,7 +71,7 @@ SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 PARAM_KEY = r"^\w+$"
 
 # A placeholder in a URL field: ``{key}``, filled when an agent resolves (CFG-16).
-_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 AuthType = Literal["none", "bearer", "header"]
 
@@ -81,7 +81,7 @@ def _http_url(value: str) -> str:
     placeholder reads as ``x``, so a placeholder may stand in the host. The message
     never quotes the value."""
     try:  # urllib's own messages quote the netloc, userinfo included
-        parts = urlsplit(_PLACEHOLDER.sub("x", value))
+        parts = urlsplit(PLACEHOLDER.sub("x", value))
         host = parts.hostname
     except ValueError:
         raise ValueError("must be an http or https URL") from None
@@ -179,7 +179,7 @@ class AgentAuth(BaseModel):
         value = os.environ[token.env]
         if not value.strip():
             raise ValueError(f"environment variable {token.env} is empty")
-        return SecretStr(value)
+        return SecretStr(value.strip())
 
     @model_validator(mode="after")
     def _a_type_needs_its_token(self) -> AgentAuth:

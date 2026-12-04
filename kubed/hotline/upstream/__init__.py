@@ -11,6 +11,4 @@ deleted and its imports point at ``kubed.mcp``. Nothing here grows a feature.
   kubed-io/quick-mcp#111.
 - ``routes.route``, ``Param``, ``Error``: ``mcp.route`` (OAS-2),
   kubed-io/quick-mcp#117.
-- ``backends.discovery`` is not here but goes the same way: ``kubed.mcp``'s
-  entry-point ``Group`` and ``Implementations[Backend]`` (ENT), kubed-io/quick-mcp#124.
 """

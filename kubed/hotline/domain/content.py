@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .ids import new_id, utc_now
+
 STRICT = ConfigDict(extra="forbid")
 
 
@@ -34,6 +36,16 @@ class Message(BaseModel):
     role: Literal["user", "agent"]
     parts: list[Part]
     created_at: str = Field(description="ISO-8601 UTC.")
+
+
+def agent_message(text: str) -> Message:
+    """A message from the agent holding ``text``, with a new id, timestamped now."""
+    return Message(
+        message_id=new_id("msg"),
+        role="agent",
+        parts=[TextPart(text=text)],
+        created_at=utc_now(),
+    )
 
 
 class Artifact(BaseModel):

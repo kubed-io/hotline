@@ -33,9 +33,9 @@ class BackendsComponent(Component):
     """The configured connections and agents, and the installed backends that reach
     them.
 
-    Takes the root section. Registers each discovered backend class as a singleton
-    the container builds, one HTTP client for all of them, and the
-    ``BackendRegistry`` the hub reads agents through.
+    Takes the root section. Registers the backends' entry-point group, so the
+    container builds each backend through ``Implementations[Backend]``, one HTTP
+    client for all of them, and the ``BackendRegistry`` the hub reads agents through.
     """
 
     section = HotlineConfig
@@ -44,8 +44,9 @@ class BackendsComponent(Component):
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         import httpx2
+        from kubed.mcp.entrypoints import Implementations
 
-        from .backends import BackendRegistry, discover
+        from .backends import BACKENDS, Backend, BackendRegistry, discover
 
         kinds = discover()
         backends = tuple(getattr(section, "backends", ()))
@@ -55,13 +56,15 @@ class BackendsComponent(Component):
         # the server. A lambda: the container evaluates a factory's annotations in
         # this module, where nothing imported inside register is a name.
         mcp.singleton(httpx2.AsyncClient, lambda: httpx2.AsyncClient())
-        for backend in kinds.values():
-            mcp.singleton(backend)
+        mcp.add_group(BACKENDS)
+
+        # Never handed to the container as a factory, so its annotations are never
+        # evaluated here. A test's mcp.override(TheBackend, fake) still wins.
+        async def build(cls: type[Backend]) -> Backend:
+            return await (await mcp.resolve(Implementations[Backend])).load(cls.kind)
+
         mcp.singleton(
-            BackendRegistry,
-            lambda: BackendRegistry(
-                backends, agents, kinds, lambda cls: mcp.resolve(cls)
-            ),
+            BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
         )
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
