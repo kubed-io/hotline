@@ -125,7 +125,8 @@ def test_direct_imports_are_declared() -> None:
     assert {"kubed-mcp", "httpx2", "pydantic", "anyio", "starlette"} <= names
 
 
-def test_the_image_sets_no_serving_env() -> None:
-    """Env beats a mounted config.yaml, so a baked default would shadow the file."""
+def test_the_image_serves_http_on_every_address() -> None:
+    """A plain hotline serves stdio (kubed-mcp 0.10); the container serves http."""
     text = DOCKERFILE.read_text(encoding="utf-8")
-    assert not re.search(r"\b(TRANSPORT|HOST|PORT)=", text)
+    for setting in ("TRANSPORT=http", "HOST=0.0.0.0", "PORT=8000"):
+        assert re.search(rf"\b{re.escape(setting)}\b", text), setting

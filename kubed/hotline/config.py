@@ -2,43 +2,32 @@
 
 A keyed section belongs to the component that takes it (``Component.section``), which
 is how it joins the config: nothing lists the sections in one place but ``main``.
-The root section holds ``agents``, each entry typed by the installed backend its
-``kind`` names (``backends.discover``). Loading, precedence (flag > env > file >
-default), the schema and the boot line are ``kubed.mcp.load_config``'s.
+The root section holds ``backends``, each entry typed by the installed backend its
+``kind`` names (``backends.discover``), and ``agents``, each naming one of them.
+Loading, precedence (flag > env > file > default), the schema and the boot line are
+``kubed.mcp.load_config``'s.
+The composed config also holds kubed-mcp's own ``server``, ``transport``,
+``telemetry``, ``delivery``, ``logging``, ``store`` and ``redis``.
 
 This module imports no FastMCP, so ``hotline schema`` loads none.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Union
 
 from kubed.mcp import Field as Item
-from kubed.mcp import ServingSettings, config
-from pydantic import BaseModel, Field
+from kubed.mcp import config
+from pydantic import BaseModel, Field, model_validator
 
-from .backends import STRICT, discover
+from .backends import STRICT, AgentEntry, discover, resolve
 
 
-@config("serving")
-class HotlineServing(ServingSettings):
-    """kubed-mcp's ``serving``, with a server's defaults in place of a library's.
-
-    The image bakes no ``TRANSPORT``, ``HOST`` or ``PORT`` (PKG-10), so they live here.
-    """
-
-    transport: Literal["stdio", "http", "sse", "streamable-http"] = Item(
-        "http",
-        doc="The transport FastMCP serves on.",
-        env="TRANSPORT",
-        arg="--transport",
-    )
-    host: str = Item(
-        "0.0.0.0",
-        doc="The address an HTTP transport listens on.",
-        env="HOST",
-        arg="--host",
-    )
+def address(value: str) -> tuple[str, str]:
+    """``(namespace, name)`` of an address, split on the last ``/``; a bare name is
+    in ``default`` (MAIL-2)."""
+    namespace, slash, name = value.rpartition("/")
+    return (namespace if slash else "default", name)
 
 
 @config("hub")
@@ -82,7 +71,12 @@ class HubSettings(BaseModel):
         env="HUB_MAX_WAIT",
         arg="--hub-max-wait",
     )
-    # TODO(kubed-io/hotline#3): CFG-6, max_wait below default_wait fails the load.
+
+    @model_validator(mode="after")
+    def _max_wait_covers_default_wait(self) -> HubSettings:
+        if self.max_wait < self.default_wait:
+            raise ValueError("max_wait must be at least default_wait")
+        return self
 
 
 @config("a2a")
@@ -105,42 +99,81 @@ class A2ASettings(BaseModel):
     )
     default_agent: str | None = Item(
         None,
-        doc="The agent /a2a and the root card serve; the sole agent when unset.",
+        doc="The agent /a2a and the root card serve, as namespace/name (a bare name is "
+        "in default); the sole agent when unset.",
         env="A2A_DEFAULT_AGENT",
         arg="--a2a-default-agent",
     )
 
 
-def _agent_entry() -> Any:
-    """What one entry of ``agents`` is: the ``config`` of whichever installed backend
-    its ``kind`` names, so each kind's own fields are validated and in the schema."""
+def _backend_entry() -> Any:
+    """What one entry of ``backends`` is: the ``config`` of whichever installed
+    backend its ``kind`` names, so each kind's own fields are validated and in the
+    schema."""
     models = tuple(backend.config for backend in discover().values())
     if len(models) == 1:
         return models[0]
     return Annotated[Union[models], Field(discriminator="kind")]  # noqa: UP007
 
 
-AgentEntry = _agent_entry()
+BackendEntry = _backend_entry()
 
 
 @config()
 class HotlineConfig(BaseModel):
-    """The root section: the agents this hub fronts."""
+    """The root section: the connections and the agents this hub fronts."""
 
     model_config = STRICT
 
+    backends: list[BackendEntry] = Item(
+        default_factory=list,
+        doc="The named connections, as a YAML list or a JSON array. An entry's kind "
+        "names an installed backend, which adds its own fields.",
+        env="HOTLINE_BACKENDS",
+        arg="--backends",
+    )
     agents: list[AgentEntry] = Item(
         default_factory=list,
-        doc="The configured agents, as a YAML list or a JSON array. An entry's kind "
-        "names an installed backend, which adds its own fields.",
+        doc="The configured agents, as a YAML list or a JSON array. Each names a "
+        "backend, and its params fill that backend's {key} placeholders.",
         env="HOTLINE_AGENTS",
         arg="--agents",
     )
-    # TODO(kubed-io/hotline#3): CFG-9, two agents with one name fail the load.
-    # TODO(kubed-io/hotline#3): CFG-7, an a2a.default_agent that names no agent
-    # fails the load. It reads another section, so it is a validator on this root
-    # section, which kubed-mcp runs on the composed config.
 
+    @model_validator(mode="after")
+    def _entries_hold_together(self) -> HotlineConfig:
+        """CFG-9's unique names, CFG-8's known backend, and every agent resolved on
+        its backend (BCK-27), so a bad agent fails the load naming it."""
+        backends: dict[str, Any] = {}
+        for backend in self.backends:
+            if backend.name in backends:
+                raise ValueError(f"two backends are named {backend.name}")
+            backends[backend.name] = backend
+        addresses: set[tuple[str, str]] = set()
+        for agent in self.agents:
+            address = (agent.namespace, agent.name)
+            if address in addresses:
+                raise ValueError(
+                    f"two agents are named {agent.name} in namespace {agent.namespace}"
+                )
+            addresses.add(address)
+        for agent in self.agents:
+            if agent.backend not in backends:
+                raise ValueError(
+                    f"agent {agent.name} names backend {agent.backend}, which is not "
+                    "configured"
+                )
+        for agent in self.agents:
+            resolve(agent, backends[agent.backend])
+        return self
 
-# The sections no component takes: a built-in's subclass replaces it by its key.
-SECTIONS: tuple[type[BaseModel], ...] = (HotlineServing,)
+    @model_validator(mode="after")
+    def _default_agent_is_configured(self) -> HotlineConfig:
+        """CFG-7: an ``a2a.default_agent`` must be an agent this config has. ``a2a``
+        is a field only on the composed config, so a bare root has nothing to check."""
+        wanted = getattr(getattr(self, "a2a", None), "default_agent", None)
+        if wanted is not None and address(wanted) not in {
+            (agent.namespace, agent.name) for agent in self.agents
+        }:
+            raise ValueError("a2a.default_agent names no configured agent")
+        return self

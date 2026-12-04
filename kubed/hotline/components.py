@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 
 
 class BackendsComponent(Component):
-    """The configured agents and the installed backends that reach them.
+    """The configured connections and agents, and the installed backends that reach
+    them.
 
     Takes the root section. Registers each discovered backend class as a singleton
     the container builds, one HTTP client for all of them, and the
@@ -45,9 +46,9 @@ class BackendsComponent(Component):
         import httpx2
 
         from .backends import BackendRegistry, discover
-        from .upstream.routes import resolve
 
         kinds = discover()
+        backends = tuple(getattr(section, "backends", ()))
         agents = tuple(getattr(section, "agents", ()))
 
         # An async context manager, so the container enters it and closes it with
@@ -58,14 +59,25 @@ class BackendsComponent(Component):
             mcp.singleton(backend)
         mcp.singleton(
             BackendRegistry,
-            lambda: BackendRegistry(agents, kinds, lambda cls: resolve(mcp, cls)),
+            lambda: BackendRegistry(
+                backends, agents, kinds, lambda cls: mcp.resolve(cls)
+            ),
         )
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
-        """Each agent's kind and whether it takes messages (HTTP-1)."""
+        """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
+        keyed by its address: the bare name in ``default``, ``namespace/name``
+        otherwise (MAIL-2)."""
+        kinds = {
+            backend.name: backend.kind for backend in getattr(section, "backends", ())
+        }
         return {
-            agent.name: {
-                "kind": agent.kind,
+            (
+                agent.name
+                if agent.namespace == "default"
+                else f"{agent.namespace}/{agent.name}"
+            ): {
+                "kind": kinds[agent.backend],
                 "status": "online" if agent.enabled else "offline",
             }
             for agent in getattr(section, "agents", ())

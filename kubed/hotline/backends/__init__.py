@@ -13,34 +13,39 @@ from __future__ import annotations
 from .base import (
     STRICT,
     AgentAuth,
-    AgentConfig,
+    AgentEntry,
+    AgentUrl,
     AuthType,
     Backend,
+    BackendConfig,
     BackendTask,
     EnvRef,
-    HttpAgentConfig,
+    HttpBackendConfig,
     Progress,
     TurnResult,
     UnknownInputError,
 )
 from .discovery import GROUP, BackendError, discover
-from .registry import BackendRegistry, Line
+from .registry import BackendRegistry, Line, resolve
 
 __all__ = [
     "GROUP",
     "STRICT",
     "AgentAuth",
-    "AgentConfig",
+    "AgentEntry",
+    "AgentUrl",
     "AuthType",
     "Backend",
+    "BackendConfig",
     "BackendError",
     "BackendRegistry",
     "BackendTask",
     "EnvRef",
-    "HttpAgentConfig",
+    "HttpBackendConfig",
     "Line",
     "Progress",
     "TurnResult",
     "UnknownInputError",
     "discover",
+    "resolve",
 ]

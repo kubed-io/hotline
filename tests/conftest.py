@@ -10,18 +10,19 @@ import pytest
 
 from kubed.hotline.main import create_app
 
-AGENTS: list[dict[str, Any]] = [
+BACKENDS: list[dict[str, Any]] = [
     {
-        "name": "assistant",
-        "description": "A general assistant.",
+        "name": "main",
         "kind": "openai_responses",
-        "url": "http://agents.example.com/v1/responses",
-    },
+        "url": "http://agents.example.com/{name}/responses",
+    }
+]
+AGENTS: list[dict[str, Any]] = [
+    {"name": "assistant", "description": "A general assistant.", "backend": "main"},
     {
         "name": "reviewer",
         "description": "Reviews pull requests.",
-        "kind": "openai_responses",
-        "url": "http://agents.example.com/reviewer/responses",
+        "backend": "main",
         "enabled": False,
     },
 ]
@@ -29,7 +30,7 @@ AGENTS: list[dict[str, Any]] = [
 
 @pytest.fixture
 def mcp():
-    return create_app({"agents": AGENTS})
+    return create_app({"backends": BACKENDS, "agents": AGENTS})
 
 
 @pytest.fixture

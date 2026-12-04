@@ -21,17 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
-- `hotline schema` prints the config's JSON Schema, and `hotline --help` lists every setting with its env var and flag.
+- `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
+- `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
+- A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
+- The config's JSON Schema at `generated/config.schema.json`, for editors, beside the OpenAPI document at `generated/openapi.yaml`.
 
 ### Changed
 
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`, which answer "not implemented" until Epic 1 lands.
-- The image no longer sets `TRANSPORT`, `HOST` or `PORT`, so a mounted config file's values apply.
-- `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
-- `hotline check` and `hotline schema` commands, and logging, store and telemetry flags (see `hotline --help`).
-
-### Changed
-
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.

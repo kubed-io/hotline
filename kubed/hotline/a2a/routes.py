@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..upstream.routes import Param, resolve, route
+from ..upstream.routes import Param, route
 from . import wire
 from .service import A2A
 
@@ -51,7 +51,7 @@ def register(mcp: QuickMCP) -> None:
     )
     async def agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card."""
-        a2a = await resolve(mcp, A2A)
+        a2a = await mcp.resolve(A2A)
         card = await a2a.card(request.path_params["name"], base_url=_base_url(request))
         return JSONResponse(card.model_dump(mode="json", by_alias=True))
 
