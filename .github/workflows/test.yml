@@ -25,6 +25,8 @@ on:
     - kubed/**
     - tests/**
     - scripts/**
+    - generated/**
+    - examples/**
     - wiki
     - pyproject.toml
     - .github/workflows/test.yml
