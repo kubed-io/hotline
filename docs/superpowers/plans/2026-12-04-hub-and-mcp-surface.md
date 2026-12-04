@@ -82,6 +82,17 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
   - A redelivered answer finds its answer message.
   - `accept` returns either one unchanged, and `run_turn`'s claim and guard decide what happens.
 
+### Context writes in `hub/records.py` (Dr K, 22:13)
+
+"Context busy" exists so that one conversation runs one turn at a time. Two new `TaskRecords` methods make every context write a compare-and-set. Each is one `Store.update(context_key(...), fn, create=True, ttl=context_ttl)`, whose mutator is pure:
+- **`claim_context(caller, agent, context_id, *, task_id, expected: str | None) -> bool`.** It writes `latest_task_id=task_id` and `updated_at=utc_now()`, and keeps `backend_cursor`, only when:
+  - the stored record's `latest_task_id == expected`; or
+  - nothing is stored and `expected is None` (a new context).
+
+  Otherwise it returns `Store.KEEP`, and the method returns False. The method returns True when it wrote, or when the stored `latest_task_id` is already `task_id` (a redelivery).
+- **`set_cursor(caller, agent, context_id, cursor, *, task_id) -> None`.** It sets `backend_cursor=cursor` and `updated_at`, and keeps `latest_task_id`. With nothing stored, it creates `ContextRecord(latest_task_id=task_id, backend_cursor=cursor, …)`.
+- **`put_context` stays, but the hub never calls it.** **Found:** `tests/test_records.py` uses it to set up a context (lines 143 to 220), so deleting it would churn #4's tests for no gain. Its docstring gains: "A blind write, for setup. The hub writes a context only through `claim_context` and `set_cursor`."
+
 ### `Hub` (`hub/hub.py`)
 
 `Hub(settings: HubSettings, directory: Directory, backends: BackendRegistry, records: TaskRecords, turns: Turns, bus: Bus)` keeps `self._running: dict[str, str]` (task id → runner) for `stop`.
@@ -108,14 +119,30 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
      - It returns `Accepted(updated, turn)`.
 5. **A new task:**
    - **A carried id that exists.** With `task_id` set and a record under it, it returns `Accepted(record, 1)`, after the caller check. This check comes before the context check, because the task is its own context's latest.
-   - **Continuing a context.** With `context_id` set:
+   - **The ids.** `new = task_id or new_id("tsk")`; `context_id = request.context_id or new_id("ctx")`.
+   - **Continuing a context.** With `request.context_id` set:
      - `ctx = records.context(caller, agent, context_id)`. None → `ContextNotFound(f"Context '{c}' not found for agent '{shown}'; omit context_id to start a new conversation.")`.
-     - When the latest task (`records.get(ctx.latest_task_id)`) is `submitted`, `working` or `input_required` → `ContextBusy(f"Context '{c}' is busy with task '{t}' ({state}); poll or answer it first.")`.
-   - **The record.** `TaskRecord(task_id=task_id or new_id("tsk"), context_id=context_id or new_id("ctx"), agent=agent, caller=caller, state=submitted, turn=0, messages=[user message], backend_state=…, created_at=updated_at=utc_now())`.
+     - `busy(ctx, own=new)`, below, gives a task → `ContextBusy(f"Context '{c}' is busy with task '{t}' ({state}); poll or answer it first.")`.
+   - **The claim (Dr K, 22:13).** `claimed = await records.claim_context(caller, agent, context_id, task_id=new, expected=ctx.latest_task_id if ctx else None)`. It comes **before** the task is created, so a loser leaves no task behind.
+     - A lost claim re-reads the context and makes the two checks above again. The loser gets the `ContextBusy` (or `ContextNotFound`) it would have got a moment later.
+     - When the re-check passes anyway, `accept` raises `ContextBusy` naming the context's `latest_task_id` with state `submitted`. That case is a third sender's claim that hasn't created its task yet.
+   - **The record.** `TaskRecord(task_id=new, context_id=context_id, agent=agent, caller=caller, state=submitted, turn=0, messages=[user message], backend_state=…, created_at=updated_at=utc_now())`.
      - `backend_state` is `{"cursor": ctx.backend_cursor}` when the context has a cursor (BCK-19), and `{}` otherwise.
    - **The write.** `records.create`, retried up to 3 times on `StoreConflict`.
-   - **The context.** `put_context(caller, agent, context_id, ContextRecord(latest_task_id=<id>, backend_cursor=<the context's cursor or None>, updated_at=utc_now()))`.
    - It returns `Accepted(stored, 1)`.
+
+**`busy(ctx, *, own: str) -> tuple[str, TaskState] | None`** is a private helper of `Hub`, and **Decided**. Its result is the task that keeps the context busy, with its state:
+- `latest = records.get(ctx.latest_task_id)`.
+- A latest task that is `submitted`, `working` or `input_required` → `(latest.task_id, latest.state)`.
+- **No latest record, with `ctx.updated_at` under `CLAIM_GRACE` (10 seconds) old** → `(ctx.latest_task_id, submitted)`. That is a claim whose task is still being created.
+  - Without this, a racer that reads the context between the winner's claim and its create would find no task and claim over it.
+  - A sender that died between the claim and the create blocks the context for at most 10 seconds.
+  - A redelivered path A request gets past it either way:
+    - when the task was created, its carried id finds its own record first;
+    - when it wasn't, `busy` is given the request's own id (`busy(ctx, own=new)`), and a `latest_task_id` equal to `own` is never busy. The claim then gives True (`claim_context`'s redelivery case).
+- Otherwise → None.
+
+`CLAIM_GRACE = 10.0` is a module constant in `hub/hub.py`.
 
 **`start(task_id, turn) -> str` (STA-7):** returns `await turns.enqueue(task_id, turn)`.
 
@@ -145,7 +172,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
    - `runner_key=None`.
 6. **Context (BCK-17/19).**
    - `result.forget_context` → `records.forget_context(caller, agent, context_id)`.
-   - Otherwise, when `result.cursor is not None`, it reads the context and writes `ContextRecord(latest_task_id=<the context's latest, or this task>, backend_cursor=result.cursor, updated_at=utc_now())`.
+   - Otherwise, when `result.cursor is not None`, it calls `records.set_cursor(caller, agent, context_id, result.cursor, task_id=task_id)`. That is a compare-and-set that changes only `backend_cursor`, so it never undoes a newer task's claim.
 7. **#32's follow-up.** A `failed` result whose `backend_state` has a `response_id` gets one `line.cancel(applied)`, in `try/except Exception` with a log line.
    - **Found:** `openai_responses` already cancelled in `_exchange`, so it receives a second `/cancel`. That is harmless and best effort.
    - The hub's call is for third-party backends. AGENTS.md's `_exchange` invariant is about the backend's own code and is not touched.
@@ -274,7 +301,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 - `kubed/` gets no `__init__.py`. Adding the non-Python `plugin/` directory adds a package-data entry, not a package.
 - A blank is `NotImplementedError("<rows>: kubed-io/hotline#<n>")`. After this PR, `grep -rn NotImplementedError kubed/` shows only #33's `agents` branches and #7's.
 - No refusal or `status_message` quotes a header value, a URL's userinfo or a token.
-- Records are written only through `TaskRecords`, and every task write is `Store.update` (STA-2). No `Store.keys()`.
+- Records are written only through `TaskRecords`, and every task and context write is `Store.update` (STA-2). No `Store.keys()`. A context the hub writes is a compare-and-set (`claim_context`, `set_cursor`).
 - A race test on the memory engine takes the `racy` fixture.
 - `ruff check .`, `pytest`, `python scripts/generate_wiki.py --check` and `python -m kubed.mcp.generate kubed.hotline.main:create_app --check` pass at the end of every task. The last is expected unchanged throughout.
 
@@ -369,16 +396,19 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 - [ ] **Step 5: Checks.** `ruff check .` and `pytest`.
 - [ ] **Step 6: Commit.** `feat: validate the caller's headers and carry them to the worker`
 
-### Task 4: `accept`, `get`, `wait`, `list_tasks` and `clamp_wait`
+### Task 4: `accept` with the context claim, `get`, `wait`, `list_tasks` and `clamp_wait`
 
 **Files:**
-- Modify: `kubed/hotline/hub/hub.py`, `hub/__init__.py` (export `Accepted`)
+- Modify: `kubed/hotline/hub/hub.py`, `hub/__init__.py` (export `Accepted`), `hub/records.py` (`claim_context`, `set_cursor`, and `put_context`'s docstring)
 - Modify: `tests/fakes.py` (add `Scripted`, beside Task 2's `FakeDocket`)
-- Test: `tests/test_hub_accept.py`
+- Test: `tests/test_hub_accept.py`, `tests/test_records.py`
 
 **Interfaces:**
 - Consumes: `TaskRecords`, `Directory.require`, `Turns`.
 - Produces:
+  - `TaskRecords.claim_context(caller, agent, context_id, *, task_id, expected: str | None) -> bool`;
+  - `TaskRecords.set_cursor(caller, agent, context_id, cursor: str, *, task_id: str) -> None`;
+  - `CLAIM_GRACE = 10.0`, in `hub/hub.py`;
   - `Hub(settings, directory, backends, records, turns, bus)`;
   - `Accepted(record: TaskRecord, turn: int)`;
   - `accept(caller, request, *, task_id=None) -> Accepted`;
@@ -389,6 +419,11 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - A fixture `hub(app)`: the app's `Hub`, with `Scripted` and a `FakeDocket` installed.
 
 - [ ] **Step 1: Write the failing tests** (`engine`-parametrised through `app`):
+  - In `tests/test_records.py`:
+    - `test_claim_context_creates_a_new_context`: `expected=None` on an absent key gives True, with `latest_task_id == "tsk_1"`.
+    - `test_claim_context_moves_only_from_the_expected_task`: stored latest `tsk_1`. Claiming `tsk_2` with `expected="tsk_0"` gives False and leaves it unchanged. With `expected="tsk_1"` it gives True, and `backend_cursor` is kept.
+    - `test_claim_context_is_true_for_its_own_task`: the stored latest is already `tsk_2`, so claiming `tsk_2` gives True (a redelivery).
+    - `test_set_cursor_keeps_the_latest_task`: stored latest `tsk_2`. `set_cursor(..., "resp_9", task_id="tsk_1")` leaves `latest_task_id == "tsk_2"` and `backend_cursor == "resp_9"`.
   - `test_clamp_wait`: `None → 30.0`, `-1 → 0`, `500 → 90.0`, `12 → 12`.
   - `test_a_new_task_is_submitted_with_its_message`: `turn == 1`; the record is `submitted`, `turn=0`, with one user message whose text is the message; `agent == "default/assistant"`; the context's `latest_task_id` is the task.
   - `test_a_continued_context_seeds_the_cursor`: a context with `backend_cursor="resp_1"` gives a new task with `backend_state == {"cursor": "resp_1"}`.
@@ -404,14 +439,25 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - `test_a_redelivered_new_task_returns_the_record_unchanged`: `accept(..., task_id="tsk_<hex>")` twice gives one record, the same `version` and `turn == 1`.
   - `test_a_redelivered_answer_is_found_by_its_message`: the second `accept` of the same answer, with the task now `working`, returns `turn == 2` and doesn't refuse.
   - `test_accept_retries_a_store_conflict_on_create`: `records.create` is patched to raise `StoreConflict` once.
+  - `test_two_sends_on_one_context_accept_exactly_one` (Dr K, 22:13; takes `racy`):
+    - Set up a context whose latest task is `completed`.
+    - `results = await asyncio.gather(*(hub.accept("alice", SendRequest(to="assistant", message=m, context_id=c)) for m in ("a", "b")), return_exceptions=True)`.
+    - Exactly one is an `Accepted`. The other is a `ContextBusy` whose text names the winner's task id.
+    - The context's `latest_task_id` is the winner's, and `records.list(...)` for that context holds the old task and the winner only: the loser left no task.
+  - `test_a_claim_without_its_task_is_busy_within_the_grace`: a context claimed for `tsk_gone` (no record), `updated_at` now → `ContextBusy` naming `tsk_gone`, `submitted`.
+  - `test_a_claim_without_its_task_is_free_after_the_grace`: the same with `updated_at` 11 seconds old → accepted.
+  - `test_a_redelivery_whose_create_died_after_its_claim_is_accepted`: the context is claimed for the carried `tsk_<hex>`, with no record. `accept(..., task_id="tsk_<hex>", context_id=c)` creates it, with `turn == 1`.
   - `test_get_and_wait_refuse_another_callers_task`.
   - `test_wait_returns_on_a_change`: a write from another task wakes it well before its timeout.
   - `test_list_tasks_is_the_records_list`.
 - [ ] **Step 2: Run them.** `pytest tests/test_hub_accept.py -v`. Expected: FAIL.
-- [ ] **Step 3: Implement per Design** ("`Hub`" and "The turn number and the request's message"). Add `bus: Bus` to `Hub.__init__`, imported from `kubed.mcp.bus`.
+- [ ] **Step 3: Implement per Design.** The sections are "Context writes in `hub/records.py`", "`Hub`" and "The turn number and the request's message".
+  - Add `bus: Bus` to `Hub.__init__`, imported from `kubed.mcp.bus`.
+  - The context is claimed before the task is created.
+  - `busy()` compares `ctx.updated_at` with `utc_now()` by parsing both with `datetime.fromisoformat`. The `Z` suffix parses on 3.11.
 - [ ] **Step 4: Run them.** Expected: PASS on memory; on Redis when `HOTLINE_TEST_REDIS_HOST` is set.
 - [ ] **Step 5: Checks.** `ruff check .` and `pytest`.
-- [ ] **Step 6: Commit.** `feat: accept a message or an answer per MCP-9`
+- [ ] **Step 6: Commit.** `feat: accept a message or an answer per MCP-9, one turn per context`
 
 ### Task 5: `run_turn`, `start` and `send`
 
@@ -420,7 +466,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 - Test: `tests/test_hub_turns.py`, `tests/test_backend_sanitize.py`
 
 **Interfaces:**
-- Consumes: Task 4's `Accepted`, `turn_of` and `Scripted`; Task 2's `Turns` and `FakeDocket`.
+- Consumes: Task 4's `Accepted`, `turn_of`, `Scripted` and `TaskRecords.set_cursor`; Task 2's `Turns` and `FakeDocket`.
 - Produces:
   - `run_turn(task_id, number, *, runner, progress: Progress | None = None) -> TaskRecord`;
   - `start(task_id, turn) -> str`;
@@ -570,6 +616,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - A turn runs only as Docket work (`Turns.enqueue`), or inside path A's own execution. Never in a request handler (QUE-10).
   - `run_turn` claims before it sends, and writes a result only while the task is `working` under its runner, so a cancel that wrote first wins.
   - The hub replaces `pending_inputs` and never merges them.
+  - The hub writes a context only through `claim_context`, a compare-and-set from the latest task it read, made before the task is created, and `set_cursor`. Never with `put_context`, which is a blind write for test setup.
   - An agent tool goes through `mcp/tools.py`'s `deliver()`.
   - Docket resolves only while serving: `Turns` resolves it per use, and nothing else takes `Docket` at construction.
 - [ ] **Step 3: Wiki.** The job commits these to the wiki's `issue-6` branch.
