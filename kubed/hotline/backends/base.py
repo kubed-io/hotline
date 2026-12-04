@@ -179,7 +179,7 @@ class AgentAuth(BaseModel):
         value = os.environ[token.env]
         if not value.strip():
             raise ValueError(f"environment variable {token.env} is empty")
-        return SecretStr(value)
+        return SecretStr(value.strip())
 
     @model_validator(mode="after")
     def _a_type_needs_its_token(self) -> AgentAuth:

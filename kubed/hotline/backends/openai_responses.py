@@ -8,10 +8,14 @@ approvals are BCK-2 to BCK-18.
 
 from __future__ import annotations
 
+import copy
+import json
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
+import anyio
 import httpx2
-from pydantic import Field
+from pydantic import Field, SecretStr
 
 from .base import (
     AgentUrl,
@@ -21,6 +25,8 @@ from .base import (
     Progress,
     TurnResult,
 )
+from .mapping import failed, map_error, map_response
+from .sanitize import redact
 
 Continuity = Literal["previous_response_id", "conversation"]
 
@@ -58,6 +64,48 @@ class OpenAIResponsesConfig(HttpBackendConfig):
     )
 
 
+def _token(agent: OpenAIResponsesConfig) -> str | None:
+    """The agent's token. An ``EnvRef`` is resolved at load (CFG-2), so a token that
+    isn't a ``SecretStr`` is no token."""
+    token = agent.auth.token
+    return token.get_secret_value() if isinstance(token, SecretStr) else None
+
+
+def auth_headers(agent: OpenAIResponsesConfig) -> dict[str, str]:
+    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token."""
+    token = _token(agent)
+    if agent.auth.type == "none" or token is None:
+        return {}
+    value = f"Bearer {token}" if agent.auth.type == "bearer" else token
+    return {agent.auth.header: value}
+
+
+def request_body(
+    agent: OpenAIResponsesConfig,
+    input: str | list[dict[str, Any]],
+    cursor: str | None,
+) -> dict[str, Any]:
+    """BCK-3: the agent's ``body``, then Hotline's keys over it. The body is a deep
+    copy: the resolved config shares its nested values with the backends entry."""
+    body: dict[str, Any] = copy.deepcopy(agent.body)
+    body["input"] = input
+    if cursor is not None:
+        body[agent.continuity] = cursor  # BCK-4: the setting is the key's name
+    if agent.model is not None:
+        body["model"] = agent.model
+    body["stream"] = agent.stream
+    return body
+
+
+def _scrub(agent: OpenAIResponsesConfig, result: TurnResult) -> TurnResult:
+    """BCK-15: ``result`` with the agent's token and URL userinfo taken out."""
+    if result.status_message is None:
+        return result
+    secrets = [secret for secret in (_token(agent),) if secret]
+    clean = redact(result.status_message, secrets)
+    return result.model_copy(update={"status_message": clean})
+
+
 class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
     kind: ClassVar[str] = "openai_responses"
     config = OpenAIResponsesConfig
@@ -74,7 +122,21 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        raise NotImplementedError(f"BCK-2 to BCK-6, BCK-14, BCK-17, BCK-18: {_ISSUE}")
+        state = task.backend_state
+        cursor = state.get("cursor")
+        if (
+            cursor is None
+            and agent.continuity == "conversation"
+            and agent.conversations_url
+        ):
+            # BCK-4: OpenAI never makes a conversation, so the first turn does.
+            made = await self._create_conversation(agent, state)
+            if isinstance(made, TurnResult):
+                return made
+            cursor = made
+            state = {**state, "cursor": made, "conversation_id": made}
+        body = request_body(agent, text, cursor)
+        return await self._exchange(agent, task, agent.url, body, progress, prior=state)
 
     async def answer(
         self,
@@ -90,3 +152,91 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
 
     async def cancel(self, agent: OpenAIResponsesConfig, task: BackendTask) -> None:
         raise NotImplementedError(f"BCK-16: {_ISSUE}")
+
+    async def _exchange(
+        self,
+        agent: OpenAIResponsesConfig,
+        task: BackendTask,
+        url: str,
+        body: dict[str, Any],
+        progress: Progress | None,
+        *,
+        prior: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """One request and what follows it, as a result with no secret in it.
+
+        ``agent.timeout`` covers the whole exchange. httpx2's own timeouts don't
+        apply on an ASGI transport, so ``fail_after`` is the limit, and httpx2 is
+        given the same number for real sockets.
+        """
+        if prior is None:
+            prior = task.backend_state
+        try:
+            with anyio.fail_after(agent.timeout):
+                result = await self._request(agent, "POST", url, body, prior, progress)
+        except TimeoutError:
+            result = failed(
+                prior, f"the agent did not answer within {agent.timeout:g} s"
+            )
+        except httpx2.TransportError as exc:
+            result = failed(prior, f"could not reach the agent: {exc}")
+        return _scrub(agent, result)
+
+    async def _create_conversation(
+        self, agent: OpenAIResponsesConfig, prior: Mapping[str, Any]
+    ) -> str | TurnResult:
+        """BCK-4: ``POST <conversations_url>``. The new id, or the failed turn."""
+        assert agent.conversations_url is not None
+        try:
+            with anyio.fail_after(agent.timeout):
+                response = await self._client.post(
+                    agent.conversations_url,
+                    json={},
+                    headers=auth_headers(agent),
+                    timeout=agent.timeout,
+                )
+        except TimeoutError:
+            wait = f"the agent did not answer within {agent.timeout:g} s"
+            return _scrub(agent, failed(prior, wait))
+        except httpx2.TransportError as exc:
+            return _scrub(agent, failed(prior, f"could not reach the agent: {exc}"))
+        if response.status_code >= 400:
+            return _scrub(
+                agent, map_error(response.status_code, response.content, prior)
+            )
+        try:
+            made = response.json().get("id")
+        except (ValueError, AttributeError):
+            made = None
+        if not isinstance(made, str) or not made:
+            return failed(prior, "the agent's conversation has no id")
+        return made
+
+    async def _request(
+        self,
+        agent: OpenAIResponsesConfig,
+        method: str,
+        url: str,
+        body: dict[str, Any] | None,
+        prior: Mapping[str, Any],
+        progress: Progress | None,
+    ) -> TurnResult:
+        headers = auth_headers(agent)
+        request = self._client.build_request(
+            method, url, json=body, headers=headers, timeout=agent.timeout
+        )
+        response = await self._client.send(request, stream=True)
+        try:
+            if response.status_code >= 400:
+                return map_error(response.status_code, await response.aread(), prior)
+            try:
+                data = json.loads(await response.aread())
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                return failed(prior, "the agent's response is not JSON")
+            return map_response(agent, data, prior)
+        finally:
+            # BCK-16: the request is closed even when this task is being cancelled.
+            with anyio.CancelScope(shield=True):
+                await response.aclose()

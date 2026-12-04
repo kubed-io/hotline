@@ -438,6 +438,13 @@ def test_an_env_reference_in_hotline_backends_resolves(monkeypatch) -> None:
     assert config.backends[0].auth.token.get_secret_value() == "tok-123"
 
 
+def test_an_env_token_is_stripped(monkeypatch) -> None:
+    """A secret file's trailing newline never reaches a header (BCK-2)."""
+    monkeypatch.setenv("ASSISTANT_TOKEN", "tok\n")
+    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
+    assert config.backends[0].auth.token.get_secret_value() == "tok"
+
+
 def test_a_resolved_agent_keeps_the_secret(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
     config = agents(AGENT, backends=[with_auth(BEARER_REF)])
