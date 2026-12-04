@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 
 import httpx
 import pytest
@@ -43,7 +45,10 @@ async def test_hello_world_default_and_custom_name(app) -> None:
     assert "Hello, hotline!" in str(named_result)
 
 
-def test_create_app_from_env_still_builds() -> None:
+def test_create_app_from_env_still_builds(monkeypatch) -> None:
+    for key in list(os.environ):
+        if key.startswith(("REDIS_", "STORE_", "TASKS_")):
+            monkeypatch.delenv(key)
     assert create_app().server.name == "hotline"
 
 
@@ -88,18 +93,26 @@ def test_cli_version(capsys) -> None:
 def test_cli_help(capsys) -> None:
     assert cli(["--help"]) == 0
     out = capsys.readouterr().out
-    for flag, env in (
-        ("--transport", "TRANSPORT"),
-        ("--host", "HOST"),
-        ("--port", "PORT"),
-        ("--log-level", "LOG_LEVEL"),
+    for row in (
+        r"^\s*transport\s+--transport\s+TRANSPORT\s",
+        r"^\s*server\.host\s+--host\s+HOST\s",
+        r"^\s*server\.port\s+--port\s+PORT\s",
+        r"^\s*logging\.level\s+--log-level\s+LOG_LEVEL\s",
     ):
-        assert flag in out, flag
-        assert env in out, env
+        assert re.search(row, out, re.M), row
 
 
-def test_cli_check_container_env() -> None:
+def test_cli_check_container_env(capsys) -> None:
     assert cli(["check"], environ={"TRANSPORT": "http", "HOST": "0.0.0.0", "PORT": "8000"}) == 0
+    out = capsys.readouterr().out
+    assert 'transport="http" (env TRANSPORT)' in out
+    assert 'server.host="0.0.0.0" (env HOST)' in out
+    assert "server.port=8000 (env PORT)" in out
+
+
+def test_cli_check_refuses_service_link_redis_port(capsys) -> None:
+    assert cli(["check"], environ={"REDIS_PORT": "tcp://10.0.0.11:6379"}) == 2
+    assert "REDIS_PORT" in capsys.readouterr().err
 
 
 def test_cli_check_rejects_bad_transport(capsys) -> None:
@@ -116,4 +129,6 @@ def test_cli_refuses_leftover_store_url(capsys) -> None:
 
 def test_cli_unknown_command(capsys) -> None:
     assert cli(["serv"]) == 2
-    assert "unknown command 'serv'" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "unknown command 'serv'" in err
+    assert "the commands are check, schema and serve" in err

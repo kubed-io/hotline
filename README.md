@@ -58,6 +58,8 @@ Run it with Docker:
 docker run --rm -p 8000:8000 kubed/hotline:latest
 ```
 
+Hotline reads every kubed-mcp setting from the environment (all of them are in `hotline --help`), `REDIS_*` included. In Kubernetes, beside a Service named `redis`, set `enableServiceLinks: false`, or the `REDIS_PORT` Kubernetes injects stops the boot.
+
 Or install from source. A plain `hotline` serves stdio, and `hotline --help` lists every flag and env var:
 
 ```sh

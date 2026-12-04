@@ -17,7 +17,7 @@ Design context lives in the wiki submodule (`wiki/Architecture.md`).
 | Path | Owns |
 |---|---|
 | `kubed/hotline/app.py` | `QuickMCP` server wiring and MCP tools (probes come from kubed-mcp) |
-| `kubed/hotline/main.py` | `hotline` CLI entry point, env/flag parsing, logging setup |
+| `kubed/hotline/main.py` | `hotline` console script: kubed-mcp's `Cli` around `create_app` |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
 | `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
