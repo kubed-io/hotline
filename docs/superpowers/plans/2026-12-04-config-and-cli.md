@@ -13,7 +13,7 @@
 - `wiki/superpowers/specs/backends.md`: BCK-22, BCK-27.
 - `wiki/superpowers/specs/mail.md`: MAIL-1, MAIL-2.
 
-Issue #3's notes are the approved draft (approved by #2 on 2026-12-04). This plan **replaces** the wiki plan `wiki/superpowers/plans/2026-12-03-config-and-cli.md`, which targets kubed-mcp 0.8. That plan's Tasks 2–5 are carried over here, with #3's patches applied. Its Task 1 is replaced by this plan's Task 1, the port to 0.10. No spec file of its own: the amendments are below.
+Issue #3's notes are the approved draft (approved by #2 on 2026-12-04). This plan **replaces** the wiki plan `wiki/superpowers/plans/2026-12-03-config-and-cli.md`, which targets kubed-mcp 0.8. That plan's Tasks 2–5 are carried over here, with #3's patches applied. Its Task 1 is replaced by this plan's Task 1, the port to 0.10. There's no spec file of its own: the amendments are below, and Task 6 writes them into the wiki's spec pages.
 
 ---
 
@@ -48,15 +48,19 @@ Issue #3's notes are the approved draft (approved by #2 on 2026-12-04). This pla
 - **`a2a.default_agent` is an address (CFG-7, MAIL-2).** `namespace/name`, or a bare `name` meaning `default/name`. Split on the last `/`. A value that names no configured agent fails with `a2a.default_agent names no configured agent`. Which agent `/a2a` serves when it is unset stays #7's (`A2A.default_agent`).
 - **`{env: NAME}` reads `os.environ`.** 0.10's `load_config` validates with no context, so a validator can't see the `environ` passed to `load_config` or `cli`. The `hotline` script passes none, so both mean `os.environ` there. A test sets a referenced variable with `monkeypatch.setenv`.
 - **Validators are idempotent.** kubed-mcp may validate the root more than once. `resolve` is pure, and `AgentAuth`'s env resolution returns a `SecretStr` unchanged. `AgentEntry`'s title default only fills a `None`.
-- **Names the spec leaves open, settled here.** They were the wiki plan's Review Focus 6; the approved spec didn't overturn them.
+- **Names the spec leaves open, settled here.** They were the wiki plan's Review Focus 6. Dr K approved them as written on 2026-12-04.
   - `BackendConfig` and `HttpBackendConfig` replace the skeleton's `AgentConfig` and `HttpAgentConfig`. `OpenAIResponsesConfig` replaces `OpenAIResponsesAgent`. `AgentEntry` is new.
   - The resolved value is flat: a `BackendConfig` also has `title`, `namespace` and `backend`, which only resolution sets. Its `name` is the agent's.
   - `AgentEntry` allows extra keys. The root validator checks them against the kind's `agent_fields`.
   - `url_fields` (a `ClassVar`) lists the fields that may hold placeholders.
   - `BackendRegistry.line(name, namespace="default")`.
-- **This PR does not touch `wiki/`.** A wiki edit has to reach the wiki's `master` before CI can check it out, so it would publish before this PR merges. #13 settled the same way. The amendments below are recorded here, and Dr K decides who applies them.
+- **This PR edits the spec pages (Dr K, 2026-12-04).** Task 6 applies the amendments below. It drops *(proposed)* from the rows this plan builds in full, and marks the wiki plan `2026-12-03-config-and-cli` as replaced. The edits don't go live early:
+  - the job commits `wiki/` to the wiki's `issue-3` branch and moves the pointer;
+  - `wiki.yml` pushes the wiki's `master` only on a push to `main`;
+  - so the edits reach `master` when the family PR merges, together with the code.
+- **The names in "What it settles" are approved by Dr K (2026-12-04).**
 
-### Spec amendments (recorded; not applied to the wiki by this PR)
+### Spec amendments (Task 6 applies them)
 
 - **CFG-4:**
   - The built-ins are `server`, `transport`, `telemetry`, `delivery`, `logging`, `store` and `redis`.
@@ -793,7 +797,7 @@ Expected:
 - All pass. The help lists `--backends` with `HOTLINE_BACKENDS` and `--agents` with `HOTLINE_AGENTS`.
 - `grep -rn "hotline#3" kubed/` prints nothing.
 - `ls kubed/hotline/upstream` shows `__init__.py`, `routes.py` and `state.py`.
-- `git status wiki` is clean.
+- `git status wiki` is clean: the wiki edits are Task 6's.
 
 - [ ] **Step 7: Commit**
 
@@ -801,6 +805,75 @@ Expected:
 git add generated examples tests .github/workflows/test.yml CHANGELOG.md AGENTS.md
 git commit -m "feat: commit generated/ (config schema, OpenAPI) and examples/config.yaml (CFG-11, CFG-12)"
 ```
+
+---
+
+### Task 6: The spec pages: the amendments, the *(proposed)* marks, and the replaced plan
+
+Prose only, in the `wiki/` submodule, so there's no test cycle. The checks are the wiki's own. Write it last, so it describes what Tasks 1–5 built.
+
+**Files:**
+- Modify: `wiki/superpowers/specs/config.md` (CFG-4, CFG-5, CFG-11, CFG-12, the CLI section's intro, and the marks)
+- Modify: `wiki/superpowers/specs/package.md` (PKG-10, and the marks)
+- Modify: `wiki/superpowers/specs/backends.md` (BCK-27's mark)
+- Modify: `wiki/superpowers/plans/2026-12-03-config-and-cli.md` (its History header)
+
+**Interfaces:**
+- Consumes: what Tasks 1–5 built, and the names they gave it.
+- Produces: spec rows that say what the code does. Siblings (#4, #6, #7, #8) read them at `issue-2`'s `wiki` pointer.
+
+- [ ] **Step 1: Rewrite the amended rows**
+
+Each row keeps its number and position. The new text:
+
+- **CFG-4** keeps *(proposed)*: `members` isn't built.
+  > The config is composed of `kubed-mcp`'s built-in sections (`server`, `transport`, `telemetry`, `delivery`, `logging`, `store`, `redis`) and Hotline's `hub`, `a2a`, `members`, `backends` and `agents`. Each of Hotline's sections is taken by the component that reads it (`kubed-mcp` CMP-2), which is how it joins the config. `store.engine` (`memory` | `redis`) picks the store's backend, and the `redis` section is its connection (`kubed-mcp` STO-2). Hotline restates neither.
+- **CFG-5** keeps *(proposed)*: #6 builds it. The code block goes.
+  > Hotline runs `kubed-mcp`'s tasks component with a concurrency of `20`: `main.components()` includes `TasksComponent(concurrency=20)`, and work takes `Inject[Docket]`. `kubed-mcp` 0.10 has no `tasks` section, so there is nothing to subclass.
+- **CFG-11**, no mark:
+  > `hotline schema` prints the composed config's JSON Schema. The repo commits it as `generated/config.schema.json`, beside the OpenAPI document `generated/openapi.yaml`. `python -m kubed.mcp.generate kubed.hotline.main:create_app --write` writes both, and a test runs it with `--check`, failing when either is stale. A change to a route or to the config regenerates them in the same pull request.
+- **CFG-12**, no mark:
+  > A config error exits with code `2` and prints the load's whole message to stderr, with no traceback and no rejected value. Only its first line is prefixed `hotline: `; the lines after it are the indented `<path> (<source>): <message>` entries (`kubed-mcp` CLI-7). The repo ships `examples/config.yaml`, which loads without error.
+- **The CLI section's intro paragraph:**
+  > The CLI is `kubed-mcp`'s `Cli("hotline", build=…, components=…)` (its CLI area, CLI-1 to CLI-8), with the script entry `hotline = "kubed.hotline.main:cli"`. `--version` reads the `hotline` script's distribution, and `hotline check` loads the config and prints the boot line without serving. The log level is `logging.level` (`LOG_LEVEL`, its LOG area).
+- **PKG-10**, no mark:
+  > The image sets `TRANSPORT=http`, `HOST=0.0.0.0` and `PORT=8000`, because a plain `hotline` serves stdio on 127.0.0.1 (`kubed-mcp` 0.10's default). Env beats a mounted `config.yaml`, so a `transport` or `server` in the file is shadowed in the container: override them with env vars or flags. `test_packaging` holds the three.
+
+If a sentence names something Tasks 1–5 named differently, use the built name and say so in the PR. This covers a command, the flag's source label, and the generator's arguments.
+
+- [ ] **Step 2: Move the *(proposed)* marks**
+
+A row loses its mark when this branch builds all of it (`Specification.md`: "loses the mark when it ships").
+- **Drop the mark from:**
+  - PKG-6, PKG-7 and PKG-10;
+  - CFG-1, CFG-2, CFG-6 to CFG-12, and CFG-16;
+  - BCK-27.
+- **Keep the mark on:**
+  - CFG-3: `card_url` and the wake webhook's `url` arrive with the `a2a` backend and `members`;
+  - CFG-4 and CFG-5;
+  - CFG-13 and CFG-14;
+  - CFG-15: the `a2a` backend's table;
+  - BCK-22: `card_url`;
+  - PKG-5: #4 reads it against 0.10's extras.
+
+- [ ] **Step 3: Mark the wiki plan replaced**
+
+Append to the History blockquote on line 1 of `wiki/superpowers/plans/2026-12-03-config-and-cli.md`:
+> **Replaced 2026-12-04** by the hotline repo's `docs/superpowers/plans/2026-12-04-config-and-cli.md` (PR #28). That plan ports to kubed-mcp 0.10 first, then carries Tasks 2–5 over with #3's patches. Read it, not this one.
+
+Leave the rest of the page as it is.
+
+- [ ] **Step 4: Run the checks**
+
+Run: `ruff check . && ruff format --check . && pytest && python scripts/generate_wiki.py --check`
+Expected:
+- PASS. `tests/test_wiki.py` holds the wiki's naming rules.
+- `git -C wiki status --short` lists exactly the four files.
+- `grep -n "(proposed)" wiki/superpowers/specs/config.md` lists CFG-3, CFG-4, CFG-5, CFG-13, CFG-14 and CFG-15, and nothing else.
+
+- [ ] **Step 5: Commit**
+
+Leave the edits in the working tree. The job commits `wiki/` to the wiki's `issue-3` branch and moves the submodule pointer in this PR. Don't push the wiki's `master`: `wiki.yml` publishes it from `main` when the family merges.
 
 ---
 
@@ -825,4 +898,5 @@ git commit -m "feat: commit generated/ (config schema, OpenAPI) and examples/con
 | CFG-16 | 2 (`resolve`); 4 (the filled URL checked) |
 | BCK-22 | 2 (`Backend.config`, `agent_fields`; `url_fields`) |
 | BCK-27 | 2 (`resolve`, `BackendRegistry`, `Line.agent`) |
-| CFG-5, CFG-13, CFG-14's `push_hosts` | Not here: #6, and a later epic |
+| CFG-5, CFG-13, CFG-14's `push_hosts` | Not built here: #6, and a later epic. CFG-5's text is amended by 6 |
+| The spec amendments (CFG-4, CFG-5, CFG-11, CFG-12, the CLI section, PKG-10), the marks, and the replaced wiki plan | 6 |
