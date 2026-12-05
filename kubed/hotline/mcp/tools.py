@@ -2,10 +2,11 @@
 answer: no rule lives here.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
-``send_message``, which reads ``caller_of()`` itself. As an MCP task its body runs on
-the Docket worker, outside any call, where kubed-mcp resolves only what lives until
-shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the caller
-the carry snapshotted (MCP-16).
+two tools that read ``caller_of()`` in their bodies. ``list_agents`` does, so that its
+input schema doesn't change. ``send_message`` does because, as an MCP task, its body
+runs on the Docket worker, outside any call, where kubed-mcp resolves only what lives
+until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the
+caller the carry snapshotted (MCP-16).
 
 The input schema is the function's own parameters, so a description or a bound
 changed here changes ``tools/list``, the wiki's Tools page and nothing else.
@@ -151,7 +152,9 @@ async def deliver(
         # The heartbeat alone reports, with MCP-14's text: a backend's partial reply
         # is the record's, never the MCP task's status, and adds no report.
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
-            a = await hub.accept(caller.agent, request, task_id=request_id)
+            a = await hub.accept(
+                caller.agent, request, task_id=request_id, scope=caller.agents
+            )
             accepted(a.record)
             record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
             # Another runner holds the turn (a redelivery): wait for its end.
@@ -166,7 +169,11 @@ async def deliver(
 
     async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
         record = await hub.send(
-            caller.agent, request, wait=wait_seconds, accepted=accepted
+            caller.agent,
+            request,
+            wait=wait_seconds,
+            accepted=accepted,
+            scope=caller.agents,
         )
     view = TaskView.of(record, via=via)
     if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
@@ -174,6 +181,22 @@ async def deliver(
             update={"status_message": STILL_WORKING.format(task_id=record.task_id)}
         )
     return view
+
+
+async def via_of(hub: Hub, caller: Caller, to: str) -> str:
+    """The tool a reply tells the model to answer an approval with (MCP-11).
+
+    In the ``agents`` mode, the tool of the selected agent ``to`` names: the one the
+    model sees, even when it sent by name. Otherwise, and for an agent with no tool,
+    ``send_message``. Derived on every call, never stored.
+    """
+    if caller.tools != "agents":
+        return "send_message"
+    wanted = address(to)
+    for chosen in await hub.directory.select(caller.agents):
+        if (chosen.card.namespace, chosen.card.name) == wanted:
+            return chosen.tool
+    return "send_message"
 
 
 async def list_agents(
@@ -190,7 +213,8 @@ async def list_agents(
     """List the agents you can send a message to, each with its name, what it is for
     and whether it is online. Pass a name as `to` in send_message."""
     with refusals():
-        cards = await hub.directory.cards(status=status, kind=kind)
+        caller = caller_of()
+        cards = await hub.directory.cards(status=status, kind=kind, scope=caller.agents)
     return AgentList(agents=[AgentView.of(card) for card in cards])
 
 
@@ -249,13 +273,10 @@ async def send_message(
         input_id=input_id,
     )
     with refusals():
+        caller = caller_of()
+        via = await via_of(hub, caller, to)
         return await deliver(
-            hub,
-            caller_of(),
-            ctx,
-            request,
-            wait_seconds=wait_seconds,
-            via="send_message",
+            hub, caller, ctx, request, wait_seconds=wait_seconds, via=via
         )
 
 

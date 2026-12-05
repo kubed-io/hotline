@@ -29,7 +29,7 @@
   - The `agents` parts of MCP-1, MCP-3, MCP-4, MCP-11 and MCP-20.
   - Replacing #6's two `NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")` blanks, in `mcp/visibility.py` and `mcp/instructions.py`.
 - **Out:**
-  - **MCP-28 moves to Epic 2 (#9), "with members"** (ruling 1). Hotline sends no `notifications/tools/list_changed`, and a test holds that. **Ruling (Task 1, finding 4):** FastMCP declares `tools.listChanged: true` itself, on both eras, and kubed-mcp has no public switch, so Hotline can't withhold the declaration; that goes to #2 as a kubed-mcp ask.
+  - **MCP-28 moves to Epic 2 (#9), "with members"** (ruling 1). Hotline sends no `notifications/tools/list_changed`, and a test holds that. **Ruling (Task 1, finding 4):** FastMCP declares `tools.listChanged: true` itself, on both eras, and kubed-mcp has no public switch, so Hotline can't withhold the declaration. Dr K (2026-12-05 02:43): no kubed-mcp switch; MCP-28 makes the declaration true in Epic 2, and a client that never gets a notification keeps its listing.
     - Exception: Task 1 finds that kubed-mcp 0.10 reloads config. Then the notification fires on reload, and Task 1 adds a task for it before Task 2.
   - `agent://` (#7), `check_inbox` and boxes (MAIL-4, Epic 2), and push.
   - #2's loose ends (retry wording, `get_task` for legacy clients and the rest) are #2's sub-issue. Item 7 of that list touches `visibility.py`, and re-reads it after this merges.
@@ -151,7 +151,7 @@ The full guide: skill://hotline/hotline/SKILL.md
 
 - The text is the same whatever the selection, an empty one included: the tool list itself shows what is selected.
 - A bad selection gives None, as a bad header does now.
-- The tool names and a no-agent line were dropped: they need `Directory.select`, which is async, and a sync `instructions` can't await it (finding 5). An async `on_initialize` middleware could hand the names over through a `ContextVar`; nothing pins that, so it is not taken.
+- The tool names and a no-agent line were dropped: they need `Directory.select`, which is async, and a sync `instructions` can't await it (finding 5). An async `on_initialize` middleware could hand the names over through a `ContextVar`; nothing pins that, so it is not taken (Dr K, 2026-12-05 02:43: keep the fallback until kubed-mcp ships an async callback).
 
 ### Wiring and generated files
 
@@ -434,7 +434,8 @@ Probed on kubed-mcp 0.10.0, FastMCP and fastmcp-tasks 4.2.7. Each finding has a 
   - **MCP-23:** "In Epic 1 the selection matches the configured agents, whatever their `enabled` flag; boxes (MAIL-4) join through the directory in Epic 2." Add what this plan decided: empty items are skipped, items are named by position and quoted only when safe, an agent has one tool, and refusals are invalid params.
   - **MCP-26:** the `Skills:` line is only for configured skills, the cut takes the description first, and a call that passes `to` is refused.
   - **MCP-11:** in the `agents` mode, `via` is the agent's tool even for `send_message` called by name.
-  - **MCP-28:** the row reads "Epic 2, with members". Until then Hotline sends no `notifications/tools/list_changed`; FastMCP still declares `tools.listChanged` (Task 1, finding 4).
+  - **MCP-28:** the row reads "Epic 2, with members", and says the capability is "declared by FastMCP from Epic 1; sent from Epic 2" (Dr K, 2026-12-05 02:43).
+  - **MCP-20:** "in the `agents` mode the tools aren't named, because kubed-mcp 0.10 calls `instructions` synchronously" (Dr K, 2026-12-05 02:43; an async callback is on the kubed-mcp candidates list).
   - **Drop *(proposed)*** from MCP-23 to MCP-27, and remove the *Open* notes naming #33 under MCP-1, MCP-3, MCP-4, MCP-11 and MCP-20.
 - [ ] **Step 4: Checks.** `ruff check .`, `pytest`, `python scripts/generate_wiki.py --check` and `python -m kubed.mcp.generate kubed.hotline.main:create_app --check`. All pass.
 - [ ] **Step 5: Commit.** `docs: changelog, invariants and spec rows for agent tools`
