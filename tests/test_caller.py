@@ -153,6 +153,15 @@ def test_a_worker_reads_the_carried_mode_and_selection(
         assert (caller.tools, caller.agents) == ("directory", EVERY)
     finally:
         WORKER.reset(token)
+    # The plain headers are the request's, not the worker's: ignored there.
+    plain = {"hotline-tools": "off", "hotline-agents": "x"}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        caller = caller_of()
+        assert (caller.tools, caller.agents) == ("directory", EVERY)
+    finally:
+        WORKER.reset(token)
 
 
 def test_a_live_request_ignores_carried_mode_and_selection() -> None:

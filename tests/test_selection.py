@@ -46,7 +46,9 @@ def test_no_item_is_refused():
     assert isinstance(raised.value, InvalidRequest)
 
 
-@pytest.mark.parametrize("bad", ["Bad", "a/b/c", "=a", "a=", "*", "a=b=c"])
+@pytest.mark.parametrize(
+    "bad", ["Bad", "a/b/c", "=a", "a=", "*", "a=b=c", "A=b", "Ab/c"]
+)
 def test_a_bad_item_is_refused_naming_it(bad):
     with pytest.raises(InvalidSelection) as raised:
         Selection.parse("ok," + bad)

@@ -338,6 +338,32 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
     assert mine.agent == "default/a"
 
 
+async def test_get_task_names_the_agent_tool_in_its_approval(app, scripted) -> None:
+    """MCP-11, MCP-18: a polled approval says the same as the reply: ``r(...)`` in
+    the agents mode, where ``send_message`` isn't listed; ``send_message`` otherwise."""
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1")),
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1")),
+    ]
+    agents = {"Hotline-Tools": "agents", "Hotline-Agents": "r=a"}
+    async with over_http(app, agents, mode="legacy") as client:
+        sent = await client.call_tool("r", {"message": "deploy"})
+        task_id = sent.structured_content["task_id"]
+        polled = await client.call_tool("get_task", {"task_id": task_id})
+    assert polled.structured_content["status_message"] == (
+        f"Waiting for approval: call r(task_id='{task_id}', "
+        "decision='approve'|'reject')."
+    )
+    async with over_http(app, mode="legacy") as client:
+        sent = await client.call_tool("send_message", {"to": "a", "message": "x"})
+        task_id = sent.structured_content["task_id"]
+        polled = await client.call_tool("get_task", {"task_id": task_id})
+    assert polled.structured_content["status_message"] == (
+        f"Waiting for approval: call send_message(to='a', task_id='{task_id}', "
+        "decision='approve'|'reject')."
+    )
+
+
 # The selection's refusals (MCP-23).
 
 

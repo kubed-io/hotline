@@ -2,10 +2,9 @@
 answer: no rule lives here.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
-two tools that read ``caller_of()`` in their bodies. ``list_agents`` does, so that its
-input schema doesn't change. ``send_message`` does because, as an MCP task, its body
-runs on the Docket worker, outside any call, where kubed-mcp resolves only what lives
-until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the
+``send_message``, which reads ``caller_of()`` in its body because, as an MCP task, its
+body runs on the Docket worker, outside any call, where kubed-mcp resolves only what
+lives until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the
 caller the carry snapshotted (MCP-16).
 
 The input schema is the function's own parameters, so a description or a bound
@@ -201,6 +200,7 @@ async def via_of(hub: Hub, caller: Caller, to: str) -> str:
 
 async def list_agents(
     hub: Inject[Hub],
+    caller: Inject[Caller],
     status: Annotated[
         Literal["online", "busy", "offline", "all"],
         Field(description="Which agents to list, by status."),
@@ -213,7 +213,6 @@ async def list_agents(
     """List the agents you can send a message to, each with its name, what it is for
     and whether it is online. Pass a name as `to` in send_message."""
     with refusals():
-        caller = caller_of()
         cards = await hub.directory.cards(status=status, kind=kind, scope=caller.agents)
     return AgentList(agents=[AgentView.of(card) for card in cards])
 
@@ -308,7 +307,8 @@ async def get_task(
                     after=record.version,
                     timeout=hub.clamp_wait(wait_seconds),
                 )
-    return TaskView.of(record)
+        via = await via_of(hub, caller, record.agent)
+    return TaskView.of(record, via=via)
 
 
 TOOLS = (list_agents, send_message, get_task)
