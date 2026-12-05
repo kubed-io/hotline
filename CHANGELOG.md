@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.
 - hotline reads kubed-mcp's settings from the environment, `REDIS_*` included: beside a Kubernetes Service named `redis`, set `enableServiceLinks: false` or its injected `REDIS_PORT` stops the boot.
+- A backend that times out reading or writing fails its task with "the agent took too long to answer", not "lost the connection to the agent".
 
 ## [0.1.0] - 2026-12-02
 

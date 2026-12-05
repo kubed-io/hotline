@@ -205,9 +205,12 @@ _UNREACHED = (
 
 
 def _transport_failure(exc: httpx2.TransportError) -> str:
-    """BCK-14: a connect that failed, or a connection lost after the request."""
+    """BCK-14: a connect that failed, a slow agent, or a connection lost after the
+    request."""
     if isinstance(exc, _UNREACHED):
         return f"could not reach the agent: {exc}"
+    if isinstance(exc, (httpx2.ReadTimeout, httpx2.WriteTimeout)):
+        return f"the agent took too long to answer ({type(exc).__name__})"
     return f"lost the connection to the agent: {exc}"
 
 
@@ -486,7 +489,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             if 300 <= response.status_code < 400:
                 # BCK-14: never followed, so no credential goes to another host.
                 why = f"the agent answered HTTP {response.status_code}"
-                return failed(prior, f"{why}; redirects are not followed")
+                return failed(seen.kept(prior), f"{why}; redirects are not followed")
             if method == "GET" and response.status_code == 429:
                 # BCK-18: a busy agent is no failure. The response is unfinished
                 # still, and the poll waits as asked.
@@ -497,7 +500,9 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     cursor=prior.get("cursor"),
                 )
             if response.status_code >= 400:
-                return map_error(response.status_code, await response.aread(), prior)
+                return map_error(
+                    response.status_code, await response.aread(), seen.kept(prior)
+                )
             if stream:
                 return await self._read_stream(agent, response, prior, progress, seen)
             try:
@@ -505,7 +510,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             except ValueError:
                 data = None
             if not isinstance(data, dict):
-                return failed(prior, "the agent's response is not JSON")
+                return failed(seen.kept(prior), "the agent's response is not JSON")
             result = map_response(agent, data, prior)
             seen.read(data)
             # The body's own id: backend_state may still hold the previous turn's.
