@@ -29,7 +29,7 @@
   - The `agents` parts of MCP-1, MCP-3, MCP-4, MCP-11 and MCP-20.
   - Replacing #6's two `NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")` blanks, in `mcp/visibility.py` and `mcp/instructions.py`.
 - **Out:**
-  - **MCP-28 moves to Epic 2 (#9), "with members"** (ruling 1). Hotline does not declare `tools.listChanged`, and a test holds that.
+  - **MCP-28 moves to Epic 2 (#9), "with members"** (ruling 1). Hotline sends no `notifications/tools/list_changed`, and a test holds that. **Ruling (Task 1, finding 4):** FastMCP declares `tools.listChanged: true` itself, on both eras, and kubed-mcp has no public switch, so Hotline can't withhold the declaration; that goes to #2 as a kubed-mcp ask.
     - Exception: Task 1 finds that kubed-mcp 0.10 reloads config. Then the notification fires on reload, and Task 1 adds a task for it before Task 2.
   - `agent://` (#7), `check_inbox` and boxes (MAIL-4, Epic 2), and push.
   - #2's loose ends (retry wording, `get_task` for legacy clients and the rest) are #2's sub-issue. Item 7 of that list touches `visibility.py`, and re-reads it after this merges.
@@ -138,30 +138,74 @@
 
 ### Instructions (MCP-20)
 
-`INSTRUCTIONS["agents"]` names the caller and the agent tools, in under 800 characters:
+`INSTRUCTIONS["agents"]` names the caller, in under 800 characters. **Ruling (Task 1, finding 5):** `instructions` is sync-only, so it names no tool; Dr K approved this fallback on 2026-12-05.
 
 ```
 Hotline lets you message other agents. You are '{agent}'.
-Each of these tools sends a message to one agent and returns its reply: {tools}.
+Each tool except get_task sends to one agent.
 - context_id: pass the one a reply returned to continue that conversation; omit it to start a new one.
 - Approvals: a task in input_required waits on you. Answer it with the same tool, passing task_id and decision='approve' or 'reject'.
 - get_task: a reply still working comes back with its task_id. Poll it with get_task(task_id, wait_seconds=...); never send the message again.
 The full guide: skill://hotline/hotline/SKILL.md
 ```
 
-- `{tools}` is the tool names, comma-separated. When they don't fit, as many fit as do, then `and N more`.
-- With no agent selected, the second line is `No agent is selected in this session.`
+- The text is the same whatever the selection, an empty one included: the tool list itself shows what is selected.
 - A bad selection gives None, as a bad header does now.
-- The names need `Directory.select`, which is async. How `instructions` reaches it is Task 1's finding: an async callback given a `Directory` closure, or the fallback Task 1 records.
+- The tool names and a no-agent line were dropped: they need `Directory.select`, which is async, and a sync `instructions` can't await it (finding 5). An async `on_initialize` middleware could hand the names over through a `ContextVar`; nothing pins that, so it is not taken.
 
 ### Wiring and generated files
 
-- `McpComponent` passes the `Directory` closure to `HotlineVisibility`, and to `instructions` if Task 1 needs it. No component, section or route is added.
+- `McpComponent` passes the `Directory` closure to `HotlineVisibility` only: `instructions` stays sync (finding 5). No component, section or route is added.
 - `generated/` and `wiki/Tools.md` are expected unchanged: no registered tool changes. Both `--check`s say so.
 
 ### Task 1 findings
 
-*Filled in by Task 1.*
+Probed on kubed-mcp 0.10.0, FastMCP and fastmcp-tasks 4.2.7. Each finding has a pin in `tests/test_upstream_pins.py`. Lines marked *(observed)* were seen at runtime or in the source, and are not pinned. Findings 1 and 2 hold, so the plan goes on. Finding 4 adds a conflict with ruling 1 (below), and finding 5 takes the fallback.
+
+1. **`on_call_tool` can replace the call's name and arguments.** FastMCP looks the tool up after the whole chain: its `call_next` calls `self.call_tool(context.message.name, context.message.arguments, run_middleware=False)` (`fastmcp/server/server.py` 1718–1725). The tasks extension's interceptor sits between the chain and that lookup. It is handed `context.message`, and looks up `params.name` (`fastmcp/server/extensions.py`, `wrap_tool_call_interceptor`; `fastmcp_tasks/extension.py`, `intercept_tool_call`). So a renamed call is the registered tool's, its `TaskConfig` included, and a tasks client gets a task of it.
+   - **Call shape for Task 6's `_rewrite`:**
+     ```python
+     message = context.message
+     # address: the found agent tool's, as Design says
+     arguments = {**(message.arguments or {}), "to": canonical(address)}
+     context = context.copy(
+         message=message.model_copy(update={"name": "send_message", "arguments": arguments})
+     )
+     return await call_next(context)
+     ```
+     `MiddlewareContext` is a frozen dataclass and `copy(**kw)` is `dataclasses.replace`. The message is a pydantic `CallToolRequestParams`, so `model_copy` keeps its `_meta` (the version spec).
+   - *(observed)* A middleware ahead of `HotlineVisibility` sees the agent tool's name. That includes kubed-mcp's call metrics, so a call is recorded under the agent tool's name. `_Carry`, after it, sees `send_message`.
+   - *(observed)* Nothing checks a call's arguments against the listed schema before the chain. A call of an agent tool that passes `to` reaches `on_call_tool` with `to` in it, so Task 6's refusal is reachable.
+   - *(observed)* An unknown name passed to `call_next` is FastMCP's tool error `Unknown tool: '<name>'`. A `ToolError` raised in `on_call_tool` is a tool error too (`_on_call_tool` returns every `FastMCPError` as an `isError` result).
+   - Pinned by `test_a_middleware_can_rename_a_call_before_the_tasks_extension`: a tasks client's call of `alias` gives a task that runs `target` with `to` bound, and a legacy client's runs it in the foreground.
+2. **`on_list_tools` may return copies of a registered `Tool`.** Nothing after the middleware looks a listed tool up by name: `_on_list_tools` dedupes by name, calls `tool.to_mcp_tool()` and paginates (`fastmcp/server/mixins/mcp_operations.py` 123–197). A copy keeps `send_message`'s annotations, output schema and `task_config`. So a legacy-era listing shows its `execution.taskSupport` (`to_mcp_tool` writes it from `task_config`, `fastmcp/tools/base.py` 408–413), and a 2026-07-28 listing shows none, as #6 found.
+   - **Call shape for Task 6's `agent_tool`:**
+     ```python
+     parameters = copy.deepcopy(send.parameters)
+     parameters["properties"].pop("to", None)
+     parameters["required"] = [p for p in parameters.get("required", []) if p != "to"]
+     return send.model_copy(
+         update={"name": tool, "title": card.title, "description": describe(card), "parameters": parameters}
+     )
+     ```
+     `model_copy` is shallow: without the deep copy, the registered `send_message` loses `to`. The `title` field beats `annotations.title` in `to_mcp_tool`.
+   - *(observed)* FastMCP caches each listed tool's input schema by name for `Mcp-Param` header checks only (`_wire_input_schemas`). An agent tool's copy goes in it, and does no harm.
+   - Pinned by `test_a_listing_may_hold_copies_of_a_registered_tool`.
+3. **On a worker, `request_values()` is `({}, <snapshotted headers>)`.** The query is lost. The snapshot is `get_http_headers(include_all=True)` (`fastmcp_tasks/context.py` 205), so every header the client sent is in it: `hotline-agents` and `hotline-tools` reach the worker. What `carry` writes reaches it too, and `carry` runs on the live request, so it can read the query (`request.query_params`).
+   - So Task 3's `carried` resolves the selection and the mode header-beats-query on the live request, and writes `hotline-carried-agents` and `hotline-carried-tools`. On a worker, `caller_of()` reads those, as it reads the agent.
+   - *(observed)* The snapshot is a dict, so a repeated header comes back as one value.
+   - Pinned by `test_a_worker_has_no_query_but_keeps_carried_headers`. It sends `Hotline-Tools: off`, not `agents`: Hotline's `agents` listing is still the #33 blank until Task 6. `_call_over_http` now takes `url` and `headers`, for Task 3's and Task 6's path A tests.
+4. **kubed-mcp 0.10 never reloads config.** `QuickMCP.config` is "the config loaded at construction: read-only, and never reloaded" (`kubed/mcp/app.py` 639–642). It has no setter, it is the same object while serving, and no public name reloads it. kubed-mcp handles only SIGTERM. `serve(staging)` and `generation` swap plugin sets (PLUG-51), not config. So ruling 1's exception doesn't apply: no task is added, and Task 8 records MCP-28's move. Pinned by `test_the_config_is_never_reloaded`.
+   - **Also found, against ruling 1:** FastMCP declares `tools.listChanged: true` on both eras, whatever the server sends. A legacy era reads it from FastMCP's default `NotificationOptions(tools_changed=True)` (`fastmcp/server/low_level.py` 505–509). A 2026-07-28 era derives it from the `subscriptions/listen` handler (`mcp/server/lowlevel/server.py` 596–601). kubed-mcp offers no public way to turn it off. Pinned by `test_fastmcp_declares_tools_list_changed`.
+   - So Task 6's `test_no_list_changed_capability` can't pass as written. What holds is that Hotline sends no `notifications/tools/list_changed`: nothing in Hotline or kubed-mcp calls `notify_tools_changed`. **Ruling:** Task 6's test becomes `test_no_list_changed_is_sent`, and a switch is asked of kubed-mcp through #2 (see Scope).
+5. **`mcp.instructions(fn)` is sync-only.** `_Describe` calls `fn(resolved)` and never awaits it (`kubed/mcp/_handshake.py`, `_written`). The type is `Instructions = Callable[[Resolved], str | None]`. An async `fn` gives a coroutine: kubed-mcp logs `instructions gave coroutine, not a string` at error, and the built instructions stay.
+   - A sync `fn` runs inside the `initialize` or `server/discover` request. It reaches `caller_of()` (that request's headers and query over HTTP), the `Resolved`, and `mcp.config`. It can't reach `Directory.select`, which is async.
+   - **Fallback, taken:** the `agents` instructions' second line is `Each tool except get_task sends to one agent.`, with no names. `instructions` stays sync, and `McpComponent` gives it no `Directory`. `{tools}` is struck from Task 7. The no-agent line goes with it: it needs `select` too, so the line is the same whatever the selection.
+   - *(observed, not taken)* A middleware's `on_initialize` and `on_discover` are async, and run inside `_Describe`. One that awaits `select` before `call_next`, and sets a `ContextVar` the sync `fn` reads, gave the names on both eras in a probe. It uses only public hooks. It is #2's call whether to put the names back that way.
+   - Pinned by `test_instructions_are_called_sync`.
+6. **`MCPError(INVALID_PARAMS, text)` raised in `on_call_tool` reaches the client as a JSON-RPC error**, code -32602, with the text as written. `_on_call_tool` catches only `NotFoundError`, `DisabledError` and `FastMCPError`, and `MCPError` is none of them. The same holds from `on_list_tools`, and #6 found it for a resource.
+   - **Call shape:** `raise MCPError(INVALID_PARAMS, str(refusal)) from None`, with `from kubed.mcp.protocol import INVALID_PARAMS, MCPError`. In `on_call_tool` it has to be raised outside `refusals()`, which turns a refusal into a tool error. Today's `_mcp_refusals` uses `INVALID_REQUEST`; Task 6 gives a selection refusal `INVALID_PARAMS`.
+   - Pinned by `test_an_mcp_error_from_on_call_tool_reaches_the_client`, for a call and a listing.
 
 ## Global Constraints
 
@@ -180,7 +224,7 @@ The full guide: skill://hotline/hotline/SKILL.md
 2. **An agent-tool call that passes `to`.** It is refused and never sent to the other agent (Task 6: `test_an_agent_tool_takes_no_to`).
 3. **The kagent URL on path A:** `?tools=agents&agents=x&agent=foo`, a tasked call of the agent tool. The worker keeps the mode and the selection, and `status_message` names the agent tool (Task 6: `test_the_query_form_survives_path_a`).
 4. **Overlapping items:** `r=ns/a, ns/*`, and `r=a, s=a`. The first lists `r` and the rest of `ns`; the second is refused at item 2 (Task 4: `test_an_alias_beats_a_wildcard`, `test_two_aliases_for_one_agent_are_refused`).
-5. **A selection that matches nothing.** The `agents` mode lists only `get_task` (nothing for a tasks client), the instructions say no agent is selected, and `send_message` gives the unknown-agent text ending `none` (Task 4: `test_an_empty_match_selects_nothing`; Task 7: `test_agents_instructions_with_no_agent`).
+5. **A selection that matches nothing.** The `agents` mode lists only `get_task` (nothing for a tasks client), and `send_message` gives the unknown-agent text ending `none` (Task 4: `test_an_empty_match_selects_nothing`). ~~The instructions say no agent is selected~~: struck by finding 5; they read the same for any selection (Task 7: `test_agents_instructions_name_no_tool`).
 
 ---
 
@@ -348,7 +392,7 @@ The full guide: skill://hotline/hotline/SKILL.md
   - `test_the_query_form_survives_path_a` (Review Focus 3): served at `…/mcp?tools=agents&agents=a&agent=foo`. A tasked call of `a` whose result is `input_required` gives `status_message` `"Waiting for approval: call a(task_id='…', decision='approve'|'reject')."`, and the task's `caller == "foo"`.
   - `test_a_bad_selection_is_invalid_params`: `Hotline-Agents: Bad` fails `tools/list`, a `tools/call` and a `task://` read with code -32602 and the item's text, in each mode.
   - `test_directory_and_off_are_unchanged`: #6's listings, with no selection.
-  - `test_no_list_changed_capability` (ruling 1): the client's `initialize` result declares no `tools.listChanged`.
+  - `test_no_list_changed_is_sent` (ruling 1, as Task 1's finding 4 leaves it): a session that lists, calls an agent tool and lists again receives no `notifications/tools/list_changed`. The declaration is FastMCP's, pinned by `test_fastmcp_declares_tools_list_changed`.
 - [ ] **Step 2: Run them.** `pytest tests/test_agent_tools.py tests/test_visibility.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement per Design** ("Agent tools"), with Task 1's call shapes. Drop `_agents` from `LISTINGS`, and update the module docstring.
 - [ ] **Step 4: Run them.** Expected: PASS.
@@ -358,20 +402,19 @@ The full guide: skill://hotline/hotline/SKILL.md
 ### Task 7: The `agents` mode's instructions (MCP-20)
 
 **Files:**
-- Modify: `kubed/hotline/mcp/instructions.py`, and `components.py` if Task 1 needs it
+- Modify: `kubed/hotline/mcp/instructions.py`. ~~and `components.py` if Task 1 needs it~~ It doesn't: `instructions` stays sync and takes no `Directory` (finding 5).
 - Test: `tests/test_visibility.py` (`test_instructions_per_mode` loses its blank check)
 
 **Interfaces:**
-- Consumes: Task 1's finding 5, and Task 4's `select`.
+- Consumes: Task 1's finding 5. ~~and Task 4's `select`~~ A sync `instructions` can't await it.
 - Produces: `INSTRUCTIONS["agents"]`, with the text in Design.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `test_agents_instructions_name_the_tools`: with `Hotline-Tools: agents`, `Hotline-Agents: a, ns/b` and `Hotline-Agent: alice`, the text holds `'alice'`, `a, b`, `get_task` and `decision`, in under 800 characters.
-  - `test_agents_instructions_stay_under_800`: with 60 agents whose names are 30 characters, the text is under 800 characters and ends its tools line with `and N more.`
-  - `test_agents_instructions_with_no_agent` (Review Focus 5): it holds `No agent is selected in this session.`
+  - ~~`test_agents_instructions_name_the_tools`~~, ~~`test_agents_instructions_stay_under_800`~~ and ~~`test_agents_instructions_with_no_agent`~~: struck by finding 5. `{tools}` and the no-agent line both need `Directory.select`, which a sync `instructions` can't await.
+  - `test_agents_instructions_name_no_tool` (finding 5's fallback): with `Hotline-Tools: agents` and `Hotline-Agent: alice`, the text holds `'alice'`, `Each tool except get_task sends to one agent.`, `get_task` and `decision`, in under 800 characters. It is the same for `Hotline-Agents: a, ns/b` and for `Hotline-Agents: nobody`.
   - `test_a_bad_selection_gives_the_built_instructions`: the result is None.
 - [ ] **Step 2: Run them.** `pytest tests/test_visibility.py -v -k instructions`. Expected: FAIL.
-- [ ] **Step 3: Implement per Design** ("Instructions"), and Task 1's finding 5.
+- [ ] **Step 3: Implement per Design** ("Instructions"), and Task 1's finding 5: the second line is always `Each tool except get_task sends to one agent.`
 - [ ] **Step 4: Run them.** Expected: PASS. `grep -rn NotImplementedError kubed/` shows only #7's blanks.
 - [ ] **Step 5: Checks.** `ruff check .` and `pytest`.
 - [ ] **Step 6: Commit.** `feat: instructions for the agents mode (MCP-20)`
@@ -391,7 +434,7 @@ The full guide: skill://hotline/hotline/SKILL.md
   - **MCP-23:** "In Epic 1 the selection matches the configured agents, whatever their `enabled` flag; boxes (MAIL-4) join through the directory in Epic 2." Add what this plan decided: empty items are skipped, items are named by position and quoted only when safe, an agent has one tool, and refusals are invalid params.
   - **MCP-26:** the `Skills:` line is only for configured skills, the cut takes the description first, and a call that passes `to` is refused.
   - **MCP-11:** in the `agents` mode, `via` is the agent's tool even for `send_message` called by name.
-  - **MCP-28:** the row reads "Epic 2, with members". Hotline declares no `tools.listChanged` until then. Or, if Task 1 found a reload, it says what fires.
+  - **MCP-28:** the row reads "Epic 2, with members". Until then Hotline sends no `notifications/tools/list_changed`; FastMCP still declares `tools.listChanged` (Task 1, finding 4).
   - **Drop *(proposed)*** from MCP-23 to MCP-27, and remove the *Open* notes naming #33 under MCP-1, MCP-3, MCP-4, MCP-11 and MCP-20.
 - [ ] **Step 4: Checks.** `ruff check .`, `pytest`, `python scripts/generate_wiki.py --check` and `python -m kubed.mcp.generate kubed.hotline.main:create_app --check`. All pass.
 - [ ] **Step 5: Commit.** `docs: changelog, invariants and spec rows for agent tools`
