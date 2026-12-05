@@ -623,7 +623,7 @@ def test_the_example_config_loads(monkeypatch) -> None:
     n8n, openai = by_name["n8n"], by_name["openai"]
     assert n8n.continuity == "conversation"
     assert n8n.auth.token.get_secret_value() == "a"
-    assert openai.conversations_url.endswith("/v1/conversations")
+    assert openai.conversations_url.endswith("/v1/conversations?key={key}")
     assert [(a.namespace, a.name) for a in config.agents] == [
         ("default", "assistant"),
         ("default", "ops"),
@@ -635,6 +635,7 @@ def test_the_example_config_loads(monkeypatch) -> None:
     researcher = resolved["researcher"]
     assert (researcher.model, researcher.body["tools"]) == ("gpt-5", [])
     assert researcher.url.endswith("/v1/responses?key=c")
+    assert researcher.conversations_url.endswith("/v1/conversations?key=c")
     assert config.a2a.public_url == "https://hotline.example.com"
 
 

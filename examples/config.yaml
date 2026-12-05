@@ -38,10 +38,10 @@ backends:
 # does, once per context, at conversations_url.
 - name: openai
   kind: openai_responses
-  # ?key={key} is for an endpoint that takes its key in the query, as Azure's do; the
-  # agent's params supply it through {env: NAME}.
+  # A credential an endpoint takes in the query (a SAS sig=, an n8n ?token=) is a
+  # placeholder too: the agent's params give it through {env: NAME}.
   url: https://openai.example.com/v1/responses?key={key}
-  conversations_url: https://openai.example.com/v1/conversations
+  conversations_url: https://openai.example.com/v1/conversations?key={key}
   continuity: conversation
   auth:
     type: bearer
