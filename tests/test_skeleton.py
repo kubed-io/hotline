@@ -102,10 +102,7 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
 
 async def test_the_resource_templates(mcp) -> None:
     templates = await mcp.server.list_resource_templates()
-    assert sorted(str(t.uri_template) for t in templates) == [
-        "agent://{name}",
-        "task://{task_id}",
-    ]
+    assert sorted(str(t.uri_template) for t in templates) == ["task://{task_id}"]
 
 
 async def test_every_route_is_declared_with_its_models(mcp) -> None:

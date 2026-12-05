@@ -437,14 +437,26 @@ async def test_add_plugin_serves_a_skill_from_a_directory(tmp_path: Path) -> Non
     assert "# Hotline" in text
 
 
+class _AgentResource(Component):
+    """Registers ``agent://{name}`` as ``McpComponent`` did before Task 8."""
+
+    def register(self, mcp: QuickMCP, section: Any) -> None:
+        from kubed.hotline.mcp.resources import agent
+
+        mcp.resource("agent://{name}", name="agent")(agent)
+
+
 def test_add_plugin_is_refused_beside_hotlines_agent_resource(tmp_path: Path) -> None:
     """MCP-21 against MCP-19: a server with its own ``agent://`` resource gets no
-    plugin (kubed-mcp PLUG-72), and one with a plugin gets no ``agent://``."""
+    plugin (kubed-mcp PLUG-72), and one with a plugin gets no ``agent://``. So
+    ``create_app()`` serves no ``agent://``: Hotline's, put back ahead of the plugin
+    ``McpComponent`` adds, refuses the app."""
+    parts = (_AgentResource(), *components())
     with pytest.raises(PluginError, match=r"agent://\{name\}"):
-        create_app().add_plugin(_plugin(tmp_path))
+        build(load_config(components=parts, config={}))
 
     served = QuickMCP(SERVER_NAME, config={})
-    served.add_plugin(tmp_path / "plugin")
+    served.add_plugin(_plugin(tmp_path))
     with pytest.raises(ValueError, match="reserved for the plugins"):
         served.resource("agent://{name}")(lambda name: name)
 

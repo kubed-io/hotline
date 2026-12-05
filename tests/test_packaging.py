@@ -151,3 +151,12 @@ def test_ci_runs_the_record_tests_on_redis() -> None:
     env = step.get("env", {})
     for name in ("HOTLINE_TEST_REDIS_HOST", "HOTLINE_TEST_REDIS_PORT"):
         assert name in env, f"test.yml's Test step does not set {name}"
+
+
+def test_the_plugin_ships_as_package_data_not_a_package() -> None:
+    """The hotline skill (MCP-21) is read from the installed package's ``plugin/``."""
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    assert "plugin/**/*" in data["tool"]["setuptools"]["package-data"]["kubed.hotline"]
+    plugin = REPO / "kubed" / "hotline" / "plugin"
+    assert (plugin / "skills" / "hotline" / "SKILL.md").is_file()
+    assert not list(plugin.rglob("*.py")), "plugin/ is data: no Python, no package"

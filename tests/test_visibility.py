@@ -1,0 +1,363 @@
+"""What a caller is shown: the tool listing per mode (MCP-4), the tasks switch (MCP-5),
+the instructions (MCP-20), ``task://`` (MCP-19) and the hotline skill (MCP-21).
+
+A header is a live HTTP request's, so most of these serve the app over in-process
+HTTP (Task 1's findings). FastMCP's ``Client`` declares the tasks extension in every
+request's ``_meta``; a legacy-era client declares none.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx2
+import pytest
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp_tasks.client import call_tool_task
+from kubed.mcp import Component, Context, Middleware, QuickMCP, ToolError, load_config
+from kubed.mcp.protocol import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    MCPError,
+    TasksExtension,
+    types,
+)
+
+from kubed.hotline.caller import Caller
+from kubed.hotline.domain import SendRequest
+from kubed.hotline.hub import Hub, TaskRecords, Turns
+from kubed.hotline.main import build, components
+from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF
+from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
+from tests.fakes import Scripted, completed
+
+pytestmark = pytest.mark.unit
+
+ANONYMOUS = "anonymous"
+EVERY = ["get_task", "list_agents", "send_message"]
+TASKS = TasksExtension.identifier
+CAPS = types.CLIENT_CAPABILITIES_META_KEY
+ENDS = 5.0
+BAD_AGENT = (
+    "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
+    "at most 64 characters."
+)
+
+
+@asynccontextmanager
+async def over_http(
+    app: QuickMCP, headers: dict[str, str] | None = None, **options: Any
+) -> AsyncIterator[Client]:
+    """A client of ``app`` over in-process HTTP, sending ``headers``: it binds no
+    port, and runs the lifespan with a real Docket."""
+    asgi = app.server.http_app()
+
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
+
+    transport = StreamableHttpTransport(
+        "http://test/mcp", headers=headers or {}, httpx_client_factory=factory
+    )
+    async with asgi.router.lifespan_context(asgi), Client(transport, **options) as c:
+        yield c
+
+
+async def listed(client: Client) -> list[str]:
+    return sorted(tool.name for tool in await client.list_tools())
+
+
+@pytest.fixture
+def served(app, scripted: Scripted):
+    """The app, ``scripted`` answering for every agent."""
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app.override(OpenAIResponsesBackend, scripted)
+    return app
+
+
+# tools/list (MCP-4).
+
+
+async def test_no_request_lists_three(mcp) -> None:
+    """The wiki generator lists outside any request: every tool."""
+    assert sorted(t.name for t in await mcp.server.list_tools()) == EVERY
+
+
+async def test_directory_lists_three(mcp) -> None:
+    for headers in ({}, {"Hotline-Tools": "directory"}):
+        async with over_http(mcp, headers, mode="legacy") as client:
+            assert await listed(client) == EVERY
+
+
+async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
+    """Hidden is not disabled: each call is dispatched to its tool, which answers or
+    refuses as it would listed."""
+    async with over_http(mcp, {"Hotline-Tools": "off"}) as client:
+        assert await listed(client) == []
+        result = await client.call_tool("list_agents", {})
+        with pytest.raises(ToolError) as missing:
+            await client.call_tool("get_task", {"task_id": "tsk_1"})
+        with pytest.raises(ToolError) as unknown:
+            await client.call_tool("send_message", {"to": "nobody", "message": "hi"})
+    assert [a["name"] for a in result.structured_content["agents"]] == ["assistant"]
+    assert str(missing.value) == "Task 'tsk_1' not found."
+    assert str(unknown.value) == (
+        "Unknown agent 'nobody'. Available agents: assistant. "
+        "Call list_agents to inspect."
+    )
+
+
+async def test_a_tasks_client_is_not_shown_get_task(mcp) -> None:
+    async with over_http(mcp) as client:
+        assert await listed(client) == ["list_agents", "send_message"]
+    # On stdio too: the caller is the default, and the client declares tasks.
+    async with Client(mcp.server) as client:
+        assert await listed(client) == ["list_agents", "send_message"]
+
+
+async def test_a_tasks_client_with_tasks_off_is_shown_get_task(mcp) -> None:
+    async with over_http(mcp, {"Hotline-Tasks": "off"}) as client:
+        assert await listed(client) == EVERY
+
+
+async def test_agents_mode_is_the_33_blank(mcp) -> None:
+    """The client reads the blank's text, as the HTTP door's 501 shows it."""
+    with pytest.raises(NotImplementedError, match="kubed-io/hotline#33"):
+        LISTINGS["agents"](tuple(EVERY), False)
+    async with over_http(mcp, {"Hotline-Tools": "agents"}) as client:
+        with pytest.raises(MCPError) as failed:
+            await client.list_tools()
+    assert (failed.value.error.code, failed.value.error.message) == (
+        INTERNAL_ERROR,
+        "MCP-4, MCP-25: kubed-io/hotline#33",
+    )
+
+
+def test_the_listings_per_mode() -> None:
+    names = ("list_agents", "send_message", "get_task")
+    assert LISTINGS["directory"](names, False) == names
+    assert LISTINGS["directory"](names, True) == ("list_agents", "send_message")
+    assert LISTINGS["off"](names, False) == ()
+    assert LISTINGS["off"](names, True) == ()
+
+
+# A bad header, refused with its own text (MCP-1).
+
+
+@pytest.mark.parametrize("value", ["a:b", "a b", "a" * 65])
+async def test_a_bad_agent_on_a_tasked_send_message_is_refused_with_its_text(
+    served, value: str
+) -> None:
+    """``HotlineVisibility`` runs before the carry, which would make it an internal
+    error; the value is never echoed."""
+    async with over_http(served, {"Hotline-Agent": value}) as client:
+        # The client declares tasks, so this call of an optional-task tool is tasked.
+        with pytest.raises(ToolError) as called:
+            await client.call_tool("send_message", {"to": "assistant", "message": "hi"})
+        with pytest.raises(MCPError) as listing:
+            await client.list_tools()
+    assert str(called.value) == BAD_AGENT
+    assert (listing.value.error.code, listing.value.error.message) == (
+        INVALID_REQUEST,
+        BAD_AGENT,
+    )
+    for refused in (str(called.value), listing.value.error.message):
+        assert value not in refused
+
+
+# tools/call and the tasks extension (MCP-5).
+
+
+async def test_tasks_off_runs_path_b(served, scripted, monkeypatch) -> None:
+    """A tasks client with ``Hotline-Tasks: off`` runs in the foreground: the turn is
+    queued (path B), never run as the call's own task."""
+    queued: list[tuple[str, int]] = []
+    real = Turns.enqueue
+
+    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+        queued.append((task_id, number))
+        return await real(self, task_id, number)
+
+    monkeypatch.setattr(Turns, "enqueue", enqueue)
+    scripted.results = [completed("first"), completed("second")]
+    async with over_http(served, {"Hotline-Tasks": "off"}) as client:
+        with pytest.raises(ToolError, match="did not run as a task"):
+            await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "hi"}
+            )
+        result = await asyncio.wait_for(
+            client.call_tool("send_message", {"to": "assistant", "message": "again"}),
+            ENDS,
+        )
+    out = result.structured_content
+    assert (out["state"], out["reply"]) == ("completed", "second")
+    assert len(queued) == 2
+
+
+class _Inner(Middleware):
+    """Records what the tasks extension will read, inside ``HotlineVisibility``."""
+
+    def __init__(self) -> None:
+        self.seen: list[Any] = []
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        ctx = context.fastmcp_context
+        self.seen.append(
+            (
+                ctx.request_context.meta[CAPS]["extensions"].get(TASKS),
+                ctx.client_extension_settings(TASKS),
+            )
+        )
+        return await call_next(context)
+
+
+class _Added(Component):
+    def __init__(self, middleware: Middleware) -> None:
+        self._middleware = middleware
+
+    def register(self, mcp: QuickMCP, section: Any) -> None:
+        mcp.add_middleware(self._middleware)
+
+
+async def test_visibility_runs_before_the_tasks_extension() -> None:
+    """The order (``HotlineVisibility`` before ``_Carry``, and both before the tasks
+    extension) and the field it strips (Task 1's findings)."""
+    inner = _Inner()
+    app = build(load_config(components=(*components(), _Added(inner)), config={}))
+    names = [type(m).__name__ for m in app.server.middleware]
+    assert names.index("HotlineVisibility") < names.index("_Carry")
+
+    @app.tool(task=True)
+    async def probe(ctx: Context) -> bool:
+        return ctx.is_background_task
+
+    async with over_http(app, {"Hotline-Tasks": "off"}) as client:
+        with pytest.raises(ToolError, match="did not run as a task"):
+            await call_tool_task(client, "probe", {})
+        foreground = await client.call_tool("probe", {})
+    async with over_http(app) as client:
+        task = await call_tool_task(client, "probe", {})
+        background = await asyncio.wait_for(task.result(), ENDS)
+    assert foreground.data is False
+    assert background.data is True
+    # Stripped for the two calls with tasks off; kept for the tasked one.
+    assert inner.seen == [(None, None), (None, None), ({}, {})]
+
+
+def test_the_strip_copies_the_nested_dicts() -> None:
+    """The lifted ``_meta`` is a shallow copy: its nested dicts are the request's own."""
+    extensions = {TASKS: {}, "other": {"x": 1}}
+    caps = {"extensions": extensions, "sampling": {}}
+    meta = {CAPS: caps, "progressToken": 1}
+    _strip_tasks(meta)
+    assert meta[CAPS] == {"extensions": {"other": {"x": 1}}, "sampling": {}}
+    assert caps == {"extensions": extensions, "sampling": {}}
+    assert extensions == {TASKS: {}, "other": {"x": 1}}
+    assert meta["progressToken"] == 1
+    for nothing in (None, {}, {CAPS: None}, {CAPS: {}}):
+        _strip_tasks(nothing)
+
+
+# Instructions (MCP-20).
+
+
+async def test_instructions_per_mode(mcp) -> None:
+    async with over_http(mcp, {"Hotline-Agent": "alice"}) as client:
+        directory = client.instructions
+    async with over_http(mcp, {"Hotline-Tools": "off"}) as client:
+        off = client.instructions
+    assert directory is not None
+    assert len(directory) < 800
+    for named in ("'alice'", "list_agents", "send_message", "context_id", "get_task"):
+        assert named in directory
+    assert "decision" in directory
+    assert off == OFF
+    assert OFF == (
+        "Hotline is driven by a plugin in this session; it calls its tools itself."
+    )
+    assert INSTRUCTIONS["directory"](Caller(agent="bob")).count("'bob'") == 1
+    assert len(INSTRUCTIONS["directory"](Caller(agent="a" * 64))) < 800
+    with pytest.raises(NotImplementedError, match="kubed-io/hotline#33"):
+        INSTRUCTIONS["agents"](Caller(tools="agents"))
+
+
+# task:// (MCP-19).
+
+
+async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
+    hub = await app.resolve(Hub)
+    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    task_id = accepted.record.task_id
+    await records.update(
+        task_id,
+        lambda old: old.model_copy(update={"backend_state": {"secret": "s3cr3t"}}),
+    )
+    async with Client(app.server) as client:
+        read = await client.read_resource(f"task://{task_id}")
+    body = json.loads(read[0].text)
+    assert (body["task_id"], body["caller"], body["state"]) == (
+        task_id,
+        ANONYMOUS,
+        "submitted",
+    )
+    assert "backend_state" not in body
+    assert "s3cr3t" not in read[0].text
+
+
+@pytest.mark.parametrize("value", ["a:b", "a" * 65])
+async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
+    mcp, value: str
+) -> None:
+    async with over_http(mcp, {"Hotline-Agent": value}) as client:
+        with pytest.raises(MCPError) as refused:
+            await client.read_resource("task://tsk_1")
+        # Only task:// reads the caller: the skill is anyone's.
+        skill = await client.read_resource("skill://hotline/hotline/SKILL.md")
+    error = refused.value.error
+    assert (error.code, error.message) == (INVALID_REQUEST, BAD_AGENT)
+    assert value not in error.message
+    assert "context_id" in skill[0].text
+
+
+async def test_task_resource_is_not_found_for_another_caller(app) -> None:
+    hub = await app.resolve(Hub)
+    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
+    task_id = accepted.record.task_id
+    uri = f"task://{task_id}"
+    async with Client(app.server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(uri)
+    error = missing.value.error
+    assert (error.code, error.message, error.data) == (
+        INVALID_PARAMS,
+        f"Task '{task_id}' not found.",
+        {"uri": uri},
+    )
+
+
+# The hotline skill (MCP-21).
+
+
+async def test_the_hotline_skill_is_served(mcp) -> None:
+    async with Client(mcp.server) as client:
+        text = (await client.read_resource("skill://hotline/hotline/SKILL.md"))[0].text
+    assert text.startswith("---\nname: hotline\n")
+    for named in ("context_id", "decision", "get_task"):
+        assert named in text
+
+
+async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
+    """kubed-mcp's PLUG-72 reserves ``agent://`` for plugins (#7 serves the card under
+    another scheme)."""
+    async with Client(mcp.server) as client:
+        resources = [str(r.uri) for r in await client.list_resources()]
+        templates = [t.uri_template for t in await client.list_resource_templates()]
+    assert not [uri for uri in (*resources, *templates) if uri.startswith("agent://")]
+    assert "task://{task_id}" in templates
+    assert [p.namespace for p in mcp.plugins] == ["hotline"]

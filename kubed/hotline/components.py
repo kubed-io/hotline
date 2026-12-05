@@ -18,6 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kubed.mcp import Component
@@ -109,7 +110,13 @@ class HubComponent(Component):
 
 
 class McpComponent(Component):
-    """The MCP front door: three tools, two resources, what a caller is shown."""
+    """The MCP front door: three tools, ``task://``, the hotline skill, and what a
+    caller is shown.
+
+    The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
+    ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
+    resource of the server's own under ``agent://``.
+    """
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .caller import Caller, caller_of
@@ -123,7 +130,7 @@ class McpComponent(Component):
         resources.register(mcp)
         mcp.add_middleware(HotlineVisibility())
         mcp.instructions(instructions)
-        # TODO(kubed-io/hotline#6): MCP-21, the bundled hotline skill, as a plugin.
+        mcp.add_plugin(Path(__file__).parent / "plugin")
 
 
 class TasksComponent(Component):

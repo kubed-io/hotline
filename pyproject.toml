@@ -101,7 +101,8 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"kubed.hotline" = ["py.typed"]
+# plugin/ is the hotline skill (MCP-21): data, not a package, so it has no __init__.py.
+"kubed.hotline" = ["py.typed", "plugin/**/*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
