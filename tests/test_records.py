@@ -495,3 +495,31 @@ async def test_set_cursor_creates_a_missing_context(records) -> None:
     got = await records.context("alice", "assistant", "ctx_1")
     assert got is not None
     assert (got.latest_task_id, got.backend_cursor) == ("tsk_1", "resp_9")
+
+
+async def test_wait_on_a_settled_task_reads_it_once(records, monkeypatch) -> None:
+    t = task(state=TaskState.COMPLETED)
+    await records.create(t)
+    reads: list[str] = []
+    real_get = records._store.get
+
+    async def counting_get(key: str, *args: Any, **kwargs: Any) -> Any:
+        reads.append(key)
+        return await real_get(key, *args, **kwargs)
+
+    monkeypatch.setattr(records._store, "get", counting_get)
+    assert await records.wait(t.task_id, after=0, timeout=5) == t
+    assert reads.count(task_key(t.task_id)) == 1
+
+
+async def test_a_page_token_with_stray_characters_is_refused(records) -> None:
+    t = task()
+    await records.create(t)
+    token = records_module._token(t)
+    await records.list("alice", TaskQuery(agent="assistant", page_token=token))
+    with pytest.raises(
+        InvalidRequest, match="page_token is not one this server issued"
+    ):
+        await records.list(
+            "alice", TaskQuery(agent="assistant", page_token=token + "!")
+        )
