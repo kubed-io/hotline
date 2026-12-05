@@ -111,7 +111,7 @@ class HubComponent(Component):
 
 class McpComponent(Component):
     """The MCP front door: three tools, ``task://``, the hotline skill, and what a
-    caller is shown.
+    caller is shown and may call, an agent's own tool included.
 
     The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
     ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
@@ -120,6 +120,7 @@ class McpComponent(Component):
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .caller import Caller, caller_of
+        from .hub import Directory
         from .mcp import resources, tools
         from .mcp.instructions import instructions
         from .mcp.visibility import HotlineVisibility
@@ -128,7 +129,9 @@ class McpComponent(Component):
         mcp.transient(Caller, caller_of)
         tools.register(mcp)
         resources.register(mcp)
-        mcp.add_middleware(HotlineVisibility())
+        # The directory resolves on use, as ``Turns``'s Docket does: the container
+        # builds nothing at registration.
+        mcp.add_middleware(HotlineVisibility(lambda: mcp.resolve(Directory)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
 

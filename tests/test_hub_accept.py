@@ -22,6 +22,7 @@ from kubed.hotline.domain import (
     InvalidRequest,
     Message,
     PendingInput,
+    Selection,
     SendRequest,
     TaskNotAcceptingInput,
     TaskNotFound,
@@ -173,6 +174,20 @@ async def test_an_unknown_agent_is_refused(hub) -> None:
         "Unknown agent 'nobody'. Available agents: assistant. "
         "Call list_agents to inspect."
     )
+
+
+async def test_accept_is_scoped(hub, records) -> None:
+    with pytest.raises(UnknownAgent) as refused:
+        await hub.accept(
+            "alice",
+            SendRequest(to="assistant", message="hi"),
+            scope=Selection.parse("other"),
+        )
+    assert str(refused.value) == (
+        "Unknown agent 'assistant'. Available agents in this session's "
+        "Hotline-Agents selection: none. Call list_agents to inspect."
+    )
+    assert (await hub.list_tasks("alice", TaskQuery(agent="assistant"))).tasks == []
 
 
 async def test_an_offline_agent_is_refused(hub) -> None:

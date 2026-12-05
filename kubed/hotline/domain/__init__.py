@@ -24,6 +24,7 @@ from .errors import (
     DecisionRequired,
     HotlineError,
     InvalidRequest,
+    InvalidSelection,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
@@ -31,6 +32,7 @@ from .errors import (
 )
 from .ids import new_id, utc_now
 from .records import ContextRecord, TaskPage, TaskRecord
+from .selection import EVERY, AgentTool, Selection, SelectionItem
 from .states import (
     A2A_STATE,
     INTERRUPTED_STATES,
@@ -41,6 +43,7 @@ from .states import (
 
 __all__ = [
     "A2A_STATE",
+    "EVERY",
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
     "TERMINAL_STATES",
@@ -49,6 +52,7 @@ __all__ = [
     "AgentOffline",
     "AgentSkill",
     "AgentStatus",
+    "AgentTool",
     "Artifact",
     "ContextBusy",
     "ContextNotFound",
@@ -58,9 +62,12 @@ __all__ = [
     "DecisionRequired",
     "HotlineError",
     "InvalidRequest",
+    "InvalidSelection",
     "Message",
     "Part",
     "PendingInput",
+    "Selection",
+    "SelectionItem",
     "SendRequest",
     "TaskNotAcceptingInput",
     "TaskNotCancelable",

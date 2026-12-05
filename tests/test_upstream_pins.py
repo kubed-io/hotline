@@ -1,5 +1,6 @@
 """Pins on kubed-mcp 0.10 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
-and the MCP surface rely on (the plan's "Task 1 findings").
+and the MCP surface rely on, and what agent tools need (each plan's "Task 1
+findings": #6's, then #33's).
 
 Each test is one fact. When one fails, upstream moved: read the finding again before
 changing the code that relies on it. ``fastmcp.Client`` is the only in-process client
@@ -8,6 +9,7 @@ that runs the lifespan; kubed-mcp offers none, so these tests import it directly
 
 from __future__ import annotations
 
+import copy
 import inspect
 from datetime import timedelta
 from pathlib import Path
@@ -328,17 +330,26 @@ def _carrying() -> QuickMCP:
     )
 
 
-async def _call_over_http(mcp: QuickMCP, tool: str) -> Exception | None:
-    """Call ``tool`` over in-process HTTP, the client sending its own carried names;
-    the call's error, if any."""
+SPOOFED = {"Hotline-Carried-Task": "spoofed", "Hotline-Carried-Agent": "spoofed"}
+
+
+async def _call_over_http(
+    mcp: QuickMCP,
+    tool: str,
+    *,
+    url: str = "http://test/mcp",
+    headers: dict[str, str] | None = None,
+) -> Exception | None:
+    """Call ``tool`` over in-process HTTP at ``url``, the client sending ``headers``
+    (by default its own carried names); the call's error, if any."""
     asgi = mcp.server.http_app()
 
     def factory(**options: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **options)
 
     transport = StreamableHttpTransport(
-        "http://test/mcp",
-        headers={"Hotline-Carried-Task": "spoofed", "Hotline-Carried-Agent": "spoofed"},
+        url,
+        headers=SPOOFED if headers is None else headers,
         httpx_client_factory=factory,
     )
     async with asgi.router.lifespan_context(asgi), Client(transport) as client:
@@ -507,3 +518,266 @@ async def test_an_unknown_uri_is_resource_not_found() -> None:
         "Resource not found: 'nothing://here'",
         {"uri": "nothing://here"},
     )
+
+
+# What agent tools need (#33's "Task 1 findings").
+
+
+def _target(mcp: QuickMCP, seen: dict[str, Any]) -> None:
+    """A throwaway ``send_message``: ``to`` and ``message``, and it may run as a task."""
+
+    @mcp.tool(task=TaskConfig(mode="optional"), annotations={"readOnlyHint": False})
+    async def target(to: str, message: str, ctx: Context) -> str:
+        seen["tasked"] = ctx.is_background_task
+        return f"{to}:{message}"
+
+
+class _Rename(Middleware):
+    """Turns a call of ``alias`` into ``target`` with ``to`` bound, as Task 6's
+    ``_rewrite`` does."""
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        message = context.message
+        if message.name == "alias":
+            arguments = {**(message.arguments or {}), "to": "bound"}
+            context = context.copy(
+                message=message.model_copy(
+                    update={"name": "target", "arguments": arguments}
+                )
+            )
+        return await call_next(context)
+
+
+async def test_a_middleware_can_rename_a_call_before_the_tasks_extension() -> None:
+    """``context.copy(message=context.message.model_copy(update={"name": ...,
+    "arguments": ...}))`` in ``on_call_tool`` runs the named tool: FastMCP looks the
+    tool up after the chain, and the tasks extension reads the new name, so a tasks
+    client gets a task of the registered tool (#33: agent tools)."""
+    seen: dict[str, Any] = {}
+    mcp = _app(_Added(_Rename()))
+    _target(mcp, seen)
+
+    async with Client(mcp.server) as client:
+        task = await call_tool_task(client, "alias", {"message": "hi"})
+        tasked = (await task.result()).data
+        tasked_in_body = seen.pop("tasked")
+    async with Client(mcp.server, mode="legacy") as client:
+        plain = (await client.call_tool("alias", {"message": "hi"})).data
+
+    assert task.task_id
+    assert (tasked, tasked_in_body) == ("bound:hi", True)
+    assert (plain, seen["tasked"]) == ("bound:hi", False)
+
+
+class _Copied(Middleware):
+    """Lists a copy of ``target`` as ``alias``, without ``to``, as Task 6's
+    ``agent_tool`` does."""
+
+    async def on_list_tools(self, context: Any, call_next: Any) -> Any:
+        tools = list(await call_next(context))
+        target = next(tool for tool in tools if tool.name == "target")
+        parameters = copy.deepcopy(target.parameters)
+        del parameters["properties"]["to"]
+        parameters["required"].remove("to")
+        alias = target.model_copy(
+            update={
+                "name": "alias",
+                "title": "Alias",
+                "description": "Sends to the bound agent.",
+                "parameters": parameters,
+            }
+        )
+        return [*tools, alias]
+
+
+async def test_a_listing_may_hold_copies_of_a_registered_tool() -> None:
+    """``on_list_tools`` may return ``tool.model_copy(update={"name", "title",
+    "description", "parameters"})`` of a registered ``Tool``: it is listed as given,
+    with the original's annotations, output schema and task setting, so a
+    legacy-era listing shows its ``execution.taskSupport`` (#33: agent tools)."""
+    mcp = _app(_Added(_Copied()))
+    _target(mcp, {})
+
+    async with Client(mcp.server, mode="legacy") as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+    async with Client(mcp.server) as client:
+        modern = {tool.name: tool for tool in await client.list_tools()}
+
+    target, alias = tools["target"], tools["alias"]
+    assert (alias.title, alias.description) == ("Alias", "Sends to the bound agent.")
+    assert set(alias.input_schema["properties"]) == {"message"}
+    assert alias.input_schema["required"] == ["message"]
+    assert alias.output_schema == target.output_schema
+    assert alias.annotations == target.annotations
+    assert alias.execution.task_support == "optional"
+    assert modern["alias"].execution is None
+    # The registered tool is untouched: the copy's parameters are its own.
+    assert "to" in (await mcp.get_tool("target")).parameters["properties"]
+
+
+class _Lookup(Middleware):
+    """Records what the call's server answers for a name, and how many calls ran."""
+
+    def __init__(self) -> None:
+        self.found: dict[str, bool] = {}
+        self.calls = 0
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        self.calls += 1
+        server = context.fastmcp_context.fastmcp
+        for name in ("target", "alias", "get_task"):
+            self.found[name] = await server.get_tool(name) is not None
+        return await call_next(context)
+
+
+async def test_a_middleware_finds_a_registered_tool_by_name() -> None:
+    """``on_call_tool`` reaches the call's server as ``context.fastmcp_context`` and
+    its public ``fastmcp``, whose ``get_tool(name)`` is the registered ``Tool`` or
+    None, and runs no middleware: how Task 6's ``_rewrite`` tells a registered name
+    from an agent tool's (#33: agent tools)."""
+    lookup = _Lookup()
+    mcp = _app(_Added(lookup))
+    _target(mcp, {})
+
+    async with Client(mcp.server) as client:
+        await client.call_tool("target", {"to": "a", "message": "hi"})
+    direct = await mcp.server.call_tool("target", {"to": "a", "message": "hi"})
+
+    assert lookup.found == {"target": True, "alias": False, "get_task": True}
+    # One call each, the lookups included: get_tool reran no on_call_tool.
+    assert lookup.calls == 2
+    assert direct.structured_content == {"result": "a:hi"}
+
+
+async def test_a_worker_has_no_query_but_keeps_carried_headers() -> None:
+    """On a worker, ``request_values()`` is ``({}, headers)``: the query is lost, the
+    client's ``hotline-agents`` and ``hotline-tools`` headers are there, and so is
+    what ``carry`` wrote, read from the query while the request was live (#33: the
+    caller and the worker)."""
+    seen: dict[str, Any] = {}
+
+    def carry(request: Any) -> dict[str, str | None]:
+        return {
+            "hotline-carried-agents": request.query_params.get("agents"),
+            "hotline-carried-tools": request.query_params.get("tools"),
+        }
+
+    mcp = _app(carry=carry)
+
+    @mcp.tool(task=True)
+    async def tasked() -> str:
+        seen["values"] = request_values()
+        seen["worker"] = WORKER.get() is not None
+        return "ok"
+
+    error = await _call_over_http(
+        mcp,
+        "tasked",
+        url="http://test/mcp?tools=agents&agents=x&agent=foo",
+        headers={"Hotline-Agents": "a, ns/b", "Hotline-Tools": "agents"},
+    )
+
+    assert error is None
+    assert seen["worker"] is True
+    query, headers = seen["values"]
+    assert query == {}
+    assert headers["hotline-agents"] == ["a, ns/b"]
+    assert headers["hotline-tools"] == ["agents"]
+    assert headers["hotline-carried-agents"] == ["x"]
+    assert headers["hotline-carried-tools"] == ["agents"]
+
+
+async def test_the_config_is_never_reloaded() -> None:
+    """kubed-mcp 0.10 loads the config once: ``QuickMCP.config`` has no setter, is
+    the same object while serving, and no public name reloads it. So no agent
+    appears or goes while serving (#33: MCP-28, ruling 1's exception does not
+    apply)."""
+    mcp = _app()
+    loaded = mcp.config
+
+    async with Client(mcp.server) as client:
+        await client.list_tools()
+        serving = mcp.config
+
+    assert type(mcp).config.fset is None
+    assert serving is loaded
+    assert [name for name in dir(mcp) if "reload" in name.lower()] == []
+
+
+async def test_fastmcp_declares_tools_list_changed() -> None:
+    """FastMCP declares ``tools.listChanged``, on both eras, whatever the server
+    sends: legacy from its default ``NotificationOptions``, 2026-07-28 from its
+    ``subscriptions/listen`` handler. kubed-mcp offers no public way to turn it off
+    (#33: ruling 1's "declares no ``tools.listChanged``" can't hold)."""
+    mcp = _app()
+
+    async with Client(mcp.server) as client:
+        modern = client.server_capabilities.tools
+    async with Client(mcp.server, mode="legacy") as client:
+        legacy = client.initialize_result.capabilities.tools
+
+    assert (modern.list_changed, legacy.list_changed) == (True, True)
+
+
+@pytest.mark.filterwarnings("ignore:coroutine .* was never awaited:RuntimeWarning")
+async def test_instructions_are_called_sync(caplog: pytest.LogCaptureFixture) -> None:
+    """``mcp.instructions(fn)`` calls ``fn(delivery)`` and never awaits it: an async
+    ``fn`` gives a coroutine, which is logged at error, and the server's built
+    instructions stay. A sync ``fn`` runs inside the handshake, so it reads the
+    request (``caller_of()``) and ``mcp.config`` (#33: instructions)."""
+    mcp = create_app()
+    seen: dict[str, Any] = {}
+
+    async def written(delivery: Any) -> str:
+        return "async"
+
+    mcp.instructions(written)
+    async with Client(mcp.server) as client:
+        async_text = client.instructions
+
+    def read(delivery: Any) -> str:
+        seen["values"] = request_values()
+        seen["config"] = mcp.config
+        return "sync"
+
+    mcp.instructions(read)
+    async with Client(mcp.server) as client:
+        sync_text = client.instructions
+
+    assert async_text == mcp.server.instructions
+    assert "instructions gave coroutine, not a string" in caplog.text
+    assert sync_text == "sync"
+    assert seen["config"] is mcp.config
+    # In-memory: no HTTP request, so no values. Over HTTP they are the handshake's.
+    assert seen["values"] is None
+
+
+class _Refuse(Middleware):
+    """Refuses every call and listing as an invalid params error."""
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        raise MCPError(INVALID_PARAMS, "Hotline-Agents item 1 must be …")
+
+    async def on_list_tools(self, context: Any, call_next: Any) -> Any:
+        raise MCPError(INVALID_PARAMS, "Hotline-Agents item 1 must be …")
+
+
+async def test_an_mcp_error_from_on_call_tool_reaches_the_client() -> None:
+    """``MCPError(INVALID_PARAMS, text)`` raised in ``on_call_tool`` (or
+    ``on_list_tools``) reaches the client as a JSON-RPC error, code -32602, with the
+    text as written, never as a tool error (#33: MCP-23's refusals)."""
+    mcp = _app(_Added(_Refuse()))
+    _target(mcp, {})
+
+    async with Client(mcp.server) as client:
+        with pytest.raises(MCPError) as called:
+            await client.call_tool("target", {"to": "a", "message": "hi"})
+        with pytest.raises(MCPError) as listed:
+            await client.list_tools()
+
+    for refused in (called.value.error, listed.value.error):
+        assert (refused.code, refused.message) == (
+            INVALID_PARAMS,
+            "Hotline-Agents item 1 must be …",
+        )
+    assert INVALID_PARAMS == -32602

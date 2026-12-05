@@ -17,6 +17,10 @@ class InvalidRequest(HotlineError):
     decision with no task, an input that isn't pending."""
 
 
+class InvalidSelection(InvalidRequest):
+    """The ``Hotline-Agents`` header doesn't follow the grammar (MCP-23)."""
+
+
 class UnknownAgent(HotlineError):
     """No agent of that name is in the directory."""
 

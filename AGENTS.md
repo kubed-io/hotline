@@ -109,4 +109,6 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A backend failure shows the caller only `the agent's backend failed (<Type>)`.** The traceback is logged, redacted with the agent's secrets (CFG-2).
 - **Docket resolves only while serving.** `Turns` resolves it per use; nothing else takes `Docket` at construction.
 - **Hotline serves no `agent://`.** kubed-mcp's PLUG-72 reserves it for plugins and the `hotline` skill is one; #7 picks the card's scheme. `task://` is unchanged.
+- **An agent tool is never registered.** `HotlineVisibility` copies `send_message`'s `Tool` per selected agent, and rewrites the call to `send_message` with `to` set before the tasks extension. Matching, naming and the unknown-agent text are `Directory`'s (`select`, `unknown`).
+- **A worker has no query string.** The mode and the selection reach it through the carry (`hotline-carried-tools`, `hotline-carried-agents`), as the agent does.
 - **Tests import shared fakes as `tests.fakes`** (`pythonpath = ["."]` in `pyproject`, so bare `pytest` finds them). They may import `fastmcp.Client`, `fastmcp.client.transports` and `fastmcp_tasks.client` directly, for the in-process client only: kubed-mcp ships no client. Production code still goes through `kubed.mcp`.

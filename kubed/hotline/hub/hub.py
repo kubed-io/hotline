@@ -41,6 +41,7 @@ from ..backends import (
 from ..backends.sanitize import redact, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
+    EVERY,
     TERMINAL_STATES,
     ContextBusy,
     ContextNotFound,
@@ -50,6 +51,7 @@ from ..domain import (
     InvalidRequest,
     Message,
     Part,
+    Selection,
     SendRequest,
     TaskNotAcceptingInput,
     TaskNotCancelable,
@@ -219,7 +221,12 @@ class Hub:
         return min(max(wait_seconds, 0), self.settings.max_wait)
 
     async def accept(
-        self, caller: str, request: SendRequest, *, task_id: str | None = None
+        self,
+        caller: str,
+        request: SendRequest,
+        *,
+        task_id: str | None = None,
+        scope: Selection = EVERY,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -228,13 +235,16 @@ class Hub:
         it is. For an answer it names only the request's message, by which a
         redelivered answer finds itself.
 
+        ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
+        outside it is unknown, an answer's too.
+
         A new task on a conversation claims it first (``claim_context``), so of two
         senders on one conversation one is accepted and the other is ``ContextBusy``.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
         """
-        card = await self.directory.require(request.to)
+        card = await self.directory.require(request.to, scope=scope)
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
@@ -783,6 +793,7 @@ class Hub:
         *,
         wait: float | None = None,
         accepted: Callable[[TaskRecord], None] | None = None,
+        scope: Selection = EVERY,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
@@ -794,7 +805,7 @@ class Hub:
         conversation until it expired: the task is failed, best effort, and the
         queue's error raised.
         """
-        a = await self.accept(caller, request)
+        a = await self.accept(caller, request, scope=scope)
         if accepted is not None:
             accepted(a.record)
         task_id = a.record.task_id

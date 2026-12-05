@@ -7,13 +7,15 @@ from starlette.requests import Request
 
 from kubed.hotline.caller import (
     CARRIED_AGENT,
+    CARRIED_AGENTS,
     CARRIED_TASK,
+    CARRIED_TOOLS,
     Caller,
     caller_of,
     carried,
     carried_task,
 )
-from kubed.hotline.domain import InvalidRequest
+from kubed.hotline.domain import EVERY, InvalidRequest, InvalidSelection, Selection
 
 pytestmark = pytest.mark.unit
 
@@ -98,3 +100,71 @@ def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> No
         assert carried_task() == "tsk_carried"
     finally:
         WORKER.reset(token)
+
+
+def test_the_selection_header_beats_the_query() -> None:
+    request = _request({"Hotline-Agents": "a"}, "agents=b")
+    assert caller_of(request).agents == Selection.parse("a")
+    assert caller_of(_request(query="agents=b")).agents == Selection.parse("b")
+    assert caller_of(_request()).agents == EVERY
+
+
+def test_the_query_form() -> None:
+    request = _request(query="tools=agents&agents=x&agent=foo")
+    assert caller_of(request) == Caller(
+        agent="foo", tools="agents", agents=Selection.parse("x")
+    )
+
+
+def test_a_bad_selection_is_refused() -> None:
+    with pytest.raises(InvalidSelection):
+        caller_of(_request({"Hotline-Agents": "a:b"}))
+
+
+def test_carried_keeps_the_mode_and_selection() -> None:
+    held = carried(_request(query="tools=agents&agents=x"))
+    assert held[CARRIED_TOOLS] == "agents"
+    assert held[CARRIED_AGENTS] == "x"
+    bare = carried(_request())
+    assert bare[CARRIED_TOOLS] is None
+    assert bare[CARRIED_AGENTS] is None
+
+
+def test_a_worker_reads_the_carried_mode_and_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kubed.mcp import request as request_module
+    from kubed.mcp.container import WORKER
+
+    headers = {CARRIED_TOOLS: "agents", CARRIED_AGENTS: "x"}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        caller = caller_of()
+        assert caller.tools == "agents"
+        assert caller.agents == Selection.parse("x")
+    finally:
+        WORKER.reset(token)
+    # An absent carried value is the default.
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: {})
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        caller = caller_of()
+        assert (caller.tools, caller.agents) == ("directory", EVERY)
+    finally:
+        WORKER.reset(token)
+    # The plain headers are the request's, not the worker's: ignored there.
+    plain = {"hotline-tools": "off", "hotline-agents": "x"}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        caller = caller_of()
+        assert (caller.tools, caller.agents) == ("directory", EVERY)
+    finally:
+        WORKER.reset(token)
+
+
+def test_a_live_request_ignores_carried_mode_and_selection() -> None:
+    request = _request({CARRIED_TOOLS: "agents", CARRIED_AGENTS: "x"})
+    caller = caller_of(request)
+    assert (caller.tools, caller.agents) == ("directory", EVERY)

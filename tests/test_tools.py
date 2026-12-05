@@ -646,3 +646,186 @@ async def test_get_task_cancel(mcp_hub, scripted) -> None:
 async def mcp_hub(app, hub: Hub) -> tuple[Any, Hub]:
     """The app whose tools are called, and its hub (``hub``'s fakes installed)."""
     return app, hub
+
+
+# The Hotline-Agents selection (MCP-24) and via (MCP-11).
+
+LIST_AGENTS_SCHEMA: dict[str, Any] = {
+    "additionalProperties": False,
+    "properties": {
+        "status": {
+            "default": "online",
+            "description": "Which agents to list, by status.",
+            "enum": ["online", "busy", "offline", "all"],
+            "type": "string",
+        },
+        "kind": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "Only agents of this kind, such as openai_responses.",
+        },
+    },
+    "type": "object",
+}
+SEND_MESSAGE_SCHEMA: dict[str, Any] = {
+    "additionalProperties": False,
+    "properties": {
+        "to": {
+            "description": "The agent's name, from list_agents.",
+            "type": "string",
+        },
+        "message": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "The text to send. Required unless decision is given; "
+            "with a decision, the reason given to the agent.",
+        },
+        "context_id": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "Continue this conversation: the context_id an earlier "
+            "reply from the same agent returned. Omit to start a new one.",
+        },
+        "task_id": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "The task a decision answers. Only with decision.",
+        },
+        "decision": {
+            "anyOf": [
+                {"enum": ["approve", "reject"], "type": "string"},
+                {"type": "null"},
+            ],
+            "default": None,
+            "description": "Answer a task that is waiting for approval.",
+        },
+        "input_id": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "Which pending input the decision answers. Needed only "
+            "when the task has more than one.",
+        },
+        "wait_seconds": {
+            "anyOf": [{"minimum": 0, "type": "number"}, {"type": "null"}],
+            "default": None,
+            "description": "How long to wait for the reply before returning a task "
+            "that is still working. Defaults to the server's.",
+        },
+    },
+    "required": ["to"],
+    "type": "object",
+}
+
+
+@pytest.fixture
+def scoped(app, scripted: Scripted):
+    """The app, ``scripted`` answering for every agent, to serve over HTTP."""
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app.override(OpenAIResponsesBackend, scripted)
+    return app
+
+
+async def test_list_agents_lists_only_the_selection(scoped) -> None:
+    from tests.test_visibility import over_http
+
+    async with over_http(scoped, {"Hotline-Agents": "assistant"}) as client:
+        selected = await client.call_tool("list_agents", {"status": "all"})
+    async with over_http(scoped) as client:
+        every = await client.call_tool("list_agents", {"status": "all"})
+    assert [a["name"] for a in selected.structured_content["agents"]] == ["assistant"]
+    assert [a["name"] for a in every.structured_content["agents"]] == [
+        "assistant",
+        "reviewer",
+    ]
+
+
+async def test_send_message_outside_the_selection_is_unknown(
+    scoped, scripted, records
+) -> None:
+    """MCP-24: the text names the selection, and no task is created."""
+    from tests.test_visibility import over_http
+
+    headers = {"Hotline-Agents": "assistant", "Hotline-Tasks": "off"}
+    async with over_http(scoped, headers) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("send_message", {"to": "reviewer", "message": "hi"})
+    assert str(refused.value) == (
+        "Unknown agent 'reviewer'. Available agents in this session's "
+        "Hotline-Agents selection: assistant. Call list_agents to inspect."
+    )
+    assert scripted.sent == []
+    assert (await records.list(ANONYMOUS, TaskQuery(agent="assistant"))).tasks == []
+
+
+async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.domain import Selection
+    from kubed.hotline.mcp.tools import via_of
+
+    _, hub = mcp_hub
+    chosen = Selection.parse("assistant")
+    agents = Caller(tools="agents", agents=chosen)
+    assert await via_of(hub, agents, "assistant") == "assistant"
+    assert await via_of(hub, agents, "default/assistant") == "assistant"
+    assert await via_of(hub, agents, "reviewer") == "send_message"
+    directory = Caller(tools="directory", agents=chosen)
+    assert await via_of(hub, directory, "assistant") == "send_message"
+    assert await via_of(hub, Caller(tools="agents"), "assistant") == "assistant"
+    aliased = Caller(tools="agents", agents=Selection.parse("helper=assistant"))
+    assert await via_of(hub, aliased, "assistant") == "helper"
+
+
+async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
+    scoped, scripted
+) -> None:
+    """tools/call of send_message works in every mode; the answer tells the model to
+    call the tool it sees."""
+    from tests.test_visibility import over_http
+
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
+    ]
+    headers = {
+        "Hotline-Tools": "agents",
+        "Hotline-Agents": "assistant",
+        "Hotline-Tasks": "off",
+    }
+    async with over_http(scoped, headers) as client:
+        result = await client.call_tool(
+            "send_message", {"to": "assistant", "message": "deploy"}
+        )
+    out = result.structured_content
+    assert out["status_message"] == (
+        f"Waiting for approval: call assistant(task_id='{out['task_id']}', "
+        "decision='approve'|'reject')."
+    )
+
+
+async def test_the_input_schemas_are_unchanged(mcp) -> None:
+    tools = {t.name: t for t in await mcp.server.list_tools()}
+    assert tools["list_agents"].parameters == LIST_AGENTS_SCHEMA
+    assert tools["send_message"].parameters == SEND_MESSAGE_SCHEMA
+
+
+async def test_a_bad_header_read_in_send_message_is_a_tool_error(
+    mcp_hub, monkeypatch
+) -> None:
+    """The caller is read inside ``refusals()``: HotlineVisibility refuses a bad
+    header first over HTTP, so the body's own read is tested with it patched."""
+    from kubed.hotline.domain import InvalidSelection
+    from kubed.hotline.mcp import tools
+
+    text = (
+        "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name "
+        "or namespace/*."
+    )
+
+    def refuse() -> None:
+        raise InvalidSelection(text)
+
+    monkeypatch.setattr(tools, "caller_of", refuse)
+    _, hub = mcp_hub
+    with pytest.raises(ToolError) as refused:
+        await tools.send_message(hub, None, to="assistant", message="hi")
+    assert str(refused.value) == text
