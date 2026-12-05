@@ -426,6 +426,75 @@ async def test_status_message_is_redacted_for_any_backend(guarded, scripted) -> 
     assert done.status_message == "failed: https://***@x.example.com ***"
 
 
+@pytest.fixture
+async def sas(engine, scripted: Scripted, monkeypatch) -> Hub:
+    """A hub whose agent's URL holds a credential given to it as a ``params`` env."""
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    monkeypatch.setenv("SIG", "sv-secret-sig")
+    app = create_app(
+        {
+            **engine,
+            "backends": [
+                {
+                    "name": "main",
+                    "kind": "openai_responses",
+                    "url": "http://agents.example.com/{name}/responses?sig={sig}",
+                }
+            ],
+            "agents": [
+                {
+                    "name": "assistant",
+                    "description": "A general assistant.",
+                    "backend": "main",
+                    "params": {"sig": {"env": "SIG"}},
+                }
+            ],
+        }
+    )
+    app.override(OpenAIResponsesBackend, scripted)
+    app.override(Docket, FakeDocket())
+    return await app.resolve(Hub)
+
+
+async def test_a_params_credential_is_redacted_from_logs_and_the_record(
+    sas, scripted, caplog
+) -> None:
+    url = "http://agents.example.com/assistant/responses?sig=sv-secret-sig"
+    scripted.raises = RuntimeError(f"connect to {url} failed")
+    record = await new_task(sas)
+    with caplog.at_level(logging.DEBUG):
+        done = await run(sas, record.task_id)
+    assert done.state == TaskState.FAILED
+    assert "sv-secret-sig" not in (done.status_message or "")
+    assert "sv-secret-sig" not in caplog.text
+    assert "sig=***" in caplog.text
+
+
+async def test_a_params_credential_in_progress_is_stored_redacted(
+    sas, scripted, monkeypatch
+) -> None:
+    records = sas._records
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("done")]
+    monkeypatch.setattr(scripted, "send", streaming(scripted, "at sv-secret-sig"))
+    record = await new_task(sas)
+    turn = asyncio.ensure_future(run(sas, record.task_id))
+
+    async def reported() -> bool:
+        stored = await records.get(record.task_id)
+        return stored is not None and stored.status_message is not None
+
+    await until(reported)
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.status_message == "at ***"
+    scripted.gate.set()
+    await turn
+
+
 async def test_a_raising_backend_fails_the_task_safely(guarded, scripted) -> None:
     """Review Focus 4: the exception's text never reaches the record."""
     scripted.raises = RuntimeError("https://u:p@h sk-1")

@@ -205,7 +205,7 @@ async def test_a_busy_store_is_a_tool_error_naming_no_value(
     monkeypatch.setattr(records, "create", conflict)
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
         await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
-    assert str(refused.value) == "Hotline's store is busy; send again."
+    assert str(refused.value) == "Hotline's store is busy; try again."
     assert refused.value.__cause__ is None
     assert "tsk_secretkey" not in caplog.text
 
@@ -215,11 +215,12 @@ async def test_a_busy_store_is_a_tool_error_naming_no_value(
     [
         (
             StoreUnavailable("the store at store.example.com:6379 can't be reached"),
-            "Hotline's store can't be reached; send again.",
+            "Hotline's store can't be reached; poll get_task(task_id='{id}').",
         ),
         (
             ConnectionError("Error connecting to queue.example.com:6379."),
-            "Hotline couldn't take the call (ConnectionError); send again.",
+            "Hotline couldn't finish the call (ConnectionError); "
+            "poll get_task(task_id='{id}').",
         ),
     ],
 )
@@ -227,7 +228,7 @@ async def test_a_turn_that_cant_be_queued_is_a_tool_error_naming_no_value(
     mcp_hub, docket, monkeypatch, error, text
 ) -> None:
     """Important 2: Docket's or the store's own text names a host; the caller reads a
-    fixed text."""
+    fixed text. The task exists by then (failed, unqueued), so the text names it."""
     app, _ = mcp_hub
 
     def add(function: Any, *, key: str) -> Any:
@@ -239,8 +240,104 @@ async def test_a_turn_that_cant_be_queued_is_a_tool_error_naming_no_value(
     monkeypatch.setattr(docket, "add", add)
     with pytest.raises(ToolError) as refused:
         await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
-    assert str(refused.value) == text
+    stored = await only_task(app)
+    assert str(refused.value) == text.format(id=stored.task_id)
     assert "example.com" not in str(refused.value)
+    assert "send again" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (
+            StoreConflict("hotline:task:tsk_secretkey"),
+            "Hotline's store is busy; poll get_task(task_id='{id}').",
+        ),
+        (
+            StoreUnavailable("the store at store.example.com:6379 can't be reached"),
+            "Hotline's store can't be reached; poll get_task(task_id='{id}').",
+        ),
+        (
+            RuntimeError("store.example.com went away"),
+            "Hotline couldn't finish the call (RuntimeError); "
+            "poll get_task(task_id='{id}').",
+        ),
+    ],
+)
+async def test_a_store_error_after_the_start_names_the_task_to_poll(
+    mcp_hub, records, monkeypatch, caplog, error, text
+) -> None:
+    """#35 1: once the task exists and its turn is queued, a failure while waiting
+    names the task to poll, never "send again", which would start a second one."""
+    app, _ = mcp_hub
+
+    async def wait(task_id: str, *, after: int, timeout: float) -> Any:
+        raise error
+
+    monkeypatch.setattr(records, "wait", wait)
+    with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+    stored = await only_task(app)
+    assert stored.state == TaskState.SUBMITTED, "the turn is queued, still to run"
+    assert str(refused.value) == text.format(id=stored.task_id)
+    assert "send again" not in str(refused.value)
+    assert "example.com" not in str(refused.value)
+    assert "tsk_secretkey" not in caplog.text
+    assert refused.value.__cause__ is None
+
+
+async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
+    hub, records, monkeypatch
+) -> None:
+    """#35 1, path A: the claim's write fails after ``accept`` created the task."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    async def update(task_id: str, change: Any) -> Any:
+        raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
+
+    monkeypatch.setattr(records, "update", update)
+    with pytest.raises(ToolError) as refused:
+        await deliver(
+            hub,
+            Caller(agent="alice"),
+            Beats(),  # type: ignore[arg-type]
+            SendRequest(to="assistant", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        )
+    page = await hub.list_tasks("alice", TaskQuery(agent="assistant"))
+    [stored] = page.tasks
+    assert str(refused.value) == (
+        f"Hotline's store can't be reached; poll get_task(task_id='{stored.task_id}')."
+    )
+
+
+async def test_a_store_error_before_a_task_exists_reads_try_again(
+    mcp_hub, records, monkeypatch
+) -> None:
+    """#35 1: get_task and list_agents never created a task; neither did a send
+    refused before ``accept`` wrote one."""
+    app, hub = mcp_hub
+    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+
+    async def get(task_id: str) -> Any:
+        raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
+
+    monkeypatch.setattr(records, "get", get)
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
+    assert str(refused.value) == "Hotline's store can't be reached; try again."
+
+    async def cards(**kwargs: Any) -> Any:
+        raise ConnectionError("Error connecting to store.example.com:6379.")
+
+    monkeypatch.setattr(hub.directory, "cards", cards)
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool("list_agents", {})
+    assert str(refused.value) == (
+        "Hotline couldn't take the call (ConnectionError); try again."
+    )
 
 
 async def test_a_raising_backend_is_a_failed_task_not_a_tool_error(
@@ -474,6 +571,7 @@ async def test_tasks_cancel_cancels_a_path_a_turn(served, scripted) -> None:
         after = await records.get(stored.task_id)
     assert after is not None
     assert after.runner_key is None
+    assert after.status_message == "cancelled by the caller", "#35 3: it says why"
     assert scripted.cancelled == [stored.task_id]
     assert enqueued == []
 

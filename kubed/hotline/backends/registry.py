@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from ..domain import AgentCapabilities
 from .base import (
@@ -53,7 +53,11 @@ def resolve(
                 f"agent {entry.name}: {key} is not a per-agent setting of "
                 f"{backend.kind}"
             )
-    values = {"name": entry.name, "namespace": entry.namespace, **entry.params}
+    params = {
+        key: value.get_secret_value() if isinstance(value, SecretStr) else value
+        for key, value in entry.params.items()
+    }
+    values = {"name": entry.name, "namespace": entry.namespace, **params}
     data: dict[str, Any] = {
         **dict(backend),
         **extras,
