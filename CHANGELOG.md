@@ -20,15 +20,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `send_message` delivers a message to a configured agent and returns its reply, or a task to poll with `get_task`; approvals are answered with `decision`.
+- MCP clients that support tasks get `send_message` as an MCP task, with progress every 5 seconds and `tasks/cancel`.
+- The `task://<task_id>` resource, and a bundled `hotline` skill.
+- `Hotline-Tools: directory | agents | off` chooses whether the model sees Hotline's tools, and `Hotline-Tasks: off` keeps calls synchronous.
+- `Hotline-Tools: agents` shows each selected agent as a tool of its own, which sends to that agent as `send_message` does.
+- `Hotline-Agents` (or `?agents=`) scopes a session to some agents, with aliases (`reviewer=ns/name`) and whole namespaces (`ns/*`).
+- Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
+- `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
-- `hotline check` and `hotline schema` commands, and logging, store and telemetry flags (see `hotline --help`).
+- A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
+- The config's JSON Schema at `generated/config.schema.json`, for editors, beside the OpenAPI document at `generated/openapi.yaml`.
 
 ### Changed
 
+- The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
+- A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
+- The `agent://{name}` resource is no longer listed: Agent Cards move to a new URI with A2A (#7).
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.
 - hotline reads kubed-mcp's settings from the environment, `REDIS_*` included: beside a Kubernetes Service named `redis`, set `enableServiceLinks: false` or its injected `REDIS_PORT` stops the boot.
+- A backend that times out reading or writing fails its task with "the agent took too long to answer", not "lost the connection to the agent".
 
 ## [0.1.0] - 2026-12-02
 

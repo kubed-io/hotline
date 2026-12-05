@@ -1,0 +1,307 @@
+"""The directory: each configured agent's card, and MCP-9's agent checks."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, ClassVar, Literal
+
+import pytest
+
+from kubed.hotline.backends import (
+    BACKENDS,
+    Backend,
+    BackendRegistry,
+    HttpBackendConfig,
+    TurnResult,
+    discover,
+)
+from kubed.hotline.config import AgentEntry
+from kubed.hotline.domain import (
+    AgentCapabilities,
+    AgentOffline,
+    AgentSkill,
+    InvalidSelection,
+    Selection,
+    TaskState,
+    UnknownAgent,
+)
+from kubed.hotline.hub import Directory
+from kubed.hotline.main import create_app
+
+pytestmark = pytest.mark.unit
+
+BACKEND: dict[str, Any] = {
+    "name": "main",
+    "kind": "openai_responses",
+    "url": "http://agents.example.com/{namespace}/{name}/responses",
+}
+
+
+def agent(name: str, namespace: str = "default", **more: Any) -> dict[str, Any]:
+    return {
+        "name": name,
+        "namespace": namespace,
+        "description": f"{name} in {namespace}.",
+        "backend": "main",
+        **more,
+    }
+
+
+ROSTER = [
+    agent("assistant"),
+    agent("reviewer", enabled=False),
+    agent("assistant", "ops"),
+]
+
+
+async def directory(agents: list[dict[str, Any]], backend=BACKEND) -> Directory:
+    return await create_app({"backends": [backend], "agents": agents}).resolve(
+        Directory
+    )
+
+
+def addresses(cards) -> list[str]:
+    return [f"{card.namespace}/{card.name}" for card in cards]
+
+
+class PlainConfig(HttpBackendConfig):
+    kind: Literal["plain"]
+
+
+class PlainBackend(Backend[PlainConfig]):
+    kind: ClassVar[str] = "plain"
+    config = PlainConfig
+    capabilities = AgentCapabilities(streaming=False, approvals=False)
+
+    async def send(self, agent, task, text, *, progress=None) -> TurnResult:
+        return TurnResult(state=TaskState.COMPLETED, status_message=text)
+
+
+async def never(kind):
+    pytest.fail("the directory must not build a backend")
+
+
+async def test_cards_are_in_config_order_and_filtered() -> None:
+    d = await directory(ROSTER)
+    assert addresses(await d.cards()) == ["default/assistant", "ops/assistant"]
+    assert addresses(await d.cards(status="all")) == [
+        "default/assistant",
+        "default/reviewer",
+        "ops/assistant",
+    ]
+    assert addresses(await d.cards(status="offline")) == ["default/reviewer"]
+    assert await d.cards(status="busy") == []
+    assert addresses(await d.cards(kind="openai_responses")) == [
+        "default/assistant",
+        "ops/assistant",
+    ]
+    assert await d.cards(kind="nope") == []
+
+
+async def test_a_card_is_dom_1s() -> None:
+    d = await directory([agent("assistant")], {**BACKEND, "stream": True})
+    card = await d.card("assistant")
+    assert card.title == "assistant"
+    assert card.namespace == "default"
+    assert card.kind == "openai_responses"
+    assert card.status == "online"
+    assert card.skills == [
+        AgentSkill(id="default", name="assistant", description="assistant in default.")
+    ]
+    assert card.capabilities == AgentCapabilities(
+        streaming=True, multi_turn=True, approvals=True, push_notifications=False
+    )
+    assert card.metadata == {"backend_streaming": True}
+
+
+async def test_configured_skills_replace_the_default() -> None:
+    skill = {"id": "review", "name": "Review", "description": "Reviews."}
+    d = await directory([agent("assistant", title="Helper", skills=[skill])])
+    card = await d.card("assistant")
+    assert card.title == "Helper"
+    assert card.skills == [AgentSkill(**skill)]
+
+
+async def test_streaming_is_offered_whatever_the_kind_does() -> None:
+    with BACKENDS.add("plain", PlainBackend):
+        registry = BackendRegistry(
+            [PlainConfig(name="p", kind="plain", url="http://x.example.com")],
+            [AgentEntry(name="a", description="A.", backend="p")],
+            discover(),
+            build=never,
+        )
+        card = await Directory(registry).card("a")
+    assert card.capabilities.streaming is True
+    assert card.capabilities.approvals is False
+    assert card.metadata == {}
+    assert PlainBackend.capabilities.streaming is False
+
+
+@pytest.mark.parametrize("backend_streams", [False, None])
+async def test_a_backend_that_does_not_stream_still_offers_streaming(
+    backend_streams: bool | None,
+) -> None:
+    """DOM-3: the card offers streaming whatever the backend does; whether it does
+    is ``metadata.backend_streaming``."""
+    backend = BACKEND if backend_streams is None else {**BACKEND, "stream": False}
+    card = await (await directory([agent("assistant")], backend)).card("assistant")
+    assert card.capabilities.streaming is True
+    assert card.metadata == {"backend_streaming": False}
+
+
+@pytest.mark.parametrize(
+    ("asked", "namespace"),
+    [
+        ("assistant", "default"),
+        ("default/assistant", "default"),
+        ("ops/assistant", "ops"),
+    ],
+)
+async def test_card_takes_an_address(asked: str, namespace: str) -> None:
+    card = await (await directory(ROSTER)).card(asked)
+    assert (card.namespace, card.name) == (namespace, "assistant")
+
+
+@pytest.mark.parametrize("asked", ["nope", "ops/nope", "a/b/assistant", ""])
+async def test_an_unknown_agent_names_the_available_ones(asked: str) -> None:
+    d = await directory(ROSTER)
+    with pytest.raises(UnknownAgent) as caught:
+        await d.card(asked)
+    assert str(caught.value) == (
+        f"Unknown agent '{asked}'. Available agents: assistant, ops/assistant. "
+        "Call list_agents to inspect."
+    )
+
+
+async def test_with_no_agent_online_none_is_available() -> None:
+    d = await directory([agent("x", enabled=False)])
+    with pytest.raises(UnknownAgent) as caught:
+        await d.card("y")
+    assert str(caught.value).endswith(
+        "Available agents: none. Call list_agents to inspect."
+    )
+
+
+async def test_require_refuses_an_offline_agent() -> None:
+    d = await directory(ROSTER)
+    with pytest.raises(AgentOffline) as caught:
+        await d.require("reviewer")
+    assert str(caught.value) == "Agent 'reviewer' is currently offline."
+    assert (await d.card("reviewer")).status == "offline"
+    assert (await d.require("ops/assistant")).namespace == "ops"
+
+
+async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
+    result = await mcp.server.call_tool("list_agents", {})
+    listed = result.structured_content["agents"]
+    assert [(a["namespace"], a["name"]) for a in listed] == [("default", "assistant")]
+    body = (await http.get("/agents")).json()
+    assert [a["name"] for a in body["agents"]] == ["assistant", "reviewer"]
+
+
+# The Hotline-Agents selection (MCP-23 to MCP-25).
+
+
+async def tools(d: Directory, header: str | None = None) -> list[tuple[str, str]]:
+    chosen = await d.select(Selection.parse(header))
+    return [(t.tool, f"{t.card.namespace}/{t.card.name}") for t in chosen]
+
+
+async def test_select_every_agent_by_name() -> None:
+    d = await directory([*ROSTER[:2], agent("other", "ops")])
+    assert await tools(d) == [
+        ("assistant", "default/assistant"),
+        ("reviewer", "default/reviewer"),
+        ("other", "ops/other"),
+    ]
+
+
+async def test_select_by_address_name_and_namespace() -> None:
+    d = await directory(
+        [agent("a", "x"), agent("b"), agent("c", "y"), agent("d", "y"), agent("e", "z")]
+    )
+    assert await tools(d, "x/a, b, y/*") == [
+        ("a", "x/a"),
+        ("b", "default/b"),
+        ("c", "y/c"),
+        ("d", "y/d"),
+    ]
+
+
+async def test_an_item_matching_nothing_adds_nothing() -> None:
+    d = await directory([agent("a"), agent("b")])
+    assert await tools(d, "a, nobody, nowhere/*") == [("a", "default/a")]
+
+
+async def test_an_alias_names_the_tool() -> None:
+    d = await directory([agent("a", "x"), agent("b", "x")])
+    assert await tools(d, "reviewer=x/a") == [("reviewer", "x/a")]
+
+
+async def test_an_alias_beats_a_wildcard() -> None:
+    d = await directory([agent("a", "ns"), agent("b", "ns")])
+    assert await tools(d, "r=ns/a, ns/*") == [("r", "ns/a"), ("b", "ns/b")]
+    assert await tools(d, "ns/*, r=ns/a") == [("r", "ns/a"), ("b", "ns/b")]
+
+
+async def test_two_aliases_for_one_agent_are_refused() -> None:
+    d = await directory([agent("a")])
+    with pytest.raises(InvalidSelection) as caught:
+        await d.select(Selection.parse("r=a, s=a"))
+    assert str(caught.value) == (
+        "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
+    )
+
+
+async def test_shared_names_become_namespace_name() -> None:
+    d = await directory([agent("a", "x"), agent("a", "y")])
+    assert await tools(d) == [("x__a", "x/a"), ("y__a", "y/a")]
+    assert await tools(d, "r=x/a, y/a") == [("r", "x/a"), ("a", "y/a")]
+
+
+async def test_a_clash_with_an_alias_is_refused() -> None:
+    d = await directory([agent("a", "x"), agent("b")])
+    with pytest.raises(InvalidSelection) as caught:
+        await d.select(Selection.parse("b=x/a, b"))
+    assert str(caught.value) == (
+        "Hotline-Agents item 2 'b' gives the tool name 'b', "
+        "which item 1 'b=x/a' gives too."
+    )
+
+
+async def test_a_long_namespace_name_is_left_out_and_logged(caplog) -> None:
+    x, y = "x" * 62, "y" * 62
+    d = await directory([agent("a", x), agent("a", y), agent("b")])
+    with caplog.at_level(logging.WARNING):
+        assert await tools(d) == [("b", "default/b")]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    for record, ns in zip(warnings, (x, y), strict=True):
+        assert record.getMessage() == (
+            f"agent {ns}/a shares its name with another selected agent, "
+            f"and {ns}__a is over 64 characters: give it an alias in Hotline-Agents"
+        )
+
+
+async def test_cards_and_require_are_scoped() -> None:
+    d = await directory([agent("a"), agent("b")])
+    scope = Selection.parse("a")
+    assert addresses(await d.cards(scope=scope)) == ["default/a"]
+    assert (await d.require("a", scope=scope)).name == "a"
+    with pytest.raises(UnknownAgent) as caught:
+        await d.require("b", scope=scope)
+    assert str(caught.value) == (
+        "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
+        "selection: a. Call list_agents to inspect."
+    )
+    with pytest.raises(UnknownAgent):
+        await d.card("b", scope=scope)
+
+
+async def test_an_empty_match_selects_nothing() -> None:
+    d = await directory([agent("a")])
+    scope = Selection.parse("nobody")
+    assert await d.select(scope) == []
+    with pytest.raises(UnknownAgent) as caught:
+        await d.require("a", scope=scope)
+    assert str(caught.value).endswith("selection: none. Call list_agents to inspect.")

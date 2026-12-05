@@ -1,0 +1,180 @@
+"""Each configured agent resolved on its backend, by the agent's address: what the hub
+talks to."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import ValidationError
+
+from ..domain import AgentCapabilities
+from .base import (
+    PLACEHOLDER,
+    AgentEntry,
+    Backend,
+    BackendConfig,
+    BackendTask,
+    Progress,
+    TurnResult,
+)
+from .discovery import discover
+
+# Builds a backend class. The component passes the container's own resolver, so a
+# backend is built once, with what its __init__ asks for.
+Build = Callable[[type[Backend]], Awaitable[Backend]]
+
+
+def resolve(
+    entry: AgentEntry,
+    backend: BackendConfig,
+    kinds: Mapping[str, type[Backend]] | None = None,
+) -> BackendConfig:
+    """The agent ``entry`` on ``backend``: one value of the backend's own model
+    (BCK-27).
+
+    The agent's per-agent settings go over the backend entry's, every placeholder of
+    its URL fields is filled from ``params``, then the agent's ``name`` and
+    ``namespace`` (CFG-16), and it carries the agent's ``name``, ``title`` and
+    ``namespace``. ``backend`` itself is left as it is.
+
+    Raises:
+        ValueError: a setting the kind doesn't list in ``agent_fields``, a
+            placeholder with no value, a ``params`` key no placeholder uses, or a
+            resolved value its model refuses. Names the agent, never a value.
+    """
+    kind = (discover() if kinds is None else kinds)[backend.kind]
+    extras: dict[str, Any] = dict(entry.settings)
+    for key in extras:
+        if key not in kind.agent_fields:
+            raise ValueError(
+                f"agent {entry.name}: {key} is not a per-agent setting of "
+                f"{backend.kind}"
+            )
+    values = {"name": entry.name, "namespace": entry.namespace, **entry.params}
+    data: dict[str, Any] = {
+        **dict(backend),
+        **extras,
+        "name": entry.name,
+        "title": entry.title,
+        "namespace": entry.namespace,
+        "backend": backend.name,
+    }
+
+    used: set[str] = set()
+
+    def fill(match: re.Match[str]) -> str:
+        key = match[1]
+        if key not in values:
+            raise ValueError(f"agent {entry.name}: placeholder {{{key}}} has no value")
+        used.add(key)
+        return values[key]
+
+    for field in type(backend).url_fields:
+        if isinstance(data.get(field), str):
+            data[field] = PLACEHOLDER.sub(fill, data[field])
+    for key in entry.params:
+        if key not in used:
+            raise ValueError(
+                f"agent {entry.name}: params key {key} is used by no placeholder"
+            )
+    try:
+        return type(backend).model_validate(data, context={"resolving": True})
+    except ValidationError as exc:
+        problems = "; ".join(_problem(error) for error in exc.errors())
+        raise ValueError(f"agent {entry.name}: {problems}") from None
+
+
+def _problem(error: Any) -> str:
+    """One validation error as ``<loc> <msg>``, or ``<msg>`` when it has no location.
+    A validator's own ``ValueError`` loses pydantic's ``Value error, `` prefix."""
+    message = str(error["msg"]).removeprefix("Value error, ")
+    where = ".".join(map(str, error["loc"]))
+    return f"{where} {message}" if where else message
+
+
+@dataclass(frozen=True)
+class Line:
+    """One agent and the backend that reaches it: ``Backend``'s methods, with the
+    agent already given.
+
+    ``agent`` is the resolved config every call is handed; ``entry`` is the agent's
+    own entry, with its card fields."""
+
+    agent: BackendConfig
+    entry: AgentEntry
+    backend: Backend
+
+    @property
+    def capabilities(self) -> AgentCapabilities:
+        return self.backend.capabilities
+
+    async def send(
+        self, task: BackendTask, text: str, *, progress: Progress | None = None
+    ) -> TurnResult:
+        return await self.backend.send(self.agent, task, text, progress=progress)
+
+    async def answer(
+        self,
+        task: BackendTask,
+        input_id: str,
+        approve: bool,
+        reason: str | None,
+        *,
+        progress: Progress | None = None,
+    ) -> TurnResult:
+        return await self.backend.answer(
+            self.agent, task, input_id, approve, reason, progress=progress
+        )
+
+    async def cancel(self, task: BackendTask) -> None:
+        await self.backend.cancel(self.agent, task)
+
+
+class BackendRegistry:
+    """The configured agents, each resolved on its backend entry (BCK-27), with the
+    backend class that entry's ``kind`` names. Looked up by namespace and name.
+
+    A backend is built on the first use of an agent of its kind, so a kind nobody
+    configured is never built.
+    """
+
+    def __init__(
+        self,
+        backends: Sequence[BackendConfig],
+        agents: Sequence[AgentEntry],
+        kinds: Mapping[str, type[Backend]],
+        build: Build,
+    ) -> None:
+        named = {backend.name: backend for backend in backends}
+        self._agents: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {
+            (agent.namespace, agent.name): (
+                agent,
+                resolve(agent, named[agent.backend], kinds),
+            )
+            for agent in agents
+        }
+        self._kinds = kinds
+        self._build = build
+
+    @property
+    def agents(self) -> tuple[AgentEntry, ...]:
+        """Every agent's entry, in config order."""
+        return tuple(entry for entry, _ in self._agents.values())
+
+    def kind(self, name: str, namespace: str = "default") -> type[Backend]:
+        """The backend class of the agent at ``namespace``/``name``, unbuilt.
+        ``KeyError``."""
+        return self._kinds[self._agents[(namespace, name)][1].kind]
+
+    def resolved(self, name: str, namespace: str = "default") -> BackendConfig:
+        """The agent's resolved config (BCK-27). Builds nothing; ``KeyError`` for an
+        unknown agent."""
+        return self._agents[(namespace, name)][1]
+
+    async def line(self, name: str, namespace: str = "default") -> Line:
+        """The agent at ``namespace``/``name`` and its backend, built. ``KeyError``."""
+        entry, resolved = self._agents[(namespace, name)]
+        return Line(resolved, entry, await self._build(self._kinds[resolved.kind]))

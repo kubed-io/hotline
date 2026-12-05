@@ -1,19 +1,62 @@
-"""Entry point for the ``hotline`` console script.
+"""The entry point: Hotline's components, handed to kubed-mcp.
 
-The console script is kubed-mcp's ``Cli``: it reads ``sys.argv`` and
-``os.environ``, loads the config, sets up logging and runs the server that
-``create_app`` builds.
+This file is the whole composition. ``components()`` is what the server is made of,
+``build`` makes the server from a loaded config, and ``cli`` is the console script.
+The command word, ``--help``, loading the config, the exit codes and ``run()`` are
+kubed-mcp's, and so are the probes: its health built-in serves them.
 """
 
 from __future__ import annotations
 
-import sys
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
-from kubed.mcp import Cli
+from kubed.mcp import Cli, Component, LoadedConfig, load_config
 
-from .app import create_app
+from .components import (
+    A2AComponent,
+    BackendsComponent,
+    HttpComponent,
+    HubComponent,
+    McpComponent,
+    TasksComponent,
+)
+from .names import HEADER_PREFIX, SERVER_NAME, package_version
 
-cli = Cli("hotline", build=create_app, distribution="kubed-hotline")
+if TYPE_CHECKING:
+    from kubed.mcp import QuickMCP
 
-if __name__ == "__main__":
-    sys.exit(cli())
+
+def components() -> tuple[Component, ...]:
+    """New instances each call: one load builds one server."""
+    return (
+        BackendsComponent(),
+        HubComponent(),
+        McpComponent(),
+        A2AComponent(),
+        HttpComponent(),
+        # Last, so HotlineVisibility's middleware runs before the carry (a bad
+        # Hotline-Agent is refused with its own text, not as an internal error).
+        TasksComponent(),
+    )
+
+
+def build(loaded: LoadedConfig) -> QuickMCP:
+    """The server over a loaded config. Everything else is the components'."""
+    from kubed.mcp import QuickMCP
+
+    return QuickMCP(
+        SERVER_NAME,
+        loaded=loaded,
+        header_prefix=HEADER_PREFIX,
+        version=package_version(),
+    )
+
+
+def create_app(config: Mapping[str, Any] | None = None) -> QuickMCP:
+    """A server from ``config`` alone, for tests and generators: no file, env var
+    or flag is read."""
+    return build(load_config(components=components(), config=config or {}))
+
+
+cli = Cli(SERVER_NAME, build=build, components=components())

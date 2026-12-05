@@ -48,8 +48,9 @@ COPY --from=builder /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 
 # Fail the build if any dependency or telemetry wheel cannot load on -slim.
-RUN python -c "import pyroscope, opentelemetry.sdk; from kubed.hotline import create_app"
+RUN python -c "import pyroscope, opentelemetry.sdk; from kubed.hotline.main import cli"
 
+# A plain `hotline` serves stdio (kubed-mcp 0.10's default); the image serves http.
 ENV TRANSPORT=http \
     HOST=0.0.0.0 \
     PORT=8000
