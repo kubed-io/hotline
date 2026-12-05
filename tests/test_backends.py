@@ -3,6 +3,7 @@ and a backend built by the container."""
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import tomllib
 from typing import ClassVar, Literal
@@ -186,6 +187,30 @@ async def test_the_container_builds_a_backend_with_what_its_init_asks_for() -> N
     assert isinstance(Task(), BackendTask)
     assert (await line.send(Task(), "hi")).status_message == "HI"
     assert (await registry.line("echo")).backend is line.backend, "one per kind"
+
+
+async def test_one_backend_is_built_for_every_agent_of_its_kind(
+    mcp, monkeypatch
+) -> None:
+    """BCK-23: one instance serves every agent of its kind, built through the
+    container's ``Implementations[Backend]`` on the first use of such an agent."""
+    original = OpenAIResponsesBackend.__init__
+    built: list[object] = []
+
+    @functools.wraps(original)
+    def counting(self, *args, **kwargs) -> None:
+        original(self, *args, **kwargs)
+        built.append(self)
+
+    monkeypatch.setattr(OpenAIResponsesBackend, "__init__", counting)
+    registry = await mcp.resolve(BackendRegistry)
+    first = await registry.line("assistant")
+    second = await registry.line("reviewer")
+    third = await registry.line("assistant")
+
+    assert isinstance(first.backend, OpenAIResponsesBackend)
+    assert first.backend is second.backend is third.backend
+    assert built == [first.backend], "__init__ ran once"
 
 
 async def test_the_registry_gives_an_agents_resolved_config_unbuilt() -> None:

@@ -167,8 +167,9 @@ def test_ci_runs_the_record_tests_on_redis() -> None:
         assert name in env, f"test.yml's Test step does not set {name}"
 
 
-def test_the_plugin_ships_as_package_data_not_a_package() -> None:
-    """The hotline skill (MCP-21) is read from the installed package's ``plugin/``."""
+def test_the_plugin_is_data_listed_with_its_package_data() -> None:
+    """The hotline skill (MCP-21) is data with no Python, and each directory holding
+    its files is listed in ``packages`` with ``["*"]``."""
     setuptools = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"][
         "setuptools"
     ]

@@ -137,6 +137,18 @@ async def test_streaming_is_offered_whatever_the_kind_does() -> None:
     assert PlainBackend.capabilities.streaming is False
 
 
+@pytest.mark.parametrize("backend_streams", [False, None])
+async def test_a_backend_that_does_not_stream_still_offers_streaming(
+    backend_streams: bool | None,
+) -> None:
+    """DOM-3: the card offers streaming whatever the backend does; whether it does
+    is ``metadata.backend_streaming``."""
+    backend = BACKEND if backend_streams is None else {**BACKEND, "stream": False}
+    card = await (await directory([agent("assistant")], backend)).card("assistant")
+    assert card.capabilities.streaming is True
+    assert card.metadata == {"backend_streaming": False}
+
+
 @pytest.mark.parametrize(
     ("asked", "namespace"),
     [

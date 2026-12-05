@@ -350,6 +350,37 @@ async def test_a_429_on_the_first_post_fails_without_polling(monkeypatch) -> Non
     assert calls == [("POST", "/v1/responses")]
 
 
+async def test_a_429_on_an_approval_answer_fails_without_polling(monkeypatch) -> None:
+    """BCK-17/BCK-18: only a poll's 429 is a busy agent; an answer is a POST, so it
+    fails and nothing is polled."""
+    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+    agent = n8n_agent(body=BACKGROUND)
+    mock = N8nMock()
+    async with client_for(mock.app) as client:
+        asked = await OpenAIResponsesBackend(client).send(
+            agent, FakeTask(), "send an email"
+        )
+    assert asked.state is TaskState.INPUT_REQUIRED
+    task = FakeTask(
+        backend_state=asked.backend_state, pending_inputs=asked.pending_inputs
+    )
+    calls: list[tuple[str, str]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append((request.method, request.url.path))
+        return _busy("0")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        result = await OpenAIResponsesBackend(client).answer(
+            agent, task, "call-1", True, None
+        )
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent answered HTTP 429",
+    )
+    assert calls == [("POST", "/agent-webhook/assistant/approvals/run-1/call-1")]
+
+
 @pytest.mark.parametrize(
     ("value", "wait"),
     [

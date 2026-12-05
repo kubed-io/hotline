@@ -147,6 +147,31 @@ async def test_records_expire(state) -> None:
     assert await records.context("alice", "assistant", "ctx_1") is None
 
 
+async def test_the_indexes_expire_with_their_records(state) -> None:
+    """STA-1/STA-3: an index is written with the TTL of the tasks it lists, so it
+    does not outlive them."""
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.hub import TaskRecords
+
+    app = state(task_ttl=1, context_ttl=1)
+    records = await app.resolve(TaskRecords)
+    store = await app.resolve(Store)
+    t = task()
+    keys = [
+        caller_index_key("alice"),
+        context_index_key("alice", "default/assistant", "ctx_1"),
+    ]
+    await records.create(t)
+    assert await store.get(task_key(t.task_id)) is not None
+    for key in keys:
+        assert await store.get(key) is not None, key
+    await asyncio.sleep(2.5)
+    assert await store.get(task_key(t.task_id)) is None
+    for key in keys:
+        assert await store.get(key) is None, key
+
+
 async def test_the_caller_index_is_capped(records, store, monkeypatch) -> None:
     monkeypatch.setattr(records_module, "CALLER_INDEX_MAX", 3)
     made = [task() for _ in range(5)]
