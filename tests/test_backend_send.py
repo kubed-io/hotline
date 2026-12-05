@@ -298,6 +298,29 @@ async def test_a_transport_error_says_whether_the_agent_was_reached(
     assert "hunter2" not in result.status_message
 
 
+@pytest.mark.parametrize("error", [httpx2.ReadTimeout, httpx2.WriteTimeout])
+@pytest.mark.parametrize("conversation", [False, True], ids=["turn", "conversation"])
+async def test_a_timeout_reads_as_a_slow_agent(
+    error: type[httpx2.TransportError], conversation: bool
+) -> None:
+    """BCK-14: a read or write timeout is a slow agent, with no text from the error."""
+
+    def cut(request: httpx2.Request) -> httpx2.Response:
+        raise error("at https://bot:hunter2@openai.example.com", request=request)
+
+    made = {
+        "continuity": "conversation",
+        "conversations_url": "http://openai.example.com/v1/conversations",
+    }
+    agent = openai_agent(model="gpt-5", **(made if conversation else {}))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(cut)) as client:
+        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "hi")
+    assert result.state is TaskState.FAILED
+    assert result.status_message == (
+        f"the agent took too long to answer ({error.__name__})"
+    )
+
+
 def _mover(calls: list[str]) -> httpx2.MockTransport:
     """Every request is answered with a 307 to another host."""
 

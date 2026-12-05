@@ -30,20 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
 - A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
-- An agent's `params` value may be `{env: NAME}`, for a credential in a URL, and is kept out of logs.
 - The config's JSON Schema at `generated/config.schema.json`, for editors, beside the OpenAPI document at `generated/openapi.yaml`.
+- An agent's `params` value may be `{env: NAME}`, for a credential in a URL, and is kept out of logs.
 
 ### Changed
 
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - The `agent://{name}` resource is no longer listed: Agent Cards move to a new URI with A2A (#7).
-- A store or queue failure tells the caller to poll the task it already created (`get_task(task_id=...)`), and reads "try again" when no task was made.
-- A cancelled task says it was cancelled by the caller, and a turn cut off by a shutdown says the server stopped.
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.
 - hotline reads kubed-mcp's settings from the environment, `REDIS_*` included: beside a Kubernetes Service named `redis`, set `enableServiceLinks: false` or its injected `REDIS_PORT` stops the boot.
+- A backend that times out reading or writing fails its task with "the agent took too long to answer", not "lost the connection to the agent".
+- A store or queue failure tells the caller to poll the task it already created (`get_task(task_id=...)`), and reads "try again" when no task was made.
+- A cancelled task says it was cancelled by the caller, and a turn cut off by a shutdown says the server stopped.
 
 ## [0.1.0] - 2026-12-02
 
