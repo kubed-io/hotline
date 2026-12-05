@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .config import address, display
 from .domain import (
     AgentCapabilities,
     AgentCard,
@@ -16,6 +17,7 @@ from .domain import (
     PendingInput,
     TaskRecord,
     TaskState,
+    TextPart,
 )
 
 STRICT = ConfigDict(extra="forbid")
@@ -63,5 +65,31 @@ class TaskView(BaseModel):
     status_message: str | None
 
     @classmethod
-    def of(cls, record: TaskRecord) -> TaskView:
-        raise NotImplementedError("MCP-11, DOM-10: kubed-io/hotline#6")
+    def of(cls, record: TaskRecord, *, via: str = "send_message") -> TaskView:
+        """``record`` as its caller sees it. ``via`` is the tool that answers an
+        approval: ``send_message``, or an agent's own tool (#33), which is bound to
+        its agent and so takes no ``to``."""
+        agent = display(*address(record.agent))
+        replies = [m for m in record.messages if m.role == "agent"]
+        reply = (
+            "".join(p.text for p in replies[-1].parts if isinstance(p, TextPart))
+            if replies
+            else None
+        )
+        status_message = record.status_message
+        if record.state == TaskState.INPUT_REQUIRED:
+            target = f"to='{agent}', " if via == "send_message" else ""
+            status_message = (
+                f"Waiting for approval: call {via}({target}"
+                f"task_id='{record.task_id}', decision='approve'|'reject')."
+            )
+        return cls(
+            task_id=record.task_id,
+            context_id=record.context_id,
+            agent=agent,
+            state=record.state,
+            reply=reply,
+            artifacts=record.artifacts,
+            pending_inputs=record.pending_inputs,
+            status_message=status_message,
+        )

@@ -12,8 +12,9 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store
 
-from kubed.hotline.hub import TaskRecords
+from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
+from tests.fakes import FakeDocket, Scripted
 
 BACKENDS: list[dict[str, Any]] = [
     {
@@ -127,3 +128,28 @@ def racy(store: Store, monkeypatch: pytest.MonkeyPatch) -> Store:
 
     monkeypatch.setattr(store, "_conn", conn)
     return store
+
+
+@pytest.fixture
+def scripted() -> Scripted:
+    """The backend every configured agent reaches through ``hub``. A test sets its
+    ``results``, ``gate`` or ``raises``."""
+    return Scripted([])
+
+
+@pytest.fixture
+def docket() -> FakeDocket:
+    """The Docket ``hub``'s turns are queued on. It runs nothing unless given ``run``."""
+    return FakeDocket()
+
+
+@pytest.fixture
+async def hub(app, scripted: Scripted, docket: FakeDocket) -> Hub:
+    """The app's ``Hub``, with ``scripted`` for the backend and ``docket`` for Docket."""
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app.override(OpenAIResponsesBackend, scripted)
+    app.override(Docket, docket)
+    return await app.resolve(Hub)

@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
-from ..upstream.state import Docket
+from collections.abc import Awaitable, Callable
 
-_ISSUE = "kubed-io/hotline#6"
+from kubed.mcp.tasks import Docket
 
 
 def turn_key(task_id: str, number: int) -> str:
@@ -17,13 +17,21 @@ def turn_key(task_id: str, number: int) -> str:
 
 
 class Turns:
-    def __init__(self, docket: Docket) -> None:
+    """``docket`` is lazy: Docket resolves only while the server serves, and the hub
+    resolves outside it."""
+
+    def __init__(self, docket: Callable[[], Awaitable[Docket]]) -> None:
         self._docket = docket
 
     async def enqueue(self, task_id: str, number: int) -> str:
-        """Queues ``work.turn(task_id, number)`` under ``turn_key``; returns the key."""
-        raise NotImplementedError(f"STA-7: {_ISSUE}")
+        """Queues ``work.turn(task_id, number)`` under ``turn_key``; returns the key.
+        Docket ignores a key that exists already."""
+        from . import work
+
+        key = turn_key(task_id, number)
+        await (await self._docket()).add(work.turn, key=key)(task_id, number)
+        return key
 
     async def cancel(self, key: str) -> None:
-        """Cancels a queued or running turn, on whichever replica has it (STA-13)."""
-        raise NotImplementedError(f"STA-13: {_ISSUE}")
+        """Cancels a queued or running turn, best effort (STA-13)."""
+        await (await self._docket()).cancel(key)

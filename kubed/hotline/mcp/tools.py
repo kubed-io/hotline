@@ -1,28 +1,61 @@
 """The three tools. Each is its arguments, a call on the hub, and a view of the
 answer: no rule lives here.
 
-A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2). The input
-schema is the function's own parameters, so a description or a bound changed here
-changes ``tools/list``, the wiki's Tools page and nothing else.
+A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
+``send_message``, which reads ``caller_of()`` itself. As an MCP task its body runs on
+the Docket worker, outside any call, where kubed-mcp resolves only what lives until
+shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the caller
+the carry snapshotted (MCP-16).
+
+The input schema is the function's own parameters, so a description or a bound
+changed here changes ``tools/list``, the wiki's Tools page and nothing else.
+
+``send_message`` runs one of two ways (MCP-12, MCP-13). Called as an MCP task, its
+execution is the turn's runner: it accepts and runs the turn inline, and queues
+nothing (path A, QUE-10). Called plainly, it accepts, queues the turn on Docket and
+waits up to ``wait_seconds`` (path B).
 """
 
 from __future__ import annotations
 
+import logging
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Annotated, Literal
+from datetime import timedelta
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from kubed.mcp import Context, Inject, ToolError
-from kubed.mcp.protocol import ToolAnnotations
+from kubed.mcp.protocol import TaskConfig, ToolAnnotations
+from kubed.mcp.store import StoreConflict, StoreUnavailable
+from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
-from ..caller import Caller
-from ..domain import Decision, HotlineError, SendRequest
+from ..backends.sanitize import redact
+from ..caller import Caller, caller_of, carried_task
+from ..config import HubSettings, address, display
+from ..domain import Decision, HotlineError, SendRequest, TaskRecord, TaskState, new_id
 from ..hub import Hub
+from ..hub.hub import MCP_RUNNER
 from ..views import AgentList, AgentView, TaskView
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
+
+log = logging.getLogger(__name__)
+
+# Seconds between the progress reports a send_message call makes while it waits on
+# its turn (MCP-14).
+BEAT_EVERY = 5.0
+
+STORE_BUSY = "Hotline's store is busy; send again."
+STORE_DOWN = "Hotline's store can't be reached; send again."
+FAILED = "Hotline couldn't take the call ({type}); send again."
+
+# MCP-13: a path B reply that took longer than the wait.
+STILL_WORKING = (
+    "Still working; call get_task(task_id='{task_id}') to poll for completion."
+)
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -49,11 +82,98 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
 
 @contextmanager
 def refusals() -> Iterator[None]:
-    """A hub refusal, as the tool error whose text the caller reads (MCP-9)."""
+    """A hub refusal, as the tool error whose text the caller reads (MCP-9, MCP-22).
+
+    A ``StoreConflict`` that outlasted the store's retries is a fixed text: the
+    conflict's own names a key, so neither the error nor the log quotes it. Any other
+    failure, a store or a queue that can't be reached included, is a fixed text that
+    names at most its type: its own may name a host. Its traceback is logged,
+    redacted. A blank keeps its text, which names its issue.
+    """
     try:
         yield
     except HotlineError as refused:
         raise ToolError(str(refused)) from None
+    except StoreConflict:
+        log.warning("a call was refused: the store stayed busy (StoreConflict)")
+        raise ToolError(STORE_BUSY) from None
+    except (ToolError, NotImplementedError):
+        raise
+    except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
+        trace = redact("".join(traceback.format_exception(failed)))
+        log.error("a call failed\n%s", trace.rstrip("\n"))
+        if isinstance(failed, StoreUnavailable):
+            raise ToolError(STORE_DOWN) from None
+        raise ToolError(FAILED.format(type=type(failed).__name__)) from None
+
+
+def in_task(ctx: Context) -> bool:
+    """True when the call runs as an MCP task, in the worker's execution of it."""
+    return ctx.is_background_task
+
+
+async def deliver(
+    hub: Hub,
+    caller: Caller,
+    ctx: Context,
+    request: SendRequest,
+    *,
+    wait_seconds: float | None,
+    via: str,
+) -> TaskView:
+    """``send_message``'s whole body, for any tool that sends: ``via`` is the tool's
+    name, which the view tells the caller to answer an approval with.
+
+    As an MCP task (path A) it accepts under the carried id and runs the turn inline
+    as ``mcp:<that id>``, waiting with no cap on a turn another runner holds; it never
+    queues one. Called plainly (path B) it is ``Hub.send``, and a turn still working
+    after the wait comes back with how to poll it. Either way it reports progress
+    every few seconds while it waits (MCP-14).
+
+    Raises:
+        HotlineError: a refusal, which the caller turns into a tool error.
+    """
+    shown = display(*address(request.to))
+    seen: str | None = request.task_id
+
+    def beat() -> str:
+        return f"{shown} ({seen or '…'}) working..."
+
+    def accepted(record: TaskRecord) -> None:
+        nonlocal seen
+        seen = record.task_id
+
+    if in_task(ctx):
+        # On stdio nothing is carried: one process redelivers nothing, so a new id.
+        request_id = carried_task() or new_id("tsk")
+        runner = MCP_RUNNER + request_id
+        seen = seen or request_id
+        # The heartbeat alone reports, with MCP-14's text: a backend's partial reply
+        # is the record's, never the MCP task's status, and adds no report.
+        async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
+            a = await hub.accept(caller.agent, request, task_id=request_id)
+            accepted(a.record)
+            record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
+            # Another runner holds the turn (a redelivery): wait for its end.
+            while record.state == TaskState.WORKING:
+                record = await hub.wait(
+                    caller.agent,
+                    record.task_id,
+                    after=record.version,
+                    timeout=hub.settings.max_wait,
+                )
+        return TaskView.of(record, via=via)
+
+    async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
+        record = await hub.send(
+            caller.agent, request, wait=wait_seconds, accepted=accepted
+        )
+    view = TaskView.of(record, via=via)
+    if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
+        return view.model_copy(
+            update={"status_message": STILL_WORKING.format(task_id=record.task_id)}
+        )
+    return view
 
 
 async def list_agents(
@@ -76,7 +196,6 @@ async def list_agents(
 
 async def send_message(
     hub: Inject[Hub],
-    caller: Inject[Caller],
     ctx: Context,
     to: Annotated[str, Field(description="The agent's name, from list_agents.")],
     message: Annotated[
@@ -129,12 +248,15 @@ async def send_message(
         decision=decision,
         input_id=input_id,
     )
-    # TODO(kubed-io/hotline#6): MCP-12, path A. Running as an MCP task, this is
-    # hub.accept(..., task_id=<the carried id>) then hub.run_turn(...), inline.
-    # MCP-14, both paths run under kubed-mcp's heartbeat(ctx, every=5, ...).
     with refusals():
-        record = await hub.send(caller.agent, request, wait=wait_seconds)
-    return TaskView.of(record)
+        return await deliver(
+            hub,
+            caller_of(),
+            ctx,
+            request,
+            wait_seconds=wait_seconds,
+            via="send_message",
+        )
 
 
 async def get_task(
@@ -155,22 +277,36 @@ async def get_task(
     with refusals():
         if cancel:
             record = await hub.cancel(caller.agent, task_id)
-        elif wait_seconds:
-            record = await hub.wait(
-                caller.agent, task_id, timeout=hub.clamp_wait(wait_seconds)
-            )
         else:
             record = await hub.get(caller.agent, task_id)
+            if wait_seconds:
+                # After the version read here, so a change in between is not missed.
+                record = await hub.wait(
+                    caller.agent,
+                    task_id,
+                    after=record.version,
+                    timeout=hub.clamp_wait(wait_seconds),
+                )
     return TaskView.of(record)
 
 
 TOOLS = (list_agents, send_message, get_task)
 
 
+def _hub_settings(mcp: QuickMCP) -> HubSettings:
+    """The loaded ``hub`` section, read from the server's config: the instance that
+    won its key, as ``HubComponent`` is given it."""
+    return cast(HubSettings, getattr(mcp.config, "hub"))  # noqa: B009 - a section key
+
+
 def register(mcp: QuickMCP) -> None:
+    """The three tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
+    tasks client to poll every ``hub.poll_interval`` seconds."""
+    poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:
-        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__])
-    # TODO(kubed-io/hotline#6): MCP-12, send_message is declared
-    # task=TaskConfig(mode="optional", poll_interval=hub.poll_interval) once the
-    # tasks component is in main's components (kubed-io/quick-mcp#111). FastMCP
-    # refuses to start a task tool without it.
+        task = (
+            TaskConfig(mode="optional", poll_interval=poll)
+            if tool is send_message
+            else None
+        )
+        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task)

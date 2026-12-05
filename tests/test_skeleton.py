@@ -102,10 +102,7 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
 
 async def test_the_resource_templates(mcp) -> None:
     templates = await mcp.server.list_resource_templates()
-    assert sorted(str(t.uri_template) for t in templates) == [
-        "agent://{name}",
-        "task://{task_id}",
-    ]
+    assert sorted(str(t.uri_template) for t in templates) == ["task://{task_id}"]
 
 
 async def test_every_route_is_declared_with_its_models(mcp) -> None:
@@ -239,17 +236,17 @@ async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:
     assert "kubed-io/hotline#7" in answer.json()["detail"]
 
 
-async def test_a_blank_tool_fails_naming_its_issue(mcp) -> None:
+async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
     from kubed.mcp import ToolError
 
-    with pytest.raises(ToolError, match="kubed-io/hotline#6"):
+    with pytest.raises(ToolError, match=r"^Task 'tsk_1' not found\.$"):
         await mcp.server.call_tool("get_task", {"task_id": "tsk_1"})
 
 
 def test_the_caller_defaults_off_http() -> None:
     from kubed.hotline.caller import caller_of
 
-    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="on")
+    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="directory")
 
 
 def test_every_blank_names_its_rows_and_its_issue() -> None:

@@ -430,3 +430,68 @@ def test_no_module_lists_store_keys() -> None:
     pattern = re.compile(r"\.keys\(\s*['\"]|store\.keys\(")
     hits = [str(p) for p in root.rglob("*.py") if pattern.search(p.read_text())]
     assert hits == []
+
+
+async def test_claim_context_creates_a_new_context(records) -> None:
+    claimed = await records.claim_context(
+        "alice", "assistant", "ctx_1", task_id="tsk_1", expected=None
+    )
+    assert claimed is True
+    got = await records.context("alice", "assistant", "ctx_1")
+    assert got is not None
+    assert (got.latest_task_id, got.backend_cursor) == ("tsk_1", None)
+
+
+async def test_claim_context_moves_only_from_the_expected_task(records) -> None:
+    rec = ContextRecord(
+        latest_task_id="tsk_1", backend_cursor="resp_1", updated_at=at(1)
+    )
+    await records.put_context("alice", "assistant", "ctx_1", rec)
+    lost = await records.claim_context(
+        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_0"
+    )
+    assert lost is False
+    assert await records.context("alice", "assistant", "ctx_1") == rec
+    won = await records.claim_context(
+        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
+    )
+    assert won is True
+    got = await records.context("alice", "assistant", "ctx_1")
+    assert got is not None
+    assert (got.latest_task_id, got.backend_cursor) == ("tsk_2", "resp_1")
+    assert got.updated_at > rec.updated_at
+
+
+async def test_claim_context_refuses_a_new_context_that_exists(records) -> None:
+    await records.put_context("alice", "assistant", "ctx_1", context("tsk_1"))
+    lost = await records.claim_context(
+        "alice", "assistant", "ctx_1", task_id="tsk_2", expected=None
+    )
+    assert lost is False
+    got = await records.context("alice", "assistant", "ctx_1")
+    assert got is not None and got.latest_task_id == "tsk_1"
+
+
+async def test_claim_context_is_true_for_its_own_task(records) -> None:
+    rec = context("tsk_2")
+    await records.put_context("alice", "assistant", "ctx_1", rec)
+    again = await records.claim_context(
+        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
+    )
+    assert again is True
+    assert await records.context("alice", "assistant", "ctx_1") == rec
+
+
+async def test_set_cursor_keeps_the_latest_task(records) -> None:
+    await records.put_context("alice", "assistant", "ctx_1", context("tsk_2"))
+    await records.set_cursor("alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1")
+    got = await records.context("alice", "assistant", "ctx_1")
+    assert got is not None
+    assert (got.latest_task_id, got.backend_cursor) == ("tsk_2", "resp_9")
+
+
+async def test_set_cursor_creates_a_missing_context(records) -> None:
+    await records.set_cursor("alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1")
+    got = await records.context("alice", "assistant", "ctx_1")
+    assert got is not None
+    assert (got.latest_task_id, got.backend_cursor) == ("tsk_1", "resp_9")

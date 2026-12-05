@@ -18,6 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kubed.mcp import Component
@@ -90,29 +91,32 @@ class BackendsComponent(Component):
 class HubComponent(Component):
     """The hub and what it keeps: the directory, the records, the turns.
 
-    The ``Store`` and ``Bus`` are kubed-mcp's store built-in's. Until #6, the
-    component registers only ``Docket``'s placeholder (``upstream.state``).
+    The ``Store``, ``Bus`` and ``Docket`` are kubed-mcp's: the store built-in's, and
+    ``TasksComponent``'s, which resolves only while serving. So ``Turns`` is given a
+    closure that resolves it on use, as ``BackendsComponent`` does for its backends.
     """
 
     section = HubSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .hub import Directory, Hub, TaskRecords, Turns
-        from .upstream.state import register_awaited
+        from kubed.mcp.tasks import Docket
 
-        register_awaited(mcp)
+        from .hub import Directory, Hub, TaskRecords, Turns
+
         mcp.singleton(TaskRecords)
-        mcp.singleton(Turns)
+        mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(Directory)
         mcp.singleton(Hub)
-        # TODO(kubed-io/hotline#6): with kubed-io/quick-mcp#111, main's components
-        # gain TasksComponent(work=hub.work.WORK, before_drain=[<hub.stop>],
-        # carry=<MCP-16's headers>), and tasks.concurrency defaults to 20 through a
-        # HotlineTasks section (CFG-5).
 
 
 class McpComponent(Component):
-    """The MCP front door: three tools, two resources, what a caller is shown."""
+    """The MCP front door: three tools, ``task://``, the hotline skill, and what a
+    caller is shown.
+
+    The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
+    ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
+    resource of the server's own under ``agent://``.
+    """
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .caller import Caller, caller_of
@@ -126,7 +130,27 @@ class McpComponent(Component):
         resources.register(mcp)
         mcp.add_middleware(HotlineVisibility())
         mcp.instructions(instructions)
-        # TODO(kubed-io/hotline#6): MCP-21, the bundled hotline skill, as a plugin.
+        mcp.add_plugin(Path(__file__).parent / "plugin")
+
+
+class TasksComponent(Component):
+    """kubed-mcp's tasks component, with Hotline's work, drain and carry (CFG-5).
+
+    ``kubed.mcp.tasks`` imports FastMCP, and ``main.components()`` is built at import,
+    so this registers kubed-mcp's own inside ``register``: ``hotline schema`` loads no
+    FastMCP. It goes last in ``components()``, so ``HotlineVisibility``'s middleware
+    runs before the carry (a bad ``Hotline-Agent`` is refused with its own text).
+    """
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from kubed.mcp import tasks
+
+        from .caller import carried
+        from .hub.work import WORK, stop_hub
+
+        tasks.TasksComponent(
+            concurrency=20, work=WORK, before_drain=(stop_hub,), carry=carried
+        ).register(mcp, section)
 
 
 class A2AComponent(Component):
