@@ -21,10 +21,11 @@ from kubed.hotline.domain import (
     agent_message,
     utc_now,
 )
-from kubed.hotline.hub import Hub, turn_key
+from kubed.hotline.hub import Hub, TaskRecords, turn_key
+from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS
-from tests.fakes import FakeDocket, Scripted, completed, pending, until, wire
+from tests.fakes import FakeDocket, Scripted, completed, new_task, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
@@ -35,12 +36,6 @@ class Crash(BaseException):
 
 def carried() -> str:
     return f"tsk_{uuid4().hex}"
-
-
-async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
-    """A submitted task, as ``accept`` leaves it."""
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message=text))
-    return accepted.record
 
 
 async def run(hub: Hub, task_id: str, number: int = 1, **kwargs: Any) -> TaskRecord:
@@ -221,6 +216,43 @@ async def test_a_redelivered_answer_after_its_send_fails_without_resending(
     assert scripted.answered == [("call-1", True, None)], "never answered twice"
 
 
+async def test_a_cancel_during_the_redelivery_guard_releases_the_claim(
+    hub, records, scripted, monkeypatch
+) -> None:
+    """M4: STA-11's guard runs inside the cancel cleanup, so a runner cancelled while
+    it fails a redelivered turn still clears its own key."""
+    record = await new_task(hub)
+    tid = record.task_id
+    await records.update(
+        tid,
+        lambda old: old.model_copy(update={"backend_state": {"sent_turn": 1}}),
+    )
+    real = records.update
+    calls = 0
+    held = asyncio.Event()
+
+    async def update(task_id: str, change: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the guard's: the claim was the first
+            held.set()
+            await asyncio.Event().wait()
+        return await real(task_id, change)
+
+    monkeypatch.setattr(records, "update", update)
+    turn = asyncio.ensure_future(run(hub, tid))
+    await held.wait()
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    stored = await real(tid, lambda old: None)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.runner_key is None
+    assert scripted.sent == []
+    assert hub._running == {}
+
+
 async def test_a_turn_not_yet_sent_is_sent(hub, records, scripted) -> None:
     """A turn claimed by a runner that died before it sent: ``sent_turn`` is behind
     the turn, so the redelivery sends it."""
@@ -267,6 +299,38 @@ async def test_two_runners_one_send(hub, records, scripted, racy) -> None:
     await asyncio.gather(
         hub.run_turn(record.task_id, 1, runner="a"),
         hub.run_turn(record.task_id, 1, runner="b"),
+    )
+    assert len(scripted.sent) == 1
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert stored.runner_key is None
+
+
+async def test_two_runners_with_one_key_one_send(
+    hub, records, scripted, racy, monkeypatch
+) -> None:
+    """M5: two runners under one key (a duplicate delivery) both pass the claim and
+    STA-11's guard; only the one whose mark wrote sends."""
+    scripted.results = [completed(), completed()]
+    record = await new_task(hub)
+    real = records.update
+    claimed = 0
+    both = asyncio.Event()
+
+    async def update(task_id: str, change: Any) -> Any:
+        nonlocal claimed
+        stored = await real(task_id, change)
+        if claimed < 2:  # each runner's first update is its claim
+            claimed += 1
+            if claimed == 2:
+                both.set()
+            await both.wait()
+        return stored
+
+    monkeypatch.setattr(records, "update", update)
+    await asyncio.gather(
+        hub.run_turn(record.task_id, 1, runner="a"),
+        hub.run_turn(record.task_id, 1, runner="a"),
     )
     assert len(scripted.sent) == 1
     stored = await records.get(record.task_id)
@@ -434,6 +498,96 @@ async def test_progress_sets_status_message_while_working(
     assert (await turn).state == TaskState.COMPLETED
 
 
+def spy_progress(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every text ``TaskRecords.progress`` is asked to store."""
+    writes: list[str] = []
+    real = TaskRecords.progress
+
+    async def spy(self: TaskRecords, task_id: str, text: str) -> None:
+        writes.append(text)
+        await real(self, task_id, text)
+
+    monkeypatch.setattr(TaskRecords, "progress", spy)
+    return writes
+
+
+def clock(monkeypatch: pytest.MonkeyPatch, start: float = 100.0) -> list[float]:
+    """The hub's monotonic clock, held at ``start``: a test moves ``now[0]``."""
+    now = [start]
+    monkeypatch.setattr(hub_module, "monotonic", lambda: now[0], raising=False)
+    return now
+
+
+async def test_progress_within_one_interval_writes_at_most_twice(
+    hub, scripted, monkeypatch
+) -> None:
+    """Important 1: a backend that streams 200 deltas inside one ``poll_interval``
+    doesn't write the record 200 times, nor call the caller's hook 200 times."""
+    clock(monkeypatch)
+    scripted.results = [completed("done")]
+    monkeypatch.setattr(
+        scripted, "send", streaming(scripted, *(f"so far {i}" for i in range(200)))
+    )
+    writes = spy_progress(monkeypatch)
+    heard: list[str] = []
+
+    async def hook(text: str) -> None:
+        heard.append(text)
+
+    record = await new_task(hub)
+    done = await run(hub, record.task_id, progress=hook)
+    assert done.state == TaskState.COMPLETED
+    assert 1 <= len(writes) <= 2
+    assert heard == writes
+
+
+async def test_progress_stores_the_latest_text_once_the_interval_allows(
+    guarded, scripted, monkeypatch
+) -> None:
+    """The first step is stored, the steps inside the interval are dropped, and the
+    step that comes once it has passed is stored, redacted (poll_interval is 1)."""
+    records = guarded._records
+    now = clock(monkeypatch)
+    steps = [
+        (100.0, "a"),
+        (100.5, "b sk-1"),
+        (100.9, "c"),
+        (101.0, "d sk-1"),
+        (101.2, "e"),
+    ]
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("done")]
+    reported = asyncio.Event()
+
+    async def send(agent: Any, task: Any, text: str, *, progress=None) -> TurnResult:
+        scripted.sent.append(text)
+        assert progress is not None
+        for at, chunk in steps:
+            now[0] = at
+            await progress(chunk)
+        reported.set()
+        return await scripted._next()
+
+    monkeypatch.setattr(scripted, "send", send)
+    writes = spy_progress(monkeypatch)
+    heard: list[str] = []
+
+    async def hook(text: str) -> None:
+        heard.append(text)
+
+    record = await new_task(guarded)
+    turn = asyncio.ensure_future(run(guarded, record.task_id, progress=hook))
+    await reported.wait()
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.status_message) == (TaskState.WORKING, "d ***")
+    assert writes == ["a", "d ***"]
+    assert heard == ["a", "d ***"]
+    scripted.gate.set()
+    done = await turn
+    assert (done.state, done.status_message) == (TaskState.COMPLETED, None)
+
+
 async def test_a_raising_progress_callback_is_logged(
     hub, scripted, monkeypatch, caplog
 ) -> None:
@@ -491,6 +645,71 @@ async def test_send_returns_the_reply_in_time(hub, scripted, docket) -> None:
     assert record.messages[-1].parts == [TextPart(text="hi there")]
     assert seen == [record.task_id]
     assert docket.added == [(turn_key(record.task_id, 1), (record.task_id, 1))]
+
+
+class QueueDown(RuntimeError):
+    """Stands for Docket failing to queue a turn."""
+
+
+def failing_add(docket: FakeDocket, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``docket.add`` raises, as Docket does when its server can't be reached."""
+
+    def add(function: Any, *, key: str) -> Any:
+        async def call(*args: Any) -> None:
+            raise QueueDown("redis://u:p@queue.example.com:6379")
+
+        return call
+
+    monkeypatch.setattr(docket, "add", add)
+
+
+async def test_a_turn_that_cant_be_queued_fails_its_task(
+    hub, records, docket, monkeypatch
+) -> None:
+    """Important 2: nothing would ever run the task, so it is failed and its context
+    freed: a send on the same conversation is accepted."""
+    real_add = docket.add
+    failing_add(docket, monkeypatch)
+    seen: list[TaskRecord] = []
+    with pytest.raises(QueueDown):
+        await hub.send(
+            "alice",
+            SendRequest(to="assistant", message="hello"),
+            wait=0,
+            accepted=seen.append,
+        )
+    stored = await records.get(seen[0].task_id)
+    assert stored is not None
+    assert stored.state == TaskState.FAILED
+    assert stored.status_message == "the turn couldn't be queued; send again"
+    assert stored.runner_key is None
+    monkeypatch.setattr(docket, "add", real_add)
+    again = await hub.send(
+        "alice",
+        SendRequest(to="assistant", message="again", context_id=stored.context_id),
+        wait=0,
+    )
+    assert again.task_id != stored.task_id
+    assert again.context_id == stored.context_id
+
+
+async def test_a_failed_queue_raises_its_own_error_when_the_store_fails_too(
+    hub, records, docket, monkeypatch, caplog
+) -> None:
+    """The failing write is logged, redacted, and never masks the queue's error."""
+    failing_add(docket, monkeypatch)
+
+    async def down(task_id: str, change: Any) -> None:
+        raise RuntimeError("redis://u:p@store.example.com")
+
+    monkeypatch.setattr(records, "update", down)
+    with (
+        caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"),
+        pytest.raises(QueueDown),
+    ):
+        await hub.send("alice", SendRequest(to="assistant", message="hello"), wait=0)
+    assert "RuntimeError: redis://***@store.example.com" in caplog.text
+    assert "u:p@" not in caplog.text
 
 
 async def test_a_stale_runner_never_reclaims_an_answered_task(

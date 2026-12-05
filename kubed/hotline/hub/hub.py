@@ -20,11 +20,12 @@ second queued task (path A, STA-7).
 from __future__ import annotations
 
 import logging
-import time
+import math
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from time import monotonic
 
 import anyio
 from kubed.mcp.bus import Bus
@@ -68,7 +69,8 @@ from .turns import Turns
 log = logging.getLogger(__name__)
 
 # Seconds a context claimed for a task that has no record yet stays busy: its sender
-# is between the claim and the create. A sender that died there blocks it this long.
+# is between the claim and the create. A sender that died there blocks it this long,
+# by the clocks of two replicas (``_age``): their skew shortens or lengthens it.
 CLAIM_GRACE = 10.0
 
 # How many more times ``accept`` creates a task after a ``StoreConflict``.
@@ -83,6 +85,7 @@ INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
 CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
+NOT_QUEUED = "the turn couldn't be queued; send again"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -114,7 +117,11 @@ def message_id_for(request_id: str | None) -> str:
 
 
 def _age(timestamp: str) -> float:
-    """Seconds since ``timestamp``, an ISO-8601 UTC time as ``utc_now`` writes it."""
+    """Seconds since ``timestamp``, an ISO-8601 UTC time as ``utc_now`` writes it.
+
+    The time may be another replica's, so this compares two clocks: their skew
+    shortens or lengthens ``CLAIM_GRACE`` by as much, and a skew beyond it can undo
+    the grace or double it."""
     now = datetime.fromisoformat(utc_now())
     return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
@@ -474,8 +481,6 @@ class Hub:
             return record
         self._running[task_id] = runner
         try:
-            if record.backend_state.get("sent_turn") == number:
-                return await self._interrupted(record, runner)
             return await self._run_claimed(record, number, runner, progress, cancels)
         finally:
             if self._running.get(task_id) == runner:
@@ -508,13 +513,15 @@ class Hub:
         progress: Progress | None,
         cancels: AsyncIterator[object] | None,
     ) -> TaskRecord:
-        """Steps 3 to 7 of a claimed turn, and the cleanup when it is cancelled
-        (STA-13, MCP-17): the task is marked cancelled and the backend told, shielded,
-        then the cancellation goes on.
+        """Step 2's guard (STA-11), or steps 3 to 7, of a claimed turn, and the cleanup
+        when it is cancelled (STA-13, MCP-17): the task is marked cancelled and the
+        backend told, shielded, then the cancellation goes on.
 
         With ``cancels``, a message naming ``runner`` cancels steps 3 to 7 alone: the
         same cleanup runs, and the record is returned."""
         try:
+            if record.backend_state.get("sent_turn") == number:
+                return await self._interrupted(record, runner)
             if cancels is None:
                 return await self._send_and_store(record, number, runner, progress)
             return await self._send_listening(record, number, runner, progress, cancels)
@@ -579,25 +586,38 @@ class Hub:
     ) -> TaskRecord:
         """Marks the turn sent, sends it, stores the context, then the result."""
         task_id = record.task_id
+        wrote = False
 
         def mark(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = False
             if not _holds(old, runner):
                 return _released(old, runner)  # a cancel came first
+            if old.backend_state.get("sent_turn") == number:
+                return None  # a duplicate under the same key marked it first
+            wrote = True
             return old.model_copy(
                 update={"backend_state": {**old.backend_state, "sent_turn": number}}
             )
 
         marked = self._found(task_id, await self._records.update(task_id, mark))
-        if (
-            not _holds(marked, runner)
-            or marked.backend_state.get("sent_turn") != number
-        ):
+        if not (wrote and _holds(marked, runner)):
             return marked
 
         line: Line | None = None
         secrets: list[str] = []
+        interval = self.settings.poll_interval
+        reported_at = -math.inf
 
         async def report(text: str) -> None:
+            # A streaming backend reports every delta: store at most one text per
+            # poll_interval, the latest, and drop the rest. Apply overwrites the
+            # status at the end. The caller's hook follows the same throttle.
+            nonlocal reported_at
+            now = monotonic()
+            if now - reported_at < interval:
+                return
+            reported_at = now
             shown = redact(text, secrets)
             try:
                 await self._records.progress(task_id, shown)
@@ -769,13 +789,21 @@ class Hub:
         it is, never as an error (MCP-13).
 
         ``accepted`` is called with the accepted task before its turn is queued.
+
+        A turn that can't be queued would never run, and its task would hold the
+        conversation until it expired: the task is failed, best effort, and the
+        queue's error raised.
         """
         a = await self.accept(caller, request)
         if accepted is not None:
             accepted(a.record)
-        await self.start(a.record.task_id, a.turn)
         task_id = a.record.task_id
-        deadline = time.monotonic() + self.clamp_wait(wait)
+        try:
+            await self.start(task_id, a.turn)
+        except Exception:
+            await self._unqueued(task_id)
+            raise
+        deadline = monotonic() + self.clamp_wait(wait)
         record = a.record
         while True:
             # Every write wakes a wait, the claim's and progress's too: wait on past
@@ -783,11 +811,28 @@ class Hub:
             woken = await self._records.wait(
                 task_id,
                 after=record.version,
-                timeout=max(deadline - time.monotonic(), 0),
+                timeout=max(deadline - monotonic(), 0),
             )
             record = self._found(task_id, woken)
-            if record.state in SETTLED or time.monotonic() >= deadline:
+            if record.state in SETTLED or monotonic() >= deadline:
                 return record
+
+    async def _unqueued(self, task_id: str) -> None:
+        """Fails a task whose turn couldn't be queued, while no runner has it and it
+        isn't terminal. A failure here is logged, redacted, and never raised: the
+        queue's error is the one the caller gets."""
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            if old.state in TERMINAL_STATES or old.runner_key is not None:
+                return None
+            return old.model_copy(
+                update={"state": TaskState.FAILED, "status_message": NOT_QUEUED}
+            )
+
+        try:
+            await self._records.update(task_id, fail)
+        except Exception as exc:  # noqa: BLE001 - the queue's error is raised instead
+            _log_failure(logging.WARNING, task_id, "it wasn't failed unqueued", exc)
 
     async def get(self, caller: str, task_id: str) -> TaskRecord:
         """The caller's task (MCP-18).

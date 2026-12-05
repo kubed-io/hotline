@@ -18,7 +18,7 @@ import pytest
 from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import ToolError
-from kubed.mcp.store import StoreConflict
+from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
@@ -210,6 +210,39 @@ async def test_a_busy_store_is_a_tool_error_naming_no_value(
     assert "tsk_secretkey" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (
+            StoreUnavailable("the store at store.example.com:6379 can't be reached"),
+            "Hotline's store can't be reached; send again.",
+        ),
+        (
+            ConnectionError("Error connecting to queue.example.com:6379."),
+            "Hotline couldn't take the call (ConnectionError); send again.",
+        ),
+    ],
+)
+async def test_a_turn_that_cant_be_queued_is_a_tool_error_naming_no_value(
+    mcp_hub, docket, monkeypatch, error, text
+) -> None:
+    """Important 2: Docket's or the store's own text names a host; the caller reads a
+    fixed text."""
+    app, _ = mcp_hub
+
+    def add(function: Any, *, key: str) -> Any:
+        async def call(*args: Any) -> None:
+            raise error
+
+        return call
+
+    monkeypatch.setattr(docket, "add", add)
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+    assert str(refused.value) == text
+    assert "example.com" not in str(refused.value)
+
+
 async def test_a_raising_backend_is_a_failed_task_not_a_tool_error(
     mcp_hub, scripted, docket
 ) -> None:
@@ -301,9 +334,51 @@ class Streaming(Scripted):
         return await self._next()
 
 
+class Beats:
+    """Stands for an MCP task's ``Context``: records each progress report's text."""
+
+    is_background_task = True
+
+    def __init__(self) -> None:
+        self.texts: list[str | None] = []
+
+    async def report_progress(
+        self, progress: float, total: float | None = None, message: str | None = None
+    ) -> None:
+        self.texts.append(message)
+
+
+async def test_path_a_backend_steps_never_beat(hub, scripted, monkeypatch) -> None:
+    """Important 1: a streaming backend's 200 steps add no progress report to the
+    MCP task's: only the heartbeat's own, on entry, with MCP-14's text."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    scripted.results = [completed("done")]
+
+    async def send(agent: Any, task: Any, text: str, *, progress: Any = None) -> Any:
+        scripted.sent.append(text)
+        for i in range(200):
+            await progress(f"a partial reply {i}")
+        return await scripted._next()
+
+    monkeypatch.setattr(scripted, "send", send)
+    ctx = Beats()
+    view = await deliver(
+        hub,
+        Caller(agent="alice"),
+        ctx,  # type: ignore[arg-type]
+        SendRequest(to="assistant", message="hi"),
+        wait_seconds=None,
+        via="send_message",
+    )
+    assert view.reply == "done"
+    assert ctx.texts == [f"assistant ({view.task_id}) working..."]
+
+
 async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
-    """A backend's progress beats at once, with MCP-14's text and never the agent's
-    partial reply."""
+    """A backend's progress report puts the agent's partial reply in the record,
+    never in the MCP task's status, which keeps MCP-14's text."""
     from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 
     app, enqueued = served
@@ -319,6 +394,9 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
         streaming.gate.set()
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     assert status.status_message == f"assistant ({stored.task_id}) working..."
+    assert stored.status_message == "a partial reply", (
+        "the partial reply is the record's"
+    )
     assert out["reply"] == "all done"
     assert enqueued == []
 

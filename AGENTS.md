@@ -27,6 +27,7 @@ is the overview.
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
+| `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
 | `kubed/hotline/upstream/` | Stand-ins for unreleased `kubed-mcp` features; each names the issue that deletes it |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
@@ -96,3 +97,16 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A race test on the memory engine takes the `racy` fixture.** burner-redis never yields to the event loop, so without it concurrent writers never interleave and a missing compare-and-set passes.
 - **`openai_responses` builds a URL under a configured one only with `_join`**, which keeps the configured query (Azure's `?api-version=`) at the end, and a failed turn's background cancel is `_exchange`'s one shielded cancel step: never a second `_post_cancel` in a new branch.
 - **An address is canonicalised only through `config.address()`** (`canonical`, `display`). Records and keys hold `<namespace>/<name>`. Messages and `/health` show `display`.
+- **A turn runs only as Docket work** (`Turns.enqueue`), or inside path A's own execution, never in a request handler (QUE-10). Path A's runner key is `mcp:<request id>`, path B's `turn:<task_id>:<n>`.
+- **A cancel from any replica reaches path B by `docket.cancel(runner_key)`** and path A over the bus topic `cancel:task:<id>`.
+- **`run_turn` claims, marks sent, sends, then writes.** It writes the context (`set_cursor` / `forget_context`, shielded) *before* it applies the result, so a send that finds the task finished never copies a stale cursor.
+- **`run_turn` applies a result only while the task is `working` under its runner**, so a cancel that wrote first wins. It skips an answered turn, and a runner clears its own `runner_key` on every exit through its cleanup; a caller's cancel recovers the rest, such as a store error after the mark.
+- **The hub replaces `pending_inputs`, never merges them.** An answer's write also requires its `input_id` to still be pending.
+- **A `StoreConflict` that outlives kubed-mcp's retries** is the tool error "Hotline's store is busy; send again.". Any other failure under `refusals()` is a fixed text too (`StoreUnavailable`'s, or one naming only its type): its own text may name a host.
+- **The hub writes a context only through `claim_context`** (a compare-and-set from the latest task it read, made before the task is created) and `set_cursor`. Never `put_context`: it is a blind write for test setup.
+- **An agent tool goes through `mcp/tools.py`'s `deliver()`.** `send_message` reads its caller with `caller_of()` in its body, not `Inject[Caller]`: a path A worker has no per-call `Caller`, and there `caller_of()` reads the carried agent while a live request ignores `hotline-carried-*`.
+- **Hotline's `TasksComponent` wraps kubed-mcp's inside `register`, and is last in `main.components()`.** Inside `register` so `hotline schema` loads no FastMCP; last so `HotlineVisibility` runs before kubed-mcp's header carry, which would turn a refusal into an internal error.
+- **A backend failure shows the caller only `the agent's backend failed (<Type>)`.** The traceback is logged, redacted with the agent's secrets (CFG-2).
+- **Docket resolves only while serving.** `Turns` resolves it per use; nothing else takes `Docket` at construction.
+- **Hotline serves no `agent://`.** kubed-mcp's PLUG-72 reserves it for plugins and the `hotline` skill is one; #7 picks the card's scheme. `task://` is unchanged.
+- **Tests import shared fakes as `tests.fakes`** (`pythonpath = ["."]` in `pyproject`, so bare `pytest` finds them). They may import `fastmcp.Client`, `fastmcp.client.transports` and `fastmcp_tasks.client` directly, for the in-process client only: kubed-mcp ships no client. Production code still goes through `kubed.mcp`.

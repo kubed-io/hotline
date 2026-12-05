@@ -159,7 +159,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
 2. **Guard (STA-11).** When the claimed record's `backend_state.get("sent_turn") == number`, the task is marked failed, and nothing is sent:
    - `state=failed`, `status_message="interrupted by a restart; send again"`, `runner_key=None`;
    - written only while the record is still `working` under `runner`.
-3. **Mark sent.** One update sets `backend_state["sent_turn"] = number`, only while the record is `working` under `runner`. When that doesn't hold (a cancel came first), it returns the record and sends nothing.
+3. **Mark sent.** One update sets `backend_state["sent_turn"] = number`, only while the record is `working` under `runner`. When that doesn't hold (a cancel came first), it returns the record and sends nothing. **Changed (final review):** it also writes nothing when `sent_turn` is `number` already (a duplicate under the same key marked first), and a runner whose mark didn't write sends nothing.
 4. **Send.** `namespace, name = address(record.agent)`, then `line = await backends.line(name, namespace)` (`line` takes the name first). The turn's input is user message number `number`:
    - **An answer** (a `DataPart` with `decision`) calls `line.answer(task, input_id, decision == "approve", text or None, progress=p)`.
    - **Otherwise** it calls `line.send(task, text, progress=p)`.
@@ -183,13 +183,15 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
    - then a best-effort `line.cancel(task)`;
    - then it re-raises.
 9. **Progress.** The backend gets `p(text)`, which:
+   - **Changed (final review):** acts at most once per `hub.poll_interval` per turn, by the module's `monotonic` clock. A text inside the interval is dropped (Apply overwrites the status), and the text it acts on is redacted only then;
    - calls `records.progress(task_id, redact(text, secrets))`;
-   - then calls `progress(text)` when given;
+   - then calls `progress(text)` when given, under the same throttle;
    - wraps each call in `try/except Exception` with `logger.warning` (ruling 2).
 10. **`self._running`.** `self._running[task_id] = runner` from the claim until a `finally` pops it.
 
 **`send(caller, request, *, wait=None, accepted=None) -> TaskRecord` (MCP-13):**
 - It runs `a = await accept(...)`, calls `accepted(a.record)` when given (the heartbeat's message reads the id from it), then `await start(a.record.task_id, a.turn)`.
+- **Changed (final review):** when `start` raises, one best-effort update fails the task (`"the turn couldn't be queued; send again"`) while it isn't terminal and has no `runner_key`, so its context isn't left busy, and the original error is re-raised. `refusals()` turns it into a fixed tool error that names no host.
 - It waits until the task is settled (terminal or `input_required`) or `clamp_wait(wait)` runs out, calling `records.wait(..., after=<the version it last saw>)` in a loop. **Found (Task 5):** a single wait wakes on the claim's own write, and would return `working` at once.
 - A task still `working` is returned as it is.
 
@@ -223,7 +225,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
   - **Path A** (the call runs as an MCP task, detected by Task 1's `in_task(ctx)`):
     - `request_id = carried_task() or new_id("tsk")`. On stdio there is no carry, so the id is minted here; a single process redelivers nothing.
     - `runner` is `"mcp:" + request_id` (Branch 2, per Task 1's findings).
-    - Inside `heartbeat(ctx, every=5, message=<callable>)`, it runs `a = await hub.accept(caller.agent, request, task_id=request_id)`, then `record = await hub.run_turn(a.record.task_id, a.turn, runner=runner, progress=<beat reporter>)`.
+    - Inside `heartbeat(ctx, every=5, message=<callable>)`, it runs `a = await hub.accept(caller.agent, request, task_id=request_id)`, then `record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)`. **Changed (final review):** it passes no `progress`: a backend step never beats, so the heartbeat's 5-second report, with MCP-14's text, is the MCP task's only status.
     - While `record.state == working` (another runner held it), it loops `record = await hub.wait(caller.agent, id, after=record.version, timeout=hub.settings.max_wait)`. Path A has no foreground cap.
     - It never enqueues (QUE-10).
   - **Path B:** inside the heartbeat, `record = await hub.send(caller.agent, request, wait=wait_seconds, accepted=<sets the id>)`.

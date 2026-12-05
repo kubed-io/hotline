@@ -5,7 +5,8 @@
 so a bad ``Hotline-*`` header is refused with its own text. Its component sits before
 ``TasksComponent``, whose carry would turn the same refusal into an internal error.
 Every middleware wraps the tasks extension, so on ``tools/call`` it runs before the
-extension reads the client's per-request tasks setting.
+extension reads the client's per-request tasks setting. It reads the caller on
+``resources/read`` too, so ``task://`` is the caller's own.
 """
 
 from __future__ import annotations

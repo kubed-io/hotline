@@ -20,8 +20,7 @@ from kubed.hotline.domain import (
     TaskState,
 )
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
-from tests.fakes import completed, until
-from tests.test_hub_turns import new_task
+from tests.fakes import completed, new_task, until
 
 pytestmark = pytest.mark.unit
 

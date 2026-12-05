@@ -8,8 +8,20 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
-from kubed.hotline.domain import PendingInput, TaskState, agent_message
+from kubed.hotline.domain import (
+    PendingInput,
+    SendRequest,
+    TaskRecord,
+    TaskState,
+    agent_message,
+)
 from kubed.hotline.hub import Hub
+
+
+async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
+    """A submitted task, as ``accept`` leaves it."""
+    accepted = await hub.accept("alice", SendRequest(to="assistant", message=text))
+    return accepted.record
 
 
 def completed(text: str = "hi", **fields: Any) -> TurnResult:

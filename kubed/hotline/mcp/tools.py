@@ -19,6 +19,7 @@ waits up to ``wait_seconds`` (path B).
 from __future__ import annotations
 
 import logging
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -26,10 +27,11 @@ from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from kubed.mcp import Context, Inject, ToolError
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations
-from kubed.mcp.store import StoreConflict
+from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
+from ..backends.sanitize import redact
 from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
 from ..domain import Decision, HotlineError, SendRequest, TaskRecord, TaskState, new_id
@@ -47,6 +49,8 @@ log = logging.getLogger(__name__)
 BEAT_EVERY = 5.0
 
 STORE_BUSY = "Hotline's store is busy; send again."
+STORE_DOWN = "Hotline's store can't be reached; send again."
+FAILED = "Hotline couldn't take the call ({type}); send again."
 
 # MCP-13: a path B reply that took longer than the wait.
 STILL_WORKING = (
@@ -81,7 +85,10 @@ def refusals() -> Iterator[None]:
     """A hub refusal, as the tool error whose text the caller reads (MCP-9, MCP-22).
 
     A ``StoreConflict`` that outlasted the store's retries is a fixed text: the
-    conflict's own names a key, so neither the error nor the log quotes it.
+    conflict's own names a key, so neither the error nor the log quotes it. Any other
+    failure, a store or a queue that can't be reached included, is a fixed text that
+    names at most its type: its own may name a host. Its traceback is logged,
+    redacted. A blank keeps its text, which names its issue.
     """
     try:
         yield
@@ -90,6 +97,14 @@ def refusals() -> Iterator[None]:
     except StoreConflict:
         log.warning("a call was refused: the store stayed busy (StoreConflict)")
         raise ToolError(STORE_BUSY) from None
+    except (ToolError, NotImplementedError):
+        raise
+    except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
+        trace = redact("".join(traceback.format_exception(failed)))
+        log.error("a call failed\n%s", trace.rstrip("\n"))
+        if isinstance(failed, StoreUnavailable):
+            raise ToolError(STORE_DOWN) from None
+        raise ToolError(FAILED.format(type=type(failed).__name__)) from None
 
 
 def in_task(ctx: Context) -> bool:
@@ -133,18 +148,12 @@ async def deliver(
         request_id = carried_task() or new_id("tsk")
         runner = MCP_RUNNER + request_id
         seen = seen or request_id
-        async with heartbeat(ctx, every=BEAT_EVERY, message=beat) as pulse:
-
-            async def step(_text: str) -> None:
-                # A backend step beats at once, with MCP-14's text: the agent's
-                # partial reply is the record's, never the MCP task's status.
-                await pulse.now()
-
+        # The heartbeat alone reports, with MCP-14's text: a backend's partial reply
+        # is the record's, never the MCP task's status, and adds no report.
+        async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
             a = await hub.accept(caller.agent, request, task_id=request_id)
             accepted(a.record)
-            record = await hub.run_turn(
-                a.record.task_id, a.turn, runner=runner, progress=step
-            )
+            record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
             # Another runner holds the turn (a redelivery): wait for its end.
             while record.state == TaskState.WORKING:
                 record = await hub.wait(
