@@ -82,7 +82,10 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A backend is an entry point.** It subclasses `backends.Backend`, and its distribution
   names it in `[project.entry-points."backends.hotline.kubed.io"]`. Entry points exist only
   once the package is installed: use `pip install -e .`, never a bare `PYTHONPATH`.
-- **Discovery is kubed-mcp's `Group`.** `backends.discovery.BACKENDS` plus Hotline's checks; the container builds a backend through `Implementations[Backend]`. A test adds a backend with `with BACKENDS.add(name, cls):`, never by editing entry points; `discover()` isn't cached, so the addition is seen only inside the block.
+- **Discovery is kubed-mcp's `Group`.** `backends.discovery.BACKENDS` plus Hotline's checks;
+  the container builds a backend through `Implementations[Backend]`. A test adds a backend
+  with `with BACKENDS.add(name, cls):`, never by editing entry points; `discover()` isn't
+  cached, so the addition is seen only inside the block.
 - **`upstream/` only shrinks.** It mirrors a `kubed-mcp` call shape and adds no feature. When
   the release ships, delete the stand-in and import from `kubed.mcp`.
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
