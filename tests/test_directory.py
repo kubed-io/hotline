@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar, Literal
 
 import pytest
@@ -19,6 +20,8 @@ from kubed.hotline.domain import (
     AgentCapabilities,
     AgentOffline,
     AgentSkill,
+    InvalidSelection,
+    Selection,
     TaskState,
     UnknownAgent,
 )
@@ -182,3 +185,111 @@ async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
     assert [(a["namespace"], a["name"]) for a in listed] == [("default", "assistant")]
     body = (await http.get("/agents")).json()
     assert [a["name"] for a in body["agents"]] == ["assistant", "reviewer"]
+
+
+# The Hotline-Agents selection (MCP-23 to MCP-25).
+
+
+async def tools(d: Directory, header: str | None = None) -> list[tuple[str, str]]:
+    chosen = await d.select(Selection.parse(header))
+    return [(t.tool, f"{t.card.namespace}/{t.card.name}") for t in chosen]
+
+
+async def test_select_every_agent_by_name() -> None:
+    d = await directory([*ROSTER[:2], agent("other", "ops")])
+    assert await tools(d) == [
+        ("assistant", "default/assistant"),
+        ("reviewer", "default/reviewer"),
+        ("other", "ops/other"),
+    ]
+
+
+async def test_select_by_address_name_and_namespace() -> None:
+    d = await directory(
+        [agent("a", "x"), agent("b"), agent("c", "y"), agent("d", "y"), agent("e", "z")]
+    )
+    assert await tools(d, "x/a, b, y/*") == [
+        ("a", "x/a"),
+        ("b", "default/b"),
+        ("c", "y/c"),
+        ("d", "y/d"),
+    ]
+
+
+async def test_an_item_matching_nothing_adds_nothing() -> None:
+    d = await directory([agent("a"), agent("b")])
+    assert await tools(d, "a, nobody, nowhere/*") == [("a", "default/a")]
+
+
+async def test_an_alias_names_the_tool() -> None:
+    d = await directory([agent("a", "x"), agent("b", "x")])
+    assert await tools(d, "reviewer=x/a") == [("reviewer", "x/a")]
+
+
+async def test_an_alias_beats_a_wildcard() -> None:
+    d = await directory([agent("a", "ns"), agent("b", "ns")])
+    assert await tools(d, "r=ns/a, ns/*") == [("r", "ns/a"), ("b", "ns/b")]
+    assert await tools(d, "ns/*, r=ns/a") == [("r", "ns/a"), ("b", "ns/b")]
+
+
+async def test_two_aliases_for_one_agent_are_refused() -> None:
+    d = await directory([agent("a")])
+    with pytest.raises(InvalidSelection) as caught:
+        await d.select(Selection.parse("r=a, s=a"))
+    assert str(caught.value) == (
+        "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
+    )
+
+
+async def test_shared_names_become_namespace_name() -> None:
+    d = await directory([agent("a", "x"), agent("a", "y")])
+    assert await tools(d) == [("x__a", "x/a"), ("y__a", "y/a")]
+    assert await tools(d, "r=x/a, y/a") == [("r", "x/a"), ("a", "y/a")]
+
+
+async def test_a_clash_with_an_alias_is_refused() -> None:
+    d = await directory([agent("a", "x"), agent("b")])
+    with pytest.raises(InvalidSelection) as caught:
+        await d.select(Selection.parse("b=x/a, b"))
+    assert str(caught.value) == (
+        "Hotline-Agents item 2 'b' gives the tool name 'b', "
+        "which item 1 'b=x/a' gives too."
+    )
+
+
+async def test_a_long_namespace_name_is_left_out_and_logged(caplog) -> None:
+    x, y = "x" * 62, "y" * 62
+    d = await directory([agent("a", x), agent("a", y), agent("b")])
+    with caplog.at_level(logging.WARNING):
+        assert await tools(d) == [("b", "default/b")]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    for record, ns in zip(warnings, (x, y), strict=True):
+        assert record.getMessage() == (
+            f"agent {ns}/a shares its name with another selected agent, "
+            f"and {ns}__a is over 64 characters: give it an alias in Hotline-Agents"
+        )
+
+
+async def test_cards_and_require_are_scoped() -> None:
+    d = await directory([agent("a"), agent("b")])
+    scope = Selection.parse("a")
+    assert addresses(await d.cards(scope=scope)) == ["default/a"]
+    assert (await d.require("a", scope=scope)).name == "a"
+    with pytest.raises(UnknownAgent) as caught:
+        await d.require("b", scope=scope)
+    assert str(caught.value) == (
+        "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
+        "selection: a. Call list_agents to inspect."
+    )
+    with pytest.raises(UnknownAgent):
+        await d.card("b", scope=scope)
+
+
+async def test_an_empty_match_selects_nothing() -> None:
+    d = await directory([agent("a")])
+    scope = Selection.parse("nobody")
+    assert await d.select(scope) == []
+    with pytest.raises(UnknownAgent) as caught:
+        await d.require("a", scope=scope)
+    assert str(caught.value).endswith("selection: none. Call list_agents to inspect.")
