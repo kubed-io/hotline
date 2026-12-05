@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.requests import Request
 
 from .backends.base import SLUG
-from .domain import InvalidRequest, new_id
+from .domain import EVERY, InvalidRequest, Selection, new_id
 
 ANONYMOUS = "anonymous"
 # The caller of an A2A request that names none (A2A-8).
@@ -25,9 +25,13 @@ A2A_ANONYMOUS = "a2a"
 AGENT = ("hotline-agent", "agent")
 TASKS = ("hotline-tasks", "tasks")
 TOOLS = ("hotline-tools", "tools")
+AGENTS = ("hotline-agents", "agents")
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
+# The mode and the selection as the live request gave them: a worker has no query.
+CARRIED_TOOLS = "hotline-carried-tools"
+CARRIED_AGENTS = "hotline-carried-agents"
 
 
 class Caller(BaseModel):
@@ -39,6 +43,18 @@ class Caller(BaseModel):
     agent: str = ANONYMOUS
     tasks: Literal["auto", "off"] = "auto"
     tools: Literal["directory", "agents", "off"] = "directory"
+    agents: Selection = EVERY
+
+
+def _read(
+    query: Mapping[str, list[str]],
+    headers: Mapping[str, list[str]],
+    names: tuple[str, str],
+) -> str | None:
+    """One value, a header beating a query parameter; stripped, None when blank."""
+    header, param = names
+    found = headers.get(header) or query.get(param)
+    return found[0].strip() or None if found else None
 
 
 def on_worker() -> bool:
@@ -52,8 +68,9 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     """The caller of ``request``, or of the current MCP call when None.
 
     A header beats a query parameter. A bad value is refused with the header named,
-    never quoted. On a worker the agent is the one the carry snapshotted; on a live
-    request ``hotline-carried-*`` is ignored. Off HTTP every value is its default.
+    never quoted. On a worker the agent, the tools mode and the selection are the ones
+    the carry snapshotted (the query is lost there); on a live request
+    ``hotline-carried-*`` is ignored. Off HTTP every value is its default.
     """
     from kubed.mcp.request import request_values
 
@@ -62,35 +79,45 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         return Caller(agent=default)
     query, headers = values
 
-    def read(names: tuple[str, str]) -> str | None:
-        header, param = names
-        found = headers.get(header) or query.get(param)
-        return found[0].strip() or None if found else None
-
-    agent = read(AGENT)
+    agent = _read(query, headers, AGENT)
+    tools = _read(query, headers, TOOLS)
+    agents = _read(query, headers, AGENTS)
     if request is None and on_worker():
-        carried_agent = headers.get(CARRIED_AGENT)
-        if carried_agent:
-            agent = carried_agent[0].strip() or None
+        agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
+        tools = _read({}, headers, (CARRIED_TOOLS, ""))
+        agents = _read({}, headers, (CARRIED_AGENTS, ""))
     if agent is not None and not re.fullmatch(SLUG, agent):
         raise InvalidRequest(
             "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
             "at most 64 characters."
         )
-    tasks = read(TASKS) or "auto"
+    tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
-    tools = read(TOOLS) or "directory"
+    tools = tools or "directory"
     if tools not in ("directory", "agents", "off"):
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
-    return Caller(agent=agent or default, tasks=tasks, tools=tools)  # type: ignore[arg-type]
+    return Caller(
+        agent=agent or default,
+        tasks=tasks,  # type: ignore[arg-type]
+        tools=tools,  # type: ignore[arg-type]
+        agents=Selection.parse(agents),
+    )
 
 
 def carried(request: Request) -> Mapping[str, str | None]:
     """What kubed-mcp's carry snapshots for a tasked call's worker (MCP-16): the
-    caller, and the task id the hub will use. Overwrites any value the client sent."""
+    caller, the mode and selection (a worker has no query), and the task id the hub
+    will use. Overwrites any value the client sent; None deletes it."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    query, headers = values if values is not None else ({}, {})
+
     return {
         CARRIED_AGENT: caller_of(request).agent,
+        CARRIED_TOOLS: _read(query, headers, TOOLS),
+        CARRIED_AGENTS: _read(query, headers, AGENTS),
         CARRIED_TASK: new_id("tsk"),
     }
 
