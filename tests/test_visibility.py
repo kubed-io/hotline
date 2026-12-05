@@ -126,6 +126,28 @@ async def test_a_tasks_client_with_tasks_off_is_shown_get_task(mcp) -> None:
         assert await listed(client) == EVERY
 
 
+async def test_a_tasks_client_in_auto_still_calls_get_task_by_name(mcp) -> None:
+    """MCP-4: hidden is not disabled. The client declares tasks on its ``tools/list``
+    request's ``_meta`` and sends ``Hotline-Tasks: auto``; ``get_task`` is not
+    listed, and a call by name runs (its own refusal proves it)."""
+    async with over_http(mcp, {"Hotline-Tasks": "auto"}) as client:
+        assert "get_task" not in await listed(client)
+        with pytest.raises(ToolError) as missing:
+            await client.call_tool("get_task", {"task_id": "tsk_1"})
+    assert str(missing.value) == "Task 'tsk_1' not found."
+
+
+async def test_a_declaration_on_a_call_alone_does_not_hide_get_task(mcp) -> None:
+    """MCP-4: a client that declares tasks only in a call's ``_meta``, not on
+    ``tools/list``, is still shown ``get_task``."""
+    declared = {CAPS: {"extensions": {TASKS: {}}}}
+    async with over_http(mcp, mode="legacy") as client:
+        assert await listed(client) == EVERY
+        with pytest.raises(ToolError):
+            await client.call_tool("get_task", {"task_id": "tsk_1"}, meta=declared)
+        assert await listed(client) == EVERY
+
+
 def test_the_listings_per_mode() -> None:
     names = ("list_agents", "send_message", "get_task")
     assert LISTINGS["directory"](names, False) == names

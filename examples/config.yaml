@@ -38,8 +38,10 @@ backends:
 # does, once per context, at conversations_url.
 - name: openai
   kind: openai_responses
-  url: https://openai.example.com/v1/responses
-  conversations_url: https://openai.example.com/v1/conversations
+  # A credential an endpoint takes in the query (a SAS sig=, an n8n ?token=) is a
+  # placeholder too: the agent's params give it through {env: NAME}.
+  url: https://openai.example.com/v1/responses?key={key}
+  conversations_url: https://openai.example.com/v1/conversations?key={key}
   continuity: conversation
   auth:
     type: bearer
@@ -66,6 +68,8 @@ agents:
 - name: researcher
   description: Research agent that answers with sources.
   backend: openai
+  params:
+    key: {env: RESEARCHER_KEY}  # any credential in params goes through {env:}
   model: gpt-5
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.

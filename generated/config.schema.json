@@ -136,12 +136,25 @@
         },
         "params": {
           "additionalProperties": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "format": "password",
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "$ref": "#/$defs/EnvRef"
+              }
+            ]
           },
-          "description": "Values for the backend's {key} placeholders (CFG-16).",
+          "description": "Values for the backend's {key} placeholders (CFG-16). A credential goes through {env: NAME}, which Hotline keeps secret.",
           "propertyNames": {
             "pattern": "^\\w+$"
           },
+          "sensitive": true,
           "title": "Params",
           "type": "object"
         },

@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import logging
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
+import anyio
 from kubed.mcp import Context, Inject, ToolError
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations
 from kubed.mcp.store import StoreConflict, StoreUnavailable
@@ -36,7 +37,7 @@ from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
 from ..domain import Decision, HotlineError, SendRequest, TaskRecord, TaskState, new_id
 from ..hub import Hub
-from ..hub.hub import MCP_RUNNER
+from ..hub.hub import MCP_RUNNER, message_id_for
 from ..views import AgentList, AgentView, TaskView
 
 if TYPE_CHECKING:
@@ -48,9 +49,17 @@ log = logging.getLogger(__name__)
 # its turn (MCP-14).
 BEAT_EVERY = 5.0
 
-STORE_BUSY = "Hotline's store is busy; send again."
-STORE_DOWN = "Hotline's store can't be reached; send again."
-FAILED = "Hotline couldn't take the call ({type}); send again."
+# MCP-22: a store or queue failure before any task exists. Once ``deliver`` has
+# accepted one, the text names it to poll (``POLL_*``): sending again would start a
+# second task.
+STORE_BUSY = "Hotline's store is busy; try again."
+STORE_DOWN = "Hotline's store can't be reached; try again."
+FAILED = "Hotline couldn't take the call ({type}); try again."
+POLL_BUSY = "Hotline's store is busy; poll get_task(task_id='{task_id}')."
+POLL_DOWN = "Hotline's store can't be reached; poll get_task(task_id='{task_id}')."
+POLL_FAILED = (
+    "Hotline couldn't finish the call ({type}); poll get_task(task_id='{task_id}')."
+)
 
 # MCP-13: a path B reply that took longer than the wait.
 STILL_WORKING = (
@@ -81,7 +90,7 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
 
 
 @contextmanager
-def refusals() -> Iterator[None]:
+def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     """A hub refusal, as the tool error whose text the caller reads (MCP-9, MCP-22).
 
     A ``StoreConflict`` that outlasted the store's retries is a fixed text: the
@@ -89,6 +98,10 @@ def refusals() -> Iterator[None]:
     failure, a store or a queue that can't be reached included, is a fixed text that
     names at most its type: its own may name a host. Its traceback is logged,
     redacted. A blank keeps its text, which names its issue.
+
+    ``taken`` returns the id of the task the hub accepted, or None before then. With
+    an id, the fixed text names it to poll; without one, it reads "try again". A
+    ``ToolError`` raised inside, such as a nested ``refusals``', passes unchanged.
     """
     try:
         yield
@@ -96,15 +109,24 @@ def refusals() -> Iterator[None]:
         raise ToolError(str(refused)) from None
     except StoreConflict:
         log.warning("a call was refused: the store stayed busy (StoreConflict)")
+        task_id = taken() if taken is not None else None
+        if task_id is not None:
+            raise ToolError(POLL_BUSY.format(task_id=task_id)) from None
         raise ToolError(STORE_BUSY) from None
     except (ToolError, NotImplementedError):
         raise
     except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
         trace = redact("".join(traceback.format_exception(failed)))
         log.error("a call failed\n%s", trace.rstrip("\n"))
+        kind = type(failed).__name__
+        task_id = taken() if taken is not None else None
+        if task_id is not None:
+            if isinstance(failed, StoreUnavailable):
+                raise ToolError(POLL_DOWN.format(task_id=task_id)) from None
+            raise ToolError(POLL_FAILED.format(type=kind, task_id=task_id)) from None
         if isinstance(failed, StoreUnavailable):
             raise ToolError(STORE_DOWN) from None
-        raise ToolError(FAILED.format(type=type(failed).__name__)) from None
+        raise ToolError(FAILED.format(type=kind)) from None
 
 
 def in_task(ctx: Context) -> bool:
@@ -130,56 +152,93 @@ async def deliver(
     after the wait comes back with how to poll it. Either way it reports progress
     every few seconds while it waits (MCP-14).
 
+    A failure once the hub has accepted the request is a tool error naming the task
+    to poll (``refusals``), never one inviting a second send.
+
+    Path A cancelled before its turn's claim, or on it, abandons the task
+    (``Hub.abandon``, shielded), so it never holds its conversation until it expires.
+
     Raises:
-        HotlineError: a refusal, which the caller turns into a tool error.
+        ToolError: a refusal or a failure, with the text the caller reads.
     """
     shown = display(*address(request.to))
     seen: str | None = request.task_id
+    # The task the hub accepted: ``seen`` is pre-filled before then on path A.
+    taken: str | None = None
 
     def beat() -> str:
         return f"{shown} ({seen or '…'}) working..."
 
     def accepted(record: TaskRecord) -> None:
-        nonlocal seen
-        seen = record.task_id
+        nonlocal seen, taken
+        seen = taken = record.task_id
 
-    if in_task(ctx):
-        # On stdio nothing is carried: one process redelivers nothing, so a new id.
-        request_id = carried_task() or new_id("tsk")
-        runner = MCP_RUNNER + request_id
-        seen = seen or request_id
-        # The heartbeat alone reports, with MCP-14's text: a backend's partial reply
-        # is the record's, never the MCP task's status, and adds no report.
+    with refusals(lambda: taken):
+        if in_task(ctx):
+            # On stdio nothing is carried: one process redelivers nothing, so a new
+            # id.
+            request_id = carried_task() or new_id("tsk")
+            runner = MCP_RUNNER + request_id
+            seen = seen or request_id
+            # The heartbeat alone reports, with MCP-14's text: a backend's partial
+            # reply is the record's, never the MCP task's status, and adds no report.
+            async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
+                try:
+                    a = await hub.accept(
+                        caller.agent, request, task_id=request_id, scope=caller.agents
+                    )
+                    accepted(a.record)
+                    record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
+                except anyio.get_cancelled_exc_class():
+                    # An answer's task is the one it names; a new task's is the
+                    # carried id. A cancel after the claim is ``run_turn``'s own, and
+                    # abandon then finds the task ended.
+                    with anyio.CancelScope(shield=True):
+                        await _abandon(
+                            hub,
+                            request.task_id or request_id,
+                            runner,
+                            message_id_for(request_id),
+                        )
+                    raise
+                # Another runner holds the turn (a redelivery): wait for its end.
+                # Not abandoned when cancelled: the turn is that runner's.
+                while record.state == TaskState.WORKING:
+                    record = await hub.wait(
+                        caller.agent,
+                        record.task_id,
+                        after=record.version,
+                        timeout=hub.settings.max_wait,
+                    )
+            return TaskView.of(record, via=via)
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
-            a = await hub.accept(
-                caller.agent, request, task_id=request_id, scope=caller.agents
+            record = await hub.send(
+                caller.agent,
+                request,
+                wait=wait_seconds,
+                accepted=accepted,
+                scope=caller.agents,
             )
-            accepted(a.record)
-            record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
-            # Another runner holds the turn (a redelivery): wait for its end.
-            while record.state == TaskState.WORKING:
-                record = await hub.wait(
-                    caller.agent,
-                    record.task_id,
-                    after=record.version,
-                    timeout=hub.settings.max_wait,
-                )
-        return TaskView.of(record, via=via)
-
-    async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
-        record = await hub.send(
-            caller.agent,
-            request,
-            wait=wait_seconds,
-            accepted=accepted,
-            scope=caller.agents,
-        )
     view = TaskView.of(record, via=via)
     if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
         return view.model_copy(
             update={"status_message": STILL_WORKING.format(task_id=record.task_id)}
         )
     return view
+
+
+async def _abandon(hub: Hub, task_id: str, runner: str, message_id: str) -> None:
+    """``Hub.abandon``, best effort: a failure is logged, redacted, and never
+    replaces the cancellation that called it."""
+    try:
+        await hub.abandon(task_id, runner, message_id=message_id)
+    except Exception as failed:  # noqa: BLE001 - the cancellation goes on regardless
+        trace = redact("".join(traceback.format_exception(failed)))
+        log.warning(
+            "task %s: a cancelled call's task wasn't abandoned\n%s",
+            task_id,
+            trace.rstrip("\n"),
+        )
 
 
 async def via_of(hub: Hub, caller: Caller, to: str) -> str:

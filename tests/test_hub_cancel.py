@@ -10,17 +10,18 @@ from typing import Any
 import pytest
 from kubed.mcp.bus import Bus
 
-from kubed.hotline.backends import BackendRegistry
+from kubed.hotline.backends import BackendRegistry, TurnResult
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import (
     SendRequest,
     TaskNotCancelable,
     TaskNotFound,
+    TaskQuery,
     TaskRecord,
     TaskState,
 )
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
-from tests.fakes import completed, new_task, until
+from tests.fakes import completed, new_task, pending, until
 
 pytestmark = pytest.mark.unit
 
@@ -142,12 +143,34 @@ async def test_a_path_a_runner_nobody_hears_gets_the_backend_cancelled(
     hub, records, scripted
 ) -> None:
     """The replica that ran it is gone: no listener hears the cancel, so the hub
-    tells the backend itself."""
+    tells the backend itself, and clears the dead runner's key (#35 4)."""
     record = await new_task(hub)
     await held(records, record.task_id, path_a(record.task_id))
     cancelled = await hub.cancel("alice", record.task_id)
     assert cancelled.state == TaskState.CANCELLED
     assert scripted.cancelled == [record.task_id]
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+
+
+async def test_a_redelivered_turn_of_a_cancelled_task_clears_its_key(
+    hub, records, scripted
+) -> None:
+    """#35 4: the cancel left the dead path B runner's key; its redelivered turn
+    finds the task cancelled, sends nothing, and clears its own key."""
+    record = await new_task(hub)
+    key = turn_key(record.task_id, 1)
+    await held(records, record.task_id, key)
+    await hub.cancel("alice", record.task_id)
+    after = await hub.run_turn(record.task_id, 1, runner=key)
+    assert after.state == TaskState.CANCELLED
+    assert after.status_message == "cancelled by the caller"
+    assert after.runner_key is None
+    assert scripted.sent == []
+    assert await records.get(record.task_id) == after
 
 
 # Cancel from any replica (Branch 2).
@@ -217,6 +240,38 @@ async def test_cancelling_a_path_a_execution_still_re_raises(
     assert stored.runner_key is None
     assert scripted.cancelled == [record.task_id]
     assert hub._running == {}
+
+
+async def test_a_cancelled_execution_says_why_after_a_progress_report(
+    hub, records, scripted, monkeypatch
+) -> None:
+    """#35 3: ``tasks/cancel`` cancels the execution, not ``Hub.cancel``: the cleanup
+    writes the reason over the last progress text."""
+    reported = asyncio.Event()
+    scripted.gate = asyncio.Event()
+
+    async def send(agent: Any, task: Any, text: str, *, progress: Any = None) -> Any:
+        scripted.sent.append(text)
+        await progress("a partial reply")
+        reported.set()
+        return await scripted._next()
+
+    monkeypatch.setattr(scripted, "send", send)
+    record = await new_task(hub)
+    turn = asyncio.ensure_future(
+        hub.run_turn(record.task_id, 1, runner=path_a(record.task_id))
+    )
+    await asyncio.wait_for(reported.wait(), ENDS)
+    progressed = await records.get(record.task_id)
+    assert progressed is not None and progressed.status_message == "a partial reply"
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
 
 
 async def test_a_path_a_turn_that_ends_is_its_result(hub, records, scripted) -> None:
@@ -359,6 +414,29 @@ async def test_stop_leaves_a_task_it_no_longer_holds(hub, records, scripted) -> 
 async def test_stop_with_nothing_running_does_nothing(hub, scripted) -> None:
     await hub.stop()
     assert scripted.cancelled == []
+
+
+@pytest.mark.parametrize("kind", ["docket", "path_a"])
+async def test_a_turn_claimed_after_stop_fails_when_drained(
+    hub, records, scripted, kind: str
+) -> None:
+    """#35 5: ``stop`` already went through the turns running here, so a turn
+    claimed after it is failed by the drain's cancel, with STA-14's reason."""
+    scripted.gate = asyncio.Event()
+    await hub.stop()
+    record = await new_task(hub)
+    runner = turn_key(record.task_id, 1) if kind == "docket" else path_a(record.task_id)
+    turn = asyncio.ensure_future(hub.run_turn(record.task_id, 1, runner=runner))
+    await until(lambda: scripted.sent)
+    turn.cancel()  # the drain
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.FAILED
+    assert stored.status_message == "the server stopped; send again"
+    assert stored.runner_key is None
+    assert scripted.cancelled == [record.task_id]
 
 
 async def test_stop_logs_and_never_raises(
@@ -535,3 +613,223 @@ async def test_a_cursor_the_backend_answered_survives_a_cancel(
     assert done.state == TaskState.CANCELLED
     assert done.runner_key is None
     assert [m.role for m in done.messages] == ["user"], "the result isn't applied"
+
+
+# A path A execution cancelled before its claim (#35 2).
+
+
+class Background:
+    """Stands for an MCP task's ``Context``: path A, and nothing reported."""
+
+    is_background_task = True
+
+    async def report_progress(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def path_a_send(hub: Hub, **request: Any) -> asyncio.Future[Any]:
+    """``deliver``'s path A for alice, scheduled as the worker runs it."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    return asyncio.ensure_future(
+        deliver(
+            hub,
+            Caller(agent="alice"),
+            Background(),  # type: ignore[arg-type]
+            SendRequest(to="assistant", **request),
+            wait_seconds=None,
+            via="send_message",
+        )
+    )
+
+
+async def only(hub: Hub) -> TaskRecord:
+    page = await hub.list_tasks("alice", TaskQuery(agent="assistant"))
+    [record] = page.tasks
+    return record
+
+
+async def test_a_path_a_execution_cancelled_after_accept_is_cancelled(
+    hub, records, scripted, monkeypatch
+) -> None:
+    """Cancelled between ``accept`` and the claim, the task would stay submitted and
+    keep its conversation busy: it ends cancelled, and nothing was sent."""
+    scripted.results = [completed()]
+    reached = asyncio.Event()
+
+    async def run_turn(*args: Any, **kwargs: Any) -> TaskRecord:
+        reached.set()
+        await asyncio.Event().wait()  # cancelled here, before any claim
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(hub, "run_turn", run_turn)
+    send = path_a_send(hub, message="hi")
+    await asyncio.wait_for(reached.wait(), ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    stored = await only(hub)
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+    assert scripted.sent == []
+    follow = await hub.accept(
+        "alice",
+        SendRequest(to="assistant", message="again", context_id=stored.context_id),
+    )
+    assert follow.record.task_id != stored.task_id
+
+
+async def test_a_path_a_execution_cancelled_on_its_claim_is_cancelled(
+    hub, records, scripted, monkeypatch, racy
+) -> None:
+    """The claim is written, then the cancel lands on the same store call: the task
+    would stay working under ``mcp:<id>``. It ends cancelled, its key cleared."""
+    scripted.results = [completed()]
+    send: asyncio.Future[Any] | None = None
+
+    async def cancel_now(task_id: str) -> None:
+        assert send is not None
+        send.cancel()
+        await asyncio.sleep(0)  # delivered here, inside the claim's store call
+
+    fired = after_the_claim(monkeypatch, records, cancel_now)
+    send = path_a_send(hub, message="hi")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    assert fired
+    stored = await only(hub)
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+    assert scripted.sent == []
+    assert hub._running == {}
+    follow = await hub.accept(
+        "alice",
+        SendRequest(to="assistant", message="again", context_id=stored.context_id),
+    )
+    assert follow.record.task_id != stored.task_id
+
+
+async def test_abandon_leaves_a_turn_another_request_started(hub, records) -> None:
+    """An abandoned path A answer never cancels a turn whose latest user message is
+    another request's, nor a task another runner holds, nor a finished one."""
+    record = await new_task(hub)
+    first = record.messages[0].message_id
+    assert (
+        await hub.abandon(record.task_id, "mcp:tsk_x", message_id="msg_other") is None
+    )
+    await held(records, record.task_id, "mcp:tsk_y")
+    assert await hub.abandon(record.task_id, "mcp:tsk_x", message_id=first) is None
+    assert await hub.abandon("tsk_missing", "mcp:tsk_x", message_id=first) is None
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.runner_key) == (TaskState.WORKING, "mcp:tsk_y")
+    ended = await hub.abandon(record.task_id, "mcp:tsk_y", message_id=first)
+    assert ended is not None
+    assert (ended.state, ended.runner_key) == (TaskState.CANCELLED, None)
+    assert ended.status_message == "cancelled by the caller"
+    assert await hub.abandon(record.task_id, "mcp:tsk_y", message_id=first) is None
+
+
+@pytest.mark.parametrize("runner", ["mcp:tsk_y", None])
+async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
+    """Fix round 1: once our turn is marked sent, what the backend did is unknown.
+    That task stays STA-11's (failed on redelivery) or the caller's cancel."""
+    record = await new_task(hub)
+    first = record.messages[0].message_id
+    sent = await records.update(
+        record.task_id,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.WORKING,
+                "turn": 1,
+                "runner_key": runner,
+                "backend_state": {"sent_turn": 1},
+            }
+        ),
+    )
+    assert await hub.abandon(record.task_id, "mcp:tsk_y", message_id=first) is None
+    assert await records.get(record.task_id) == sent
+
+
+async def test_a_failing_abandon_never_replaces_the_cancellation(
+    hub, records, scripted, monkeypatch, caplog
+) -> None:
+    """The cleanup is best effort: its failure is logged, redacted, and the
+    execution still ends cancelled."""
+    reached = asyncio.Event()
+
+    async def run_turn(*args: Any, **kwargs: Any) -> TaskRecord:
+        reached.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def abandon(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("redis://user:hunter2@store.example.com is down")
+
+    monkeypatch.setattr(hub, "run_turn", run_turn)
+    monkeypatch.setattr(hub, "abandon", abandon)
+    send = path_a_send(hub, message="hi")
+    await asyncio.wait_for(reached.wait(), ENDS)
+    with caplog.at_level(logging.WARNING):
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(send, ENDS)
+    assert "RuntimeError" in caplog.text
+    assert "hunter2" not in caplog.text
+
+
+async def test_abandon_while_stopping_fails_with_sta_14s_reason(hub) -> None:
+    """The drain cancels a path A execution before its claim: as for a claimed
+    turn, the server stopped, not the caller."""
+    record = await new_task(hub)
+    await hub.stop()
+    ended = await hub.abandon(
+        record.task_id, "mcp:tsk_x", message_id=record.messages[0].message_id
+    )
+    assert ended is not None
+    assert (ended.state, ended.status_message) == (
+        TaskState.FAILED,
+        "the server stopped; send again",
+    )
+
+
+async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
+    hub, records, scripted, monkeypatch
+) -> None:
+    """Fix round 1: an approval answered through ``deliver`` as an MCP task, its
+    execution cancelled after the answer's take and before the claim, ends
+    cancelled with nothing sent."""
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
+    ]
+    record = await new_task(hub)
+    asked = await hub.run_turn(record.task_id, 1, runner=turn_key(record.task_id, 1))
+    assert asked.state == TaskState.INPUT_REQUIRED
+    reached = asyncio.Event()
+    real_accept = hub.accept
+
+    async def accept(*args: Any, **kwargs: Any) -> Any:
+        taken = await real_accept(*args, **kwargs)
+        assert taken.record.state == TaskState.WORKING, "the answer was taken"
+        reached.set()
+        await asyncio.Event().wait()  # cancelled here, before the claim
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(hub, "accept", accept)
+    send = path_a_send(
+        hub, task_id=record.task_id, decision="approve", message="go ahead"
+    )
+    await asyncio.wait_for(reached.wait(), ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+    assert scripted.answered == []
+    assert scripted.sent == ["hello"], "only the first turn was sent"

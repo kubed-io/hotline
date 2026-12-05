@@ -155,6 +155,17 @@ class EnvRef(BaseModel):
     )
 
 
+def read_env(ref: EnvRef) -> SecretStr:
+    """CFG-2: the variable's value, stripped. It reads ``os.environ`` because
+    kubed-mcp hands a validator no environ."""
+    if ref.env not in os.environ:
+        raise ValueError(f"environment variable {ref.env} is not set")
+    value = os.environ[ref.env]
+    if not value.strip():
+        raise ValueError(f"environment variable {ref.env} is empty")
+    return SecretStr(value.strip())
+
+
 class AgentAuth(BaseModel):
     """How Hotline authenticates to an agent's endpoint."""
 
@@ -169,17 +180,9 @@ class AgentAuth(BaseModel):
     @field_validator("token")
     @classmethod
     def _resolve(cls, token: SecretStr | EnvRef | None) -> SecretStr | None:
-        """CFG-2: an ``EnvRef`` becomes the variable's value. It reads ``os.environ``
-        because kubed-mcp hands a validator no environ. A ``SecretStr`` (a literal,
-        or an earlier validation) is returned unchanged."""
-        if not isinstance(token, EnvRef):
-            return token
-        if token.env not in os.environ:
-            raise ValueError(f"environment variable {token.env} is not set")
-        value = os.environ[token.env]
-        if not value.strip():
-            raise ValueError(f"environment variable {token.env} is empty")
-        return SecretStr(value.strip())
+        """CFG-2: an ``EnvRef`` becomes the variable's value. A ``SecretStr`` (a
+        literal, or an earlier validation) is returned unchanged."""
+        return read_env(token) if isinstance(token, EnvRef) else token
 
     @model_validator(mode="after")
     def _a_type_needs_its_token(self) -> AgentAuth:
@@ -238,9 +241,10 @@ class AgentEntry(BaseModel):
     backend: str = Field(
         pattern=SLUG, description="The name of the backends entry that carries it."
     )
-    params: dict[str, str] = Field(
+    params: dict[str, str | SecretStr | EnvRef] = Field(
         default_factory=dict,
-        description="Values for the backend's {key} placeholders (CFG-16).",
+        description="Values for the backend's {key} placeholders (CFG-16). A "
+        "credential goes through {env: NAME}, which Hotline keeps secret.",
         json_schema_extra={"propertyNames": {"pattern": PARAM_KEY}},
     )
     skills: list[AgentSkill] = Field(
@@ -269,13 +273,17 @@ class AgentEntry(BaseModel):
     @field_validator("params")
     @classmethod
     def _params_keys_are_placeholder_keys(
-        cls, params: dict[str, str]
-    ) -> dict[str, str]:
+        cls, params: dict[str, str | SecretStr | EnvRef]
+    ) -> dict[str, str | SecretStr]:
         """A key's own pattern error would put the key in its location, so this
-        checks them, and names none: a misplaced secret is never echoed."""
+        checks them, and names none: a misplaced secret is never echoed. An
+        ``EnvRef`` value becomes a ``SecretStr`` (CFG-16)."""
         if not all(re.fullmatch(PARAM_KEY, key) for key in params):
             raise ValueError("a params key must be letters, digits or underscores")
-        return params
+        return {
+            key: read_env(value) if isinstance(value, EnvRef) else value
+            for key, value in params.items()
+        }
 
     @model_validator(mode="after")
     def _title_defaults_to_name(self) -> AgentEntry:
