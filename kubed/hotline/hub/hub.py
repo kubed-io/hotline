@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -51,6 +51,7 @@ from ..domain import (
     Part,
     SendRequest,
     TaskNotAcceptingInput,
+    TaskNotCancelable,
     TaskNotFound,
     TaskPage,
     TaskQuery,
@@ -61,10 +62,8 @@ from ..domain import (
     utc_now,
 )
 from .directory import Directory
-from .records import SETTLED, TaskRecords
+from .records import SETTLED, TaskRecords, cancel_topic
 from .turns import Turns
-
-_ISSUE = "kubed-io/hotline#6"
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +81,12 @@ _BUSY_STATES = frozenset(
 
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
+CANCELLED_BY_CALLER = "cancelled by the caller"
+SERVER_STOPPED = "the server stopped; send again"
+
+# The runner key of a turn an MCP task runs inline (path A): this and the carried id.
+# Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
+MCP_RUNNER = "mcp:"
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,14 @@ def _log_failure(
 def _holds(record: TaskRecord, runner: str) -> bool:
     """The task is working under ``runner``: only then may that runner write it."""
     return record.state == TaskState.WORKING and record.runner_key == runner
+
+
+def _released(record: TaskRecord, runner: str) -> TaskRecord | None:
+    """A task that ended under ``runner``, by a cancel, with ``runner``'s key
+    cleared; None when there is nothing to clear. The runner clears its own key."""
+    if record.state in TERMINAL_STATES and record.runner_key == runner:
+        return record.model_copy(update={"runner_key": None})
+    return None
 
 
 def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
@@ -416,10 +429,29 @@ class Hub:
         ``status_message`` is stored with URL userinfo and the agent's secrets
         removed (BCK-15). Cancelled, it marks the task cancelled and re-raises.
 
+        An ``mcp:`` runner (path A) listens on ``cancel_topic`` from before its
+        claim, so ``cancel`` on any replica reaches it. That cancel ends the turn the
+        same way, and the cancelled record is returned: the execution itself was not
+        cancelled.
+
         Raises:
             TaskNotFound: there is no such task.
         """
+        if not runner.startswith(MCP_RUNNER):
+            return await self._claim_and_run(task_id, number, runner, progress, None)
+        # Open before the claim: a cancel published once the task names this runner
+        # is always heard.
+        async with self._bus.listen(cancel_topic(task_id)) as cancels:
+            return await self._claim_and_run(task_id, number, runner, progress, cancels)
 
+    async def _claim_and_run(
+        self,
+        task_id: str,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+        cancels: AsyncIterator[object] | None,
+    ) -> TaskRecord:
         def claim(old: TaskRecord) -> TaskRecord | None:
             if old.state in TERMINAL_STATES:
                 return None
@@ -444,7 +476,7 @@ class Hub:
         try:
             if record.backend_state.get("sent_turn") == number:
                 return await self._interrupted(record, runner)
-            return await self._run_claimed(record, number, runner, progress)
+            return await self._run_claimed(record, number, runner, progress, cancels)
         finally:
             if self._running.get(task_id) == runner:
                 del self._running[task_id]
@@ -455,7 +487,7 @@ class Hub:
 
         def fail(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
-                return None
+                return _released(old, runner)  # a cancel came first
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
@@ -474,16 +506,69 @@ class Hub:
         number: int,
         runner: str,
         progress: Progress | None,
+        cancels: AsyncIterator[object] | None,
     ) -> TaskRecord:
         """Steps 3 to 7 of a claimed turn, and the cleanup when it is cancelled
         (STA-13, MCP-17): the task is marked cancelled and the backend told, shielded,
-        then the cancellation goes on."""
+        then the cancellation goes on.
+
+        With ``cancels``, a message naming ``runner`` cancels steps 3 to 7 alone: the
+        same cleanup runs, and the record is returned."""
         try:
-            return await self._send_and_store(record, number, runner, progress)
+            if cancels is None:
+                return await self._send_and_store(record, number, runner, progress)
+            return await self._send_listening(record, number, runner, progress, cancels)
         except anyio.get_cancelled_exc_class():
             with anyio.CancelScope(shield=True):
                 await self._cancelled(record, runner)
             raise
+
+    async def _send_listening(
+        self,
+        record: TaskRecord,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+        cancels: AsyncIterator[object],
+    ) -> TaskRecord:
+        """``_send_and_store`` beside a listener on ``cancels`` (Branch 2). A message
+        naming ``runner`` cancels the send's scope, not the caller's."""
+        send = anyio.CancelScope()
+
+        async def listen() -> None:
+            try:
+                async for message in cancels:
+                    if message == runner:
+                        send.cancel()
+                        return
+            except Exception as exc:  # noqa: BLE001 - the store's guards still hold a cancel
+                _log_failure(
+                    logging.WARNING, record.task_id, "its cancel listener failed", exc
+                )
+
+        applied: TaskRecord | None = None
+        failure: BaseException | None = None
+        async with anyio.create_task_group() as group:
+            group.start_soon(listen)
+            try:
+                with send:
+                    applied = await self._send_and_store(
+                        record, number, runner, progress
+                    )
+            except anyio.get_cancelled_exc_class():
+                raise  # the caller's cancel (MCP-17): the group lets it through
+            except BaseException as exc:  # noqa: BLE001 - raised below, outside the group
+                failure = exc
+            finally:
+                group.cancel_scope.cancel()
+        # Raised inside, the task group would wrap it in an exception group.
+        if failure is not None:
+            raise failure
+        if applied is not None:
+            return applied
+        # The hub's cancel: the same cleanup as MCP-17's, without the re-raise.
+        with anyio.CancelScope(shield=True):
+            return await self._cancelled(record, runner)
 
     async def _send_and_store(
         self,
@@ -497,7 +582,7 @@ class Hub:
 
         def mark(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
-                return None  # a cancel came first
+                return _released(old, runner)  # a cancel came first
             return old.model_copy(
                 update={"backend_state": {**old.backend_state, "sent_turn": number}}
             )
@@ -559,18 +644,21 @@ class Hub:
 
         # The context first: until the result is applied the task is working, so
         # no new task can start on the context and copy its previous cursor.
-        if result.forget_context:
-            await self._records.forget_context(
-                marked.caller, marked.agent, marked.context_id
-            )
-        elif result.cursor is not None:
-            await self._records.set_cursor(
-                marked.caller,
-                marked.agent,
-                marked.context_id,
-                result.cursor,
-                task_id=task_id,
-            )
+        # Shielded: the backend answered, so its conversation moved, and a cancel
+        # landing now still writes the cursor (or forgets the context).
+        with anyio.CancelScope(shield=True):
+            if result.forget_context:
+                await self._records.forget_context(
+                    marked.caller, marked.agent, marked.context_id
+                )
+            elif result.cursor is not None:
+                await self._records.set_cursor(
+                    marked.caller,
+                    marked.agent,
+                    marked.context_id,
+                    result.cursor,
+                    task_id=task_id,
+                )
 
         status = (
             None
@@ -583,7 +671,7 @@ class Hub:
 
         def apply(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
-                return None  # a cancel won
+                return _released(old, runner)  # a cancel won
             update = {
                 "state": result.state,
                 "artifacts": [*old.artifacts, *result.artifacts],
@@ -616,9 +704,10 @@ class Hub:
                 )
         return applied
 
-    async def _cancelled(self, record: TaskRecord, runner: str) -> None:
+    async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
         """A cancelled turn's cleanup: the task cancelled unless it is terminal, the
-        runner's claim released, then the backend told, best effort."""
+        runner's claim released, then the backend told, best effort. Returns the
+        task as stored, or ``record`` when it couldn't be written."""
 
         def stop(old: TaskRecord) -> TaskRecord | None:
             update: dict = {}
@@ -630,6 +719,7 @@ class Hub:
 
         task_id = record.task_id
         secrets: list[str] = []
+        stored: TaskRecord | None = None
         try:
             stored = await self._records.update(task_id, stop)
             line = await self._line(record.agent)
@@ -643,6 +733,18 @@ class Hub:
                 exc,
                 secrets,
             )
+        return stored or record
+
+    async def _cancel_backend(self, record: TaskRecord, what: str) -> None:
+        """Tells the task's backend to stop, best effort: a failure is logged,
+        redacted, and never raised."""
+        secrets: list[str] = []
+        try:
+            line = await self._line(record.agent)
+            secrets = secrets_of(line.agent)
+            await line.cancel(record)
+        except Exception as exc:  # noqa: BLE001 - a backend's cancel is best effort
+            _log_failure(logging.WARNING, record.task_id, what, exc, secrets)
 
     async def _line(self, agent: str) -> Line:
         namespace, name = address(agent)
@@ -721,16 +823,86 @@ class Hub:
     async def cancel(self, caller: str, task_id: str) -> TaskRecord:
         """Cancels the caller's task from any replica (STA-13).
 
+        The task is marked cancelled first, so its result is never applied and a
+        queued turn's claim finds it cancelled. Then the runner is reached: a path A
+        turn over the bus, a Docket turn through Docket, and with no runner the
+        backend itself, best effort. The runner's cleanup releases its claim.
+
         Raises:
             TaskNotFound: as ``get``.
             TaskNotCancelable: it is already terminal.
         """
-        raise NotImplementedError(f"STA-13: {_ISSUE}")
+        await self.get(caller, task_id)
+        wrote = False
+
+        def cancel(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = old.state not in TERMINAL_STATES
+            if not wrote:
+                return None
+            # The runner_key stays: the runner clears its own.
+            return old.model_copy(
+                update={
+                    "state": TaskState.CANCELLED,
+                    "status_message": CANCELLED_BY_CALLER,
+                }
+            )
+
+        record = self._found(task_id, await self._records.update(task_id, cancel))
+        if not wrote:
+            raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
+        await self._reach_runner(record)
+        return record
+
+    async def _reach_runner(self, record: TaskRecord) -> None:
+        """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a
+        failure is logged, and the record already says cancelled."""
+        key = record.runner_key
+        try:
+            if key is None:
+                await self._cancel_backend(record, "its backend's cancel failed")
+            elif key.startswith(MCP_RUNNER):
+                heard = await self._bus.publish(cancel_topic(record.task_id), key)
+                if not heard:
+                    # The replica that ran it is gone: nobody else will tell the
+                    # backend.
+                    await self._cancel_backend(record, "its backend's cancel failed")
+            else:
+                await self._turns.cancel(key)
+        except Exception as exc:  # noqa: BLE001 - the cancel is stored already (STA-13)
+            _log_failure(logging.WARNING, record.task_id, "its runner wasn't told", exc)
 
     async def list_tasks(self, caller: str, query: TaskQuery) -> TaskPage:
         """The caller's tasks for one agent (A2A-13)."""
         return await self._records.list(caller, query)
 
     async def stop(self) -> None:
-        """Fails every turn this replica can't finish before it stops (STA-14)."""
-        raise NotImplementedError(f"STA-14: {_ISSUE}")
+        """Fails every turn this replica can't finish before it stops (STA-14).
+
+        Each task still working under the runner here is failed, and its backend
+        told, best effort; nothing is raised. Queued turns stay on Docket. The drain
+        then cancels the running turns, whose cleanup finds their tasks terminal.
+        """
+        for task_id, runner in list(self._running.items()):
+            failed = False
+
+            def fail(old: TaskRecord, runner: str = runner) -> TaskRecord | None:
+                nonlocal failed
+                failed = _holds(old, runner)
+                if not failed:
+                    return None
+                return old.model_copy(
+                    update={
+                        "state": TaskState.FAILED,
+                        "status_message": SERVER_STOPPED,
+                        "runner_key": None,
+                    }
+                )
+
+            try:
+                record = await self._records.update(task_id, fail)
+            except Exception as exc:  # noqa: BLE001 - stop never raises (STA-14)
+                _log_failure(logging.WARNING, task_id, "it wasn't failed at stop", exc)
+                continue
+            if record is not None and failed:
+                await self._cancel_backend(record, "its backend's cancel failed")
