@@ -43,7 +43,7 @@ Issue #6's notes are the approved draft spec: #2 ruled on 2026-12-04 at 21:25 UT
   - `Hub.list_tasks`, and #32's follow-up (a cancel after a failed background turn).
 - **Out:**
   - MCP-23 to MCP-28, and the `agents` parts of MCP-4, MCP-11 and MCP-20, go to **#33**. Each `agents` branch here is `NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")`.
-  - `agent://` and the A2A routes go to #7. `agent://` isn't served in this PR: kubed-mcp's PLUG-72 reserves it for plugins (Task 1). Its blank stays, unregistered, renamed to `NotImplementedError("MCP-19, A2A-5: kubed-io/hotline#7")`, and the card's scheme is Dr K's or #7's to pick.
+  - `agent://` and the A2A routes go to #7. `agent://` isn't served in this PR: kubed-mcp's PLUG-72 reserves it for plugins (Task 1). Its blank stays, unregistered, renamed to `NotImplementedError("MCP-19, A2A-5: kubed-io/hotline#7")`, and #7 picks the card's scheme (`card://<namespace>/<name>` is a starting point). Ruled by the owner on #34, 2026-12-05: keep the skill, stop serving `agent://`.
   - `check_inbox` is Epic 2's.
   - The two-replica end-to-end run is #8's.
 
@@ -275,6 +275,7 @@ Queued turns stay on Docket. The drain then cancels the running turns, and their
 - **MCP-21:** `kubed/hotline/plugin/skills/hotline/SKILL.md`, added with `mcp.add_plugin(<that plugin directory>)` in `McpComponent`, and served at `skill://hotline/hotline/SKILL.md`. It ships as package data (`"kubed.hotline" = ["py.typed", "plugin/**/*"]`).
   - `McpComponent` no longer registers `agent://{name}`: with a plugin, kubed-mcp's PLUG-72 reserves `agent://` for plugins (Task 1), so #7 serves the card under another scheme.
 - **MCP-22:** every refusal goes through `refusals()`. A backend failure is a `failed` task returned, never a tool error.
+  - A raw `StoreConflict` that outlasts kubed-mcp's retries (`Hub.accept`) is mapped by `refusals()` to the tool error `"Hotline's store is busy; send again."`; its text names a key, so neither the error nor the log quotes it.
 
 ### Wiring (CFG-5, STA-8, STA-12, STA-14)
 
@@ -659,7 +660,7 @@ Probed on kubed-mcp 0.10.0, FastMCP and fastmcp-tasks 4.2.7, pydocket 0.33.2. Ea
 - [ ] **Step 3: Wiki.** The job commits these to the wiki's `issue-6` branch.
   - **Drop *(proposed)*** from STA-6 to STA-15, CFG-5, DOM-10, MCP-2, MCP-5 to MCP-10, MCP-12 to MCP-18, MCP-21, MCP-22 and BCK-15/17/19.
   - **Keep it on MCP-1, MCP-3, MCP-4, MCP-11, MCP-19 and MCP-20**, each with a one-line note naming the part #33 or #7 owns.
-  - **MCP-19's note:** `agent://` is reserved by kubed-mcp's PLUG-72 in a server with a plugin, so #7 picks the card's scheme.
+  - **MCP-19's note:** `agent://` is reserved by kubed-mcp's PLUG-72 in a server with a plugin, so its card URI moves to #7, which picks the scheme. `task://` is unchanged.
   - **STA-9:** the runner's key is path B's Docket key, or path A's `mcp:<request id>` (Task 1: Branch 2).
   - **STA-11:** a redelivered request finds its own message by id.
   - **The skeleton plan:** its four left-out items are marked built by #6.

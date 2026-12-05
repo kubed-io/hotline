@@ -4,7 +4,6 @@ BCK-17, BCK-19, #32), and ``send`` accepts, starts and waits (STA-7, MCP-13)."""
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from typing import Any
 from uuid import uuid4
@@ -15,7 +14,6 @@ import pytest
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
     Message,
-    PendingInput,
     SendRequest,
     TaskRecord,
     TaskState,
@@ -26,17 +24,13 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, turn_key
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS
-from tests.fakes import FakeDocket, Scripted
+from tests.fakes import FakeDocket, Scripted, completed, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
 
 class Crash(BaseException):
     """Stands for the process dying while the backend is sending."""
-
-
-def pending(*ids: str) -> list[PendingInput]:
-    return [PendingInput(input_id=i, kind="approval", prompt="May I?") for i in ids]
 
 
 def carried() -> str:
@@ -56,22 +50,6 @@ async def run(hub: Hub, task_id: str, number: int = 1, **kwargs: Any) -> TaskRec
         runner=kwargs.pop("runner", turn_key(task_id, number)),
         **kwargs,
     )
-
-
-async def until(condition, *, timeout: float = 2.0) -> None:
-    """Yields until ``condition()`` holds; it may be a coroutine function."""
-    async with asyncio.timeout(timeout):
-        while True:
-            held = condition()
-            if inspect.isawaitable(held):
-                held = await held
-            if held:
-                return
-            await asyncio.sleep(0.001)
-
-
-def completed(text: str = "hi", **fields: Any) -> TurnResult:
-    return TurnResult(state=TaskState.COMPLETED, message=agent_message(text), **fields)
 
 
 # One turn.
@@ -480,15 +458,6 @@ async def test_start_queues_the_turn_under_its_key(hub, docket) -> None:
     key = await hub.start(record.task_id, 1)
     assert key == turn_key(record.task_id, 1)
     assert docket.added == [(key, (record.task_id, 1))]
-
-
-def wire(docket: FakeDocket, hub: Hub) -> None:
-    """``docket`` runs each queued turn on ``hub``, as a worker does."""
-
-    async def turn(task_id: str, number: int, key: str) -> None:
-        await hub.run_turn(task_id, number, runner=key)
-
-    docket._run = turn
 
 
 async def test_send_returns_a_working_task_after_the_wait(

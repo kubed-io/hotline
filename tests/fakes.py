@@ -3,10 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
+from kubed.hotline.domain import PendingInput, TaskState, agent_message
+from kubed.hotline.hub import Hub
+
+
+def completed(text: str = "hi", **fields: Any) -> TurnResult:
+    """A turn that completed with the agent's ``text``."""
+    return TurnResult(state=TaskState.COMPLETED, message=agent_message(text), **fields)
+
+
+def pending(*ids: str) -> list[PendingInput]:
+    """An approval pending under each of ``ids``."""
+    return [PendingInput(input_id=i, kind="approval", prompt="May I?") for i in ids]
+
+
+async def until(condition: Callable[[], Any], *, timeout: float = 2.0) -> None:
+    """Yields until ``condition()`` holds; it may be a coroutine function."""
+    async with asyncio.timeout(timeout):
+        while True:
+            held = condition()
+            if inspect.isawaitable(held):
+                held = await held
+            if held:
+                return
+            await asyncio.sleep(0.001)
 
 
 class FakeDocket:
@@ -36,6 +61,15 @@ class FakeDocket:
         task = self.tasks.get(key)
         if task is not None:
             task.cancel()
+
+
+def wire(docket: FakeDocket, hub: Hub) -> None:
+    """``docket`` runs each queued turn on ``hub``, as a worker does."""
+
+    async def turn(task_id: str, number: int, key: str) -> None:
+        await hub.run_turn(task_id, number, runner=key)
+
+    docket._run = turn
 
 
 class Scripted(Backend):

@@ -17,7 +17,7 @@ from kubed.mcp.store import Store
 from kubed.hotline.a2a import wire
 from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
-from kubed.hotline.caller import Caller, caller_of
+from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.names import package_version
 from kubed.hotline.upstream.routes import declared
@@ -237,20 +237,6 @@ async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:
     answer = await http.post("/agents/assistant/a2a", json={})
     assert answer.status_code == 501
     assert "kubed-io/hotline#7" in answer.json()["detail"]
-
-
-async def test_a_blank_tool_fails_naming_its_issue(mcp) -> None:
-    """``get_task`` on a task that exists reaches ``TaskView.of``, a blank."""
-    from kubed.mcp import ToolError
-
-    from kubed.hotline.domain import SendRequest
-
-    hub = await mcp.resolve(Hub)
-    accepted = await hub.accept(
-        caller_of().agent, SendRequest(to="assistant", message="hi")
-    )
-    with pytest.raises(ToolError, match="MCP-11, DOM-10: kubed-io/hotline#6"):
-        await mcp.server.call_tool("get_task", {"task_id": accepted.record.task_id})
 
 
 async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
