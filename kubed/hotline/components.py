@@ -61,6 +61,11 @@ class BackendsComponent(Component):
         mcp.singleton(
             httpx2.AsyncClient, lambda: httpx2.AsyncClient(follow_redirects=False)
         )
+        # httpx2 logs each request's full URL at INFO, and kubed-mcp opens it at
+        # DEBUG; an agent's query can carry a secret (CFG-16's `params`). httpcore2's
+        # DEBUG traces show response headers. Held whatever `--log-levels` says.
+        mcp.logs.hold("httpx2", "WARNING")
+        mcp.logs.hold("httpcore2", "INFO")
         mcp.add_group(BACKENDS)
 
         # Never handed to the container as a factory, so its annotations are never

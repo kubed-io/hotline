@@ -118,5 +118,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   package-data `["*"]`, and still has no `__init__.py`: setuptools' way to ship a data
   directory without a warning. `"*"` doesn't recurse, so a new subdirectory needs its own
   entry; `tests/test_packaging.py` builds the wheel and says so.
+- **`BackendsComponent` holds the HTTP client's loggers** (`httpx2` at `WARNING`,
+  `httpcore2` at `INFO`) through `mcp.logs.hold`: httpx2's request line quotes the whole
+  URL, and an agent's `params` put secrets in its query; httpcore2's DEBUG traces show
+  response headers. Never open them in a default.
 - **Tests import shared fakes as `tests.fakes`** (`pythonpath = ["."]` in `pyproject`, so bare `pytest` finds them). They may import `fastmcp.Client`, `fastmcp.client.transports` and `fastmcp_tasks.client` directly, for the in-process client only: kubed-mcp ships no client. Production code still goes through `kubed.mcp`.
 - **Path A's `accept` and `run_turn` are abandoned on cancellation through `Hub.abandon`, shielded, in `deliver`.** It never ends a sent turn, another runner's, or one whose latest user message is another request's. The redelivery wait is not abandoned: that turn is another runner's.
