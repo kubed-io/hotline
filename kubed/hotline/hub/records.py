@@ -61,7 +61,7 @@ def _token(record: TaskRecord) -> str:
 def _after(token: str) -> tuple[str, str]:
     """The ``(created_at, task_id)`` a page token names."""
     try:
-        key = json.loads(base64.urlsafe_b64decode(token.encode()).decode())
+        key = json.loads(base64.b64decode(token, altchars=b"-_", validate=True))
     except (binascii.Error, ValueError, TypeError, RecursionError):
         key = None
     if (
@@ -85,8 +85,8 @@ def cancel_topic(task_id: str) -> str:
 
 class TaskRecords:
     """Every write is a ``Store.update``, except that a forgotten context is deleted.
-    Only task writes notify and raise ``version`` (STA-2, STA-5). No method lists
-    keys (STA-4)."""
+    Task writes notify, and only ``update`` raises ``version``: ``create`` keeps the
+    version it is given (STA-2, STA-5). No method lists keys (STA-4)."""
 
     def __init__(self, store: Store, bus: Bus, settings: HubSettings) -> None:
         self._store = store
@@ -184,8 +184,9 @@ class TaskRecords:
     ) -> TaskRecord | None:
         """The record once its ``version`` is past ``after`` or it is terminal or
         ``input_required``; the record as it is after ``timeout`` seconds (STA-5)."""
-        if await self.get(task_id) is None:
-            return None
+        record = await self.get(task_id)
+        if record is None or record.version > after or record.state in SETTLED:
+            return record
 
         async def check() -> TaskRecord | None:
             record = await self.get(task_id)
