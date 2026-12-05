@@ -38,7 +38,9 @@ backends:
 # does, once per context, at conversations_url.
 - name: openai
   kind: openai_responses
-  url: https://openai.example.com/v1/responses
+  # ?key={key} is for an endpoint that takes its key in the query, as Azure's do; the
+  # agent's params supply it through {env: NAME}.
+  url: https://openai.example.com/v1/responses?key={key}
   conversations_url: https://openai.example.com/v1/conversations
   continuity: conversation
   auth:
@@ -66,6 +68,8 @@ agents:
 - name: researcher
   description: Research agent that answers with sources.
   backend: openai
+  params:
+    key: {env: RESEARCHER_KEY}  # any credential in params goes through {env:}
   model: gpt-5
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.

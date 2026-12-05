@@ -263,6 +263,49 @@ def test_the_filled_url_is_checked_and_never_echoed() -> None:
     assert "hunter2" not in str(info.value)
 
 
+SAS_BACKEND = {**BACKEND, "url": "https://agents.example.com/{name}?sig={sig}"}
+SAS_AGENT = {**AGENT, "params": {"sig": {"env": "SIG"}}}
+
+
+def test_a_params_env_reference_is_a_secret_and_fills_the_url(monkeypatch) -> None:
+    monkeypatch.setenv("SIG", " sv=abc \n")
+    config = agents(SAS_AGENT, backends=[SAS_BACKEND])
+    sig = config.agents[0].params["sig"]
+    assert isinstance(sig, SecretStr)
+    assert sig.get_secret_value() == "sv=abc"
+    assert "sv=abc" not in repr(config)
+    resolved = resolve(config.agents[0], config.backends[0])
+    assert resolved.url == "https://agents.example.com/assistant?sig=sv=abc"
+
+
+def test_a_plain_params_value_stays_a_str() -> None:
+    agent = {**AGENT, "params": {"sig": "plain"}}
+    config = agents(agent, backends=[SAS_BACKEND])
+    assert config.agents[0].params["sig"] == "plain"
+
+
+def test_an_unset_params_env_reference_fails_naming_the_variable(monkeypatch) -> None:
+    monkeypatch.delenv("SIG", raising=False)
+    with pytest.raises(ValueError, match="environment variable SIG is not set"):
+        agents(SAS_AGENT, backends=[SAS_BACKEND])
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_params_env_reference_fails(monkeypatch, value: str) -> None:
+    monkeypatch.setenv("SIG", value)
+    with pytest.raises(ValueError, match="environment variable SIG is empty"):
+        agents(SAS_AGENT, backends=[SAS_BACKEND])
+
+
+def test_a_params_key_error_names_no_key_or_value(monkeypatch) -> None:
+    monkeypatch.setenv("SIG", "sv=abc")
+    agent = {**AGENT, "params": {"bad key": {"env": "SIG"}}}
+    with pytest.raises(ValueError, match="a params key must be") as info:
+        agents(agent, backends=[SAS_BACKEND])
+    assert "bad key" not in str(info.value)
+    assert "sv=abc" not in str(info.value)
+
+
 def test_the_registry_hands_each_call_the_resolved_config() -> None:
     config = agents(n8n("assistant", "abc123"), n8n("ops", "def456"), backends=[N8N])
 
@@ -571,6 +614,7 @@ def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
 def test_the_example_config_loads(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "a")
     monkeypatch.setenv("OPENAI_API_KEY", "b")
+    monkeypatch.setenv("RESEARCHER_KEY", "c")
     config = load(["--config-file", str(EXAMPLE)])
     assert config.transport == "http"
     assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
@@ -590,12 +634,14 @@ def test_the_example_config_loads(monkeypatch) -> None:
     assert resolved["ops"].url.endswith("/def456/responses")
     researcher = resolved["researcher"]
     assert (researcher.model, researcher.body["tools"]) == ("gpt-5", [])
+    assert researcher.url.endswith("/v1/responses?key=c")
     assert config.a2a.public_url == "https://hotline.example.com"
 
 
 def test_hotline_check_loads_the_example(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "a")
     monkeypatch.setenv("OPENAI_API_KEY", "b")
+    monkeypatch.setenv("RESEARCHER_KEY", "c")
     assert cli(["check", "--config-file", str(EXAMPLE)], {}) == 0
 
 
