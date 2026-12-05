@@ -97,12 +97,17 @@ packages = [
   "kubed.hotline.http",
   "kubed.hotline.hub",
   "kubed.hotline.mcp",
+  # The hotline skill's directory is data with no __init__.py; it is listed so
+  # setuptools ships it without a warning.
+  "kubed.hotline.plugin.skills.hotline",
   "kubed.hotline.upstream",
 ]
 
 [tool.setuptools.package-data]
-# plugin/ is the hotline skill (MCP-21): data, not a package, so it has no __init__.py.
-"kubed.hotline" = ["py.typed", "plugin/**/*"]
+# plugin/ is the hotline skill (MCP-21): data, not code, so it has no __init__.py;
+# each directory that holds its files is listed in `packages`.
+"kubed.hotline" = ["py.typed"]
+"kubed.hotline.plugin.skills.hotline" = ["*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
