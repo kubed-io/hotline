@@ -32,7 +32,17 @@ def _directory(caller: Caller) -> str:
 
 
 def _agents(caller: Caller) -> str:
-    raise NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")
+    return (
+        f"Hotline lets you message other agents. You are '{caller.agent}'.\n"
+        "Each tool except get_task sends to one agent.\n"
+        "- context_id: pass the one a reply returned to continue that conversation; "
+        "omit it to start a new one.\n"
+        "- Approvals: a task in input_required waits on you. Answer it with the same "
+        "tool, passing task_id and decision='approve' or 'reject'.\n"
+        "- get_task: a reply still working comes back with its task_id. Poll it with "
+        "get_task(task_id, wait_seconds=...); never send the message again.\n"
+        "The full guide: skill://hotline/hotline/SKILL.md"
+    )
 
 
 def _off(caller: Caller) -> str:

@@ -65,15 +65,6 @@ SENDS_A = (
 )
 
 
-@pytest.fixture(autouse=True)
-def agents_instructions(monkeypatch):
-    """The ``agents`` mode's instructions are Task 7's blank, and every handshake in
-    that mode reaches them. Task 7 deletes this."""
-    from kubed.hotline.mcp.instructions import INSTRUCTIONS
-
-    monkeypatch.setitem(INSTRUCTIONS, "agents", lambda caller: "agents")
-
-
 @pytest.fixture
 def scripted() -> Scripted:
     return Scripted([])

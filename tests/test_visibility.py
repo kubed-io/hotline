@@ -28,13 +28,14 @@ from kubed.mcp.protocol import (
     types,
 )
 
-from kubed.hotline.caller import Caller
-from kubed.hotline.domain import SendRequest
+from kubed.hotline.caller import Caller, caller_of
+from kubed.hotline.domain import InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
-from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF
+from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
 from tests.fakes import Scripted, completed
+from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
@@ -269,8 +270,57 @@ async def test_instructions_per_mode(mcp) -> None:
     )
     assert INSTRUCTIONS["directory"](Caller(agent="bob")).count("'bob'") == 1
     assert len(INSTRUCTIONS["directory"](Caller(agent="a" * 64))) < 800
-    with pytest.raises(NotImplementedError, match="kubed-io/hotline#33"):
-        INSTRUCTIONS["agents"](Caller(tools="agents"))
+
+
+@pytest.mark.parametrize(
+    "headers", [{"Hotline-Agents": "a, ns/b"}, {"Hotline-Agents": "nobody"}, {}]
+)
+async def test_agents_instructions_name_no_tool(mcp, headers) -> None:
+    async with over_http(
+        mcp, {"Hotline-Tools": "agents", "Hotline-Agent": "alice", **headers}
+    ) as client:
+        text = client.instructions
+    assert text is not None
+    assert len(text) < 800
+    for held in (
+        "'alice'",
+        "Each tool except get_task sends to one agent.",
+        "get_task",
+        "decision",
+    ):
+        assert held in text
+    assert "list_agents" not in text
+    assert "send_message" not in text
+
+
+@pytest.mark.parametrize("selection", ["a:b", "Bad"])
+def test_a_bad_selection_gives_the_built_instructions(
+    selection: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed ``Hotline-Agents`` gives None, so kubed-mcp's built text stays.
+    A well-formed one that conflicts (two aliases for one agent, or one tool name
+    given twice) is ``Directory.select``'s to refuse, which ``instructions`` never
+    calls, so it gets the agents text."""
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": selection}
+    real = caller_of
+    monkeypatch.setattr(
+        "kubed.hotline.mcp.instructions.caller_of", lambda: real(_request(headers))
+    )
+    with pytest.raises(InvalidRequest):
+        real(_request(headers))
+    assert instructions(None) is None
+
+
+@pytest.mark.parametrize("selection", ["r=a, s=a", "nobody"])
+def test_a_conflicting_selection_gets_the_agents_instructions(
+    selection: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": selection}
+    real = caller_of
+    monkeypatch.setattr(
+        "kubed.hotline.mcp.instructions.caller_of", lambda: real(_request(headers))
+    )
+    assert instructions(None) == INSTRUCTIONS["agents"](Caller(tools="agents"))
 
 
 # task:// (MCP-19).

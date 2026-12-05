@@ -674,9 +674,7 @@ async def test_a_worker_has_no_query_but_keeps_carried_headers() -> None:
         mcp,
         "tasked",
         url="http://test/mcp?tools=agents&agents=x&agent=foo",
-        # ``off``, not ``agents``: an ``agents`` handshake reaches the instructions'
-        # blank (#7), and the header is what this pin reads.
-        headers={"Hotline-Agents": "a, ns/b", "Hotline-Tools": "off"},
+        headers={"Hotline-Agents": "a, ns/b", "Hotline-Tools": "agents"},
     )
 
     assert error is None
@@ -684,7 +682,7 @@ async def test_a_worker_has_no_query_but_keeps_carried_headers() -> None:
     query, headers = seen["values"]
     assert query == {}
     assert headers["hotline-agents"] == ["a, ns/b"]
-    assert headers["hotline-tools"] == ["off"]
+    assert headers["hotline-tools"] == ["agents"]
     assert headers["hotline-carried-agents"] == ["x"]
     assert headers["hotline-carried-tools"] == ["agents"]
 

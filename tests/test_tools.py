@@ -777,16 +777,11 @@ async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:
 
 
 async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
-    scoped, scripted, monkeypatch
+    scoped, scripted
 ) -> None:
     """tools/call of send_message works in every mode; the answer tells the model to
     call the tool it sees."""
-    from kubed.hotline.mcp.instructions import INSTRUCTIONS
     from tests.test_visibility import over_http
-
-    # The agents mode's instructions are a blank the handshake reaches: Task 7
-    # deletes this.
-    monkeypatch.setitem(INSTRUCTIONS, "agents", lambda caller: "agents")
 
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
