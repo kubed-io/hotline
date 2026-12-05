@@ -780,15 +780,13 @@ async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
     scoped, scripted, monkeypatch
 ) -> None:
     """tools/call of send_message works in every mode; the answer tells the model to
-    call the tool it sees. The agents mode's instructions and listing are Task 6's
-    blanks, which the handshake and the call both reach, so each gets a stand-in."""
+    call the tool it sees."""
     from kubed.hotline.mcp.instructions import INSTRUCTIONS
-    from kubed.hotline.mcp.visibility import LISTINGS
     from tests.test_visibility import over_http
 
-    # Stand-ins: Task 6 deletes both when it fills the ``agents`` blanks.
+    # The agents mode's instructions are a blank the handshake reaches: Task 7
+    # deletes this.
     monkeypatch.setitem(INSTRUCTIONS, "agents", lambda caller: "agents")
-    monkeypatch.setitem(LISTINGS, "agents", lambda names, tasks_client: names)
 
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))

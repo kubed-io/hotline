@@ -1,35 +1,52 @@
-"""Which tools a caller is shown, and whether its call may run as an MCP task
-(MCP-4, MCP-5).
+"""Which tools a caller is shown, what its call runs, and whether it may run as an MCP
+task (MCP-4, MCP-5, MCP-23, MCP-25 to MCP-27).
 
-``HotlineVisibility`` reads the caller first, on ``tools/list`` and on ``tools/call``,
-so a bad ``Hotline-*`` header is refused with its own text. Its component sits before
-``TasksComponent``, whose carry would turn the same refusal into an internal error.
-Every middleware wraps the tasks extension, so on ``tools/call`` it runs before the
-extension reads the client's per-request tasks setting. It reads the caller on
-``resources/read`` too, so ``task://`` is the caller's own.
+``HotlineVisibility`` reads the caller first, on ``tools/list``, ``tools/call`` and a
+``task://`` read, so a bad ``Hotline-*`` header is refused with its own text. A bad
+``Hotline-Agents`` selection, whether its grammar or two items that clash, is invalid
+params on all three, in every mode (MCP-23). Its component sits before
+``TasksComponent``, whose carry would turn a refusal into an internal error.
+
+``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool
+per selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``), and
+``get_task``. A call of a name the server doesn't register is looked up among the
+selected agents' tools, in every mode, and becomes ``send_message`` with ``to``
+bound: a mode changes what is listed, never what can be called.
+
+Every middleware wraps the tasks extension, so on ``tools/call`` this runs before the
+extension reads the call's name and the client's per-request tasks setting.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from typing import TYPE_CHECKING, Any
 
 from kubed.mcp import Middleware, ToolError
 from kubed.mcp.protocol import (
-    INTERNAL_ERROR,
+    INVALID_PARAMS,
     INVALID_REQUEST,
     MCPError,
     TasksExtension,
     types,
 )
 
-from ..caller import caller_of
+from ..caller import Caller, caller_of
+from ..config import canonical
+from ..domain import AgentTool, InvalidSelection, Selection
+from .agent_tools import agent_tool
 from .resources import TASK_URI
-from .tools import refusals
+from .tools import TOOLS, refusals
+
+if TYPE_CHECKING:
+    from ..hub import Directory
 
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
+SEND = "send_message"
+# Hotline's own tools, for a call made with no server to ask (none is, over MCP).
+REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 
 
 def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
@@ -38,29 +55,18 @@ def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
     return tuple(name for name in names if not (tasks_client and name == "get_task"))
 
 
-def _agents(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
-    """A tool per agent the caller may reach."""
-    raise NotImplementedError("MCP-4, MCP-25: kubed-io/hotline#33")
-
-
 def _off(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
     """Nothing: a plugin drives Hotline, and calls its tools by name."""
     return ()
 
 
-# What each ``Hotline-Tools`` mode lists (MCP-4), given the tools served and whether
-# the caller polls tasks through the extension. Every tool stays callable by name.
+# What ``directory`` and ``off`` list (MCP-4), given the tools served and whether the
+# caller polls tasks through the extension. The ``agents`` mode lists the selected
+# agents' tools, which ``HotlineVisibility`` builds. Every tool stays callable by name.
 LISTINGS: dict[str, Callable[[tuple[str, ...], bool], tuple[str, ...]]] = {
     "directory": _directory,
-    "agents": _agents,
     "off": _off,
 }
-
-
-def _rewrite(context: Any) -> Any:
-    """The call as Hotline runs it: as it came, until #33 maps an agent's own tool to
-    ``send_message``."""
-    return context
 
 
 def _strip_tasks(meta: dict[str, Any] | None) -> None:
@@ -95,45 +101,123 @@ def _mcp_refusals() -> Iterator[None]:
         raise MCPError(INVALID_REQUEST, str(refused)) from None
 
 
-@contextmanager
-def _blanks() -> Iterator[None]:
-    """A blank's text, to the client: as the HTTP door's 501, it names its issue."""
+def _invalid_params(refused: InvalidSelection) -> MCPError:
+    """A bad selection, as the client reads it on every request (MCP-23)."""
+    return MCPError(INVALID_PARAMS, str(refused))
+
+
+def _caller(refusing: Callable[[], AbstractContextManager[None]]) -> Caller:
+    """The request's caller. A bad selection is invalid params; any other bad header
+    is refused by ``refusing``, as #6 maps it. The selection is caught first and
+    raised outside ``refusing``, which would make it a tool error."""
     try:
-        yield
-    except NotImplementedError as blank:
-        raise MCPError(INTERNAL_ERROR, str(blank)) from None
+        return caller_of()
+    except InvalidSelection as refused:
+        raise _invalid_params(refused) from None
+    except Exception:
+        with refusing():
+            raise
+
+
+async def _validated(directory: Directory, scope: Selection) -> list[AgentTool]:
+    """``directory.select(scope)``, two items that clash refused as invalid params."""
+    try:
+        return await directory.select(scope)
+    except InvalidSelection as refused:
+        raise _invalid_params(refused) from None
+
+
+async def _registered(context: Any, name: str) -> bool:
+    """Whether the server serves ``name`` as a tool of its own: FastMCP's public
+    ``get_tool``, on the call's server. It runs no middleware."""
+    ctx = context.fastmcp_context
+    if ctx is None:
+        return name in REGISTERED
+    return await ctx.fastmcp.get_tool(name) is not None
+
+
+async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
+    """The call as Hotline runs it (MCP-27). A registered name is left alone. Any
+    other is looked up among the selected agents' tools, in every mode, and becomes
+    ``send_message`` with ``to`` bound to the agent's address.
+
+    Raises:
+        ToolError: an agent tool was passed ``to``, or, in the ``agents`` mode, the
+            name is no selected agent's tool (the unknown-agent text). In another
+            mode an unknown name goes on, to FastMCP's unknown-tool error.
+    """
+    message = context.message
+    name = message.name
+    if await _registered(context, name):
+        return context
+    with refusals():
+        found = next(
+            (s for s in await directory.select(caller.agents) if s.tool == name), None
+        )
+        if found is None:
+            if caller.tools == "agents":
+                raise await directory.unknown(name, caller.agents)
+            return context
+    arguments = dict(message.arguments or {})
+    if "to" in arguments:
+        raise ToolError(f"{name} sends only to its own agent; it takes no 'to'.")
+    arguments["to"] = canonical(f"{found.card.namespace}/{found.card.name}")
+    return context.copy(
+        message=message.model_copy(update={"name": SEND, "arguments": arguments})
+    )
 
 
 class HotlineVisibility(Middleware):
+    """What a caller sees and calls. ``directory`` resolves the ``Directory`` on use:
+    a middleware is added at registration, before the container builds anything."""
+
+    def __init__(self, directory: Callable[[], Awaitable[Directory]]) -> None:
+        self._directory = directory
+
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
         if ctx is None or ctx.request_context is None:
             # No request, as the wiki generator lists: every tool.
             return await call_next(context)
-        with _mcp_refusals():
-            caller = caller_of()
+        caller = _caller(_mcp_refusals)
+        directory = await self._directory()
+        # The whole selection is validated before anything runs, in every mode, and
+        # the agents mode lists it: with no selection, that is every agent.
+        selected: list[AgentTool] = []
+        if caller.agents.items is not None or caller.tools == "agents":
+            selected = await _validated(directory, caller.agents)
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
         tools = await call_next(context)
-        with _blanks():
+        if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
             )
-        return [tool for tool in tools if tool.name in shown]
+            return [tool for tool in tools if tool.name in shown]
+        send = next((tool for tool in tools if tool.name == SEND), None)
+        listed = [agent_tool(send, s) for s in selected] if send else []
+        if not tasks_client:
+            listed += [tool for tool in tools if tool.name == "get_task"]
+        return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
         if str(context.message.uri).startswith(TASK_SCHEME):
             # task:// is the caller's: a bad header is refused with its own text, not
             # as the caller's dependency failing to resolve.
-            with _mcp_refusals():
-                caller_of()
+            caller = _caller(_mcp_refusals)
+            if caller.agents.items is not None:
+                await _validated(await self._directory(), caller.agents)
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-        context = _rewrite(context)
-        with refusals():
-            caller = caller_of()
+        caller = _caller(refusals)
+        directory = await self._directory()
+        if caller.agents.items is not None:
+            # The whole selection, before anything runs: a clash is the same refusal
+            # on every call, never a tool error from inside send_message.
+            await _validated(directory, caller.agents)
+        context = await _rewrite(context, caller, directory)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None

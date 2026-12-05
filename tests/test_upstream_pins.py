@@ -615,6 +615,40 @@ async def test_a_listing_may_hold_copies_of_a_registered_tool() -> None:
     assert "to" in (await mcp.get_tool("target")).parameters["properties"]
 
 
+class _Lookup(Middleware):
+    """Records what the call's server answers for a name, and how many calls ran."""
+
+    def __init__(self) -> None:
+        self.found: dict[str, bool] = {}
+        self.calls = 0
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        self.calls += 1
+        server = context.fastmcp_context.fastmcp
+        for name in ("target", "alias", "get_task"):
+            self.found[name] = await server.get_tool(name) is not None
+        return await call_next(context)
+
+
+async def test_a_middleware_finds_a_registered_tool_by_name() -> None:
+    """``on_call_tool`` reaches the call's server as ``context.fastmcp_context`` and
+    its public ``fastmcp``, whose ``get_tool(name)`` is the registered ``Tool`` or
+    None, and runs no middleware: how Task 6's ``_rewrite`` tells a registered name
+    from an agent tool's (#33: agent tools)."""
+    lookup = _Lookup()
+    mcp = _app(_Added(lookup))
+    _target(mcp, {})
+
+    async with Client(mcp.server) as client:
+        await client.call_tool("target", {"to": "a", "message": "hi"})
+    direct = await mcp.server.call_tool("target", {"to": "a", "message": "hi"})
+
+    assert lookup.found == {"target": True, "alias": False, "get_task": True}
+    # One call each, the lookups included: get_tool reran no on_call_tool.
+    assert lookup.calls == 2
+    assert direct.structured_content == {"result": "a:hi"}
+
+
 async def test_a_worker_has_no_query_but_keeps_carried_headers() -> None:
     """On a worker, ``request_values()`` is ``({}, headers)``: the query is lost, the
     client's ``hotline-agents`` and ``hotline-tools`` headers are there, and so is
@@ -640,7 +674,8 @@ async def test_a_worker_has_no_query_but_keeps_carried_headers() -> None:
         mcp,
         "tasked",
         url="http://test/mcp?tools=agents&agents=x&agent=foo",
-        # ``off``, not ``agents``: Hotline's own ``agents`` listing is still #33's blank.
+        # ``off``, not ``agents``: an ``agents`` handshake reaches the instructions'
+        # blank (#7), and the header is what this pin reads.
         headers={"Hotline-Agents": "a, ns/b", "Hotline-Tools": "off"},
     )
 

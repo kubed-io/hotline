@@ -21,7 +21,6 @@ from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import Component, Context, Middleware, QuickMCP, ToolError, load_config
 from kubed.mcp.protocol import (
-    INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     MCPError,
@@ -124,19 +123,6 @@ async def test_a_tasks_client_is_not_shown_get_task(mcp) -> None:
 async def test_a_tasks_client_with_tasks_off_is_shown_get_task(mcp) -> None:
     async with over_http(mcp, {"Hotline-Tasks": "off"}) as client:
         assert await listed(client) == EVERY
-
-
-async def test_agents_mode_is_the_33_blank(mcp) -> None:
-    """The client reads the blank's text, as the HTTP door's 501 shows it."""
-    with pytest.raises(NotImplementedError, match="kubed-io/hotline#33"):
-        LISTINGS["agents"](tuple(EVERY), False)
-    async with over_http(mcp, {"Hotline-Tools": "agents"}) as client:
-        with pytest.raises(MCPError) as failed:
-            await client.list_tools()
-    assert (failed.value.error.code, failed.value.error.message) == (
-        INTERNAL_ERROR,
-        "MCP-4, MCP-25: kubed-io/hotline#33",
-    )
 
 
 def test_the_listings_per_mode() -> None:
