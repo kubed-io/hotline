@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
+import zipfile
 
 import pytest
 import yaml
@@ -52,6 +54,16 @@ def test_kubed_is_pep420_namespace() -> None:
     )
 
 
+def _plugin_data_packages() -> set[str]:
+    """Dotted names of the directories under ``plugin/`` that directly hold a file."""
+    plugin = REPO / "kubed" / "hotline" / "plugin"
+    return {
+        ".".join(d.relative_to(REPO).parts)
+        for d in [plugin, *plugin.rglob("*")]
+        if d.is_dir() and any(f.is_file() for f in d.iterdir())
+    }
+
+
 def test_every_subpackage_is_declared() -> None:
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     declared = set(data["tool"]["setuptools"]["packages"])
@@ -59,9 +71,11 @@ def test_every_subpackage_is_declared() -> None:
         ".".join(p.parent.relative_to(REPO).parts)
         for p in (REPO / "kubed").rglob("__init__.py")
     }
-    assert declared == discovered, (
+    data_dirs = _plugin_data_packages()
+    assert declared == discovered | data_dirs, (
         f"pyproject.toml [tool.setuptools].packages ({sorted(declared)}) "
-        f"must match actual packages ({sorted(discovered)})"
+        f"must match actual packages ({sorted(discovered)}) "
+        f"plus the skill's data directories ({sorted(data_dirs)})"
     )
 
 
@@ -155,8 +169,40 @@ def test_ci_runs_the_record_tests_on_redis() -> None:
 
 def test_the_plugin_ships_as_package_data_not_a_package() -> None:
     """The hotline skill (MCP-21) is read from the installed package's ``plugin/``."""
-    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    assert "plugin/**/*" in data["tool"]["setuptools"]["package-data"]["kubed.hotline"]
+    setuptools = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"][
+        "setuptools"
+    ]
     plugin = REPO / "kubed" / "hotline" / "plugin"
     assert (plugin / "skills" / "hotline" / "SKILL.md").is_file()
     assert not list(plugin.rglob("*.py")), "plugin/ is data: no Python, no package"
+    data_dirs = _plugin_data_packages()
+    assert data_dirs, "plugin/ holds no data directory"
+    for name in data_dirs:
+        assert name in setuptools["packages"], f"{name} is not in packages"
+        assert setuptools["package-data"].get(name) == ["*"], f"{name} lacks ['*']"
+
+
+def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> None:
+    """The hotline skill (MCP-21) reaches the wheel, and setuptools has nothing to say about it."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "-v",
+            "--wheel-dir",
+            str(tmp_path),
+            str(REPO),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output[-3000:]
+    assert "is absent from the `packages` configuration" not in output, output[-3000:]
+    (wheel,) = tmp_path.glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in archive.namelist()
