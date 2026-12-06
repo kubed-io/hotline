@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A Redis or telemetry URL whose password writes `@` as `%40` stays masked in the boot log.
+- A telemetry address (`TELEMETRY_PROFILES` or an OTLP endpoint) whose credentials end in `%40` instead of `@` is no longer shown in the log.
 
 ## [0.1.0] - 2026-12-02
 
