@@ -14,13 +14,24 @@ from pydantic import BaseModel
 
 from ..caller import Caller
 from ..config import A2ASettings, canonical
-from ..domain import EVERY, Selection
+from ..domain import EVERY, InvalidRequest, Selection, TaskQuery
 from ..hub import Hub
 from ..names import package_version
 from . import wire
-from .mapping import card_of
+from .mapping import card_of, state_of, task_of
 
 _ISSUE = "kubed-io/hotline#7"
+
+# ListTasks' pageSize: its default, and the most it may be (A2A-13).
+PAGE_SIZE = 50
+MAX_PAGE_SIZE = 100
+
+
+def _history(history_length: int | None) -> int | None:
+    """``historyLength``, refused before the hub is called when negative."""
+    if history_length is not None and history_length < 0:
+        raise InvalidRequest("historyLength must be 0 or more.")
+    return history_length
 
 
 class Method(NamedTuple):
@@ -100,17 +111,70 @@ class A2A:
     async def get_task(
         self, agent: str, caller: Caller, params: wire.GetTaskRequest
     ) -> wire.Task:
-        raise NotImplementedError(f"A2A-12: {_ISSUE}")
+        """The caller's task on this agent's endpoint (A2A-12).
+
+        Raises:
+            InvalidRequest: ``historyLength`` is negative.
+            TaskNotFound: no such task, or it is another caller's or agent's.
+        """
+        history_length = _history(params.history_length)
+        record = await self._hub.get(caller.agent, params.id, agent=agent)
+        return task_of(record, history_length=history_length)
 
     async def list_tasks(
         self, agent: str, caller: Caller, params: wire.ListTasksRequest
     ) -> wire.ListTasksResponse:
-        raise NotImplementedError(f"A2A-13: {_ISSUE}")
+        """The caller's tasks with this agent, newest first; artifacts only with
+        ``includeArtifacts`` (A2A-13).
+
+        Raises:
+            InvalidRequest: ``pageSize`` outside 1 to 100, a negative
+                ``historyLength``, or a page token this server didn't issue.
+        """
+        size = PAGE_SIZE if params.page_size is None else params.page_size
+        if not 1 <= size <= MAX_PAGE_SIZE:
+            raise InvalidRequest(f"pageSize must be 1 to {MAX_PAGE_SIZE}.")
+        history_length = _history(params.history_length)
+        state = None if params.status is None else state_of(params.status)
+        if params.status is not None and state is None:
+            # A state Hotline never writes: no task is in it.
+            return wire.ListTasksResponse(
+                tasks=[], next_page_token="", page_size=size, total_size=0
+            )
+        page = await self._hub.list_tasks(
+            caller.agent,
+            TaskQuery(
+                agent=canonical(agent),
+                context_id=params.context_id,
+                state=state,
+                page_size=size,
+                page_token=params.page_token or "",
+            ),
+        )
+        return wire.ListTasksResponse(
+            tasks=[
+                task_of(
+                    r,
+                    history_length=history_length,
+                    artifacts=bool(params.include_artifacts),
+                )
+                for r in page.tasks
+            ],
+            next_page_token=page.next_page_token,
+            page_size=size,
+            total_size=page.total,
+        )
 
     async def cancel_task(
         self, agent: str, caller: Caller, params: wire.CancelTaskRequest
     ) -> wire.Task:
-        raise NotImplementedError(f"A2A-14: {_ISSUE}")
+        """Cancels the caller's task on this agent's endpoint (A2A-14).
+
+        Raises:
+            TaskNotFound: as ``get_task``; nothing is cancelled.
+            TaskNotCancelable: it is already terminal.
+        """
+        return task_of(await self._hub.cancel(caller.agent, params.id, agent=agent))
 
     def subscribe_to_task(
         self, agent: str, caller: Caller, params: wire.SubscribeToTaskRequest

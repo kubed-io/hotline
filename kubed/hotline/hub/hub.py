@@ -861,19 +861,33 @@ class Hub:
         except Exception as exc:  # noqa: BLE001 - the queue's error is raised instead
             _log_failure(logging.WARNING, task_id, "it wasn't failed unqueued", exc)
 
-    async def get(self, caller: str, task_id: str) -> TaskRecord:
-        """The caller's task (MCP-18).
+    async def get(
+        self, caller: str, task_id: str, *, agent: str | None = None
+    ) -> TaskRecord:
+        """The caller's task (MCP-18); with ``agent``, only that agent's (an A2A
+        endpoint's scope).
 
         Raises:
-            TaskNotFound: no such task, or it is another caller's.
+            TaskNotFound: no such task, or it is another caller's or, with ``agent``,
+                another agent's.
         """
         record = await self._records.get(task_id)
-        if record is None or record.caller != caller:
+        if (
+            record is None
+            or record.caller != caller
+            or (agent is not None and record.agent != canonical(agent))
+        ):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         return record
 
     async def wait(
-        self, caller: str, task_id: str, *, after: int | None = None, timeout: float
+        self,
+        caller: str,
+        task_id: str,
+        *,
+        after: int | None = None,
+        timeout: float,
+        agent: str | None = None,
     ) -> TaskRecord:
         """The caller's task once it is past ``after`` (its version now when None),
         terminal or waiting on an input, or as it is after ``timeout`` seconds
@@ -882,7 +896,7 @@ class Hub:
         Raises:
             TaskNotFound: as ``get``, or it expired while waited on.
         """
-        record = await self.get(caller, task_id)
+        record = await self.get(caller, task_id, agent=agent)
         woken = await self._records.wait(
             task_id,
             after=record.version if after is None else after,
@@ -892,7 +906,9 @@ class Hub:
             raise TaskNotFound(f"Task '{task_id}' not found.")
         return woken
 
-    async def cancel(self, caller: str, task_id: str) -> TaskRecord:
+    async def cancel(
+        self, caller: str, task_id: str, *, agent: str | None = None
+    ) -> TaskRecord:
         """Cancels the caller's task from any replica (STA-13).
 
         The task is marked cancelled first, so its result is never applied and a
@@ -904,7 +920,7 @@ class Hub:
             TaskNotFound: as ``get``.
             TaskNotCancelable: it is already terminal.
         """
-        await self.get(caller, task_id)
+        await self.get(caller, task_id, agent=agent)
         wrote = False
 
         def cancel(old: TaskRecord) -> TaskRecord | None:

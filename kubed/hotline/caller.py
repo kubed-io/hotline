@@ -64,6 +64,30 @@ def on_worker() -> bool:
     return WORKER.get() is not None
 
 
+def _agent(value: str | None, default: str) -> str:
+    """MCP-1's rule for the caller: a slug, or ``default`` when none is given. The
+    refusal names the header and never quotes the value."""
+    if value is not None and not re.fullmatch(SLUG, value):
+        raise InvalidRequest(
+            "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
+            "at most 64 characters."
+        )
+    return value or default
+
+
+def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
+    """The caller's agent alone: ``Hotline-Agent``, then ``?agent=``, then
+    ``default``. No other header is read, so none is refused: what A2A, which routes
+    by its URL, takes (A2A-8)."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    if values is None:
+        return default
+    query, headers = values
+    return _agent(_read(query, headers, AGENT), default)
+
+
 def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Caller:
     """The caller of ``request``, or of the current MCP call when None.
 
@@ -86,11 +110,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
         agents = _read({}, headers, (CARRIED_AGENTS, ""))
-    if agent is not None and not re.fullmatch(SLUG, agent):
-        raise InvalidRequest(
-            "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-            "at most 64 characters."
-        )
+    agent = _agent(agent, default)
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -98,7 +118,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     if tools not in ("directory", "agents", "off"):
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
     return Caller(
-        agent=agent or default,
+        agent=agent,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=Selection.parse(agents),

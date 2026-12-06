@@ -89,6 +89,25 @@ async def test_cancel_a_missing_task_is_not_found(hub) -> None:
         await hub.cancel("alice", "tsk_1")
 
 
+async def test_cancel_with_another_agent_is_not_found(hub, records, scripted) -> None:
+    """A2A's per-endpoint scope: another agent's task reads as a missing one, and
+    nothing is cancelled."""
+    record = await new_task(hub)
+    before = await records.get(record.task_id)
+    with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
+        await hub.cancel("alice", record.task_id, agent="ops/a")
+    with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
+        await hub.get("alice", record.task_id, agent="ops/a")
+    with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
+        await hub.wait("alice", record.task_id, timeout=0, agent="ops/a")
+    assert await records.get(record.task_id) == before
+    assert scripted.cancelled == []
+
+    assert await hub.get("alice", record.task_id, agent="assistant") == before
+    cancelled = await hub.cancel("alice", record.task_id, agent="default/assistant")
+    assert cancelled.state == TaskState.CANCELLED
+
+
 async def test_cancel_reaches_a_docket_runner(hub, records, scripted, docket) -> None:
     record = await new_task(hub)
     key = turn_key(record.task_id, 1)

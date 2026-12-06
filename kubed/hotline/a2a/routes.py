@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse, Response
 from ..config import A2ASettings
 from ..domain import AgentOffline, UnknownAgent
 from . import rpc, wire
+from .rpc import NO_DEFAULT, not_found
 from .service import A2A
 
 if TYPE_CHECKING:
@@ -34,8 +35,8 @@ CALLER_QUERY = Param(
     description="The caller, where a header can't be sent. Defaults to a2a (A2A-8).",
 )
 
+# A card route's 404. An RPC route's is ``rpc.NO_RPC_AGENT``.
 NO_AGENT = "No such agent, or it is disabled."
-NO_DEFAULT = "No default agent."
 BAD_RPC = (
     "The body isn't JSON, or isn't a JSON-RPC 2.0 request.",
     wire.JsonRpcResponse,
@@ -47,11 +48,6 @@ def base_url(request: Request, settings: A2ASettings) -> str:
     if settings.public_url:
         return settings.public_url.rstrip("/")
     return str(request.base_url).rstrip("/")
-
-
-def not_found(detail: str) -> Response:
-    """The 404 of a card route: a fixed text, never a list of agents."""
-    return JSONResponse({"error": "not_found", "detail": detail}, status_code=404)
 
 
 def register(mcp: QuickMCP) -> None:
@@ -112,7 +108,7 @@ def register(mcp: QuickMCP) -> None:
         body=wire.JsonRpcRequest,
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
-        errors={404: "No such agent."},
+        errors={404: rpc.NO_RPC_AGENT},
         parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY],
         tags=["a2a"],
     )
@@ -131,7 +127,7 @@ def register(mcp: QuickMCP) -> None:
         body=wire.JsonRpcRequest,
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
-        errors={404: "No such agent."},
+        errors={404: rpc.NO_RPC_AGENT},
         parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY],
         tags=["a2a"],
     )
@@ -160,6 +156,4 @@ def register(mcp: QuickMCP) -> None:
         event's data one JSON-RPC response whose result is a StreamResponse.
         """
         agent = await (await mcp.resolve(A2A)).default_agent()
-        if agent is None:
-            return not_found(NO_DEFAULT)
         return await rpc.serve(mcp, request, agent)
