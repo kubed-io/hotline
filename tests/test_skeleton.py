@@ -19,6 +19,7 @@ from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
+from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
 from kubed.hotline.views import AgentList, TaskView
 
@@ -99,9 +100,17 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
         )
 
 
+async def _templates(app) -> list[str]:
+    return sorted(
+        str(t.uri_template) for t in await app.server.list_resource_templates()
+    )
+
+
 async def test_the_resource_templates(mcp) -> None:
-    templates = await mcp.server.list_resource_templates()
-    assert sorted(str(t.uri_template) for t in templates) == ["task://{task_id}"]
+    """``card://`` only while A2A is served: its URL would be a 404 otherwise."""
+    assert await _templates(mcp) == ["card://{namespace}/{name}", "task://{task_id}"]
+    off = create_app({"a2a": {"enabled": False}})
+    assert await _templates(off) == ["task://{task_id}"]
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:

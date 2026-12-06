@@ -13,9 +13,12 @@ from typing import NamedTuple
 from pydantic import BaseModel
 
 from ..caller import Caller
-from ..config import A2ASettings
+from ..config import A2ASettings, canonical
+from ..domain import EVERY, Selection
 from ..hub import Hub
+from ..names import package_version
 from . import wire
+from .mapping import card_of
 
 _ISSUE = "kubed-io/hotline#7"
 
@@ -57,17 +60,28 @@ class A2A:
         self._hub = hub
         self.settings = settings
 
-    async def card(self, name: str, *, base_url: str) -> wire.AgentCard:
-        """The agent's card (A2A-5).
+    async def card(
+        self, agent: str, *, base_url: str, scope: Selection = EVERY
+    ) -> wire.AgentCard:
+        """The card of the agent at the address ``agent``, its interface under
+        ``base_url`` (A2A-5).
 
         Raises:
-            UnknownAgent: no such agent, or it is disabled.
+            UnknownAgent: no such agent, or none in ``scope``.
+            AgentOffline: the agent is disabled.
         """
-        raise NotImplementedError(f"A2A-5: {_ISSUE}")
+        card = await self._hub.directory.require(agent, scope=scope)
+        return card_of(card, base_url=base_url, version=package_version())
 
     async def default_agent(self) -> str | None:
-        """``a2a.default_agent``, or the sole agent, or None (A2A-6)."""
-        raise NotImplementedError(f"A2A-6: {_ISSUE}")
+        """The canonical address of ``a2a.default_agent``, or of the sole configured
+        agent whatever its status, or None (A2A-6)."""
+        if self.settings.default_agent is not None:
+            return canonical(self.settings.default_agent)
+        cards = await self._hub.directory.cards(status="all")
+        if len(cards) != 1:
+            return None
+        return canonical(f"{cards[0].namespace}/{cards[0].name}")
 
     async def send_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest

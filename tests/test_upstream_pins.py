@@ -464,7 +464,8 @@ class _AgentResource(Component):
     """Registers ``agent://{name}`` as ``McpComponent`` did before Task 8."""
 
     def register(self, mcp: QuickMCP, section: Any) -> None:
-        from kubed.hotline.mcp.resources import agent
+        async def agent(name: str) -> dict[str, Any]:
+            return {"name": name}
 
         mcp.resource("agent://{name}", name="agent")(agent)
 

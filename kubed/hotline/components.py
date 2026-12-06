@@ -162,7 +162,8 @@ class TasksComponent(Component):
 
 
 class A2AComponent(Component):
-    """The A2A front door: Agent Cards and JSON-RPC, when ``a2a.enabled``."""
+    """The A2A front door: Agent Cards and JSON-RPC, when ``a2a.enabled``, and the
+    ``card://`` resource beside them: with A2A off its URL would be a 404."""
 
     section = A2ASettings
 
@@ -171,9 +172,11 @@ class A2AComponent(Component):
             return
         from .a2a import routes
         from .a2a.service import A2A
+        from .mcp import resources
 
         mcp.singleton(A2A)
         routes.register(mcp)
+        resources.register_card(mcp)
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         return {"enabled": bool(getattr(section, "enabled", True))}

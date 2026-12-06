@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ..config import A2ASettings
-from ..domain import UnknownAgent
+from ..domain import AgentOffline, UnknownAgent
 from . import rpc, wire
 from .service import A2A
 
@@ -59,9 +59,11 @@ def register(mcp: QuickMCP) -> None:
         a2a = await mcp.resolve(A2A)
         try:
             card = await a2a.card(agent, base_url=base_url(request, a2a.settings))
-        except UnknownAgent:
+        except (UnknownAgent, AgentOffline):
             return not_found(NO_AGENT)
-        return JSONResponse(card.model_dump(mode="json", by_alias=True))
+        return JSONResponse(
+            card.model_dump(mode="json", by_alias=True, exclude_none=True)
+        )
 
     @mcp.route(
         "GET",
