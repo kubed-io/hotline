@@ -28,7 +28,7 @@ is the overview.
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
-| `kubed/hotline/upstream/` | Stand-ins for unreleased `kubed-mcp` features; each names the issue that deletes it |
+| `kubed/hotline/upstream/` | No stand-in now: `mcp.route` shipped in `kubed-mcp` 0.10. #8 removes the package |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
 | `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
@@ -69,6 +69,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A blank names its work.** Unbuilt code raises `NotImplementedError("<spec rows>:
   kubed-io/hotline#<issue>")`. `grep -rn NotImplementedError kubed/` is what is left; fill a
   blank, and replace its skeleton test with the behaviour's own.
+  `test_no_blank_of_issue_7_is_left` holds that #7's are all filled.
 - **Components are the only wiring.** A new part is a `Component` in `components.py`, listed
   in `main.components()`. Its `__init__` does nothing, `register` gives the container recipes
   by type and builds nothing, and what it registers is imported inside `register`, so
@@ -111,7 +112,14 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **Hotline's `TasksComponent` wraps kubed-mcp's inside `register`, and is last in `main.components()`.** Inside `register` so `hotline schema` loads no FastMCP; last so `HotlineVisibility` runs before kubed-mcp's header carry, which would turn a refusal into an internal error.
 - **A backend failure shows the caller only `the agent's backend failed (<Type>)`.** The traceback is logged, redacted with the agent's secrets (CFG-2).
 - **Docket resolves only while serving.** `Turns` resolves it per use; nothing else takes `Docket` at construction.
-- **Hotline serves no `agent://`.** kubed-mcp's PLUG-72 reserves it for plugins and the `hotline` skill is one; #7 picks the card's scheme. `task://` is unchanged.
+- **Hotline serves no `agent://`:** kubed-mcp's PLUG-72 reserves it for plugins. An agent's card is `card://{namespace}/{name}`, registered by `A2AComponent`.
+- **A2A refusals go through `a2a/errors.py`.** `CODES` maps a `HotlineError` to its JSON-RPC code, and `refusals(taken)` gives a store failure #35's fixed texts: "try again" before a task exists, "poll GetTask with id …" after. No JSON-RPC text quotes a header, the version, an unknown method's name, or a params value other than a task or context id, which a refusal names as on MCP. An agent or a method a text names is one the server knows: the configured agent the URL matched, or a method in `UNSUPPORTED`.
+- **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
+- **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
+- **A2A reads only the caller's agent:** `caller.agent_of(request, default=A2A_ANONYMOUS)`. No other Hotline header is read or refused on A2A, which routes by its URL.
+- **A client's task or context id is checked with `records.is_key_safe` before the store is asked.** One no key can hold is not found, never a store `ValueError`.
+- **On the A2A wire an empty string is unset**, as protobuf's default is: `contextId`, `taskId`, a decision's `message`.
+- **A completed task's A2A `status.message` is its latest agent message** (its last, when the agent wrote it), what a streaming client reads. The reply stays in `history` too.
 - **An agent tool is never registered.** `HotlineVisibility` copies `send_message`'s `Tool` per selected agent, and rewrites the call to `send_message` with `to` set before the tasks extension. Matching, naming and the unknown-agent text are `Directory`'s (`select`, `unknown`).
 - **A worker has no query string.** The mode and the selection reach it through the carry (`hotline-carried-tools`, `hotline-carried-agents`), as the agent does.
 - **Every directory under `plugin/` that holds a file is in `packages`**, with

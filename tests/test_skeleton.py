@@ -15,7 +15,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from kubed.hotline.a2a import wire
-from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
+from kubed.hotline.a2a.service import A2A, METHODS, NO_PUSH, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
@@ -122,7 +122,8 @@ def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:
         "CancelTask",
         "SubscribeToTask",
     }
-    assert not set(METHODS) & UNSUPPORTED
+    assert not set(METHODS) & (NO_PUSH | UNSUPPORTED)
+    assert not NO_PUSH & UNSUPPORTED
     for method in METHODS.values():
         assert callable(getattr(A2A, method.handler))
     assert {n for n, m in METHODS.items() if m.streams} == {
@@ -239,3 +240,22 @@ def test_every_blank_names_its_rows_and_its_issue() -> None:
         if (found := blank.search(line)) and not named.search(found.group(1))
     ]
     assert not unnamed, f"a blank must name its spec rows and its issue: {unnamed}"
+
+
+def test_no_blank_of_issue_7_is_left() -> None:
+    """#7 filled every blank that named it, directly or through its module's
+    ``_ISSUE``. A later issue's blank still names its work, as the test above
+    requires."""
+    issue_7 = re.compile(r"kubed-io/hotline#7\b")
+    left = []
+    for path in PACKAGE.rglob("*.py"):
+        text = path.read_text()
+        named = re.search(r"^_ISSUE = \"(.*)\"$", text, re.MULTILINE)
+        through_issue = named is not None and issue_7.search(named.group(1))
+        left += [
+            f"{path.relative_to(PACKAGE)}:{number}"
+            for number, line in enumerate(text.splitlines(), 1)
+            if "NotImplementedError" in line
+            and (issue_7.search(line) or (through_issue and "_ISSUE" in line))
+        ]
+    assert left == [], f"a blank of #7 is left: {left}"

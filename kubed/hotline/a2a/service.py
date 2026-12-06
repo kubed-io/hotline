@@ -1,8 +1,9 @@
 """The A2A methods, over the hub: wire in, wire out (A2A-5 to A2A-15).
 
 ``METHODS`` is the whole served surface: a method's name, the model its ``params``
-validate as, and the ``A2A`` method that answers it. A name in ``UNSUPPORTED`` is
-answered ``-32004``; any other is ``-32601``. There are no 0.3 aliases (A2A-4).
+validate as, and the ``A2A`` method that answers it. A name in ``NO_PUSH`` is
+answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
+(A2A-15). There are no 0.3 aliases (A2A-4).
 """
 
 from __future__ import annotations
@@ -174,15 +175,15 @@ METHODS: dict[str, Method] = {
     ),
 }
 
-UNSUPPORTED = frozenset(
+NO_PUSH = frozenset(
     {
         "CreateTaskPushNotificationConfig",
         "GetTaskPushNotificationConfig",
         "ListTaskPushNotificationConfigs",
         "DeleteTaskPushNotificationConfig",
-        "GetExtendedAgentCard",
     }
 )
+UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 
 
 class A2A:

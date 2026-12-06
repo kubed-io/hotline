@@ -2,11 +2,14 @@
 
 ``serve`` checks a request in this order, and the first check that fails answers:
 the agent (404), the JSON (``-32700``, HTTP 400), the request's shape (``-32600``,
-HTTP 400), the ``A2A-Version`` (``-32009``), the method (``-32004`` or ``-32601``),
+HTTP 400), the ``A2A-Version`` (``-32009``), the method (``-32003``, ``-32004`` or
+``-32601``),
 the caller's agent, the only other header read, and the params (``-32602``). Only
 then does a method run, under ``errors.refusals``. Every JSON-RPC error after the
-shape's is HTTP 200. No error text quotes a header, a method name or a path segment
-the client sent.
+shape's is HTTP 200. No error text quotes a header, the version, an unknown method's
+name, or a params value other than a task or context id. An agent or a method a text
+names is one the server knows: the configured agent the URL matched, or a method in
+``UNSUPPORTED``.
 
 A streaming method's first frame is awaited under the same table, so a refusal there
 is a plain JSON-RPC error. After it, the answer is Server-Sent Events: each event's
@@ -34,13 +37,14 @@ from .errors import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    PUSH_NOT_SUPPORTED,
     UNSUPPORTED_OPERATION,
     VERSION_NOT_SUPPORTED,
     A2AError,
     invalid_params,
     refusals,
 )
-from .service import A2A, METHODS, UNSUPPORTED
+from .service import A2A, METHODS, NO_PUSH, UNSUPPORTED
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -55,6 +59,7 @@ NOT_A_METHOD = (
     "SendMessage."
 )
 NOT_SUPPORTED = "{method} isn't supported by Hotline."
+PUSH_NOT_SENT = "Hotline doesn't send push notifications yet."
 
 VERSION = "A2A-Version"
 SPOKEN = re.compile(r"1\.0(\.\d+)?", re.ASCII)
@@ -173,6 +178,8 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
     if version is None or not SPOKEN.fullmatch(version):
         return JSONResponse(error(id, VERSION_NOT_SUPPORTED, BAD_VERSION))
     name = payload["method"]
+    if name in NO_PUSH:
+        return JSONResponse(error(id, PUSH_NOT_SUPPORTED, PUSH_NOT_SENT))
     if name in UNSUPPORTED:
         text = NOT_SUPPORTED.format(method=name)
         return JSONResponse(error(id, UNSUPPORTED_OPERATION, text))
@@ -200,5 +207,6 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
     return StreamingResponse(
         _events(id, answer, frames),
         media_type=EVENT_STREAM,
-        headers={"Cache-Control": "no-cache"},
+        # NGINX buffers a proxied answer unless told not to.
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

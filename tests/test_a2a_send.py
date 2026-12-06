@@ -146,8 +146,9 @@ async def test_a_blocking_send_returns_after_max_wait(
     assert took >= 0.3
 
     scripted.gate.set()
-    await asyncio.gather(*docket.tasks.values())
-    got = await rpc(http, "GetTask", {"id": task["id"]})
+    async with asyncio.timeout(2):
+        await asyncio.gather(*docket.tasks.values())
+        got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert scripted.sent == ["hello"]
 
@@ -162,8 +163,9 @@ async def test_return_immediately(http, hub, docket, scripted) -> None:
     assert task["status"]["state"] in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
 
     scripted.gate.set()
-    await asyncio.gather(*docket.tasks.values())
-    got = await rpc(http, "GetTask", {"id": task["id"]})
+    async with asyncio.timeout(2):
+        await asyncio.gather(*docket.tasks.values())
+        got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert scripted.sent == ["hello"]
 

@@ -23,9 +23,11 @@ from a2a.client import A2ACardResolver, Client, ClientConfig, ClientFactory
 from a2a.types import (
     AgentCard,
     CancelTaskRequest,
+    GetTaskPushNotificationConfigRequest,
     GetTaskRequest,
     Message,
     Part,
+    PushNotificationNotSupportedError,
     Role,
     SendMessageRequest,
     StreamResponse,
@@ -200,8 +202,9 @@ async def test_the_sdk_streams_over_classic_httpx(
 
     monkeypatch.setattr(hub, "wait", wait)
     client = await client_of(http, streaming=True)
-    events = await send(client, user())
-    await asyncio.gather(*docket.tasks.values())
+    async with asyncio.timeout(ENDS):
+        events = await send(client, user())
+        await asyncio.gather(*docket.tasks.values())
 
     assert events[0].WhichOneof("payload") == "task"
     assert_replied(events)
@@ -230,10 +233,18 @@ async def test_the_sdk_gets_and_cancels(http, hub, docket, scripted) -> None:
     assert TaskState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
 
     scripted.gate.set()
-    await asyncio.gather(*docket.tasks.values(), return_exceptions=True)
     async with asyncio.timeout(ENDS):
+        await asyncio.gather(*docket.tasks.values(), return_exceptions=True)
         after = await client.get_task(GetTaskRequest(id=task_id))
     assert after.status.state == TaskState.TASK_STATE_CANCELED
+
+
+async def test_the_sdk_reads_push_config_as_not_supported(http) -> None:
+    client = await client_of(http)
+    request = GetTaskPushNotificationConfigRequest(task_id="tsk_1", id="c1")
+    async with asyncio.timeout(ENDS):
+        with pytest.raises(PushNotificationNotSupportedError):
+            await client.get_task_push_notification_config(request)
 
 
 async def test_the_sdk_answers_an_approval(http, hub, docket, scripted) -> None:

@@ -32,12 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
 - The config's JSON Schema at `generated/config.schema.json`, for editors, beside the OpenAPI document at `generated/openapi.yaml`.
 - An agent's `params` value may be `{env: NAME}`, for a credential in a URL, and is kept out of logs.
+- A2A 1.0 for every agent: a JSON-RPC endpoint at `/agents/{namespace}/{name}/a2a` (and `/agents/{name}/a2a`), with SendMessage, streaming, GetTask, ListTasks, CancelTask and SubscribeToTask.
+- An Agent Card per agent at `/agents/{namespace}/{name}/.well-known/agent-card.json`, and the default agent's card at `/.well-known/agent-card.json`, with its endpoint at `/a2a`.
+- The `card://{namespace}/{name}` resource: an agent's Agent Card over MCP.
+- `GET /agents` lists every agent's card, and filters by `namespace` and `status`.
+- The OpenAPI document names its server, description and MIT license, and the config's JSON Schema has an `$id`.
 
 ### Changed
 
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
-- The `agent://{name}` resource is no longer listed: Agent Cards move to a new URI with A2A (#7).
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.

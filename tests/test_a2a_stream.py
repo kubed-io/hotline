@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import pathlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -37,7 +36,6 @@ from tests.streaming_asgi import StreamingASGITransport
 pytestmark = pytest.mark.unit
 
 PATH = "/agents/assistant/a2a"
-PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "kubed"
 THINKING = "thinking it over"
 # Every bounded wait in this module: none of them is an assertion on timing.
 ENDS = 5.0
@@ -160,6 +158,8 @@ async def test_a_stream_is_the_task_then_updates(app, hub, docket, scripted) -> 
             assert answer.status_code == 200
             assert answer.headers["content-type"].startswith("text/event-stream")
             assert answer.headers["cache-control"] == "no-cache"
+            # A proxy (NGINX) would otherwise hold the events back.
+            assert answer.headers["x-accel-buffering"] == "no"
             async for line in lines:
                 seen.append(line)
                 # The task is out: let the backend report its partial reply, and
@@ -413,15 +413,3 @@ async def test_a_store_failure_mid_stream_names_the_task(
     }
     assert "user:pw" not in answer.text
     assert "user:pw" not in caplog.text
-
-
-def test_no_blank_is_left() -> None:
-    """Every blank of the skeleton is filled: ``grep -rn NotImplementedError kubed/``
-    prints nothing."""
-    left = [
-        f"{path.relative_to(PACKAGE)}:{number}"
-        for path in PACKAGE.rglob("*.py")
-        for number, line in enumerate(path.read_text().splitlines(), 1)
-        if "NotImplementedError" in line
-    ]
-    assert left == []

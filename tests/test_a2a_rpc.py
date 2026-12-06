@@ -38,6 +38,7 @@ NOT_A_METHOD = (
     "SendMessage."
 )
 NOT_A_REQUEST = "The body isn't a JSON-RPC 2.0 request with a method and an id."
+NO_PUSH = "Hotline doesn't send push notifications yet."
 BAD_CALLER = (
     "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
     "at most 64 characters."
@@ -237,8 +238,26 @@ async def test_0_3_method_names_are_not_found(http, method: str) -> None:
     assert method not in text
 
 
+PUSH_CONFIG = [
+    "CreateTaskPushNotificationConfig",
+    "GetTaskPushNotificationConfig",
+    "ListTaskPushNotificationConfigs",
+    "DeleteTaskPushNotificationConfig",
+]
+
+
+@pytest.mark.parametrize("method", PUSH_CONFIG)
+async def test_push_config_methods_are_32003(http, method: str) -> None:
+    """A2A 1.0's PushNotificationNotSupportedError, as a2a-sdk's own server answers
+    when the card's ``pushNotifications`` is false. A2A-17 serves them (Epic 2)."""
+    answer = await rpc(http, method, {})
+    assert answer.status_code == 200
+    assert error_of(answer) == (-32003, NO_PUSH)
+
+
 @pytest.mark.parametrize("method", sorted(UNSUPPORTED))
 async def test_unsupported_methods_are_32004(http, method: str) -> None:
+    assert method not in PUSH_CONFIG
     answer = await rpc(http, method, {})
     assert answer.status_code == 200
     assert error_of(answer) == (-32004, f"{method} isn't supported by Hotline.")
