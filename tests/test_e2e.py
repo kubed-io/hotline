@@ -15,21 +15,14 @@ import asyncio
 import json
 from typing import Any
 
-import httpx2
 import pytest
-from a2a.client import A2ACardResolver, Client, ClientConfig, ClientFactory
 from a2a.types import (
-    AgentCard,
     CancelTaskRequest,
     GetTaskRequest,
     ListTasksRequest,
     Message,
-    Part,
     Role,
-    SendMessageRequest,
     StreamResponse,
-    Task,
-    TaskStatus,
 )
 from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
@@ -39,9 +32,10 @@ from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
 from kubed.hotline.domain import TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
+from tests.a2a_sdk import a2a_client, a2a_send, said, status_of
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
-from tests.served import BASE, ENDS, config, posts, serving
+from tests.served import BASE, ENDS, config, posts, serving, stored
 
 pytestmark = pytest.mark.unit
 
@@ -63,10 +57,6 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     return seen
-
-
-async def stored(app: QuickMCP, task_id: str, caller: str = ANONYMOUS) -> TaskRecord:
-    return await (await app.resolve(Hub)).get(caller, task_id)
 
 
 async def only_task(app: QuickMCP, agent: str) -> TaskRecord:
@@ -239,37 +229,8 @@ ORDER = {
 }
 
 
-async def a2a_client(
-    http: httpx2.AsyncClient, agent: str, **settings: Any
-) -> tuple[AgentCard, Client]:
-    """``agent``'s card, as the SDK's resolver reads it, and the SDK's client built
-    from it; non-streaming unless ``settings`` say."""
-    card = await A2ACardResolver(
-        http, f"{BASE}/agents/default/{agent}"
-    ).get_agent_card()
-    settings = {"streaming": False, **settings}
-    return card, ClientFactory(ClientConfig(httpx_client=http, **settings)).create(card)
-
-
-def said(text: str) -> SendMessageRequest:
-    message = Message(role=Role.ROLE_USER, message_id="m1", parts=[Part(text=text)])
-    return SendMessageRequest(message=message)
-
-
-async def a2a_send(client: Client, text: str) -> Task:
-    """The one task a non-streaming send yields."""
-    [event] = [e async for e in client.send_message(said(text))]
-    assert event.WhichOneof("payload") == "task", event
-    return event.task
-
-
 def texts_of(message: Message) -> list[str]:
     return [p.text for p in message.parts if p.WhichOneof("content") == "text"]
-
-
-def status_of(event: StreamResponse) -> TaskStatus:
-    kind = event.WhichOneof("payload")
-    return (event.task if kind == "task" else event.status_update).status
 
 
 async def test_a2a_json_rpc_end_to_end(app) -> None:

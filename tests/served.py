@@ -3,7 +3,7 @@ and Docket worker running, and its ``openai_responses`` backend reaching an
 ``OpenAIMock``.
 
 The only override is the backend's HTTP client (``httpx2.AsyncClient``). Imported as
-``tests.served`` by every end-to-end and replica test.
+``tests.served`` by every end-to-end and replica test, with the read they share.
 """
 
 from __future__ import annotations
@@ -20,6 +20,9 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from kubed.mcp import QuickMCP
 
+from kubed.hotline.caller import ANONYMOUS
+from kubed.hotline.domain import TaskRecord
+from kubed.hotline.hub import Hub
 from tests.mock_backends import OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
 
@@ -114,7 +117,7 @@ class Served:
 
 @asynccontextmanager
 async def serving(
-    app: QuickMCP, mock: OpenAIMock, *, streaming: bool = False
+    app: QuickMCP, mock: OpenAIMock, *, streaming: bool = False, release: bool = True
 ) -> AsyncIterator[Served]:
     """Serves ``app`` with its backend reaching ``mock``, streaming the mock's
     responses when ``streaming``.
@@ -129,6 +132,10 @@ async def serving(
     lifespan's exit is bounded by ``ENDS``, so a turn that still won't end fails the
     test with ``TimeoutError`` rather than hang it. Assert on what the mock saw
     inside the block: release lets a held request answer.
+
+    With ``release=False`` leaving it releases nothing, and the caller releases
+    ``mock`` itself: a replica stopped mid-test leaves what the backend holds held,
+    as a rolling restart does.
     """
     asgi = app.server.http_app()
     async with client_for(mock.app, streaming) as backend:
@@ -141,7 +148,8 @@ async def serving(
                 ) as http:
                     yield Served(app=app, asgi=asgi, http=http)
             finally:
-                mock.release()
+                if release:
+                    mock.release()
 
 
 @asynccontextmanager
@@ -189,3 +197,8 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     from kubed.hotline.backends import openai_responses
 
     monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
+
+
+async def stored(app: QuickMCP, task_id: str, caller: str = ANONYMOUS) -> TaskRecord:
+    """``caller``'s task as ``app``'s hub reads it from the store."""
+    return await (await app.resolve(Hub)).get(caller, task_id)
