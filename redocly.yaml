@@ -1,0 +1,14 @@
+# Redocly's lint of generated/openapi.yaml (HTTP-3): CI's `Lint OpenAPI` job runs
+#
+#   npx --yes @redocly/cli@2 lint --config redocly.yaml generated/openapi.yaml
+#
+# A finding is settled in Hotline's route declarations first. A rule is turned off or
+# down here only for what kubed-mcp writes and Hotline can't change, each with why.
+
+extends:
+- recommended
+
+rules:
+  # kubed-mcp's own routes (the probes, /openapi.* and /config.schema.json) answer no 4xx;
+  # tests/test_routes.py holds the rule for every route Hotline declares.
+  operation-4xx-response: off

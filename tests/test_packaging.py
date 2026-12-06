@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
+import zipfile
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 pytestmark = pytest.mark.unit
 
@@ -51,6 +54,16 @@ def test_kubed_is_pep420_namespace() -> None:
     )
 
 
+def _plugin_data_packages() -> set[str]:
+    """Dotted names of the directories under ``plugin/`` that directly hold a file."""
+    plugin = REPO / "kubed" / "hotline" / "plugin"
+    return {
+        ".".join(d.relative_to(REPO).parts)
+        for d in [plugin, *plugin.rglob("*")]
+        if d.is_dir() and any(f.is_file() for f in d.iterdir())
+    }
+
+
 def test_every_subpackage_is_declared() -> None:
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     declared = set(data["tool"]["setuptools"]["packages"])
@@ -58,9 +71,11 @@ def test_every_subpackage_is_declared() -> None:
         ".".join(p.parent.relative_to(REPO).parts)
         for p in (REPO / "kubed").rglob("__init__.py")
     }
-    assert declared == discovered, (
+    data_dirs = _plugin_data_packages()
+    assert declared == discovered | data_dirs, (
         f"pyproject.toml [tool.setuptools].packages ({sorted(declared)}) "
-        f"must match actual packages ({sorted(discovered)})"
+        f"must match actual packages ({sorted(discovered)}) "
+        f"plus the skill's data directories ({sorted(data_dirs)})"
     )
 
 
@@ -101,3 +116,94 @@ def test_requirements_script_includes_telemetry_extra() -> None:
     data = requirements.read(PYPROJECT)
     runtime_deps = requirements.runtime(data, ["telemetry"])
     assert any(dep.startswith("kubed-mcp[telemetry]") for dep in runtime_deps)
+
+
+def _project() -> dict:
+    return tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+
+
+def _named(deps: list[str], name: str) -> Requirement:
+    return next(r for r in map(Requirement, deps) if r.name == name)
+
+
+def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
+    base = _named(_project()["dependencies"], "kubed-mcp")
+    assert {"tasks", "store"} <= base.extras
+
+
+def test_requirements_script_keeps_the_base_extras() -> None:
+    deps = requirements.runtime(requirements.read(PYPROJECT), [])
+    assert "kubed-mcp[tasks,store]>=0.10.0,<0.11" in deps
+
+
+def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
+    project = _project()
+    base = _named(project["dependencies"], "kubed-mcp")
+    extra = _named(project["optional-dependencies"]["telemetry"], "kubed-mcp")
+    assert "telemetry" in extra.extras
+    assert extra.specifier == base.specifier
+
+
+def test_direct_imports_are_declared() -> None:
+    names = {Requirement(d).name for d in _project()["dependencies"]}
+    assert {"kubed-mcp", "httpx2", "pydantic", "anyio", "starlette"} <= names
+
+
+def test_the_image_serves_http_on_every_address() -> None:
+    """A plain hotline serves stdio (kubed-mcp 0.10); the container serves http."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    for setting in ("TRANSPORT=http", "HOST=0.0.0.0", "PORT=8000"):
+        assert re.search(rf"\b{re.escape(setting)}\b", text), setting
+
+
+def test_ci_runs_the_record_tests_on_redis() -> None:
+    """A dropped Redis leg goes red here instead of skipping quietly."""
+    test = yaml.safe_load(TEST_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["test"]
+    redis = test.get("services", {}).get("redis", {})
+    assert str(redis.get("image", "")).startswith("redis:8"), "test.yml runs no redis:8"
+    step = next(s for s in test["steps"] if s.get("name") == "Test")
+    env = step.get("env", {})
+    for name in ("HOTLINE_TEST_REDIS_HOST", "HOTLINE_TEST_REDIS_PORT"):
+        assert name in env, f"test.yml's Test step does not set {name}"
+
+
+def test_the_plugin_is_data_listed_with_its_package_data() -> None:
+    """The hotline skill (MCP-21) is data with no Python, and each directory holding
+    its files is listed in ``packages`` with ``["*"]``."""
+    setuptools = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"][
+        "setuptools"
+    ]
+    plugin = REPO / "kubed" / "hotline" / "plugin"
+    assert (plugin / "skills" / "hotline" / "SKILL.md").is_file()
+    assert not list(plugin.rglob("*.py")), "plugin/ is data: no Python, no package"
+    data_dirs = _plugin_data_packages()
+    assert data_dirs, "plugin/ holds no data directory"
+    for name in data_dirs:
+        assert name in setuptools["packages"], f"{name} is not in packages"
+        assert setuptools["package-data"].get(name) == ["*"], f"{name} lacks ['*']"
+
+
+def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> None:
+    """The hotline skill (MCP-21) reaches the wheel, and setuptools has nothing to say about it."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "-v",
+            "--wheel-dir",
+            str(tmp_path),
+            str(REPO),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output[-3000:]
+    assert "is absent from the `packages` configuration" not in output, output[-3000:]
+    (wheel,) = tmp_path.glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in archive.namelist()

@@ -1,0 +1,218 @@
+"""A2A 1.0 on the wire: the JSON of ``a2a.proto`` v1.0.1, as pydantic models.
+
+Field names are the proto's, in camelCase on the wire. Only what Hotline reads or
+writes is here: no push-notification config, no security schemes, no extensions.
+A part has no ``kind``: it is ``{"text": ...}`` or ``{"data": ..., "mediaType": ...}``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
+
+PROTOCOL_VERSION = "1.0"
+PROTOCOL_BINDING = "JSONRPC"
+MODES = ("text/plain", "application/json")
+
+
+class Wire(BaseModel):
+    """camelCase out and in. An unknown field is ignored, as proto3 JSON reads."""
+
+    model_config = ConfigDict(
+        alias_generator=to_camel, populate_by_name=True, extra="ignore"
+    )
+
+
+TaskStateName = Literal[
+    "TASK_STATE_SUBMITTED",
+    "TASK_STATE_WORKING",
+    "TASK_STATE_COMPLETED",
+    "TASK_STATE_FAILED",
+    "TASK_STATE_CANCELED",
+    "TASK_STATE_INPUT_REQUIRED",
+    "TASK_STATE_REJECTED",
+    "TASK_STATE_AUTH_REQUIRED",
+]
+RoleName = Literal["ROLE_USER", "ROLE_AGENT"]
+
+
+class Part(Wire):
+    text: str | None = None
+    data: Any | None = None
+    media_type: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class Message(Wire):
+    message_id: str
+    role: RoleName
+    parts: list[Part]
+    context_id: str | None = None
+    task_id: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class Artifact(Wire):
+    artifact_id: str
+    parts: list[Part]
+    name: str | None = None
+    description: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class TaskStatus(Wire):
+    state: TaskStateName
+    message: Message | None = None
+    timestamp: str | None = None
+
+
+class Task(Wire):
+    id: str
+    status: TaskStatus
+    context_id: str | None = None
+    artifacts: list[Artifact] | None = None
+    history: list[Message] | None = None
+    metadata: dict[str, Any] | None = None
+
+
+# --- Agent Card (A2A-5) ---
+
+
+class AgentInterface(Wire):
+    url: str
+    protocol_binding: str = PROTOCOL_BINDING
+    protocol_version: str = PROTOCOL_VERSION
+
+
+class AgentCapabilities(Wire):
+    streaming: bool = True
+    push_notifications: bool = False
+
+
+class AgentSkill(Wire):
+    id: str
+    name: str
+    description: str
+    tags: list[str]
+
+
+class AgentCard(Wire):
+    name: str
+    description: str
+    version: str
+    supported_interfaces: list[AgentInterface]
+    capabilities: AgentCapabilities
+    default_input_modes: list[str] = Field(default_factory=lambda: list(MODES))
+    default_output_modes: list[str] = Field(default_factory=lambda: list(MODES))
+    skills: list[AgentSkill]
+
+
+# --- Method params and results ---
+
+
+class SendMessageConfiguration(Wire):
+    accepted_output_modes: list[str] | None = None
+    history_length: int | None = None
+    return_immediately: bool = False
+
+
+class SendMessageRequest(Wire):
+    message: Message
+    configuration: SendMessageConfiguration | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class SendMessageResponse(Wire):
+    """Hotline always answers with the task, never a bare message (A2A-9)."""
+
+    task: Task
+
+
+class GetTaskRequest(Wire):
+    id: str
+    history_length: int | None = None
+
+
+class ListTasksRequest(Wire):
+    context_id: str | None = None
+    status: TaskStateName | None = None
+    page_size: int | None = None
+    page_token: str | None = None
+    history_length: int | None = None
+    include_artifacts: bool | None = None
+
+
+class ListTasksResponse(Wire):
+    tasks: list[Task]
+    next_page_token: str
+    page_size: int
+    total_size: int
+
+
+class CancelTaskRequest(Wire):
+    id: str
+    metadata: dict[str, Any] | None = None
+
+
+class SubscribeToTaskRequest(Wire):
+    id: str
+
+
+class TaskStatusUpdateEvent(Wire):
+    task_id: str
+    context_id: str
+    status: TaskStatus
+    metadata: dict[str, Any] | None = None
+
+
+class TaskArtifactUpdateEvent(Wire):
+    task_id: str
+    context_id: str
+    artifact: Artifact
+    append: bool = False
+    last_chunk: bool = False
+    metadata: dict[str, Any] | None = None
+
+
+class StreamResponse(Wire):
+    """One SSE frame: exactly one field is set (A2A-10)."""
+
+    task: Task | None = None
+    status_update: TaskStatusUpdateEvent | None = None
+    artifact_update: TaskArtifactUpdateEvent | None = None
+
+
+class Decision(Wire):
+    """The data part that answers a pending input (A2A-9)."""
+
+    decision: Literal["approve", "reject"]
+    input_id: str | None = None
+    message: str | None = None
+
+
+# --- JSON-RPC 2.0 ---
+
+
+class JsonRpcRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    jsonrpc: Literal["2.0"]
+    method: str
+    params: dict[str, Any] | None = None
+    id: str | int | None = None
+
+
+class JsonRpcError(BaseModel):
+    code: int
+    message: str
+    # Any JSON value, null included: ``Any | None`` would document an empty ``anyOf``.
+    data: Any = None
+
+
+class JsonRpcResponse(BaseModel):
+    jsonrpc: Literal["2.0"] = "2.0"
+    id: str | int | None = None
+    result: Any = None  # as JsonRpcError.data
+    error: JsonRpcError | None = None

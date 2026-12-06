@@ -1,0 +1,404 @@
+"""Fakes for the backend tests. No network: every host is under example.com."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+import anyio
+import httpx2
+from pydantic import SecretStr
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.routing import Route
+from streaming_asgi import StreamingASGITransport
+
+from kubed.hotline.backends import AgentAuth, TurnResult
+from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
+from kubed.hotline.domain import PendingInput, TextPart
+
+
+@dataclass
+class FakeTask:
+    """The part of a task a backend reads (``backends.BackendTask``)."""
+
+    task_id: str = "tsk_1"
+    backend_state: dict[str, Any] = field(default_factory=dict)
+    pending_inputs: list[PendingInput] = field(default_factory=list)
+
+
+def bearer(token: str) -> AgentAuth:
+    return AgentAuth(type="bearer", token=SecretStr(token))
+
+
+def _resolved(
+    entry: dict[str, Any], overrides: dict[str, Any]
+) -> OpenAIResponsesConfig:
+    """Validated as resolving does: only then may a config carry an agent's title."""
+    return OpenAIResponsesConfig.model_validate(
+        {**entry, **overrides}, context={"resolving": True}
+    )
+
+
+def openai_agent(**overrides: Any) -> OpenAIResponsesConfig:
+    """An agent resolved against an OpenAI-style backend, as ``OpenAIMock`` serves it.
+
+    A resolved config (BCK-27) has a backend's fields and the agent's ``name`` and
+    ``title``: no description, which is a card field the backend never sees.
+    """
+    entry: dict[str, Any] = {
+        "name": "assistant",
+        "title": "Assistant",
+        "kind": "openai_responses",
+        "url": "http://openai.example.com/v1/responses",
+        "auth": bearer("sk-test"),
+    }
+    return _resolved(entry, overrides)
+
+
+def n8n_agent(**overrides: Any) -> OpenAIResponsesConfig:
+    """An n8n standalone Agent behind its webhook channel, as ``N8nMock`` serves it."""
+    entry: dict[str, Any] = {
+        "name": "assistant",
+        "title": "Assistant",
+        "kind": "openai_responses",
+        "url": "http://n8n.example.com/agent-webhook/assistant/responses",
+        "continuity": "conversation",
+        "approvals_url": "http://n8n.example.com/agent-webhook/assistant/approvals",
+        "auth": bearer("n8n-token"),
+    }
+    return _resolved(entry, overrides)
+
+
+def text(result: TurnResult) -> str | None:
+    """The text of a result's agent message, or None when it has none."""
+    if result.message is None:
+        return None
+    return "".join(p.text for p in result.message.parts if isinstance(p, TextPart))
+
+
+@dataclass
+class Seen:
+    """One request a mock received."""
+
+    method: str
+    host: str
+    path: str
+    headers: dict[str, str]
+    json: Any
+
+
+def client_for(app: Any, streaming: bool = False) -> httpx2.AsyncClient:
+    """A client whose every request reaches ``app``. Use it as ``async with``."""
+    transport = StreamingASGITransport(app) if streaming else httpx2.ASGITransport(app)
+    return httpx2.AsyncClient(transport=transport)
+
+
+def _error(status: int, code: str, message: str | None = None, **more: Any) -> Response:
+    error = {"type": "invalid_request_error", "code": code, **more}
+    return JSONResponse({"error": {**error, "message": message or code}}, status)
+
+
+def _message(text: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+def _response(response_id: str, output: list, status: str = "completed", **more: Any):
+    return {
+        "id": response_id,
+        "object": "response",
+        "status": status,
+        "output": output,
+        **more,
+    }
+
+
+class _Mock:
+    def __init__(self) -> None:
+        self.requests: list[Seen] = []
+        self._count = 0
+
+    async def _seen(self, request: Request) -> Any:
+        raw = await request.body()
+        try:
+            body = json.loads(raw) if raw else None
+        except ValueError:
+            body = None
+        self.requests.append(
+            Seen(
+                method=request.method,
+                host=request.url.hostname or "",
+                path=request.url.path,
+                headers={k.lower(): v for k, v in request.headers.items()},
+                json=body,
+            )
+        )
+        return body
+
+    def _next_id(self) -> str:
+        self._count += 1
+        return f"resp_{self._count}"
+
+
+class N8nMock(_Mock):
+    """An n8n standalone Agent's webhook channel."""
+
+    PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._turns: dict[str, int] = {}
+        self._pending: dict[str, str] = {}
+        base = "/agent-webhook/assistant"
+        self.app = Starlette(
+            routes=[
+                Route(f"{base}/responses", self._responses, methods=["POST"]),
+                Route(
+                    f"{base}/approvals/{{run}}/{{call}}",
+                    self._approval,
+                    methods=["POST"],
+                ),
+            ]
+        )
+
+    def _refused(self, request: Request) -> Response | None:
+        if request.headers.get("authorization") != "Bearer n8n-token":
+            return _error(401, "unauthorized")
+        return None
+
+    async def _responses(self, request: Request) -> Response:
+        body = await self._seen(request)
+        if refused := self._refused(request):
+            return refused
+        if body.get("stream") is True:
+            return _error(
+                400,
+                "unsupported_parameter",
+                "Unsupported parameter: stream",
+                param="stream",
+            )
+        conversation = body.get("conversation")
+        if conversation is None:
+            conversation = f"conv_{len(self._turns) + 1}"
+            self._turns[conversation] = 0
+        elif conversation not in self._turns:
+            return _error(404, "conversation_not_found", "Conversation not found")
+        self._turns[conversation] += 1
+        if "email" in str(body.get("input")):
+            output = [_message("I need approval.")]
+            for call in ("call-1", "call-2"):
+                self._pending[call] = conversation
+                output.append(
+                    {
+                        "type": "approval_request",
+                        "id": call,
+                        "name": "send_email",
+                        "display_name": "Send email",
+                        "arguments": {"to": "ana@example.com"},
+                        "supports_session_approval": True,
+                        "url": f"{self.PUBLIC}/run-1/{call}",
+                    }
+                )
+        else:
+            turn = self._turns[conversation]
+            output = [_message(f"turn {turn} of {conversation}")]
+        return JSONResponse(
+            _response(self._next_id(), output, conversation={"id": conversation})
+        )
+
+    async def _approval(self, request: Request) -> Response:
+        body = await self._seen(request)
+        if refused := self._refused(request):
+            return refused
+        call = request.path_params["call"]
+        if request.path_params["run"] != "run-1" or call not in self._pending:
+            return _error(404, "approval_not_found", "Approval not found")
+        conversation = self._pending.pop(call)
+        if body.get("approved"):
+            said = f"{call} approved"
+        else:
+            said = f"{call} rejected: {body.get('reason')}"
+        return JSONResponse(
+            _response(
+                self._next_id(), [_message(said)], conversation={"id": conversation}
+            )
+        )
+
+
+class OpenAIMock(_Mock):
+    """An OpenAI-style Responses endpoint. Build it inside a test: it holds an
+    event, which needs a running loop."""
+
+    def __init__(self, require_auth: bool = True, stuck: bool = False) -> None:
+        super().__init__()
+        self.require_auth = require_auth
+        self.stuck = stuck
+        self.arrived = anyio.Event()
+        self.closed = False
+        self.cancelled: list[str] = []
+        self._chain: dict[str, int] = {}
+        self._polls: dict[str, int] = {}
+        self._conversations: dict[str, int] = {}
+        self.app = Starlette(
+            routes=[
+                Route("/v1/conversations", self._conversation, methods=["POST"]),
+                Route("/v1/responses", self._responses, methods=["POST"]),
+                Route("/v1/responses/{id}", self._poll, methods=["GET"]),
+                Route("/v1/responses/{id}/cancel", self._cancel, methods=["POST"]),
+            ]
+        )
+
+    def _refused(self, request: Request) -> Response | None:
+        if self.require_auth and request.headers.get("authorization") != (
+            "Bearer sk-test"
+        ):
+            return _error(401, "invalid_api_key")
+        return None
+
+    async def _hang(self) -> None:
+        self.arrived.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            self.closed = True
+
+    async def _responses(self, request: Request) -> Response:
+        body = await self._seen(request)
+        given = body.get("input")
+        if given == "leak":
+            return _error(
+                401,
+                "invalid_api_key",
+                "bad key sk-test for https://bot:pw@openai.example.com",
+            )
+        if refused := self._refused(request):
+            return refused
+        if "model" not in body:
+            return _error(400, "missing_required_parameter", param="model")
+        previous = body.get("previous_response_id")
+        if previous is not None and previous not in self._chain:
+            return _error(400, "previous_response_not_found")
+        conversation = body.get("conversation")
+        if conversation is not None and previous is not None:
+            return _error(400, "conversation_and_previous_response_id")
+        if conversation is not None and conversation not in self._conversations:
+            return _error(404, "conversation_not_found")
+        response_id = self._next_id()
+        self._chain[response_id] = self._chain.get(previous, 0) + 1
+        if body.get("stream") is True:
+            return StreamingResponse(
+                self._stream(response_id, given), media_type="text/event-stream"
+            )
+        if given == "hang":
+            await self._hang()
+        if given == "garbage":
+            return PlainTextResponse("not json")
+        if body.get("background") is True:
+            self._polls[response_id] = 0
+            return JSONResponse(_response(response_id, [], "queued"))
+        if isinstance(given, list):
+            answer = next(
+                (i for i in given if i.get("type") == "mcp_approval_response"), None
+            )
+            if answer is not None and "tools" not in body:
+                return _error(400, "missing_tools")
+            if answer is not None and answer["approve"]:
+                call = {"type": "mcp_call", "id": "mcp_1", "name": "deploy"}
+                output = [call, _message("deployed")]
+            else:
+                why = (answer or {}).get("reason", "")
+                output = [_message(f"not deployed: {why}")]
+            return JSONResponse(_response(response_id, output))
+        if given == "deploy" and "tools" in body:
+            item = {
+                "type": "mcp_approval_request",
+                "id": f"mcpr_{self._count}",
+                "name": "deploy",
+                "arguments": '{"env": "prod"}',
+                "server_label": "ops",
+            }
+            return JSONResponse(_response(response_id, [item]))
+        turn = self._chain[response_id]
+        inside = {"conversation": {"id": conversation}} if conversation else {}
+        output = [_message(f"turn {turn}")]
+        return JSONResponse(_response(response_id, output, **inside))
+
+    async def _conversation(self, request: Request) -> Response:
+        await self._seen(request)
+        if refused := self._refused(request):
+            return refused
+        conversation = f"conv_{len(self._conversations) + 1}"
+        self._conversations[conversation] = 0
+        return JSONResponse({"id": conversation, "object": "conversation"})
+
+    async def _stream(self, response_id: str, given: Any):
+        sequence = 0
+
+        def event(kind: str, **fields: Any) -> bytes:
+            nonlocal sequence
+            data = json.dumps({"type": kind, "sequence_number": sequence, **fields})
+            sequence += 1
+            return f"event: {kind}\ndata: {data}\n\n".encode()
+
+        started = _response(response_id, [], "in_progress")
+        yield event("response.created", response=started)
+        if given == "error":
+            yield event("error", code="server_error", message="the model is down")
+            return
+        if given == "noisy":
+            yield b": keepalive\n\n"
+            yield event(
+                "response.queued", response=_response(response_id, [], "queued")
+            )
+            yield event("response.in_progress", response=started)
+            yield event("response.web_search_call.in_progress", item_id="ws_1")
+            yield b": keepalive\n\n"
+        if given == "fail":
+            failed = _response(response_id, [], "failed", error={"message": "boom"})
+            yield event("response.failed", response=failed)
+            return
+        if given == "hang":
+            yield event("response.output_text.delta", delta="…")
+            await self._hang()
+        yield event("response.output_text.delta", delta="Hel")
+        if given == "cut":
+            return
+        yield event("response.output_text.delta", delta="lo")
+        item = _message("Hello")
+        yield event("response.output_item.done", item=item)
+        yield event("response.completed", response=_response(response_id, [item]))
+
+    async def _poll(self, request: Request) -> Response:
+        await self._seen(request)
+        if refused := self._refused(request):
+            return refused
+        response_id = request.path_params["id"]
+        if response_id not in self._polls:
+            return _error(404, "response_not_found")
+        self._polls[response_id] += 1
+        if self.stuck or self._polls[response_id] == 1:
+            return JSONResponse(_response(response_id, [], "in_progress"))
+        return JSONResponse(_response(response_id, [_message("done")]))
+
+    async def _cancel(self, request: Request) -> Response:
+        await self._seen(request)
+        response_id = request.path_params["id"]
+        self.cancelled.append(response_id)
+        if response_id == "resp_gone":
+            return _error(404, "response_not_found")
+        if response_id == "resp_405":
+            return PlainTextResponse("Method Not Allowed", 405)
+        if response_id == "resp_slow":
+            await anyio.sleep_forever()
+        return JSONResponse(_response(response_id, [], "cancelled"))

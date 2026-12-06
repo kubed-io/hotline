@@ -81,7 +81,7 @@ curl -s http://127.0.0.1:8000/ready
 curl -s http://127.0.0.1:8000/health
 ```
 
-Point any MCP client at `http://127.0.0.1:8000/mcp` and call `hello-world`.
+Point any MCP client at `http://127.0.0.1:8000/mcp`.
 
 ---
 

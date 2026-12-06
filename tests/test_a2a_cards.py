@@ -1,0 +1,244 @@
+"""The Agent Cards: one per agent, the default agent's at the root, and ``card://``
+(A2A-2, A2A-5, A2A-6, MCP-19), and that a multi-slash address reaches nothing."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx2
+import pytest
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+from kubed.mcp import QuickMCP
+from kubed.mcp.protocol import INVALID_PARAMS, MCPError
+
+from kubed.hotline.config import address
+from kubed.hotline.hub import Directory
+from kubed.hotline.main import create_app
+from kubed.hotline.names import package_version
+from tests.conftest import AGENTS, BACKENDS
+
+pytestmark = pytest.mark.unit
+
+PUBLIC = "https://hub.example.com"
+OPS_A = {"name": "a", "namespace": "ops", "description": "Runs ops.", "backend": "main"}
+ROSTER = [*AGENTS, OPS_A]
+NO_AGENT = {"error": "not_found", "detail": "No such agent, or it is disabled."}
+NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
+
+
+def app_of(agents: list[dict[str, Any]] = ROSTER, **a2a: Any) -> QuickMCP:
+    return create_app({"backends": BACKENDS, "agents": agents, "a2a": a2a})
+
+
+def client(app: QuickMCP) -> httpx2.AsyncClient:
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    return httpx2.AsyncClient(transport=transport, base_url="http://test")
+
+
+def card_path(address: str) -> str:
+    return f"/agents/{address}/.well-known/agent-card.json"
+
+
+def expected(url: str) -> dict[str, Any]:
+    return {
+        "name": "assistant",
+        "description": "A general assistant.",
+        "version": package_version(),
+        "supportedInterfaces": [
+            {
+                "url": url,
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
+            }
+        ],
+        "capabilities": {"streaming": True, "pushNotifications": False},
+        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "skills": [
+            {
+                "id": "default",
+                "name": "assistant",
+                "description": "A general assistant.",
+                "tags": [],
+            }
+        ],
+    }
+
+
+async def get_card(app: QuickMCP, path: str) -> httpx2.Response:
+    async with client(app) as http:
+        return await http.get(path)
+
+
+async def read_card(app: QuickMCP, uri: str) -> dict[str, Any]:
+    async with Client(app.server) as mcp:
+        contents = await mcp.read_resource(uri)
+    return json.loads(contents[0].text)
+
+
+@asynccontextmanager
+async def over_http(app: QuickMCP, headers: dict[str, str]) -> AsyncIterator[Client]:
+    """A client of ``app`` over in-process HTTP, sending ``headers``."""
+    asgi = app.server.http_app()
+
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
+
+    transport = StreamableHttpTransport(
+        "http://test/mcp", headers=headers, httpx_client_factory=factory
+    )
+    async with asgi.router.lifespan_context(asgi), Client(transport) as c:
+        yield c
+
+
+# --- The HTTP cards (A2A-2, A2A-5) ---
+
+
+async def test_a_card_has_every_field_a2a_requires() -> None:
+    answer = await get_card(app_of(public_url=PUBLIC), card_path("assistant"))
+    assert answer.status_code == 200
+    assert answer.json() == expected(f"{PUBLIC}/agents/default/assistant/a2a")
+
+
+async def test_the_namespaced_card_is_the_same() -> None:
+    app = app_of(public_url=PUBLIC)
+    bare = await get_card(app, card_path("assistant"))
+    namespaced = await get_card(app, card_path("default/assistant"))
+    assert namespaced.status_code == 200
+    assert namespaced.json() == bare.json()
+
+    ops = await get_card(app, card_path("ops/a"))
+    assert ops.status_code == 200
+    [interface] = ops.json()["supportedInterfaces"]
+    assert interface["url"] == f"{PUBLIC}/agents/ops/a/a2a"
+
+
+async def test_the_card_uses_the_requests_base_url() -> None:
+    answer = await get_card(app_of(), card_path("assistant"))
+    [interface] = answer.json()["supportedInterfaces"]
+    assert interface["url"].startswith("http://test/agents/default/assistant/a2a")
+
+
+@pytest.mark.parametrize("agent", ["nobody", "reviewer", "default/reviewer"])
+async def test_an_unknown_or_disabled_card_is_404(agent: str) -> None:
+    answer = await get_card(app_of(), card_path(agent))
+    assert (answer.status_code, answer.json()) == (404, NO_AGENT)
+
+
+async def test_the_root_card_is_the_default_agent() -> None:
+    root = "/.well-known/agent-card.json"
+
+    chosen = await get_card(app_of(default_agent="ops/a"), root)
+    assert chosen.status_code == 200
+    assert chosen.json() == (await get_card(app_of(), card_path("ops/a"))).json()
+
+    sole = await get_card(app_of([AGENTS[0]]), root)
+    assert sole.status_code == 200
+    assert sole.json() == expected("http://test/agents/default/assistant/a2a")
+
+    two = await get_card(app_of(AGENTS), root)
+    assert (two.status_code, two.json()) == (404, NO_DEFAULT)
+
+    # The sole agent is the default at any status: a disabled one's card is the 404.
+    disabled = await get_card(app_of([AGENTS[1]]), root)
+    assert (disabled.status_code, disabled.json()) == (404, NO_AGENT)
+
+
+async def test_the_card_has_no_metadata() -> None:
+    app = app_of()
+    domain = await (await app.resolve(Directory)).card("assistant")
+    assert "backend_streaming" in domain.metadata
+    answer = await get_card(app, card_path("assistant"))
+    assert "metadata" not in answer.json()
+    assert "metadata" not in await read_card(app, "card://default/assistant")
+
+
+# --- Multi-slash addresses (ruling 6) ---
+
+
+async def test_multi_slash_addresses_reach_nothing() -> None:
+    app = app_of(
+        [
+            {"name": "c", "description": "C.", "backend": "main"},
+            {"name": "b", "namespace": "a", "description": "B.", "backend": "main"},
+        ]
+    )
+    assert address("a/b/c") == ("a/b", "c")
+
+    # Starlette's own answer when no route matches: a handler's 404 is JSON, so
+    # this tells a path that reached no route from one a route refused.
+    body = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "x"}}
+    async with client(app) as http:
+        card = await http.get(card_path("a/b/c"))
+        rpc = await http.post(
+            "/agents/a/b/c/a2a", json=body, headers={"A2A-Version": "1.0"}
+        )
+    for answer in (card, rpc):
+        assert (answer.status_code, answer.text) == (404, "Not Found")
+        assert answer.headers["content-type"].startswith("text/plain")
+
+    async with Client(app.server) as mcp:
+        with pytest.raises(MCPError) as raised:
+            await mcp.read_resource("card://a/b/c")
+    error = raised.value.error
+    assert (error.code, error.message) == (
+        INVALID_PARAMS,
+        "Resource not found: 'card://a/b/c'",
+    )
+
+
+# --- card:// (MCP-19) ---
+
+
+@pytest.mark.parametrize(
+    ("public_url", "url"),
+    [
+        (None, "/agents/default/assistant/a2a"),
+        (PUBLIC, f"{PUBLIC}/agents/default/assistant/a2a"),
+    ],
+)
+async def test_card_resource_is_the_http_card(public_url: str | None, url: str) -> None:
+    app = app_of(public_url=public_url)
+    http = (await get_card(app, card_path("assistant"))).json()
+    http["supportedInterfaces"][0]["url"] = url
+    assert await read_card(app, "card://default/assistant") == http
+    assert http == expected(url)
+
+
+@pytest.mark.parametrize(
+    ("uri", "text"),
+    [
+        (
+            "card://default/nobody",
+            "Unknown agent 'nobody'. Available agents: assistant, ops/a. "
+            "Call list_agents to inspect.",
+        ),
+        ("card://default/reviewer", "Agent 'reviewer' is currently offline."),
+    ],
+)
+async def test_card_resource_refuses_unknown_and_disabled(uri: str, text: str) -> None:
+    async with Client(app_of().server) as mcp:
+        with pytest.raises(MCPError) as raised:
+            await mcp.read_resource(uri)
+    error = raised.value.error
+    assert (error.code, error.message, error.data) == (
+        INVALID_PARAMS,
+        text,
+        {"uri": uri},
+    )
+
+
+async def test_card_resource_is_scoped() -> None:
+    async with over_http(app_of(), {"Hotline-Agents": "reviewer"}) as mcp:
+        with pytest.raises(MCPError) as raised:
+            await mcp.read_resource("card://default/assistant")
+    error = raised.value.error
+    assert (error.code, error.data) == (
+        INVALID_PARAMS,
+        {"uri": "card://default/assistant"},
+    )
+    assert error.message.startswith("Unknown agent 'assistant'.")
