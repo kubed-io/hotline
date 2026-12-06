@@ -13,7 +13,8 @@ name: 🧪 Test
 #
 # The floor is where pathlib, globbing and friends differ most, so it gates a pull
 # request as much as the newest does. `Test results` is the required check, and it
-# fails when any leg fails.
+# fails when any leg fails, or when `Lint OpenAPI` (Redocly over generated/openapi.yaml,
+# HTTP-3) does.
 
 on:
   # pull requests: pr.yml calls this, with every other check, so one collector sees them all
@@ -29,6 +30,7 @@ on:
     - examples/**
     - wiki
     - pyproject.toml
+    - redocly.yaml
     - .github/workflows/test.yml
   workflow_dispatch:
   workflow_call: {}
@@ -103,13 +105,42 @@ jobs:
         path: dist/test-results.xml
         if-no-files-found: error
 
+  # The committed OpenAPI document, linted by Redocly with redocly.yaml (HTTP-3). The
+  # tests already fail when generated/ is stale, so this lints what the routes declare.
+  openapi:
+    name: Lint OpenAPI
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-26.04
+    # a hang fails here, red, instead of holding the PR for 6 hours
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    # @redocly/cli 2 needs Node 20.19+ or 22.12+.
+    - name: Setup Node
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+
+    # @2 pins the major, and npx fetches the newest 2.x into its own cache: the
+    # checkout gets no node_modules, package.json or lockfile.
+    - name: Lint
+      run: npx --yes @redocly/cli@2 lint --config redocly.yaml generated/openapi.yaml
+
   # Every leg's results as one: the sticky comment, the check run that annotates a
   # failing test where it fails, and the required status check. It runs whatever the
   # legs did, so a failing leg still publishes, then fails here; on a draft it is
-  # skipped, which a required check counts as passed.
+  # skipped, which a required check counts as passed. It needs `openapi` too, so the
+  # required check also gates on the lint.
   results:
     name: Test results
-    needs: test
+    needs: [test, openapi]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-26.04
     permissions:
@@ -147,4 +178,14 @@ jobs:
         RESULT: ${{ needs.test.result }}
       run: |
         echo "::error::the test matrix ended $RESULT"
+        exit 1
+
+    # always(): it runs even after Every Leg Passed has failed, so a lint that failed
+    # alongside a test still says so.
+    - name: OpenAPI Lint Passed
+      if: always() && needs.openapi.result != 'success'
+      env:
+        RESULT: ${{ needs.openapi.result }}
+      run: |
+        echo "::error::Lint OpenAPI ended $RESULT"
         exit 1
