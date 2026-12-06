@@ -131,6 +131,30 @@ def racy(store: Store, monkeypatch: pytest.MonkeyPatch) -> Store:
 
 
 @pytest.fixture
+def asked(store: Store, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
+    """Every call on ``store``'s reads and writes, as ``(method, key)``, in order:
+    a test that the store is never asked expects it empty. Each call goes on to
+    the real method."""
+    calls: list[tuple[str, Any]] = []
+    for name in ("get", "get_many", "put", "update", "delete", "touch"):
+        real = getattr(store, name)
+
+        async def spy(key: Any, *args: Any, _name: str = name, _real=real, **kw: Any):
+            if _name == "get_many":
+                key = list(key)
+            calls.append((_name, key))
+            return await _real(key, *args, **kw)
+
+        monkeypatch.setattr(store, name, spy)
+    return calls
+
+
+# Task and context ids a store key can't hold: kubed-mcp refuses a key that is empty
+# or holds whitespace or a control character. ``""`` makes ``task:``, a key it takes.
+UNKEYABLE = ["", " ", "a b", "x\x07"]
+
+
+@pytest.fixture
 def scripted() -> Scripted:
     """The backend every configured agent reaches through ``hub``. A test sets its
     ``results``, ``gate`` or ``raises``."""

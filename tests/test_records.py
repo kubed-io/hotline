@@ -24,6 +24,7 @@ from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import (
     caller_index_key,
     context_index_key,
+    is_key_safe,
     task_key,
 )
 
@@ -448,6 +449,60 @@ async def test_list_reads_a_missing_index_as_empty(records) -> None:
         "nobody", TaskQuery(agent="assistant", context_id="ctx_9")
     )
     assert page.total == 0
+
+
+@pytest.mark.parametrize("context_id", [" ", "a b", "x\x07"])
+async def test_list_reads_a_context_no_key_can_hold_as_empty(
+    records, context_id: str
+) -> None:
+    """Dr K on PR #39: no conversation is under such an id, so none of its tasks;
+    never the store's ValueError."""
+    await records.create(task())
+    query = TaskQuery(agent="assistant", context_id=context_id)
+    page = await records.list("alice", query)
+    assert (page.tasks, page.total, page.next_page_token) == ([], 0, "")
+
+
+# Control characters, every Unicode space, the invisible characters that are not
+# spaces, and ordinary ones. Lone surrogates are left out: no JSON parse at either
+# front door lets one through.
+NEAR_SPACES = [
+    *map(chr, range(0x21)),
+    *map(chr, range(0x7F, 0xA1)),
+    "\u1680",
+    *map(chr, range(0x2000, 0x200B)),
+    "\u2028",
+    "\u2029",
+    "\u202f",
+    "\u205f",
+    "\u3000",
+    "\u00ad",
+    "\u180e",
+    "\u200b",
+    "\u200c",
+    "\u200d",
+    "\u2060",
+    "\ufeff",
+    *"a:/-_.~é€😀",
+]
+
+
+async def test_is_key_safe_is_the_stores_own_rule(store) -> None:
+    """Fix round 1: ``is_key_safe`` matches kubed-mcp's store, read through its public
+    ``get`` on the engine under test, so a change to the store's rule fails here."""
+    disagree = []
+    for c in NEAR_SPACES:
+        part = f"a{c}b"
+        try:
+            await store.get(task_key(part))
+        except ValueError:
+            taken = False
+        else:
+            taken = True
+        if is_key_safe(part) != taken:
+            disagree.append((hex(ord(c)), taken))
+    assert disagree == []
+    assert not is_key_safe("")
 
 
 def test_no_module_lists_store_keys() -> None:

@@ -21,6 +21,7 @@ from kubed.hotline.domain import (
     TaskState,
 )
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
+from tests.conftest import UNKEYABLE
 from tests.fakes import completed, new_task, pending, until
 
 pytestmark = pytest.mark.unit
@@ -106,6 +107,30 @@ async def test_cancel_with_another_agent_is_not_found(hub, records, scripted) ->
     assert await hub.get("alice", record.task_id, agent="assistant") == before
     cancelled = await hub.cancel("alice", record.task_id, agent="default/assistant")
     assert cancelled.state == TaskState.CANCELLED
+
+
+@pytest.mark.parametrize("call", ["get", "wait", "cancel"])
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_an_id_no_key_can_hold_is_not_found_before_the_store_is_asked(
+    hub, asked, call: str, task_id: str
+) -> None:
+    """Dr K on PR #39: an id kubed-mcp's store would refuse as a key is a missing
+    task, never the store's ValueError, and the store isn't asked."""
+    options: dict[str, Any] = {"timeout": 5} if call == "wait" else {}
+    with pytest.raises(TaskNotFound) as refused:
+        await getattr(hub, call)("alice", task_id, **options)
+    assert str(refused.value) == f"Task '{task_id}' not found."
+    assert asked == []
+
+
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_abandon_on_an_id_no_key_can_hold_writes_nothing(
+    hub, asked, task_id: str
+) -> None:
+    """Fix round 1: as for a missing task, None, and the store isn't asked (a path A
+    answer naming such an id, cancelled before ``accept`` refused it)."""
+    assert await hub.abandon(task_id, path_a("tsk_1"), message_id="msg_1") is None
+    assert asked == []
 
 
 async def test_cancel_reaches_a_docket_runner(hub, records, scripted, docket) -> None:

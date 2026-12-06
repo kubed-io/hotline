@@ -34,6 +34,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
+from tests.conftest import UNKEYABLE
 from tests.fakes import Scripted, completed, pending, until, wire
 
 pytestmark = pytest.mark.unit
@@ -683,6 +684,126 @@ async def test_get_task_refuses_another_callers_task(mcp_hub) -> None:
     task_id = accepted.record.task_id
     with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
         await app.server.call_tool("get_task", {"task_id": task_id})
+
+
+def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The ERROR records, but the line FastMCP logs for every ``ToolError``, a
+    refusal's too: "Error calling tool '<name>'", without a traceback."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.ERROR
+        and not (
+            r.name.startswith("fastmcp.")
+            and not r.exc_info
+            and r.getMessage().startswith("Error calling tool ")
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "task_id",
+    [
+        pytest.param(rb'"a\ud800"', id="escaped"),
+        pytest.param(b'"a\xed\xa0\x80"', id="utf-8"),
+    ],
+)
+async def test_a_lone_surrogate_in_get_task_never_reaches_the_hub(
+    mcp_hub, monkeypatch, caplog, task_id: bytes
+) -> None:
+    """Fix round 1: over HTTP the MCP SDK refuses a body holding a lone surrogate as
+    a parse error (pydantic's JSON), so no hub call sees an id the store can't key.
+    Pinned: A2A had to refuse it itself."""
+    import httpx2
+
+    app, _ = mcp_hub
+    asked: list[str] = []
+    real = Hub.get
+
+    async def get(self: Hub, caller: str, task_id: str, **options: Any) -> Any:
+        asked.append(task_id)
+        return await real(self, caller, task_id, **options)
+
+    monkeypatch.setattr(Hub, "get", get)
+    asgi = app.server.http_app()
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    call = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+        b'{"name":"get_task","arguments":{"task_id":' + task_id + b"}}}"
+    )
+    transport = httpx2.ASGITransport(app=asgi)
+    async with (
+        asgi.router.lifespan_context(asgi),
+        httpx2.AsyncClient(transport=transport, base_url="http://test") as http,
+    ):
+        started = await http.post("/mcp", json=initialize, headers=headers)
+        session = {**headers, "mcp-session-id": started.headers["mcp-session-id"]}
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        await http.post("/mcp", json=initialized, headers=session)
+        with caplog.at_level(logging.DEBUG):
+            answer = await http.post("/mcp", content=call, headers=session)
+    assert answer.status_code == 400
+    assert answer.json()["error"]["code"] == -32700
+    assert asked == []
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"wait_seconds": 1}, {"cancel": True}],
+    ids=["get", "wait", "cancel"],
+)
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_get_task_on_an_id_no_key_can_hold_is_not_found(
+    mcp_hub, caplog, task_id: str, options: dict[str, Any]
+) -> None:
+    """Dr K on PR #39: MCP-9's not-found text, never the store's ValueError as
+    "couldn't take the call" with a traceback logged."""
+    app, _ = mcp_hub
+    with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
+        await app.server.call_tool("get_task", {"task_id": task_id, **options})
+    assert str(refused.value) == f"Task '{task_id}' not found."
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
+    mcp_hub, caplog, task_id: str
+) -> None:
+    app, _ = mcp_hub
+    arguments = {"to": "assistant", "task_id": task_id, "decision": "approve"}
+    with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", arguments)
+    assert str(refused.value) == f"Task '{task_id}' not found."
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize("context_id", UNKEYABLE)
+async def test_a_context_id_no_key_can_hold_is_not_found(
+    mcp_hub, caplog, context_id: str
+) -> None:
+    app, _ = mcp_hub
+    arguments = {"to": "assistant", "message": "hi", "context_id": context_id}
+    with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", arguments)
+    assert str(refused.value) == (
+        f"Context '{context_id}' not found for agent 'assistant'; "
+        "omit context_id to start a new conversation."
+    )
+    assert errors_logged(caplog) == []
 
 
 async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> None:

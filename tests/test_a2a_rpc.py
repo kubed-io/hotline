@@ -25,7 +25,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, TaskRecords, turn_key
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
-from tests.conftest import AGENTS, BACKENDS
+from tests.conftest import AGENTS, BACKENDS, UNKEYABLE
 from tests.fakes import completed, wire
 
 pytestmark = pytest.mark.unit
@@ -113,6 +113,46 @@ async def test_not_json_is_32700(http) -> None:
         "id": None,
         "error": {"code": -32700, "message": "The body isn't JSON."},
     }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            rb'{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"a\ud800"}}',
+            id="params-id",
+        ),
+        pytest.param(
+            rb'{"jsonrpc":"2.0","id":1,"method":"ListTasks",'
+            rb'"params":{"contextId":"\udc00b"}}',
+            id="context-id",
+        ),
+        pytest.param(
+            rb'{"jsonrpc":"2.0","id":"r\ud800","method":"ListTasks"}', id="rpc-id"
+        ),
+        pytest.param(
+            b'{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"a\xed\xa0\x80"}}',
+            id="utf-8-encoded",
+        ),
+    ],
+)
+async def test_a_lone_surrogate_is_32700(http, caplog, body: bytes) -> None:
+    """Fix round 1: a lone surrogate, escaped or encoded, is no store key, no log
+    line and no answer can hold, so the body isn't JSON: never -32603 with a
+    traceback, nor a 500."""
+    with caplog.at_level(logging.DEBUG):
+        answer = await http.post(
+            "/agents/assistant/a2a",
+            content=body,
+            headers={"A2A-Version": "1.0", "Content-Type": "application/json"},
+        )
+    assert answer.status_code == 400
+    assert answer.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "The body isn't JSON."},
+    }
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.parametrize(
@@ -344,6 +384,20 @@ async def test_another_callers_or_agents_task_is_not_found(
     assert result_of(at_ops)["id"] == ops.task_id
 
 
+@pytest.mark.parametrize("method", ["GetTask", "CancelTask"])
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_an_id_no_key_can_hold_is_32001(
+    http, caplog, method: str, task_id: str
+) -> None:
+    """Dr K on PR #39: an id the store can't key is a missing task, not -32603 with
+    a traceback logged per request."""
+    with caplog.at_level(logging.DEBUG):
+        answer = await rpc(http, method, {"id": task_id})
+    assert answer.status_code == 200
+    assert error_of(answer) == (-32001, f"Task '{task_id}' not found.")
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
 # --- ListTasks (A2A-13) ---
 
 
@@ -411,6 +465,19 @@ async def test_list_tasks(http, hub, docket, scripted) -> None:
 )
 async def test_list_tasks_refuses_a_bad_bound(http, params: dict, text: str) -> None:
     assert error_of(await rpc(http, "ListTasks", params)) == (-32602, text)
+
+
+@pytest.mark.parametrize("context_id", UNKEYABLE)
+async def test_list_tasks_in_a_context_no_key_can_hold_is_empty(
+    http, hub, caplog, context_id: str
+) -> None:
+    """As a context with no tasks, never -32603 with a traceback logged."""
+    await accepted(hub)
+    with caplog.at_level(logging.DEBUG):
+        answer = await rpc(http, "ListTasks", {"contextId": context_id})
+    page = result_of(answer)
+    assert (page["tasks"], page["nextPageToken"], page["totalSize"]) == ([], "", 0)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:

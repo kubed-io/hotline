@@ -81,6 +81,15 @@ def _id_of(payload: Any) -> str | int | None:
     return found
 
 
+def _json(body: bytes) -> Any:
+    """``body`` as ``json.loads`` reads it, refused with a ``ValueError`` when it holds
+    a lone surrogate (``"\\ud800"``, or its UTF-8 bytes), which no store key, log
+    line or answer can hold."""
+    payload = json.loads(body)
+    json.dumps(payload, ensure_ascii=False).encode()  # UnicodeEncodeError
+    return payload
+
+
 def _version(request: Request) -> str | None:
     """The ``A2A-Version`` header, else the query parameter, stripped."""
     found = request.headers.get(VERSION)
@@ -124,7 +133,7 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
         return not_found(NO_RPC_AGENT)
 
     try:
-        payload = json.loads(await request.body())
+        payload = _json(await request.body())
     except (ValueError, RecursionError):
         return JSONResponse(error(None, PARSE_ERROR, NOT_JSON), status_code=400)
     id = _id_of(payload)
