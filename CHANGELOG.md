@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A store or queue failure tells the caller to poll the task it already created (`get_task(task_id=...)`), and reads "try again" when no task was made.
 - A cancelled task says it was cancelled by the caller, and a turn cut off by a shutdown says the server stopped.
 
+### Fixed
+
+- A telemetry address (`TELEMETRY_PROFILES` or an OTLP endpoint) whose credentials end in `%40` instead of `@` is no longer shown in the log.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added
