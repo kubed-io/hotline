@@ -28,14 +28,14 @@ maintainers = [{ name = "kubed-io" }]
 dependencies = [
   # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
   # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
-  "kubed-mcp>=0.10.0,<0.11",
+  "kubed-mcp>=0.10.2,<0.11",
 ]
 
 [project.optional-dependencies]
 # Profiles to Pyroscope, and traces and metrics over OpenTelemetry. The image
 # installs it (Dockerfile's --extra telemetry) and nothing else does, so a plain
 # install carries no profiler unless asked for. kubed-mcp owns the pins.
-telemetry = ["kubed-mcp[telemetry]>=0.10.0,<0.11"]
+telemetry = ["kubed-mcp[telemetry]>=0.10.2,<0.11"]
 build = [
   "setuptools_scm",
   "build",
