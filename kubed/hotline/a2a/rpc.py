@@ -7,17 +7,24 @@ the caller's agent, the only other header read, and the params (``-32602``). Onl
 then does a method run, under ``errors.refusals``. Every JSON-RPC error after the
 shape's is HTTP 200. No error text quotes a header, a method name or a path segment
 the client sent.
+
+A streaming method's first frame is awaited under the same table, so a refusal there
+is a plain JSON-RPC error. After it, the answer is Server-Sent Events: each event's
+data one JSON-RPC response, and an error after the first frame the last event
+(A2A-10, A2A-11).
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from ..caller import A2A_ANONYMOUS, Caller, agent_of
 from ..domain import UnknownAgent
@@ -38,8 +45,6 @@ from .service import A2A, METHODS, UNSUPPORTED
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
 
-_ISSUE = "kubed-io/hotline#7"
-
 NO_RPC_AGENT = "No such agent."
 NO_DEFAULT = "No default agent."
 NOT_JSON = "The body isn't JSON."
@@ -53,6 +58,10 @@ NOT_SUPPORTED = "{method} isn't supported by Hotline."
 
 VERSION = "A2A-Version"
 SPOKEN = re.compile(r"1\.0(\.\d+)?", re.ASCII)
+
+# Server-Sent Events: a frame of None is the comment that keeps the stream open.
+EVENT_STREAM = "text/event-stream"
+KEEP_ALIVE = ": keep-alive\n\n"
 
 
 def not_found(detail: str) -> Response:
@@ -72,6 +81,27 @@ def result(id: str | int | None, model: BaseModel) -> dict[str, Any]:
 def error(id: str | int | None, code: int, message: str) -> dict[str, Any]:
     """A JSON-RPC error. ``id`` is kept when None, as JSON-RPC requires."""
     return {"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}
+
+
+def event(answer: dict[str, Any]) -> str:
+    """One Server-Sent Event whose data is the JSON-RPC ``answer``."""
+    return f"data: {json.dumps(answer, separators=(',', ':'))}\n\n"
+
+
+async def _events(
+    id: str | int, first: BaseModel, frames: AsyncIterator[BaseModel | None]
+) -> AsyncIterator[str]:
+    """``first``, then every frame as an event, each under ``id``. An error is the
+    last event. A client that hangs up cancels this and nothing else: a frame only
+    reads the task's record."""
+    async with aclosing(frames):
+        yield event(result(id, first))
+        try:
+            with refusals():
+                async for frame in frames:
+                    yield KEEP_ALIVE if frame is None else event(result(id, frame))
+        except A2AError as refused:
+            yield event(error(id, refused.code, refused.message))
 
 
 def _id_of(payload: Any) -> str | int | None:
@@ -157,10 +187,18 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
             caller = Caller(agent=agent_of(request, default=A2A_ANONYMOUS))
             params = _params(method.params, payload.get("params"))
             handler = getattr(a2a, method.handler)
-            if method.streams:
-                handler(agent, caller, params)
-                raise NotImplementedError(f"A2A-10, A2A-11: the stream: {_ISSUE}")
-            answer = await handler(agent, caller, params)
+            if not method.streams:
+                answer = await handler(agent, caller, params)
+            else:
+                frames = handler(agent, caller, params)
+                # The first frame is the task: a refusal before it is plain JSON.
+                answer = await anext(frames)
     except A2AError as refused:
         return JSONResponse(error(id, refused.code, refused.message))
-    return JSONResponse(result(id, answer))
+    if not method.streams:
+        return JSONResponse(result(id, answer))
+    return StreamingResponse(
+        _events(id, answer, frames),
+        media_type=EVENT_STREAM,
+        headers={"Cache-Control": "no-cache"},
+    )

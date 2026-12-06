@@ -105,6 +105,15 @@ def status_of(record: TaskRecord) -> wire.Message | None:
     )
 
 
+def task_status_of(record: TaskRecord) -> wire.TaskStatus:
+    """A task's state, its status message and when it last changed."""
+    return wire.TaskStatus(
+        state=A2A_STATE[record.state],  # type: ignore[arg-type]
+        message=status_of(record),
+        timestamp=record.updated_at,
+    )
+
+
 def task_of(
     record: TaskRecord, *, history_length: int | None = None, artifacts: bool = True
 ) -> wire.Task:
@@ -116,11 +125,7 @@ def task_of(
     return wire.Task(
         id=record.task_id,
         context_id=record.context_id,
-        status=wire.TaskStatus(
-            state=A2A_STATE[record.state],  # type: ignore[arg-type]
-            message=status_of(record),
-            timestamp=record.updated_at,
-        ),
+        status=task_status_of(record),
         artifacts=[artifact_of(a) for a in record.artifacts]
         if artifacts and record.artifacts
         else None,

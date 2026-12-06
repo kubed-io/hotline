@@ -97,7 +97,7 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     conflict's own names a key, so neither the error nor the log quotes it. Any other
     failure, a store or a queue that can't be reached included, is a fixed text that
     names at most its type: its own may name a host. Its traceback is logged,
-    redacted. A blank keeps its text, which names its issue.
+    redacted.
 
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll; without one, it reads "try again". A
@@ -113,7 +113,7 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
         if task_id is not None:
             raise ToolError(POLL_BUSY.format(task_id=task_id)) from None
         raise ToolError(STORE_BUSY) from None
-    except (ToolError, NotImplementedError):
+    except ToolError:
         raise
     except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
         trace = redact("".join(traceback.format_exception(failed)))

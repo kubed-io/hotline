@@ -88,6 +88,7 @@ class StreamingASGITransport(httpx2.AsyncBaseTransport):
 
             async def aclose(self) -> None:
                 scope.cancel()
+                chunks_out.close()
 
         return httpx2.Response(
             head.get("status", 500), headers=head.get("headers", []), stream=Body()

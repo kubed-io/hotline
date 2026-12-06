@@ -96,7 +96,7 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     conflict's own names a key, so neither the error nor the log quotes it. Any other
     failure, a store or a queue that can't be reached included, is a fixed text that
     names at most its type: its own may name a host. Its traceback is logged,
-    redacted. A blank keeps its text, which names its issue.
+    redacted.
 
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll with GetTask; without one, it reads "try
@@ -108,8 +108,6 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
         raise A2AError(code_of(refused), str(refused)) from None
     except A2AError:
         raise
-    except NotImplementedError as blank:
-        raise A2AError(INTERNAL_ERROR, str(blank)) from None
     except StoreConflict:
         log.warning("an A2A call was refused: the store stayed busy (StoreConflict)")
         task_id = taken() if taken is not None else None
