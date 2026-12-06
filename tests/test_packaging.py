@@ -133,7 +133,7 @@ def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
 
 def test_requirements_script_keeps_the_base_extras() -> None:
     deps = requirements.runtime(requirements.read(PYPROJECT), [])
-    assert "kubed-mcp[tasks,store]>=0.10.0,<0.11" in deps
+    assert "kubed-mcp[tasks,store]>=0.10.2,<0.11" in deps
 
 
 def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
