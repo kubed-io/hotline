@@ -235,7 +235,6 @@ def test_every_blank_names_its_rows_and_its_issue() -> None:
     unnamed = [
         f"{path.relative_to(PACKAGE)}:{number}"
         for path in PACKAGE.rglob("*.py")
-        if "upstream" not in path.parts
         for number, line in enumerate(path.read_text().splitlines(), 1)
         if (found := blank.search(line)) and not named.search(found.group(1))
     ]

@@ -162,8 +162,3 @@ async def test_agents_refuses_an_unknown_status(http) -> None:
         "error": "invalid_request",
         "detail": "status must be online, busy, offline or all.",
     }
-
-
-def test_the_route_stand_in_is_gone() -> None:
-    package = pathlib.Path(__file__).resolve().parent.parent / "kubed" / "hotline"
-    assert not (package / "upstream" / "routes.py").exists()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pathlib
 from typing import Any
 
 import kubed.mcp.tasks
@@ -18,8 +17,6 @@ from kubed.hotline.main import components, create_app
 from tests.fakes import FakeDocket
 
 pytestmark = pytest.mark.unit
-
-PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "kubed" / "hotline"
 
 
 async def test_enqueue_adds_the_turn_under_its_key(mcp) -> None:
@@ -64,7 +61,3 @@ def test_the_tasks_component_is_wired(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_cancel_topic() -> None:
     assert cancel_topic("tsk_1") == "cancel:task:tsk_1"
-
-
-def test_the_docket_stand_in_is_gone() -> None:
-    assert not (PACKAGE / "upstream" / "state.py").exists()

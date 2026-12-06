@@ -28,7 +28,6 @@ is the overview.
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
-| `kubed/hotline/upstream/` | No stand-in now: `mcp.route` shipped in `kubed-mcp` 0.10. #8 removes the package |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
 | `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
@@ -87,8 +86,8 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   the container builds a backend through `Implementations[Backend]`. A test adds a backend
   with `with BACKENDS.add(name, cls):`, never by editing entry points; `discover()` isn't
   cached, so the addition is seen only inside the block.
-- **`upstream/` only shrinks.** It mirrors a `kubed-mcp` call shape and adds no feature. When
-  the release ships, delete the stand-in and import from `kubed.mcp`.
+- **`upstream/` is gone (#8).** A kubed-mcp feature Hotline needs before its release is
+  asked for upstream, never stood in for here.
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
   default); the container serves http.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.

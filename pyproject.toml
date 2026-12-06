@@ -102,7 +102,6 @@ packages = [
   # The hotline skill's directory is data with no __init__.py; it is listed so
   # setuptools ships it without a warning.
   "kubed.hotline.plugin.skills.hotline",
-  "kubed.hotline.upstream",
 ]
 
 [tool.setuptools.package-data]
