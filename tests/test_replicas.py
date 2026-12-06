@@ -393,7 +393,7 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
 
 
 async def test_each_turn_reaches_the_agent_once(
-    shared, ran_on, record_property
+    shared, ran_on, record_testsuite_property
 ) -> None:
     mock = OpenAIMock()
     messages = [f"message {n}" for n in range(10)]
@@ -416,7 +416,7 @@ async def test_each_turn_reaches_the_agent_once(
     # Which worker took each turn is Docket's: one taking all 10 is not a failure,
     # and is recorded.
     turns = {"a": sum(h is a.hub for h in ran_on), "b": sum(h is b.hub for h in ran_on)}
-    record_property("turns_run", turns)
+    record_testsuite_property("turns_run_per_replica", turns)
     assert [(o["state"], o["reply"]) for o in outs] == [("completed", "turn 1")] * 10
     assert len({o["task_id"] for o in outs}) == 10
     assert len(seen) == 10
@@ -538,3 +538,78 @@ async def test_a_conversation_continues_across_replicas(shared) -> None:
     assert "previous_response_id" not in asked_first.json
     # The mock names its first response ``resp_1``.
     assert asked_again.json["previous_response_id"] == "resp_1"
+
+
+async def test_one_subscriber_per_running_path_a_turn(
+    shared, record_testsuite_property
+) -> None:
+    """The epic's open question: what a running MCP-task turn holds on Redis. Each
+    holds one pubsub connection from the subscriber pool (one SUBSCRIBE) on its task's
+    cancel topic, and lets go when it ends. ``NUMSUB`` is exact, so it is asserted.
+    The rest of the client delta is pools (the store's, the subscriber's, Docket's)
+    growing under concurrent turns and keeping their connections, so it is recorded,
+    not asserted."""
+    import redis.asyncio
+
+    turns = 5
+    mock = OpenAIMock()
+    prefix = shared["store"]["prefix"]
+    redis_client = redis.asyncio.Redis(**shared["redis"])
+
+    async def clients() -> int:
+        return int((await redis_client.info("clients"))["connected_clients"])
+
+    async def numsub(task_ids: list[str]) -> list[int]:
+        channels = [f"{prefix}:bus:{cancel_topic(t)}" for t in task_ids]
+        return [n for _, n in await redis_client.pubsub_numsub(*channels)]
+
+    try:
+        async with (
+            serving(create_app(config(shared)), mock) as served,
+            served.mcp(ALICE) as client,
+        ):
+            async with asyncio.timeout(ENDS):
+                warm = await call_tool_task(
+                    client, "send_message", {"to": "assistant", "message": "warm"}
+                )
+                await warm.result()
+                before = await clients()
+                [warmed] = (
+                    await (await served.app.resolve(Hub)).list_tasks(
+                        CALLER, TaskQuery(agent="assistant")
+                    )
+                ).tasks
+                started = await asyncio.gather(
+                    *(
+                        call_tool_task(
+                            client,
+                            "send_message",
+                            {"to": "assistant", "message": "gated"},
+                        )
+                        for _ in range(turns)
+                    )
+                )
+                await until(lambda: mock.waiting == turns, timeout=ENDS)
+                page = await (await served.app.resolve(Hub)).list_tasks(
+                    CALLER, TaskQuery(agent="assistant")
+                )
+                ids = [t.task_id for t in page.tasks if t.task_id != warmed.task_id]
+                during_subscribers = await numsub(ids)
+                during = await clients()
+                mock.gate.set()
+                results = [(await t.result()).structured_content for t in started]
+
+                async def released() -> bool:
+                    return await numsub(ids) == [0] * turns
+
+                await until(released, timeout=ENDS)
+                after = await clients()
+    finally:
+        await redis_client.aclose()
+    record_testsuite_property("redis_clients_per_turn", (during - before) / turns)
+    record_testsuite_property("redis_clients_before", before)
+    record_testsuite_property("redis_clients_during", during)
+    record_testsuite_property("redis_clients_after", after)
+    assert len(ids) == turns
+    assert during_subscribers == [1] * turns
+    assert [r["state"] for r in results] == ["completed"] * turns

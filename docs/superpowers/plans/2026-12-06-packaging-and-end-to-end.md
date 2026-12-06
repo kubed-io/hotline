@@ -140,7 +140,7 @@ Every test asserts three things: the reply, the stored task (read through `Hub.g
   3. once `mock.waiting == N`: `PUBSUB NUMSUB` on each `<prefix>:bus:cancel:task:<id>` is exactly 1, and the client count is read;
   4. then `mock.gate.set()`, every result is read, and `NUMSUB` is 0 on every channel.
 - **Decided:** the hard assertions are on `NUMSUB`, which is exact. Connection pools grow under load and keep their connections, so the client count is only recorded:
-  - `record_property("redis_clients_per_turn", (during - before) / N)` puts it in the JUnit XML that `Test results` publishes;
+  - `record_testsuite_property("redis_clients_per_turn", (during - before) / N)` puts it in the JUnit XML that `Test results` publishes (`record_property` is incompatible with pytest's default `xunit2` family, which CI's `--junit-xml` uses);
   - the PR body quotes it;
   - the README states it ("one Redis subscriber per running MCP-task turn", plus the measured connection count).
 
@@ -409,7 +409,7 @@ Read on kubed-mcp 0.10.2, fastmcp-tasks 4.2.7 and pydocket 0.33.2. The pins are 
 **Interfaces:**
 - Consumes: Task 5's `shared`, Task 3's `serving` and gate, and Task 1's channel name.
 
-- [ ] **Step 1: Write `test_one_subscriber_per_running_path_a_turn(shared, record_property)`** per Design ("Redis subscribers"):
+- [ ] **Step 1: Write `test_one_subscriber_per_running_path_a_turn(shared, record_testsuite_property)`** per Design ("Redis subscribers"):
   - the client is `redis.asyncio.Redis(host=…, port=…)`, closed in a `finally`;
   - the channels are `f"{prefix}:bus:cancel:task:{task_id}"`, read from the stored tasks;
   - wait for `NUMSUB` to read 0 with `until(..., timeout=ENDS)`, because an unsubscribe lands after the result.
