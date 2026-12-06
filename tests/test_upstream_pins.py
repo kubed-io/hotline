@@ -1,7 +1,7 @@
 """Pins on kubed-mcp 0.10 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
-and the MCP surface rely on, what agent tools need, and what the A2A surface needs
-from kubed-mcp and a2a-sdk 1.4 (each plan's "Task 1 findings": #6's, #33's, then
-#7's).
+and the MCP surface rely on, what agent tools need, what the A2A surface needs
+from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
+plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
 
 Each test is one fact. When one fails, upstream moved: read the finding again before
 changing the code that relies on it. ``fastmcp.Client`` is the only in-process client
@@ -10,12 +10,17 @@ that runs the lifespan; kubed-mcp offers none, so these tests import it directly
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
+import os
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import anyio
 import httpx2
@@ -28,6 +33,7 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import (
     Component,
     Context,
+    Inject,
     Middleware,
     NotFoundError,
     QuickMCP,
@@ -36,6 +42,7 @@ from kubed.mcp import (
     config,
     load_config,
 )
+from kubed.mcp.bus import Bus
 from kubed.mcp.container import WORKER
 from kubed.mcp.openapi import Param
 from kubed.mcp.plugins import PluginError
@@ -55,8 +62,10 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from kubed.hotline.a2a import wire
+from kubed.hotline.hub import Hub
 from kubed.hotline.main import build, components, create_app
 from kubed.hotline.names import SERVER_NAME
+from tests.conftest import REDIS_HOST
 from tests.streaming_asgi import StreamingASGITransport
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -1101,3 +1110,215 @@ async def test_the_a2a_sdk_client_speaks_1_0() -> None:
         "configuration": {},
     }
     assert calls[2][1]["params"] == {"id": "tsk_1"}
+
+
+# -- What two replicas need (#8's Task 1 findings)
+
+# The longest a pin waits for a worker; never an assertion on timing.
+ENDS = 5.0
+
+needs_redis = pytest.mark.skipif(
+    not REDIS_HOST, reason="HOTLINE_TEST_REDIS_HOST is not set"
+)
+
+
+class _Probe:
+    """What ``probe`` saw: ``(n, hub)`` per run. ``probe(1)`` holds its worker's
+    only slot until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.ran: list[tuple[int, Hub]] = []
+        self.release = anyio.Event()
+
+
+_probe = _Probe()
+
+
+async def probe(n: int, hub: Inject[Hub]) -> None:
+    """Docket work: records which app's hub ran it."""
+    _probe.ran.append((n, hub))
+    if n == 1:
+        await _probe.release.wait()
+
+
+def _replica(config: dict[str, Any]) -> QuickMCP:
+    """Hotline's components, with kubed-mcp's ``TasksComponent`` last: one worker slot,
+    and ``probe`` registered."""
+    parts = (*components()[:-1], TasksComponent(concurrency=1, work=(probe,)))
+    return build(load_config(components=parts, config=config))
+
+
+def _redis_store() -> dict[str, Any]:
+    """A store section on the test Redis, under a prefix of its own."""
+    port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
+    return {
+        "store": {"engine": "redis", "prefix": f"hotline-test-{uuid4().hex}"},
+        "redis": {"host": REDIS_HOST, "port": port},
+    }
+
+
+@asynccontextmanager
+async def _serving(*apps: QuickMCP) -> AsyncIterator[None]:
+    """Every app's lifespan, held at once in this loop."""
+    async with AsyncExitStack() as stack:
+        for app in apps:
+            asgi = app.server.http_app()
+            await stack.enter_async_context(asgi.router.lifespan_context(asgi))
+        yield
+
+
+async def _ran(count: int) -> list[tuple[int, Hub]]:
+    """``_probe.ran`` once it holds ``count`` runs."""
+    async with asyncio.timeout(ENDS):
+        while len(_probe.ran) < count:
+            await asyncio.sleep(0.01)
+    return list(_probe.ran)
+
+
+async def _hubs_that_ran(a: QuickMCP, b: QuickMCP) -> tuple[set[Hub], set[Hub]]:
+    """Serves ``a`` and ``b``, adds ``probe(1)`` on A's Docket and, once it holds its
+    worker's only slot, ``probe(2)``: the two apps' hubs, and the hubs that ran them."""
+    _probe.reset()
+    async with _serving(a, b):
+        hubs = {await a.resolve(Hub), await b.resolve(Hub)}
+        docket = await a.resolve(Docket)
+        try:
+            await docket.add(probe)(1)
+            await _ran(1)
+            await docket.add(probe)(2)
+            ran = await _ran(2)
+        finally:
+            _probe.release.set()
+    return hubs, {hub for _, hub in ran}
+
+
+@needs_redis
+async def test_two_apps_on_one_redis_share_one_docket_queue() -> None:
+    """Two apps on one Redis and ``store.prefix`` share Docket's queue
+    (``<prefix>-tasks``), and both lifespans run at once in one loop, each with a
+    worker of its own: work added on A's Docket runs on B's worker while A's only
+    slot is busy."""
+    store = _redis_store()
+    hubs, ran_on = await _hubs_that_ran(_replica(store), _replica(store))
+
+    assert ran_on == hubs
+
+
+async def test_two_apps_on_the_memory_engine_and_one_prefix_share_one_queue() -> None:
+    """On the memory engine too, two apps in one loop under one prefix (here the
+    default, the server's name) share Docket's queue: Docket keeps one burner-redis
+    per ``memory://`` URL and loop, and kubed-mcp names the queue after the prefix."""
+    hubs, ran_on = await _hubs_that_ran(_replica({}), _replica({}))
+
+    assert ran_on == hubs
+
+
+async def test_two_apps_on_the_memory_engine_under_two_prefixes_share_nothing() -> None:
+    """Under two prefixes, two apps on the memory engine share no queue: while
+    ``probe(1)`` holds A's only slot, ``probe(2)`` added on A's Docket waits for it,
+    and B's worker never sees it."""
+    _probe.reset()
+    a = _replica({"store": {"prefix": f"a-{uuid4().hex}"}})
+    b = _replica({"store": {"prefix": f"b-{uuid4().hex}"}})
+    async with _serving(a, b):
+        hub_a = await a.resolve(Hub)
+        docket = await a.resolve(Docket)
+        try:
+            await docket.add(probe)(1)
+            await _ran(1)
+            await docket.add(probe)(2)
+            await asyncio.sleep(0.5)
+            waiting = list(_probe.ran)
+        finally:
+            _probe.release.set()
+        ran = await _ran(2)
+
+    assert [n for n, _ in waiting] == [1]
+    assert ran == [(1, hub_a), (2, hub_a)]
+
+
+@needs_redis
+async def test_a_bus_topic_is_a_redis_channel_under_the_prefix() -> None:
+    """``Bus.publish(T, m)`` publishes ``m`` as JSON on the Redis channel
+    ``<store.prefix>:bus:T``, so a plain Redis subscriber hears a cancel."""
+    import redis.asyncio
+
+    config = _redis_store()
+    channel = f"{config['store']['prefix']}:bus:cancel:task:x"
+    app = _replica(config)
+    client = redis.asyncio.Redis(host=REDIS_HOST, port=config["redis"]["port"])
+    pubsub = client.pubsub()
+    try:
+        async with _serving(app):
+            bus = await app.resolve(Bus)
+            await pubsub.subscribe(channel)
+            async with asyncio.timeout(ENDS):
+                while not await pubsub.get_message(timeout=ENDS):
+                    pass  # the subscribe confirmation
+            heard = await bus.publish("cancel:task:x", {"reason": "pin"})
+            message = await pubsub.get_message(
+                ignore_subscribe_messages=True, timeout=ENDS
+            )
+    finally:
+        await pubsub.aclose()
+        await client.aclose()
+
+    assert heard == 1
+    assert message is not None
+    assert message["channel"] == channel.encode()
+    assert json.loads(message["data"]) == {"reason": "pin"}
+
+
+def test_the_worker_redelivery_timeout_is_not_public() -> None:
+    """kubed-mcp's ``TasksComponent`` takes no redelivery argument: Docket's worker
+    keeps the timeout FastMCP's ``DocketSettings`` gives it."""
+    parameters = inspect.signature(TasksComponent).parameters
+
+    assert [name for name in parameters if "redeliver" in name] == []
+
+
+@needs_redis
+async def test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``FASTMCP_DOCKET_REDELIVERY_TIMEOUT`` (an ISO 8601 duration), set before the
+    app is built, is the worker's redelivery timeout: kubed-mcp passes none, so
+    FastMCP's ``DocketSettings`` reads it. A's lifespan, cancelled until it ends
+    (one cancel only drains: Docket waits for its running work), stops renewing
+    ``probe(1)``'s lease, and B's worker runs it again."""
+    monkeypatch.setenv("FASTMCP_DOCKET_REDELIVERY_TIMEOUT", "PT1S")
+    _probe.reset()
+    store = _redis_store()
+    a, b = _replica(store), _replica(store)
+    hub_a, hub_b = await a.resolve(Hub), await b.resolve(Hub)
+    served = anyio.Event()
+
+    async def serve_a() -> None:
+        async with _serving(a):
+            served.set()
+            await anyio.sleep_forever()
+
+    serving_a = asyncio.create_task(serve_a())
+    try:
+        await served.wait()
+        await (await a.resolve(Docket)).add(probe)(1)
+        await _ran(1)
+        async with asyncio.timeout(ENDS):
+            while not serving_a.done():
+                serving_a.cancel()
+                await asyncio.sleep(0.05)
+        async with _serving(b):
+            try:
+                ran = await _ran(2)
+            finally:
+                _probe.release.set()  # before B's lifespan drains
+    finally:
+        _probe.release.set()
+        serving_a.cancel()
+        with suppress(asyncio.CancelledError):
+            await serving_a
+
+    assert ran == [(1, hub_a), (1, hub_b)]

@@ -123,7 +123,7 @@ Every test asserts three things: the reply, the stored task (read through `Hub.g
 ### Two replicas on one Redis (`tests/test_replicas.py`, STA use case 1, package use case 2)
 
 - **Redis only.** A module fixture `shared()` skips unless `HOTLINE_TEST_REDIS_HOST` is set. It returns `{"store": {"engine": "redis", "prefix": f"hotline-test-{uuid4().hex}"}, "redis": {host, port}}`.
-  - Two apps on the memory engine share nothing; Task 1 pins that.
+  - Two apps on the memory engine in one loop share their queue, store and bus under one `store.prefix`, and nothing under two (Task 1's finding 2). Replicas are a Redis deployment, so the tests are Redis's.
 - **Setup:**
   - `a = create_app(config(shared))` and `b = create_app(config(shared))`, both against one `OpenAIMock`.
   - Each is under its own `serving(...)`, held in its own `AsyncExitStack`, so a test can stop one replica and keep the other.
@@ -235,7 +235,36 @@ Every test asserts three things: the reply, the stored task (read through `Hub.g
 
 ### Task 1 findings
 
-*(Filled in by Task 1.)*
+Read on kubed-mcp 0.10.2, fastmcp-tasks 4.2.7 and pydocket 0.33.2. The pins are the section "What two replicas need (#8's Task 1 findings)" of `tests/test_upstream_pins.py`. The probe pins use `TasksComponent(concurrency=1, work=(probe,))`: those are the real argument names.
+
+1. **Two apps on one Redis and prefix share one Docket queue. Yes, to all four parts.**
+   - kubed-mcp names the queue `<store_prefix>-tasks`, on the `redis` section's URL (`kubed/mcp/tasks.py:384-391`). Docket shares a queue by name and URL (`fastmcp_tasks/settings.py:34-44`).
+   - Each lifespan starts its own Docket and Worker (`fastmcp_tasks/lifespan.py:74-111`). Each worker resolves from its own app's container: kubed-mcp sets `WORKER` around that lifespan only (`kubed/mcp/tasks.py:115-132`).
+   - Both lifespans are held at once in one loop, in one `AsyncExitStack`.
+   - Pin: `test_two_apps_on_one_redis_share_one_docket_queue`. `probe(1)` added on A's Docket holds one worker's only slot, and `probe(2)`, also added on A's, runs on the other app's hub.
+   - In one process both workers are named `<hostname>#<pid>` (`docket/worker.py:230`): kubed-mcp passes no `worker_name`. Neither the shared queue nor redelivery minds.
+2. **Two apps on the memory engine share nothing only under two prefixes.**
+   - Docket keeps one burner-redis per `memory://` URL and loop (`docket/_redis_memory.py:17-26`, `53-68`), and kubed-mcp passes `memory://` to every app (`kubed/mcp/tasks.py:381-382`). So the queue name alone tells two apps apart.
+   - Two apps with no `store` section both get the prefix `hotline`, the server's name (`kubed/mcp/app.py:673-678`), and share the queue. The store and the bus do too: `MemoryEngine` is one burner-redis per loop (`kubed/mcp/store.py:41-43`, `136-157`).
+   - Pins: `test_two_apps_on_the_memory_engine_and_one_prefix_share_one_queue` (the default prefix: `probe(2)` runs on B), and `test_two_apps_on_the_memory_engine_under_two_prefixes_share_nothing` (B's worker never sees A's `probe(2)`; both run on A's hub).
+   - The Design's "Two apps on the memory engine share nothing" holds only with a prefix each.
+3. **A bus topic `T` is the Redis channel `<prefix>:bus:T`. Yes.**
+   - `Bus.publish` sends JSON on `_channel(prefix, topic)`, which is `f"{prefix}:bus:{topic}"` (`kubed/mcp/bus.py:99-109`, `kubed/mcp/store.py:277-279`).
+   - A listen opens a pubsub of its own on the engine's `subscriber()` (`kubed/mcp/bus.py:122`): on Redis a second client with its own pool (`kubed/mcp/redis.py:155-158`).
+   - Pin: `test_a_bus_topic_is_a_redis_channel_under_the_prefix`. A `redis.asyncio` subscriber on `<prefix>:bus:cancel:task:x` hears `{"reason": "pin"}`, and `publish` counts one listener.
+4. **No kubed-mcp argument sets the redelivery timeout. FastMCP's env does.**
+   - `TasksComponent` takes none (`kubed/mcp/tasks.py:357-367`), and `register` passes none to the extension (`399-410`).
+   - So FastMCP's `DocketSettings` keeps its own, read from `FASTMCP_DOCKET_REDELIVERY_TIMEOUT` when the extension is built, at `build` (`fastmcp_tasks/settings.py:25-31`, `88-99`; `fastmcp_tasks/extension.py:106`, `128-133`). Its value is an ISO 8601 duration (`PT1S`): a bare `1` is a validation error. The worker gets it (`fastmcp_tasks/lifespan.py:88`).
+   - Pins: `test_the_worker_redelivery_timeout_is_not_public` (no `redeliver*` parameter), and `test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs` (Redis only: with `PT1S`, B's worker runs `probe(1)` again once A's lifespan is cancelled under it).
+   - One cancel never kills a replica. Leaving the lifespan runs `before_drain` first (`kubed/mcp/tasks.py:149-154`), and Docket's worker waits for its running work (`docket/worker.py:874-889`). The pin cancels A's lifespan task until it ends.
+   - Hotline's `before_drain` is `stop_hub`. On the first cancel it fails the running turn with "the server stopped; send again" (`Hub.stop`, STA-14). So an in-process replica can't die without `stop()` running.
+
+**Decisions:**
+- 1 holds: both replicas run in the test's process, each under its own lifespan. No subprocess.
+- 3 holds: Task 6 subscribes to `f"{prefix}:bus:cancel:task:{task_id}"`, as planned.
+- 2: Task 5 is Redis only, so it is unchanged. A test that serves two memory apps in one loop gives each its own `store.prefix`, or expects them to share.
+- 4: `test_a_replica_dies_mid_turn` is out. kubed-mcp has no setting. FastMCP's env does set the timeout, but in one process the teardown always runs `stop()`, which is Task 5's `test_a_stopped_replica_fails_its_turn_and_the_other_reads_it`. STA-11 stays covered by `test_hub_turns.py`, and Task 7's wiki row links it.
+  - Not taken: the dying replica as a subprocess, killed with `SIGKILL`, and B in process with `FASTMCP_DOCKET_REDELIVERY_TIMEOUT=PT1S`.
 
 ### Task 2: Delete `upstream/`, and guard the OpenAPI lint (HTTP-3)
 
@@ -401,7 +430,7 @@ Every test asserts three things: the reply, the stored task (read through `Hub.g
 - [ ] **Step 3: CONTRIBUTING.md.** "Where things live" says the layout is AGENTS.md's table, and keeps only the `wiki/notes/` row. The "Getting set up" install line is `pip install -e ".[test]"`, unchanged.
 - [ ] **Step 4: AGENTS.md**, under Learned invariants:
   - "**An end-to-end test fakes nothing inside Hotline.** `tests/served.py`'s `serving` overrides only `httpx2.AsyncClient` (with `client_for(mock.app)`) and runs the app's lifespan, so the real backend runs under the real Docket. Use it with `async with` in the test, never in a fixture: `StreamingASGITransport` opens its task group in the task that enters it."
-  - "**Replica tests run on Redis only** (`tests/test_replicas.py`): two apps on the memory engine share nothing. Every request in one names the same `Hotline-Agent`, because MCP's anonymous caller isn't A2A's."
+  - "**Replica tests run on Redis only** (`tests/test_replicas.py`): replicas are a Redis deployment, and two memory apps in one loop share everything under one `store.prefix` (Docket keeps one burner-redis per `memory://` URL and loop), which no deployment can do. Every request in one names the same `Hotline-Agent`, because MCP's anonymous caller isn't A2A's."
 - [ ] **Step 5: Wiki** per Design ("Spec rows"), and `Architecture.md`'s status line.
 - [ ] **Step 6: Checks.** Run `ruff check .`, `pytest`, `python scripts/generate_wiki.py --check` (the generated `Tools.md` is untouched), and `python -m kubed.mcp.generate kubed.hotline.main:create_app --check`. All pass, and `git status generated/` is clean.
 - [ ] **Step 7: Commit.** `docs: README and CONTRIBUTING for Epic 1; invariants and spec rows for the end-to-end tests`
