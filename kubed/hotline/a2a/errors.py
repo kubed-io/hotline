@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from kubed.mcp.store import StoreConflict, StoreUnavailable
+from pydantic import ValidationError
 
 from ..backends.sanitize import redact
 from ..domain import (
@@ -69,6 +70,16 @@ class A2AError(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code, self.message = code, message
+
+
+def invalid_params(invalid: ValidationError, *, under: tuple = ()) -> str:
+    """pydantic's own messages, each at its place under ``under``: they never carry
+    the input."""
+    problems = []
+    for problem in invalid.errors(include_url=False, include_input=False):
+        where = ".".join(map(str, (*under, *problem["loc"])))
+        problems.append(f"{where}: {problem['msg']}" if where else problem["msg"])
+    return "Invalid params: " + "; ".join(problems)
 
 
 def code_of(refused: HotlineError) -> int:

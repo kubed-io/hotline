@@ -467,7 +467,7 @@ async def test_list_tasks_refuses_a_bad_bound(http, params: dict, text: str) -> 
     assert error_of(await rpc(http, "ListTasks", params)) == (-32602, text)
 
 
-@pytest.mark.parametrize("context_id", UNKEYABLE)
+@pytest.mark.parametrize("context_id", [c for c in UNKEYABLE if c])
 async def test_list_tasks_in_a_context_no_key_can_hold_is_empty(
     http, hub, caplog, context_id: str
 ) -> None:
@@ -478,6 +478,14 @@ async def test_list_tasks_in_a_context_no_key_can_hold_is_empty(
     page = result_of(answer)
     assert (page["tasks"], page["nextPageToken"], page["totalSize"]) == ([], "", 0)
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_list_tasks_with_an_empty_context_id_has_no_filter(http, hub) -> None:
+    """Ruling 2: A2A 1.0 is protobuf, where ``""`` is a string's default: an empty
+    ``contextId`` is unset, as an empty ``pageToken`` is."""
+    record = await accepted(hub)
+    page = result_of(await rpc(http, "ListTasks", {"contextId": ""}))
+    assert [t["id"] for t in page["tasks"]] == [record.task_id]
 
 
 async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:

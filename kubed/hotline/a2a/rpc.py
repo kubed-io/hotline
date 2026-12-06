@@ -30,6 +30,7 @@ from .errors import (
     UNSUPPORTED_OPERATION,
     VERSION_NOT_SUPPORTED,
     A2AError,
+    invalid_params,
     refusals,
 )
 from .service import A2A, METHODS, UNSUPPORTED
@@ -105,13 +106,7 @@ def _params(model: type[BaseModel], params: Any) -> BaseModel:
     try:
         return model.model_validate({} if params is None else params)
     except ValidationError as invalid:
-        problems = []
-        for problem in invalid.errors(include_url=False, include_input=False):
-            where = ".".join(map(str, problem["loc"]))
-            problems.append(f"{where}: {problem['msg']}" if where else problem["msg"])
-        raise A2AError(
-            INVALID_PARAMS, "Invalid params: " + "; ".join(problems)
-        ) from None
+        raise A2AError(INVALID_PARAMS, invalid_params(invalid)) from None
 
 
 async def _exists(mcp: QuickMCP, agent: str) -> bool:

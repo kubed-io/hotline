@@ -10,14 +10,22 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
 from ..config import A2ASettings, canonical
-from ..domain import EVERY, InvalidRequest, Selection, TaskQuery
+from ..domain import (
+    EVERY,
+    InvalidRequest,
+    Selection,
+    SendRequest,
+    TaskQuery,
+    TaskRecord,
+)
 from ..hub import Hub
 from ..names import package_version
 from . import wire
+from .errors import invalid_params, refusals
 from .mapping import card_of, state_of, task_of
 
 _ISSUE = "kubed-io/hotline#7"
@@ -26,12 +34,65 @@ _ISSUE = "kubed-io/hotline#7"
 PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
 
+# SendMessage's refusals of the message it reads (A2A-9).
+NOT_A_USER = "message.role must be ROLE_USER."
+ONLY_TEXT_AND_DECISION = "SendMessage reads text parts and one decision data part."
+ONE_DECISION = "SendMessage takes one decision part."
+
 
 def _history(history_length: int | None) -> int | None:
     """``historyLength``, refused before the hub is called when negative."""
     if history_length is not None and history_length < 0:
         raise InvalidRequest("historyLength must be 0 or more.")
     return history_length
+
+
+def request_of(agent: str, params: wire.SendMessageRequest) -> SendRequest:
+    """SendMessage's message as the hub's ``SendRequest`` to ``agent`` (A2A-9).
+
+    Its text parts, joined with newlines, are the message. A data part holding an
+    object with ``decision`` answers a pending input: its ``inputId`` is the input,
+    and its ``message``, else the text, the reason. An empty ``contextId``,
+    ``taskId`` or decision ``message`` is unset, as in A2A's protobuf. ``messageId``
+    is read and ignored: the hub mints the stored message's id.
+
+    Raises:
+        InvalidRequest: the role isn't ``ROLE_USER``, a part is neither text nor a
+            decision, a second decision, or a decision that isn't valid.
+    """
+    message = params.message
+    if message.role != "ROLE_USER":
+        raise InvalidRequest(NOT_A_USER)
+    texts: list[str] = []
+    decision: wire.Decision | None = None
+    for i, part in enumerate(message.parts):
+        if part.text is not None and part.data is None:
+            texts.append(part.text)
+        elif (
+            part.text is None
+            and isinstance(part.data, dict)
+            and "decision" in part.data
+        ):
+            if decision is not None:
+                raise InvalidRequest(ONE_DECISION)
+            try:
+                decision = wire.Decision.model_validate(part.data)
+            except ValidationError as invalid:
+                where = ("message", "parts", i, "data")
+                raise InvalidRequest(invalid_params(invalid, under=where)) from None
+        else:
+            raise InvalidRequest(ONLY_TEXT_AND_DECISION)
+    text = "\n".join(texts) or None
+    if decision is not None and decision.message:
+        text = decision.message
+    return SendRequest(
+        to=agent,
+        message=text,
+        context_id=message.context_id or None,
+        task_id=message.task_id or None,
+        decision=None if decision is None else decision.decision,
+        input_id=None if decision is None else decision.input_id,
+    )
 
 
 class Method(NamedTuple):
@@ -97,9 +158,34 @@ class A2A:
     async def send_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
     ) -> wire.SendMessageResponse:
-        """Blocking until terminal or input-required, unless
-        ``configuration.returnImmediately`` (A2A-9)."""
-        raise NotImplementedError(f"A2A-9: {_ISSUE}")
+        """The task, once it is terminal or waiting on an input, or as it is after
+        ``hub.max_wait``; with ``configuration.returnImmediately``, as it was queued
+        (A2A-9).
+
+        A failure once the hub accepted the send names the task to poll with
+        GetTask, never "try again", which would start a second one.
+
+        Raises:
+            InvalidRequest: as ``request_of``, or a negative ``historyLength``.
+            A2AError: the hub's refusal or failure, as ``refusals`` maps it.
+        """
+        configuration = params.configuration or wire.SendMessageConfiguration()
+        history_length = _history(configuration.history_length)
+        request = request_of(agent, params)
+        wait = 0 if configuration.return_immediately else self._hub.settings.max_wait
+        taken: str | None = None
+
+        def accepted(record: TaskRecord) -> None:
+            nonlocal taken
+            taken = record.task_id
+
+        with refusals(lambda: taken):
+            record = await self._hub.send(
+                caller.agent, request, wait=wait, accepted=accepted
+            )
+        return wire.SendMessageResponse(
+            task=task_of(record, history_length=history_length)
+        )
 
     def send_streaming_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
@@ -145,7 +231,8 @@ class A2A:
             caller.agent,
             TaskQuery(
                 agent=canonical(agent),
-                context_id=params.context_id,
+                # As in A2A's protobuf, an empty string is unset.
+                context_id=params.context_id or None,
                 state=state,
                 page_size=size,
                 page_token=params.page_token or "",
