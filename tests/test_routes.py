@@ -1,0 +1,133 @@
+"""The routes: what ``/openapi.json`` documents, ``base_url``, and the ``/agents``
+filters (A2A-1, A2A-2, HTTP-2, HTTP-3)."""
+
+from __future__ import annotations
+
+import pathlib
+from typing import Any
+
+import httpx2
+import pytest
+from starlette.requests import Request
+
+from kubed.hotline.a2a.routes import base_url
+from kubed.hotline.config import A2ASettings
+from kubed.hotline.main import create_app
+
+pytestmark = pytest.mark.unit
+
+BACKENDS: list[dict[str, Any]] = [
+    {
+        "name": "main",
+        "kind": "openai_responses",
+        "url": "http://agents.example.com/{namespace}/{name}/responses",
+    }
+]
+ROSTER = [
+    {"name": "assistant", "description": "A.", "backend": "main"},
+    {"name": "reviewer", "description": "R.", "backend": "main", "enabled": False},
+    {"name": "a", "namespace": "ops", "description": "O.", "backend": "main"},
+]
+A2A_PATHS = {
+    "/.well-known/agent-card.json",
+    "/agents/{name}/.well-known/agent-card.json",
+    "/agents/{namespace}/{name}/.well-known/agent-card.json",
+    "/a2a",
+    "/agents/{name}/a2a",
+    "/agents/{namespace}/{name}/a2a",
+}
+RPC_PATHS = ("/a2a", "/agents/{name}/a2a", "/agents/{namespace}/{name}/a2a")
+
+
+def client(app) -> httpx2.AsyncClient:
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    return httpx2.AsyncClient(transport=transport, base_url="http://test")
+
+
+def ref(schema: dict) -> str:
+    return schema["$ref"].rsplit("/", 1)[-1]
+
+
+async def test_every_route_is_in_the_openapi_document(http) -> None:
+    doc = (await http.get("/openapi.json")).json()
+    paths = doc["paths"]
+    ours = {p for p in paths if p == "/agents" or p in A2A_PATHS}
+    assert ours == A2A_PATHS | {"/agents"}
+    for path in RPC_PATHS:
+        op = paths[path]["post"]
+        body = op["requestBody"]["content"]["application/json"]["schema"]
+        assert ref(body) == "JsonRpcRequest"
+        for code in ("200", "400"):
+            schema = op["responses"][code]["content"]["application/json"]["schema"]
+            assert ref(schema) == "JsonRpcResponse"
+        given = {(p["name"], p["in"]) for p in op["parameters"] if p["in"] != "path"}
+        assert given == {
+            ("A2A-Version", "header"),
+            ("A2A-Version", "query"),
+            ("Hotline-Agent", "header"),
+            ("agent", "query"),
+        }
+        assert "text/event-stream" in op["description"]
+    card = paths["/agents/{namespace}/{name}/.well-known/agent-card.json"]["get"]
+    assert card["x-mcp-resource"] == "card://{namespace}/{name}"
+
+
+async def test_a2a_off_serves_no_a2a_route() -> None:
+    off = create_app(
+        {"backends": BACKENDS, "agents": ROSTER, "a2a": {"enabled": False}}
+    )
+    async with client(off) as http:
+        paths = (await http.get("/openapi.json")).json()["paths"]
+        assert "/agents" in paths
+        assert not A2A_PATHS & set(paths)
+        card = await http.get("/agents/assistant/.well-known/agent-card.json")
+        rpc = await http.post("/a2a", json={})
+    assert (card.status_code, rpc.status_code) == (404, 404)
+
+
+@pytest.mark.parametrize(
+    ("public_url", "expected"),
+    [
+        ("https://hub.example.com/hotline/", "https://hub.example.com/hotline"),
+        (None, "http://test"),
+    ],
+)
+def test_base_url(public_url: str | None, expected: str) -> None:
+    request = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "server": ("test", 80),
+            "path": "/x",
+            "headers": [(b"host", b"test")],
+            "query_string": b"",
+        }
+    )
+    assert base_url(request, A2ASettings(public_url=public_url)) == expected
+
+
+async def test_agents_filters_by_namespace_and_status() -> None:
+    async with client(create_app({"backends": BACKENDS, "agents": ROSTER})) as http:
+
+        async def listed(query: str) -> list[str]:
+            body = (await http.get(f"/agents{query}")).json()
+            return [f"{a['namespace']}/{a['name']}" for a in body["agents"]]
+
+        assert await listed("?namespace=ops") == ["ops/a"]
+        assert await listed("?status=offline") == ["default/reviewer"]
+        assert await listed("?namespace=nobody") == []
+        assert await listed("") == ["default/assistant", "default/reviewer", "ops/a"]
+
+
+async def test_agents_refuses_an_unknown_status(http) -> None:
+    answer = await http.get("/agents?status=bogus")
+    assert answer.status_code == 400
+    assert answer.json() == {
+        "error": "invalid_request",
+        "detail": "status must be online, busy, offline or all.",
+    }
+
+
+def test_the_route_stand_in_is_gone() -> None:
+    package = pathlib.Path(__file__).resolve().parent.parent / "kubed" / "hotline"
+    assert not (package / "upstream" / "routes.py").exists()

@@ -20,7 +20,6 @@ from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.names import package_version
-from kubed.hotline.upstream.routes import declared
 from kubed.hotline.views import AgentList, TaskView
 
 pytestmark = pytest.mark.unit
@@ -103,30 +102,6 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
 async def test_the_resource_templates(mcp) -> None:
     templates = await mcp.server.list_resource_templates()
     assert sorted(str(t.uri_template) for t in templates) == ["task://{task_id}"]
-
-
-async def test_every_route_is_declared_with_its_models(mcp) -> None:
-    routes = {(r.method, r.path): r for r in declared(mcp)}
-    assert set(routes) == {
-        ("GET", "/agents"),
-        ("GET", "/.well-known/agent-card.json"),
-        ("GET", "/agents/{name}/.well-known/agent-card.json"),
-        ("POST", "/a2a"),
-        ("POST", "/agents/{name}/a2a"),
-    }
-    assert all(r.response is not None for r in routes.values())
-    for path in ("/a2a", "/agents/{name}/a2a"):
-        rpc = routes[("POST", path)]
-        assert (rpc.body, rpc.response) == (wire.JsonRpcRequest, wire.JsonRpcResponse)
-        assert {p.name for p in rpc.parameters} == {"A2A-Version", "Hotline-Agent"}
-    assert routes[("GET", "/agents")].response is AgentList
-
-
-async def test_a2a_off_serves_no_a2a_route() -> None:
-    from kubed.hotline.main import create_app
-
-    off = create_app({"a2a": {"enabled": False}})
-    assert {r.path for r in declared(off)} == {"/agents"}
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:
@@ -228,12 +203,6 @@ async def test_health_keys_each_agent_by_its_address() -> None:
         "a": {"kind": "openai_responses", "status": "online"},
         "ops/a": {"kind": "openai_responses", "status": "offline"},
     }
-
-
-async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:
-    answer = await http.post("/agents/assistant/a2a", json={})
-    assert answer.status_code == 501
-    assert "kubed-io/hotline#7" in answer.json()["detail"]
 
 
 async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
