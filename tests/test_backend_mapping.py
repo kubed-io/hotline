@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 
 import pytest
-from mock_backends import n8n_agent, openai_agent, text
 
 from kubed.hotline.backends.mapping import approval_path, map_error, map_response
 from kubed.hotline.domain import TaskState, TextPart
+from tests.mock_backends import n8n_agent, openai_agent, text
 
 pytestmark = pytest.mark.unit
 

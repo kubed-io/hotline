@@ -7,11 +7,11 @@ from collections.abc import Callable, Iterator
 
 import httpx2
 import pytest
-from mock_backends import FakeTask, N8nMock, OpenAIMock, client_for, text
 
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import create_app
+from tests.mock_backends import FakeTask, N8nMock, OpenAIMock, client_for, text
 
 pytestmark = pytest.mark.unit
 

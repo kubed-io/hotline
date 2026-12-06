@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from mock_backends import FakeTask, bearer, n8n_agent, openai_agent
 from pydantic import BaseModel, SecretStr
 
 from kubed.hotline.backends import BackendTask
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
 from kubed.hotline.backends.sanitize import redact, secrets_of
+from tests.mock_backends import FakeTask, bearer, n8n_agent, openai_agent
 
 pytestmark = pytest.mark.unit
 

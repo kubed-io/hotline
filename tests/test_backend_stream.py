@@ -9,11 +9,11 @@ from typing import Any
 import anyio
 import httpx2
 import pytest
-from mock_backends import FakeTask, OpenAIMock, client_for, openai_agent, text
 
 from kubed.hotline.backends import openai_responses
 from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.domain import TaskState
+from tests.mock_backends import FakeTask, OpenAIMock, client_for, openai_agent, text
 
 pytestmark = pytest.mark.unit
 
