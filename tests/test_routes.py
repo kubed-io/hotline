@@ -4,6 +4,7 @@ filters (A2A-1, A2A-2, HTTP-2, HTTP-3)."""
 from __future__ import annotations
 
 import pathlib
+import tomllib
 from typing import Any
 
 import httpx2
@@ -37,6 +38,16 @@ A2A_PATHS = {
     "/agents/{namespace}/{name}/a2a",
 }
 RPC_PATHS = ("/a2a", "/agents/{name}/a2a", "/agents/{namespace}/{name}/a2a")
+# kubed-mcp's own routes: the probes, the document and the config's schema.
+KUBED_MCP_PATHS = {
+    "/health",
+    "/ready",
+    "/started",
+    "/openapi.json",
+    "/openapi.yaml",
+    "/config.schema.json",
+}
+PYPROJECT = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
 def client(app) -> httpx2.AsyncClient:
@@ -70,6 +81,31 @@ async def test_every_route_is_in_the_openapi_document(http) -> None:
         assert "text/event-stream" in op["description"]
     card = paths["/agents/{namespace}/{name}/.well-known/agent-card.json"]["get"]
     assert card["x-mcp-resource"] == "card://{namespace}/{name}"
+
+
+async def test_the_document_names_its_server_license_and_summary(http) -> None:
+    """Redocly's recommended rules (HTTP-3): ``servers``, and the distribution's
+    license and summary in ``info``."""
+    doc = (await http.get("/openapi.json")).json()
+    project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+    assert doc["servers"] == [{"url": "/"}]
+    assert doc["info"]["license"] == {
+        "name": project["license"],
+        "identifier": project["license"],
+    }
+    assert doc["info"]["description"] == project["description"]
+
+
+async def test_every_hotline_operation_documents_a_4xx(http) -> None:
+    """redocly.yaml turns ``operation-4xx-response`` off for kubed-mcp's own routes;
+    this holds it for Hotline's."""
+    paths = (await http.get("/openapi.json")).json()["paths"]
+    ours = {p: item for p, item in paths.items() if p not in KUBED_MCP_PATHS}
+    assert ours
+    for path, item in ours.items():
+        for method, op in item.items():
+            codes = op["responses"]
+            assert any(c.startswith("4") for c in codes), f"{method} {path}"
 
 
 async def test_a2a_off_serves_no_a2a_route() -> None:

@@ -2,6 +2,13 @@ openapi: 3.1.0
 info:
   title: hotline
   version: 0.0.0
+  description: An A2A and MCP hub that bridges interactive coding agents with cluster and remote agentic
+    backends.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+- url: /
 paths:
   /.well-known/agent-card.json:
     get:
@@ -682,9 +689,6 @@ components:
           title: Message
           type: string
         data:
-          anyOf:
-          - {}
-          - type: 'null'
           default: null
           title: Data
       required:
@@ -735,9 +739,6 @@ components:
           default: null
           title: Id
         result:
-          anyOf:
-          - {}
-          - type: 'null'
           default: null
           title: Result
         error:

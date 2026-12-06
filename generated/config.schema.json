@@ -1,4 +1,5 @@
 {
+  "$id": "https://raw.githubusercontent.com/kubed-io/hotline/HEAD/generated/config.schema.json",
   "$defs": {
     "A2ASettings": {
       "additionalProperties": false,

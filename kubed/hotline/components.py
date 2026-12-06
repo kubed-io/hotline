@@ -183,9 +183,11 @@ class A2AComponent(Component):
 
 
 class HttpComponent(Component):
-    """The plain HTTP front door: the roster."""
+    """The plain HTTP front door: the roster, and the OpenAPI document's server."""
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .http import routes
 
         routes.register(mcp)
+        # Hotline serves at the root: OpenAPI's default server, said outright (HTTP-3).
+        mcp.openapi_servers([{"url": "/"}])
