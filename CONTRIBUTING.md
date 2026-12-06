@@ -27,12 +27,11 @@ it still works (wiki tests skip).
 
 ## Where things live
 
+The layout is [AGENTS.md](AGENTS.md)'s **Layout** table, kept current there. One more
+path:
+
 | Path | Holds |
 |---|---|
-| `kubed/hotline/` | `app.py` builds the `QuickMCP` server and routes; `main.py` is the CLI entry point |
-| `scripts/` | `requirements.py` feeds the Dockerfile from `pyproject.toml`; `generate_wiki.py` builds generated wiki pages |
-| `tests/` | Unit tests (`test_hello.py`), packaging/workflow guards (`test_packaging.py`), and wiki checks (`test_wiki.py`) |
-| `wiki/` | The GitHub wiki submodule — architecture, guides, and generated reference pages |
 | `wiki/notes/` | Hand-written prose (`<Page>.notes.md`) folded into generated wiki pages |
 
 ## The wiki is generated

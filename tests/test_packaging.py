@@ -210,7 +210,8 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
 
 
 def test_the_stand_in_package_is_gone() -> None:
-    assert not (REPO / "kubed" / "hotline" / "upstream").exists()
+    """No Python source is left; a git-ignored ``__pycache__`` may be."""
+    assert not list((REPO / "kubed" / "hotline" / "upstream").rglob("*.py"))
 
 
 def test_ci_lints_the_openapi_document() -> None:
