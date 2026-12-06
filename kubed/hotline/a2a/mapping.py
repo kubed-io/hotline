@@ -77,8 +77,17 @@ def artifact_of(artifact: Artifact) -> wire.Artifact:
 
 
 def status_of(record: TaskRecord) -> wire.Message | None:
-    """The status message: in ``input_required``, how to answer and one data part per
-    pending input; otherwise the record's ``status_message``, or None."""
+    """The status message: in ``completed``, the agent's reply when it has the last
+    word, so a streaming client reads the answer from the final status update; in
+    ``input_required``, how to answer and one data part per pending input; otherwise
+    the record's ``status_message``, or None."""
+    last = record.messages[-1] if record.messages else None
+    if (
+        record.state == TaskState.COMPLETED
+        and last is not None
+        and last.role == "agent"
+    ):
+        return message_of(last, record)
     if record.state == TaskState.INPUT_REQUIRED:
         parts = [wire.Part(text=AWAITING)] + [
             wire.Part(

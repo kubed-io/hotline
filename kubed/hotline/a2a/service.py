@@ -219,8 +219,8 @@ class A2A:
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
     ) -> wire.SendMessageResponse:
         """The task, once it is terminal or waiting on an input, or as it is after
-        ``hub.max_wait``; with ``configuration.returnImmediately``, as it was queued
-        (A2A-9).
+        ``hub.max_wait``; with ``configuration.returnImmediately``, as the hub read it
+        once the turn was queued, which may already be settled (A2A-9).
 
         A failure once the hub accepted the send names the task to poll with
         GetTask, never "try again", which would start a second one.
@@ -250,9 +250,10 @@ class A2A:
     async def send_streaming_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
     ) -> AsyncIterator[wire.StreamResponse | None]:
-        """The task as it was queued, then its updates, closing after a terminal or
-        interrupted state (A2A-10). The turn runs as Docket work: a client that hangs
-        up ends only the stream.
+        """The task as the hub read it once the turn was queued, then its updates,
+        closing after a terminal or interrupted state (A2A-10). The turn may already
+        have settled by that read: the stream is then that one task. The turn runs as
+        Docket work: a client that hangs up ends only the stream.
 
         A failure once the hub accepted the send names the task to poll with
         GetTask, as ``send_message``'s does.
