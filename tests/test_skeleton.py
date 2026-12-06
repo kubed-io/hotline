@@ -15,12 +15,12 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from kubed.hotline.a2a import wire
-from kubed.hotline.a2a.service import A2A, METHODS, UNSUPPORTED
+from kubed.hotline.a2a.service import A2A, METHODS, NO_PUSH, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
+from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
-from kubed.hotline.upstream.routes import declared
 from kubed.hotline.views import AgentList, TaskView
 
 pytestmark = pytest.mark.unit
@@ -100,33 +100,17 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
         )
 
 
+async def _templates(app) -> list[str]:
+    return sorted(
+        str(t.uri_template) for t in await app.server.list_resource_templates()
+    )
+
+
 async def test_the_resource_templates(mcp) -> None:
-    templates = await mcp.server.list_resource_templates()
-    assert sorted(str(t.uri_template) for t in templates) == ["task://{task_id}"]
-
-
-async def test_every_route_is_declared_with_its_models(mcp) -> None:
-    routes = {(r.method, r.path): r for r in declared(mcp)}
-    assert set(routes) == {
-        ("GET", "/agents"),
-        ("GET", "/.well-known/agent-card.json"),
-        ("GET", "/agents/{name}/.well-known/agent-card.json"),
-        ("POST", "/a2a"),
-        ("POST", "/agents/{name}/a2a"),
-    }
-    assert all(r.response is not None for r in routes.values())
-    for path in ("/a2a", "/agents/{name}/a2a"):
-        rpc = routes[("POST", path)]
-        assert (rpc.body, rpc.response) == (wire.JsonRpcRequest, wire.JsonRpcResponse)
-        assert {p.name for p in rpc.parameters} == {"A2A-Version", "Hotline-Agent"}
-    assert routes[("GET", "/agents")].response is AgentList
-
-
-async def test_a2a_off_serves_no_a2a_route() -> None:
-    from kubed.hotline.main import create_app
-
+    """``card://`` only while A2A is served: its URL would be a 404 otherwise."""
+    assert await _templates(mcp) == ["card://{namespace}/{name}", "task://{task_id}"]
     off = create_app({"a2a": {"enabled": False}})
-    assert {r.path for r in declared(off)} == {"/agents"}
+    assert await _templates(off) == ["task://{task_id}"]
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:
@@ -138,7 +122,8 @@ def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:
         "CancelTask",
         "SubscribeToTask",
     }
-    assert not set(METHODS) & UNSUPPORTED
+    assert not set(METHODS) & (NO_PUSH | UNSUPPORTED)
+    assert not NO_PUSH & UNSUPPORTED
     for method in METHODS.values():
         assert callable(getattr(A2A, method.handler))
     assert {n for n, m in METHODS.items() if m.streams} == {
@@ -230,12 +215,6 @@ async def test_health_keys_each_agent_by_its_address() -> None:
     }
 
 
-async def test_a_blank_route_answers_501_naming_its_issue(http) -> None:
-    answer = await http.post("/agents/assistant/a2a", json={})
-    assert answer.status_code == 501
-    assert "kubed-io/hotline#7" in answer.json()["detail"]
-
-
 async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
     from kubed.mcp import ToolError
 
@@ -261,3 +240,22 @@ def test_every_blank_names_its_rows_and_its_issue() -> None:
         if (found := blank.search(line)) and not named.search(found.group(1))
     ]
     assert not unnamed, f"a blank must name its spec rows and its issue: {unnamed}"
+
+
+def test_no_blank_of_issue_7_is_left() -> None:
+    """#7 filled every blank that named it, directly or through its module's
+    ``_ISSUE``. A later issue's blank still names its work, as the test above
+    requires."""
+    issue_7 = re.compile(r"kubed-io/hotline#7\b")
+    left = []
+    for path in PACKAGE.rglob("*.py"):
+        text = path.read_text()
+        named = re.search(r"^_ISSUE = \"(.*)\"$", text, re.MULTILINE)
+        through_issue = named is not None and issue_7.search(named.group(1))
+        left += [
+            f"{path.relative_to(PACKAGE)}:{number}"
+            for number, line in enumerate(text.splitlines(), 1)
+            if "NotImplementedError" in line
+            and (issue_7.search(line) or (through_issue and "_ISSUE" in line))
+        ]
+    assert left == [], f"a blank of #7 is left: {left}"

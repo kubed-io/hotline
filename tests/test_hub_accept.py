@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -36,6 +37,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Accepted
 from kubed.hotline.hub.hub import message_id_for, turn_of
+from tests.conftest import UNKEYABLE
 
 pytestmark = pytest.mark.unit
 
@@ -307,6 +309,36 @@ async def test_a_missing_context_is_refused(hub) -> None:
     )
 
 
+@pytest.mark.parametrize("task_id", UNKEYABLE)
+async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
+    hub, asked, task_id: str
+) -> None:
+    """Dr K on PR #39: refused as a missing task before the store is asked."""
+    with pytest.raises(TaskNotFound) as refused:
+        await hub.accept(
+            "alice",
+            SendRequest(to="assistant", task_id=task_id, decision="approve"),
+        )
+    assert str(refused.value) == f"Task '{task_id}' not found."
+    assert asked == []
+
+
+@pytest.mark.parametrize("context_id", UNKEYABLE)
+async def test_a_context_id_no_key_can_hold_is_not_found(
+    hub, asked, context_id: str
+) -> None:
+    """As a missing conversation, before the store is asked."""
+    with pytest.raises(ContextNotFound) as refused:
+        await hub.accept(
+            "alice", SendRequest(to="assistant", message="hi", context_id=context_id)
+        )
+    assert str(refused.value) == (
+        f"Context '{context_id}' not found for agent 'assistant'; "
+        "omit context_id to start a new conversation."
+    )
+    assert asked == []
+
+
 async def test_a_busy_context_is_refused(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
     await records.put_context(
@@ -553,6 +585,23 @@ async def test_get_and_wait_refuse_another_callers_task(hub, records) -> None:
         await hub.wait("alice", "tsk_x", timeout=5)
     with pytest.raises(TaskNotFound, match=r"^Task 'tsk_missing' not found\.$"):
         await hub.get("alice", "tsk_missing")
+
+
+async def test_every_id_kubed_mcps_store_would_refuse_is_not_found(hub, asked) -> None:
+    """Hotline's rule matches the store's: each whitespace or control character
+    below U+3001, inside an id, is refused before the store is asked."""
+    refused = [
+        c
+        for c in map(chr, range(0x3001))
+        if c.isspace() or unicodedata.category(c) == "Cc"
+    ]
+    assert len(refused) > 60
+    for c in refused:
+        task_id = f"tsk{c}x"
+        with pytest.raises(TaskNotFound) as missing:
+            await hub.get("alice", task_id)
+        assert str(missing.value) == f"Task '{task_id}' not found."
+    assert asked == []
 
 
 async def test_wait_returns_on_a_change(hub, records) -> None:

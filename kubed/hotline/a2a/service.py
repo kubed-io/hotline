@@ -1,23 +1,159 @@
 """The A2A methods, over the hub: wire in, wire out (A2A-5 to A2A-15).
 
 ``METHODS`` is the whole served surface: a method's name, the model its ``params``
-validate as, and the ``A2A`` method that answers it. A name in ``UNSUPPORTED`` is
-answered ``-32004``; any other is ``-32601``. There are no 0.3 aliases (A2A-4).
+validate as, and the ``A2A`` method that answers it. A name in ``NO_PUSH`` is
+answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
+(A2A-15). There are no 0.3 aliases (A2A-4).
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import NamedTuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
-from ..config import A2ASettings
+from ..config import A2ASettings, canonical
+from ..domain import (
+    EVERY,
+    TERMINAL_STATES,
+    InvalidRequest,
+    Selection,
+    SendRequest,
+    TaskQuery,
+    TaskRecord,
+)
 from ..hub import Hub
+from ..hub.records import SETTLED
+from ..names import package_version
 from . import wire
+from .errors import UNSUPPORTED_OPERATION, A2AError, invalid_params, refusals
+from .mapping import artifact_of, card_of, state_of, task_of, task_status_of
 
-_ISSUE = "kubed-io/hotline#7"
+# ListTasks' pageSize: its default, and the most it may be (A2A-13).
+PAGE_SIZE = 50
+MAX_PAGE_SIZE = 100
+
+# SendMessage's refusals of the message it reads (A2A-9).
+NOT_A_USER = "message.role must be ROLE_USER."
+ONLY_TEXT_AND_DECISION = "SendMessage reads text parts and one decision data part."
+ONE_DECISION = "SendMessage takes one decision part."
+
+# A stream's longest silence, in seconds: then it sends a keep-alive (A2A-10).
+KEEPALIVE = 15.0
+# SubscribeToTask's refusal of a task that will never change again (A2A-11).
+SETTLED_TASK = "Task '{task_id}' is {state}; read it with GetTask."
+
+
+def _history(history_length: int | None) -> int | None:
+    """``historyLength``, refused before the hub is called when negative."""
+    if history_length is not None and history_length < 0:
+        raise InvalidRequest("historyLength must be 0 or more.")
+    return history_length
+
+
+def request_of(agent: str, params: wire.SendMessageRequest) -> SendRequest:
+    """SendMessage's message as the hub's ``SendRequest`` to ``agent`` (A2A-9).
+
+    Its text parts, joined with newlines, are the message. A data part holding an
+    object with ``decision`` answers a pending input: its ``inputId`` is the input,
+    and its ``message``, else the text, the reason. An empty ``contextId``,
+    ``taskId`` or decision ``message`` is unset, as in A2A's protobuf. ``messageId``
+    is read and ignored: the hub mints the stored message's id.
+
+    Raises:
+        InvalidRequest: the role isn't ``ROLE_USER``, a part is neither text nor a
+            decision, a second decision, or a decision that isn't valid.
+    """
+    message = params.message
+    if message.role != "ROLE_USER":
+        raise InvalidRequest(NOT_A_USER)
+    texts: list[str] = []
+    decision: wire.Decision | None = None
+    for i, part in enumerate(message.parts):
+        if part.text is not None and part.data is None:
+            texts.append(part.text)
+        elif (
+            part.text is None
+            and isinstance(part.data, dict)
+            and "decision" in part.data
+        ):
+            if decision is not None:
+                raise InvalidRequest(ONE_DECISION)
+            try:
+                decision = wire.Decision.model_validate(part.data)
+            except ValidationError as invalid:
+                where = ("message", "parts", i, "data")
+                raise InvalidRequest(invalid_params(invalid, under=where)) from None
+        else:
+            raise InvalidRequest(ONLY_TEXT_AND_DECISION)
+    text = "\n".join(texts) or None
+    if decision is not None and decision.message:
+        text = decision.message
+    return SendRequest(
+        to=agent,
+        message=text,
+        context_id=message.context_id or None,
+        task_id=message.task_id or None,
+        decision=None if decision is None else decision.decision,
+        input_id=None if decision is None else decision.input_id,
+    )
+
+
+def _shown(record: TaskRecord) -> tuple:
+    """What a status update shows: a change to any of it is one."""
+    return (
+        record.state,
+        record.status_message,
+        [pending.input_id for pending in record.pending_inputs],
+    )
+
+
+async def frames(
+    hub: Hub, caller: Caller, agent: str, record: TaskRecord
+) -> AsyncIterator[wire.StreamResponse | None]:
+    """The task as ``record`` holds it, then each change to it, read from its record:
+    a new artifact, then a new status. Ends after a terminal or ``input_required``
+    status. A None is a keep-alive: nothing changed for ``KEEPALIVE`` seconds.
+
+    Nothing here writes: a client that stops reading ends only its stream.
+
+    Raises:
+        TaskNotFound: the task expired, or is no longer this caller's.
+    """
+    yield wire.StreamResponse(task=task_of(record))
+    while record.state not in SETTLED:
+        woken = await hub.wait(
+            caller.agent,
+            record.task_id,
+            after=record.version,
+            timeout=KEEPALIVE,
+            agent=agent,
+        )
+        if woken.version == record.version:
+            yield None
+            continue
+        for artifact in woken.artifacts[len(record.artifacts) :]:
+            yield wire.StreamResponse(
+                artifact_update=wire.TaskArtifactUpdateEvent(
+                    task_id=woken.task_id,
+                    context_id=woken.context_id,
+                    artifact=artifact_of(artifact),
+                    append=False,
+                    last_chunk=True,
+                )
+            )
+        if _shown(woken) != _shown(record):
+            yield wire.StreamResponse(
+                status_update=wire.TaskStatusUpdateEvent(
+                    task_id=woken.task_id,
+                    context_id=woken.context_id,
+                    status=task_status_of(woken),
+                )
+            )
+        record = woken
 
 
 class Method(NamedTuple):
@@ -39,15 +175,15 @@ METHODS: dict[str, Method] = {
     ),
 }
 
-UNSUPPORTED = frozenset(
+NO_PUSH = frozenset(
     {
         "CreateTaskPushNotificationConfig",
         "GetTaskPushNotificationConfig",
         "ListTaskPushNotificationConfigs",
         "DeleteTaskPushNotificationConfig",
-        "GetExtendedAgentCard",
     }
 )
+UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 
 
 class A2A:
@@ -57,48 +193,178 @@ class A2A:
         self._hub = hub
         self.settings = settings
 
-    async def card(self, name: str, *, base_url: str) -> wire.AgentCard:
-        """The agent's card (A2A-5).
+    async def card(
+        self, agent: str, *, base_url: str, scope: Selection = EVERY
+    ) -> wire.AgentCard:
+        """The card of the agent at the address ``agent``, its interface under
+        ``base_url`` (A2A-5).
 
         Raises:
-            UnknownAgent: no such agent, or it is disabled.
+            UnknownAgent: no such agent, or none in ``scope``.
+            AgentOffline: the agent is disabled.
         """
-        raise NotImplementedError(f"A2A-5: {_ISSUE}")
+        card = await self._hub.directory.require(agent, scope=scope)
+        return card_of(card, base_url=base_url, version=package_version())
 
     async def default_agent(self) -> str | None:
-        """``a2a.default_agent``, or the sole agent, or None (A2A-6)."""
-        raise NotImplementedError(f"A2A-6: {_ISSUE}")
+        """The canonical address of ``a2a.default_agent``, or of the sole configured
+        agent whatever its status, or None (A2A-6)."""
+        if self.settings.default_agent is not None:
+            return canonical(self.settings.default_agent)
+        cards = await self._hub.directory.cards(status="all")
+        if len(cards) != 1:
+            return None
+        return canonical(f"{cards[0].namespace}/{cards[0].name}")
 
     async def send_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
     ) -> wire.SendMessageResponse:
-        """Blocking until terminal or input-required, unless
-        ``configuration.returnImmediately`` (A2A-9)."""
-        raise NotImplementedError(f"A2A-9: {_ISSUE}")
+        """The task, once it is terminal or waiting on an input, or as it is after
+        ``hub.max_wait``; with ``configuration.returnImmediately``, as the hub read it
+        once the turn was queued, which may already be settled (A2A-9).
 
-    def send_streaming_message(
+        A failure once the hub accepted the send names the task to poll with
+        GetTask, never "try again", which would start a second one.
+
+        Raises:
+            InvalidRequest: as ``request_of``, or a negative ``historyLength``.
+            A2AError: the hub's refusal or failure, as ``refusals`` maps it.
+        """
+        configuration = params.configuration or wire.SendMessageConfiguration()
+        history_length = _history(configuration.history_length)
+        request = request_of(agent, params)
+        wait = 0 if configuration.return_immediately else self._hub.settings.max_wait
+        taken: str | None = None
+
+        def accepted(record: TaskRecord) -> None:
+            nonlocal taken
+            taken = record.task_id
+
+        with refusals(lambda: taken):
+            record = await self._hub.send(
+                caller.agent, request, wait=wait, accepted=accepted
+            )
+        return wire.SendMessageResponse(
+            task=task_of(record, history_length=history_length)
+        )
+
+    async def send_streaming_message(
         self, agent: str, caller: Caller, params: wire.SendMessageRequest
-    ) -> AsyncIterator[wire.StreamResponse]:
-        """The task, then its updates, closing after a terminal or interrupted
-        state (A2A-10)."""
-        raise NotImplementedError(f"A2A-10: {_ISSUE}")
+    ) -> AsyncIterator[wire.StreamResponse | None]:
+        """The task as the hub read it once the turn was queued, then its updates,
+        closing after a terminal or interrupted state (A2A-10). The turn may already
+        have settled by that read: the stream is then that one task. The turn runs as
+        Docket work: a client that hangs up ends only the stream.
+
+        A failure once the hub accepted the send names the task to poll with
+        GetTask, as ``send_message``'s does.
+
+        Raises:
+            InvalidRequest: as ``request_of``.
+            A2AError: the hub's refusal or failure, as ``refusals`` maps it.
+        """
+        request = request_of(agent, params)
+        taken: str | None = None
+
+        def accepted(record: TaskRecord) -> None:
+            nonlocal taken
+            taken = record.task_id
+
+        with refusals(lambda: taken):
+            record = await self._hub.send(
+                caller.agent, request, wait=0, accepted=accepted
+            )
+            async with aclosing(frames(self._hub, caller, agent, record)) as stream:
+                async for frame in stream:
+                    yield frame
 
     async def get_task(
         self, agent: str, caller: Caller, params: wire.GetTaskRequest
     ) -> wire.Task:
-        raise NotImplementedError(f"A2A-12: {_ISSUE}")
+        """The caller's task on this agent's endpoint (A2A-12).
+
+        Raises:
+            InvalidRequest: ``historyLength`` is negative.
+            TaskNotFound: no such task, or it is another caller's or agent's.
+        """
+        history_length = _history(params.history_length)
+        record = await self._hub.get(caller.agent, params.id, agent=agent)
+        return task_of(record, history_length=history_length)
 
     async def list_tasks(
         self, agent: str, caller: Caller, params: wire.ListTasksRequest
     ) -> wire.ListTasksResponse:
-        raise NotImplementedError(f"A2A-13: {_ISSUE}")
+        """The caller's tasks with this agent, newest first; artifacts only with
+        ``includeArtifacts`` (A2A-13).
+
+        Raises:
+            InvalidRequest: ``pageSize`` outside 1 to 100, a negative
+                ``historyLength``, or a page token this server didn't issue.
+        """
+        size = PAGE_SIZE if params.page_size is None else params.page_size
+        if not 1 <= size <= MAX_PAGE_SIZE:
+            raise InvalidRequest(f"pageSize must be 1 to {MAX_PAGE_SIZE}.")
+        history_length = _history(params.history_length)
+        state = None if params.status is None else state_of(params.status)
+        if params.status is not None and state is None:
+            # A state Hotline never writes: no task is in it.
+            return wire.ListTasksResponse(
+                tasks=[], next_page_token="", page_size=size, total_size=0
+            )
+        page = await self._hub.list_tasks(
+            caller.agent,
+            TaskQuery(
+                agent=canonical(agent),
+                # As in A2A's protobuf, an empty string is unset.
+                context_id=params.context_id or None,
+                state=state,
+                page_size=size,
+                page_token=params.page_token or "",
+            ),
+        )
+        return wire.ListTasksResponse(
+            tasks=[
+                task_of(
+                    r,
+                    history_length=history_length,
+                    artifacts=bool(params.include_artifacts),
+                )
+                for r in page.tasks
+            ],
+            next_page_token=page.next_page_token,
+            page_size=size,
+            total_size=page.total,
+        )
 
     async def cancel_task(
         self, agent: str, caller: Caller, params: wire.CancelTaskRequest
     ) -> wire.Task:
-        raise NotImplementedError(f"A2A-14: {_ISSUE}")
+        """Cancels the caller's task on this agent's endpoint (A2A-14).
 
-    def subscribe_to_task(
+        Raises:
+            TaskNotFound: as ``get_task``; nothing is cancelled.
+            TaskNotCancelable: it is already terminal.
+        """
+        return task_of(await self._hub.cancel(caller.agent, params.id, agent=agent))
+
+    async def subscribe_to_task(
         self, agent: str, caller: Caller, params: wire.SubscribeToTaskRequest
-    ) -> AsyncIterator[wire.StreamResponse]:
-        raise NotImplementedError(f"A2A-11: {_ISSUE}")
+    ) -> AsyncIterator[wire.StreamResponse | None]:
+        """The caller's task on this agent's endpoint as it stands, then its updates,
+        as ``send_streaming_message``'s (A2A-11). A failure names the task to poll.
+
+        Raises:
+            A2AError: ``-32001``, no such task, or another caller's or agent's;
+                ``-32004``, the task is terminal; or a failure, as ``refusals``
+                maps it.
+        """
+        taken: str | None = None
+        with refusals(lambda: taken):
+            record = await self._hub.get(caller.agent, params.id, agent=agent)
+            if record.state in TERMINAL_STATES:
+                text = SETTLED_TASK.format(task_id=record.task_id, state=record.state)
+                raise A2AError(UNSUPPORTED_OPERATION, text)
+            taken = record.task_id
+            async with aclosing(frames(self._hub, caller, agent, record)) as stream:
+                async for frame in stream:
+                    yield frame

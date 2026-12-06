@@ -283,6 +283,13 @@ async def test_a_long_namespace_name_is_left_out_and_logged(caplog) -> None:
         )
 
 
+async def test_cards_filters_by_namespace() -> None:
+    cards = await (await directory(ROSTER)).cards(status="all", namespace="ops")
+    assert [(c.namespace, c.name) for c in cards] == [("ops", "assistant")]
+    none = await (await directory(ROSTER)).cards(status="all", namespace="nobody")
+    assert none == []
+
+
 async def test_cards_and_require_are_scoped() -> None:
     d = await directory([agent("a"), agent("b")])
     scope = Selection.parse("a")

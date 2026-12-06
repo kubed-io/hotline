@@ -1,6 +1,7 @@
 """Pins on kubed-mcp 0.10 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
-and the MCP surface rely on, and what agent tools need (each plan's "Task 1
-findings": #6's, then #33's).
+and the MCP surface rely on, what agent tools need, and what the A2A surface needs
+from kubed-mcp and a2a-sdk 1.4 (each plan's "Task 1 findings": #6's, #33's, then
+#7's).
 
 Each test is one fact. When one fails, upstream moved: read the finding again before
 changing the code that relies on it. ``fastmcp.Client`` is the only in-process client
@@ -11,10 +12,12 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2
 import kubed.mcp
 import kubed.mcp.tasks
@@ -30,9 +33,11 @@ from kubed.mcp import (
     QuickMCP,
     ToolError,
     ToolResult,
+    config,
     load_config,
 )
 from kubed.mcp.container import WORKER
+from kubed.mcp.openapi import Param
 from kubed.mcp.plugins import PluginError
 from kubed.mcp.protocol import (
     INVALID_PARAMS,
@@ -43,9 +48,16 @@ from kubed.mcp.protocol import (
 )
 from kubed.mcp.request import request_values
 from kubed.mcp.tasks import Docket, TasksComponent
+from pydantic import BaseModel, ConfigDict
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 
+from kubed.hotline.a2a import wire
 from kubed.hotline.main import build, components, create_app
 from kubed.hotline.names import SERVER_NAME
+from tests.streaming_asgi import StreamingASGITransport
 
 TASKS = "io.modelcontextprotocol/tasks"
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
@@ -452,7 +464,8 @@ class _AgentResource(Component):
     """Registers ``agent://{name}`` as ``McpComponent`` did before Task 8."""
 
     def register(self, mcp: QuickMCP, section: Any) -> None:
-        from kubed.hotline.mcp.resources import agent
+        async def agent(name: str) -> dict[str, Any]:
+            return {"name": name}
 
         mcp.resource("agent://{name}", name="agent")(agent)
 
@@ -781,3 +794,310 @@ async def test_an_mcp_error_from_on_call_tool_reaches_the_client() -> None:
             "Hotline-Agents item 1 must be …",
         )
     assert INVALID_PARAMS == -32602
+
+
+# What the A2A surface needs (#7's "Task 1 findings").
+
+
+class _Named(BaseModel):
+    name: str
+
+
+async def _get(mcp: QuickMCP, *paths: str) -> list[httpx2.Response]:
+    """GET each path from ``mcp``'s HTTP app, in-process, with its lifespan."""
+    asgi = mcp.server.http_app()
+    transport = httpx2.ASGITransport(app=asgi)
+    async with (
+        asgi.router.lifespan_context(asgi),
+        httpx2.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        return [await client.get(path) for path in paths]
+
+
+def _schema(document: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
+    """``node``, or the component schema its ``$ref`` names."""
+    ref = node.get("$ref", "")
+    return document["components"]["schemas"][ref.rpartition("/")[2]] if ref else node
+
+
+async def test_a_declared_route_documents_its_errors_params_and_resource() -> None:
+    """``mcp.route(..., errors={404: text}, parameters=[Param(..., in_="query")],
+    mcp_resource=uri)`` serves the handler, and ``/openapi.json`` holds the query
+    parameter, ``x-mcp-resource`` and a 404 whose body has ``error`` and ``detail``.
+    ``mcp_resource`` only documents: no resource is served at it (A2A-5, MCP-19)."""
+    seen: dict[str, Any] = {}
+    mcp = create_app()
+
+    @mcp.route(
+        "GET",
+        "/pin/{ns}/{name}",
+        response=_Named,
+        errors={404: "No such pin."},
+        parameters=[Param("q", in_="query", description="A query.")],
+        mcp_resource="pin://{ns}/{name}",
+    )
+    async def pin_get(request: Request) -> Response:
+        """A pin."""
+        seen["q"] = request.query_params.get("q")
+        return JSONResponse({"name": request.path_params["name"]})
+
+    served, document = await _get(mcp, "/pin/ns/x?q=1", "/openapi.json")
+    async with Client(mcp.server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource("pin://ns/x")
+
+    assert (served.status_code, served.json(), seen["q"]) == (200, {"name": "x"}, "1")
+    doc = document.json()
+    op = doc["paths"]["/pin/{ns}/{name}"]["get"]
+    assert op["x-mcp-resource"] == "pin://{ns}/{name}"
+    assert {"name": "q", "in": "query", "required": False} | {
+        "description": "A query.",
+        "schema": {"type": "string"},
+    } in op["parameters"]
+    not_found = op["responses"]["404"]
+    assert not_found["description"] == "No such pin."
+    body = _schema(doc, not_found["content"]["application/json"]["schema"])
+    assert set(body["properties"]) == {"error", "detail"}
+    assert body["required"] == ["error"]
+    assert missing.value.error.message == "Resource not found: 'pin://ns/x'"
+
+
+async def test_responses_documents_a_json_rpc_400() -> None:
+    """``responses={400: (text, wire.JsonRpcResponse)}`` documents that model as the
+    400's JSON body, a component named after it (A2A-3's 400)."""
+    mcp = create_app()
+
+    @mcp.route(
+        "POST", "/pin/rpc", responses={400: ("Not JSON-RPC.", wire.JsonRpcResponse)}
+    )
+    async def pin_rpc(request: Request) -> Response:
+        """A JSON-RPC pin."""
+        return JSONResponse({})
+
+    (document,) = await _get(mcp, "/openapi.json")
+
+    doc = document.json()
+    bad = doc["paths"]["/pin/rpc"]["post"]["responses"]["400"]
+    assert bad["description"] == "Not JSON-RPC."
+    schema = bad["content"]["application/json"]["schema"]
+    assert schema == {"$ref": "#/components/schemas/JsonRpcResponse"}
+    body = _schema(doc, schema)
+    assert set(body["properties"]) == {"jsonrpc", "id", "result", "error"}
+
+
+async def test_a_resource_template_segment_matches_no_slash() -> None:
+    """A template's ``{namespace}`` matches no ``/``: ``pin://a/b/c`` against
+    ``pin://{namespace}/{name}`` is FastMCP's not-found, -32602 (ruling 6:
+    ``card://a/b/c``)."""
+    mcp = create_app()
+
+    @mcp.resource("pin://{namespace}/{name}")
+    def pin(namespace: str, name: str) -> str:
+        return f"{namespace}|{name}"
+
+    async with Client(mcp.server) as client:
+        found = (await client.read_resource("pin://a/b"))[0].text
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource("pin://a/b/c")
+
+    assert found == "a|b"
+    error = missing.value.error
+    assert (error.code, error.message, error.data) == (
+        INVALID_PARAMS,
+        "Resource not found: 'pin://a/b/c'",
+        {"uri": "pin://a/b/c"},
+    )
+
+
+async def test_card_scheme_registers_beside_the_plugin() -> None:
+    """``card://`` isn't one of PLUG-72's reserved schemes: ``create_app()`` carries
+    the ``hotline`` plugin, so ``agent://`` is refused, and ``card://{namespace}/{name}``
+    registers, is listed and reads (MCP-19)."""
+    mcp = create_app()
+    with pytest.raises(ValueError, match="reserved for the plugins"):
+        mcp.resource("agent://{name}")(lambda name: name)
+
+    @mcp.resource(
+        "card://{namespace}/{name}", name="card", mime_type="application/json"
+    )
+    def card(namespace: str, name: str) -> dict[str, Any]:
+        return {"name": f"{namespace}/{name}"}
+
+    async with Client(mcp.server) as client:
+        templates = await client.list_resource_templates()
+        read = (await client.read_resource("card://default/echo"))[0]
+
+    listed = {t.uri_template: t for t in templates}
+    assert listed["card://{namespace}/{name}"].mime_type == "application/json"
+    assert read.text == '{"name": "default/echo"}'
+
+
+async def test_a_route_streams_chunk_by_chunk() -> None:
+    """Through ``StreamingASGITransport``, a declared route's ``StreamingResponse``
+    reaches the client one chunk at a time: the app sends the next only once the
+    client has read the last, so a buffering transport would hang (A2A-11's SSE)."""
+    mcp = create_app()
+    read = [anyio.Event(), anyio.Event()]
+
+    async def events() -> Any:
+        for n in range(3):
+            yield f"data: {n}\n\n"
+            if n < 2:
+                await read[n].wait()
+
+    @mcp.route("POST", "/pin/stream")
+    async def pin_stream(request: Request) -> Response:
+        """A stream."""
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    chunks: list[bytes] = []
+    transport = StreamingASGITransport(mcp.server.http_app())
+    async with httpx2.AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        with anyio.fail_after(5):
+            async with client.stream("POST", "/pin/stream") as response:
+                async for chunk in response.aiter_bytes():
+                    chunks.append(chunk)
+                    if len(chunks) <= len(read):
+                        read[len(chunks) - 1].set()
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert chunks == [b"data: 0\n\n", b"data: 1\n\n", b"data: 2\n\n"]
+
+
+@config("pin")
+class _PinSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+
+
+class _PinRoutes(Component):
+    """Declares a route in ``register`` only when its section is enabled, as
+    ``A2AComponent`` does."""
+
+    section = _PinSection
+
+    def register(self, mcp: QuickMCP, section: Any) -> None:
+        if not section.enabled:
+            return
+
+        @mcp.route("GET", "/pin/on")
+        async def pin_on(request: Request) -> Response:
+            """On."""
+            return JSONResponse({"on": True})
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_a2a_off_declares_no_a2a_route(enabled: bool) -> None:
+    """A route a component declares only when its section says enabled is absent
+    from ``/openapi.json`` and a 404 when off, and documented and served when on:
+    how ``a2a: {enabled: false}`` drops the A2A paths (A2A-1)."""
+    loaded = load_config(
+        components=(*components(), _PinRoutes()), config={"pin": {"enabled": enabled}}
+    )
+    served, document = await _get(build(loaded), "/pin/on", "/openapi.json")
+
+    assert ("/pin/on" in document.json()["paths"]) is enabled
+    assert served.status_code == (200 if enabled else 404)
+
+
+async def test_the_a2a_sdk_client_speaks_1_0() -> None:
+    """a2a-sdk 1.4's JSON-RPC client, built from a resolved card, sends
+    ``A2A-Version: 1.0`` and PascalCase methods: ``SendMessage``, then
+    ``SendStreamingMessage`` with streaming on, ``GetTask`` and ``CancelTask``
+    (A2A-3, A2A-4; Task 7's client tests). The card's GET, made before the factory
+    exists, carries no version."""
+    pytest.importorskip("a2a.client")
+    import httpx
+    from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
+    from a2a.types import (
+        CancelTaskRequest,
+        GetTaskRequest,
+        Message,
+        Part,
+        Role,
+        SendMessageRequest,
+    )
+
+    seen: list[tuple[str | None, Any]] = []
+    task = {
+        "id": "tsk_1",
+        "contextId": "ctx_1",
+        "status": {"state": "TASK_STATE_WORKING"},
+    }
+    card = {
+        "name": "echo",
+        "description": "Echoes.",
+        "version": "0.0.0",
+        "supportedInterfaces": [
+            {
+                "url": "http://test/agents/default/echo/a2a",
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0",
+            }
+        ],
+        "capabilities": {"streaming": True, "pushNotifications": False},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [],
+    }
+
+    async def agent_card(request: Request) -> Response:
+        seen.append((request.headers.get("A2A-Version"), None))
+        return JSONResponse(card)
+
+    async def rpc(request: Request) -> Response:
+        body = await request.json()
+        seen.append((request.headers.get("A2A-Version"), body))
+        if body["method"] == "SendStreamingMessage":
+            answer = {"jsonrpc": "2.0", "id": body["id"], "result": {"task": task}}
+
+            async def events() -> Any:
+                yield f"data: {json.dumps(answer)}\n\n"
+
+            return StreamingResponse(events(), media_type="text/event-stream")
+        result = {"task": task} if body["method"] == "SendMessage" else task
+        return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    app = Starlette(
+        routes=[
+            Route("/agents/default/echo/.well-known/agent-card.json", agent_card),
+            Route("/agents/default/echo/a2a", rpc, methods=["POST"]),
+        ]
+    )
+    message = Message(role=Role.ROLE_USER, message_id="m1", parts=[Part(text="hi")])
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        resolved = await A2ACardResolver(
+            http, "http://test/agents/default/echo"
+        ).get_agent_card()
+        sent = []
+        for streaming in (False, True):
+            client = ClientFactory(
+                ClientConfig(httpx_client=http, streaming=streaming)
+            ).create(resolved)
+            request = SendMessageRequest(message=message)
+            sent += [event async for event in client.send_message(request)]
+        got = await client.get_task(GetTaskRequest(id="tsk_1"))
+        canceled = await client.cancel_task(CancelTaskRequest(id="tsk_1"))
+
+    assert [event.task.id for event in sent] == ["tsk_1", "tsk_1"]
+    assert (got.id, canceled.id) == ("tsk_1", "tsk_1")
+    assert seen[0] == (None, None)
+    calls = seen[1:]
+    assert {version for version, _ in calls} == {"1.0"}
+    assert [body["method"] for _, body in calls] == [
+        "SendMessage",
+        "SendStreamingMessage",
+        "GetTask",
+        "CancelTask",
+    ]
+    first = calls[0][1]
+    assert first["jsonrpc"] == "2.0"
+    assert first["params"] == {
+        "message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]},
+        "configuration": {},
+    }
+    assert calls[2][1]["params"] == {"id": "tsk_1"}

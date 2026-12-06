@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -34,6 +35,16 @@ CONTEXT_INDEX_MAX = 100
 # A waiter returns on these whatever the version: the task needs nothing more from
 # the backend until the caller acts.
 SETTLED = TERMINAL_STATES | INTERRUPTED_STATES
+
+
+def is_key_safe(part: str) -> bool:
+    """Whether a client's task or context id can be part of a key: not empty, and
+    with no whitespace or control character, which kubed-mcp's store refuses in a
+    key. An id that isn't names nothing stored: the hub answers it as missing
+    before the store is asked."""
+    return bool(part) and not any(
+        c.isspace() or unicodedata.category(c) == "Cc" for c in part
+    )
 
 
 def task_key(task_id: str) -> str:
@@ -216,9 +227,11 @@ class TaskRecords:
         if query.context_id is None:
             entries = await self._store.get(caller_index_key(caller)) or []
             ids = [entry[0] for entry in entries]
-        else:
+        elif is_key_safe(query.context_id):
             key = context_index_key(caller, agent, query.context_id)
             ids = await self._store.get(key) or []
+        else:
+            ids = []  # no conversation is under it
         found = await self._store.get_many(task_key(i) for i in ids)
         matches = [
             record

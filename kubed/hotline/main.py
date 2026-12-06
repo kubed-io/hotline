@@ -21,7 +21,7 @@ from .components import (
     McpComponent,
     TasksComponent,
 )
-from .names import HEADER_PREFIX, SERVER_NAME, package_version
+from .names import DISTRIBUTION, HEADER_PREFIX, SERVER_NAME, package_version
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -50,6 +50,8 @@ def build(loaded: LoadedConfig) -> QuickMCP:
         loaded=loaded,
         header_prefix=HEADER_PREFIX,
         version=package_version(),
+        # The OpenAPI document's description and license come from its metadata.
+        distribution=DISTRIBUTION,
     )
 
 

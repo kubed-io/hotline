@@ -207,11 +207,12 @@ class JsonRpcRequest(BaseModel):
 class JsonRpcError(BaseModel):
     code: int
     message: str
-    data: Any | None = None
+    # Any JSON value, null included: ``Any | None`` would document an empty ``anyOf``.
+    data: Any = None
 
 
 class JsonRpcResponse(BaseModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str | int | None = None
-    result: Any | None = None
+    result: Any = None  # as JsonRpcError.data
     error: JsonRpcError | None = None

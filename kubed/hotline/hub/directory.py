@@ -149,9 +149,10 @@ class Directory:
         status: AgentStatus | Literal["all"] = "online",
         kind: str | None = None,
         scope: Selection = EVERY,
+        namespace: str | None = None,
     ) -> list[AgentCard]:
         """The cards that match, in config order; only the selected ones for a
-        ``scope``."""
+        ``scope``, and only ``namespace``'s when it is given."""
         if scope.items is None:
             cards = map(self._card, self._backends.agents)
         else:
@@ -159,7 +160,9 @@ class Directory:
         return [
             card
             for card in cards
-            if status in ("all", card.status) and kind in (None, card.kind)
+            if status in ("all", card.status)
+            and kind in (None, card.kind)
+            and namespace in (None, card.namespace)
         ]
 
     async def card(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:

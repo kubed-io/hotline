@@ -11,6 +11,7 @@ from kubed.hotline.caller import (
     CARRIED_TASK,
     CARRIED_TOOLS,
     Caller,
+    agent_of,
     caller_of,
     carried,
     carried_task,
@@ -53,6 +54,32 @@ def test_a_bad_agent_is_refused_naming_the_header(value: str) -> None:
         "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
         "at most 64 characters."
     )
+
+
+def test_agent_of_reads_the_header_then_the_query_then_the_default() -> None:
+    assert agent_of(_request({"Hotline-Agent": " alice "}, "agent=bob")) == "alice"
+    assert agent_of(_request(query="agent=bob")) == "bob"
+    assert agent_of(_request(), default="a2a") == "a2a"
+    assert agent_of(_request()) == "anonymous"
+
+
+@pytest.mark.parametrize("value", ["A", "a b", "a" * 65])
+def test_agent_of_refuses_a_bad_agent_with_mcp_1s_text(value: str) -> None:
+    with pytest.raises(InvalidRequest) as refused:
+        agent_of(_request(query=f"agent={value.replace(' ', '+')}"), default="a2a")
+    assert str(refused.value) == (
+        "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
+        "at most 64 characters."
+    )
+
+
+def test_agent_of_reads_no_other_header() -> None:
+    """A2A routes by its URL: the mode, the tasks flag and the selection are MCP's."""
+    request = _request(
+        {"Hotline-Agents": "UPPER", "Hotline-Tools": "bogus", "Hotline-Tasks": "x"},
+        "agents=SECRETVAL&tools=x&tasks=y",
+    )
+    assert agent_of(request, default="a2a") == "a2a"
 
 
 def test_tasks_and_tools_values() -> None:

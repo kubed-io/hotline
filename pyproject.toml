@@ -62,6 +62,8 @@ test = [
   "pyyaml>=6.0",
   # test_packaging reads the dependency ranges with it.
   "packaging",
+  # A released A2A 1.0 client, to call the A2A routes as a client would (#7).
+  "a2a-sdk>=1.4,<2",
 ]
 
 [build-system]
