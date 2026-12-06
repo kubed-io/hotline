@@ -1,5 +1,7 @@
-"""End to end over MCP (STA use case 3): the real composition, its lifespan and Docket
-worker, and the real ``openai_responses`` backend speaking to ``OpenAIMock``.
+"""End to end over MCP and A2A (STA use case 3): the real composition, its lifespan
+and Docket worker, and the real ``openai_responses`` backend speaking to
+``OpenAIMock``. The A2A tests speak through the A2A project's own SDK client
+(a2a-sdk) over ``Served.http``.
 
 Nothing inside Hotline is faked: the only override is the backend's HTTP client, and
 the ``Turns.enqueue`` spy calls the real method. Each test takes ``engine``, so it
@@ -13,17 +15,33 @@ import asyncio
 import json
 from typing import Any
 
+import httpx2
 import pytest
+from a2a.client import A2ACardResolver, Client, ClientConfig, ClientFactory
+from a2a.types import (
+    AgentCard,
+    CancelTaskRequest,
+    GetTaskRequest,
+    ListTasksRequest,
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    StreamResponse,
+    Task,
+    TaskStatus,
+)
+from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.caller import ANONYMOUS
+from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
 from kubed.hotline.domain import TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, config, posts, serving
+from tests.served import BASE, ENDS, config, posts, serving
 
 pytestmark = pytest.mark.unit
 
@@ -47,8 +65,8 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
     return seen
 
 
-async def stored(app: QuickMCP, task_id: str) -> TaskRecord:
-    return await (await app.resolve(Hub)).get(ANONYMOUS, task_id)
+async def stored(app: QuickMCP, task_id: str, caller: str = ANONYMOUS) -> TaskRecord:
+    return await (await app.resolve(Hub)).get(caller, task_id)
 
 
 async def only_task(app: QuickMCP, agent: str) -> TaskRecord:
@@ -208,3 +226,166 @@ async def test_an_approval_round_trip_over_mcp(app, queued) -> None:
     ]
     assert answered["approve"] is True
     assert answered["approval_request_id"] == pending["input_id"]
+
+
+# A2A: the a2a-sdk client over ``Served.http``. A request names no caller, so its
+# tasks are ``A2A_ANONYMOUS``'s.
+
+# The order a streamed task's states may come in: never earlier than the one before.
+ORDER = {
+    A2AState.TASK_STATE_SUBMITTED: 0,
+    A2AState.TASK_STATE_WORKING: 1,
+    A2AState.TASK_STATE_COMPLETED: 2,
+}
+
+
+async def a2a_client(
+    http: httpx2.AsyncClient, agent: str, **settings: Any
+) -> tuple[AgentCard, Client]:
+    """``agent``'s card, as the SDK's resolver reads it, and the SDK's client built
+    from it; non-streaming unless ``settings`` say."""
+    card = await A2ACardResolver(
+        http, f"{BASE}/agents/default/{agent}"
+    ).get_agent_card()
+    settings = {"streaming": False, **settings}
+    return card, ClientFactory(ClientConfig(httpx_client=http, **settings)).create(card)
+
+
+def said(text: str) -> SendMessageRequest:
+    message = Message(role=Role.ROLE_USER, message_id="m1", parts=[Part(text=text)])
+    return SendMessageRequest(message=message)
+
+
+async def a2a_send(client: Client, text: str) -> Task:
+    """The one task a non-streaming send yields."""
+    [event] = [e async for e in client.send_message(said(text))]
+    assert event.WhichOneof("payload") == "task", event
+    return event.task
+
+
+def texts_of(message: Message) -> list[str]:
+    return [p.text for p in message.parts if p.WhichOneof("content") == "text"]
+
+
+def status_of(event: StreamResponse) -> TaskStatus:
+    kind = event.WhichOneof("payload")
+    return (event.task if kind == "task" else event.status_update).status
+
+
+async def test_a2a_json_rpc_end_to_end(app) -> None:
+    mock = OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            card, client = await a2a_client(served.http, "assistant")
+            task = await a2a_send(client, "hi")
+            got = await client.get_task(GetTaskRequest(id=task.id))
+            listed = await client.list_tasks(ListTasksRequest())
+            record = await stored(app, task.id, A2A_ANONYMOUS)
+        seen = posts(mock)
+    [interface] = [
+        i for i in card.supported_interfaces if i.protocol_binding == "JSONRPC"
+    ]
+    assert interface.url == f"{BASE}/agents/default/assistant/a2a"
+    assert task.status.state == A2AState.TASK_STATE_COMPLETED
+    assert task.status.message.role == Role.ROLE_AGENT
+    assert texts_of(task.status.message) == ["turn 1"]
+    assert got == task
+    assert [t.id for t in listed.tasks] == [task.id]
+    assert (record.state, record.agent) == (TaskState.COMPLETED, "default/assistant")
+    assert record.messages[-1].parts[0].text == "turn 1"
+    [post] = seen
+    assert post.json["input"] == "hi"
+
+
+async def test_a2a_cancel_end_to_end(app, fast_polls) -> None:
+    mock = OpenAIMock(stuck=True)
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            # ``polling`` sends ``returnImmediately``: the send answers at once.
+            _, client = await a2a_client(served.http, "worker", polling=True)
+            task = await a2a_send(client, "hi")
+            await until(
+                lambda: any(r.method == "GET" for r in mock.requests), timeout=ENDS
+            )
+            cancelled = await client.cancel_task(CancelTaskRequest(id=task.id))
+            await until(lambda: mock.cancelled, timeout=ENDS)
+            record = await stored(app, task.id, A2A_ANONYMOUS)
+        told, seen = list(mock.cancelled), posts(mock)
+    assert cancelled.id == task.id
+    assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
+    assert (record.state, record.status_message) == (
+        TaskState.CANCELLED,
+        "cancelled by the caller",
+    )
+    assert told == ["resp_1"]
+    assert len(seen) == 1
+
+
+async def test_a2a_sse_end_to_end(app) -> None:
+    """The turn is ``gated`` until the SDK has the stream's first event, so that
+    event is the task in flight and the rest are its updates: ungated, the turn may
+    settle before the stream's first read, and the stream is then that one task.
+    ``Served.http`` hands each event over as it is sent."""
+    mock = OpenAIMock()
+    events: list[StreamResponse] = []
+    async with serving(app, mock, streaming=True) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "streamer", streaming=True)
+            async for event in client.send_message(said("gated")):
+                events.append(event)
+                mock.gate.set()
+            first = events[0]
+            assert first.WhichOneof("payload") == "task", first
+            record = await stored(app, first.task.id, A2A_ANONYMOUS)
+        seen = posts(mock)
+    task_id = first.task.id
+    later = events[1:]
+    kinds = [e.WhichOneof("payload") for e in later]
+    assert kinds, "the task's updates follow it"
+    assert set(kinds) <= {"status_update", "artifact_update"}, kinds
+    for event, kind in zip(later, kinds, strict=True):
+        assert getattr(event, kind).task_id == task_id, event
+    # An artifact update carries no state.
+    states = [
+        status_of(e).state
+        for e in events
+        if e.WhichOneof("payload") != "artifact_update"
+    ]
+    names = [A2AState.Name(s) for s in states]
+    assert ORDER[states[0]] < ORDER[A2AState.TASK_STATE_COMPLETED], names
+    assert [ORDER[s] for s in states] == sorted(ORDER[s] for s in states), names
+    # Every artifact the record has came in the first task or as an update.
+    updates = kinds.count("artifact_update")
+    assert len(first.task.artifacts) + updates == len(record.artifacts)
+    assert kinds[-1] == "status_update", kinds
+    last = status_of(events[-1])
+    assert last.state == A2AState.TASK_STATE_COMPLETED
+    assert last.message.role == Role.ROLE_AGENT
+    assert texts_of(last.message) == ["Hello"]
+    assert (record.state, record.agent) == (TaskState.COMPLETED, "default/streamer")
+    [post] = seen
+    assert (post.json["input"], post.json["stream"]) == ("gated", True)
+
+
+async def test_a2a_blocking_send_returns_at_max_wait(engine) -> None:
+    # ``max_wait`` must cover ``default_wait``, so both are cut.
+    app = create_app(config(engine, default_wait=0.5, max_wait=0.5))
+    mock = OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "assistant")
+            task = await a2a_send(client, "gated")
+            mock.gate.set()
+
+            async def completed() -> bool:
+                got = await client.get_task(GetTaskRequest(id=task.id))
+                return got.status.state == A2AState.TASK_STATE_COMPLETED
+
+            await until(completed, timeout=ENDS)
+            got = await client.get_task(GetTaskRequest(id=task.id))
+            record = await stored(app, task.id, A2A_ANONYMOUS)
+        seen = posts(mock)
+    assert task.status.state == A2AState.TASK_STATE_WORKING
+    assert texts_of(got.status.message) == ["turn 1"]
+    assert record.state == TaskState.COMPLETED
+    assert len(seen) == 1
