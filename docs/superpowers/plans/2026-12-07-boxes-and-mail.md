@@ -133,6 +133,7 @@
     - It always `Inbox.ack`s the message, so it leaves the box.
     - If the task is still `SUBMITTED`, it fails it with `never picked up: <namespace>/<name>` (the display of `task.agent`).
     - Otherwise, or with no task record, it does nothing more (MAIL-5).
+    - *Amended by the final review:* it runs the compare-and-set first and acks the message only when the task was `SUBMITTED` (now failed), is terminal or is missing. It never acks while the task is `WORKING`: a taken message stays until its member acks it. A member that has left can't take, ack or reply (`MemberForbidden`, as `heartbeat`).
 11. **`check_inbox` (MBR-7)** reads the member's key and token from the MCP request's `Hotline-Member-Key` and `Hotline-Member-Token` headers, never from tool arguments, so a token never enters a model's context.
     - It returns `{messages: [...]}` as the take route does, and acks them in the same call: the tool's answer is the delivery.
     - It is listed only to a connection carrying `Hotline-Member-Key` (`HotlineVisibility`). Without the headers it is a refusal naming the two headers.
