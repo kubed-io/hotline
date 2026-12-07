@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A telemetry address (`TELEMETRY_PROFILES` or an OTLP endpoint) whose credentials end in `%40` instead of `@` is no longer shown in the log.
+- An A2A send whose client hangs up before its turn is queued ends its task as cancelled, so it no longer holds the conversation until it expires.
 
 ## [0.1.0] - 2026-12-02
 

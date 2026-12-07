@@ -15,13 +15,13 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.a2a import errors
 from kubed.hotline.backends import TurnResult
-from kubed.hotline.domain import TaskQuery, TaskState
+from kubed.hotline.domain import SendRequest, TaskQuery, TaskState
 from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import completed, pending, wire
-from tests.test_hub_cancel import held
+from tests.test_hub_cancel import hang_up, held, hung_up
 
 pytestmark = pytest.mark.unit
 
@@ -299,6 +299,37 @@ async def test_a_message_to_a_finished_task_is_32004(
     code, _ = error_of(await rpc(http, "SendMessage", params))
     assert code == -32602
     assert len(docket.added) == added
+
+
+async def test_a_hung_up_answer_reads_as_finished(
+    http, hub, docket, scripted, records, monkeypatch, racy
+) -> None:
+    """Review Focus 3: a client answered, then hung up before the turn was queued.
+    Its task ended cancelled, so the same answer again is -32004 in A2A's words, and
+    the conversation takes a new message at once."""
+    wire(docket, hub)
+    scripted.results = [asking("in_1"), completed("again")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    assert first["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    with monkeypatch.context() as patch:
+        reached = hung_up(patch, hub)
+        answer = SendRequest(to="assistant", task_id=first["id"], decision="approve")
+        send = asyncio.ensure_future(hub.send("a2a", answer, wait=0))
+        await hang_up(send, reached)
+    stored = await records.get(first["id"])
+    assert stored is not None and stored.state == TaskState.CANCELLED
+    params = message(decision(decision="approve"), taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32004,
+        f"Task '{first['id']}' is cancelled and takes no input. "
+        f"Send with message.contextId '{first['contextId']}' to start a new turn.",
+    )
+    follow = message({"text": "again"}, contextId=first["contextId"])
+    task = task_in(await rpc(http, "SendMessage", follow))
+    assert task["id"] != first["id"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert scripted.answered == []
+    assert scripted.sent == ["hello", "again"]
 
 
 async def test_context_id_continues_and_an_unknown_context_is_32602(

@@ -197,6 +197,21 @@ def _released(record: TaskRecord, runner: str) -> TaskRecord | None:
     return None
 
 
+def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
+    """The task's turn never ran, and the request whose user message is
+    ``message_id`` may end it: it is submitted or working, unclaimed or under
+    ``runner``, its latest user message is ``message_id`` (a turn another request
+    started is never ended), and that message's turn isn't marked sent (a sent turn's
+    outcome is unknown: it stays STA-11's, or the caller's cancel)."""
+    users = [m.message_id for m in old.messages if m.role == "user"]
+    return (
+        old.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        and old.runner_key in (None, runner)
+        and users[-1:] == [message_id]
+        and old.backend_state.get("sent_turn") != turn_of(old, message_id)
+    )
+
+
 def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
     """User message number ``number``'s text, and its decision's data when it is an
     answer."""
@@ -837,16 +852,35 @@ class Hub:
 
         A turn that can't be queued would never run, and its task would hold the
         conversation until it expired: the task is failed, best effort, and the
-        queue's error raised.
+        queue's error raised. A caller that hangs up before the turn is queued, inside
+        ``accept`` included, leaves it the same way: the task is ended, shielded, as
+        ``_ended`` says (cancelled by the caller, or failed while the server stops),
+        and the cancellation goes on. A turn a worker has claimed runs on, and one
+        queued anyway finds its task ended and sends nothing. Once the turn is queued,
+        a hang-up ends only the wait (A2A-10).
         """
-        a = await self.accept(caller, request, scope=scope)
-        if accepted is not None:
-            accepted(a.record)
-        task_id = a.record.task_id
+        # Minted first, as path A's carried id: a cancel inside ``accept`` still
+        # knows its task, and its own message.
+        request_id = new_id("tsk")
+        task_id = request.task_id or request_id
+        message_id = message_id_for(request_id)
         try:
-            await self.start(task_id, a.turn)
-        except Exception:
-            await self._unqueued(task_id)
+            a = await self.accept(caller, request, task_id=request_id, scope=scope)
+            if accepted is not None:
+                accepted(a.record)
+            try:
+                await self.start(task_id, a.turn)
+            except Exception:
+                await self._unqueued(task_id, message_id)
+                raise
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._end_unrun(
+                    task_id,
+                    message_id,
+                    self._ended(),
+                    "a hung-up send's task wasn't ended",
+                )
             raise
         deadline = monotonic() + self.clamp_wait(wait)
         record = a.record
@@ -862,22 +896,49 @@ class Hub:
             if record.state in SETTLED or monotonic() >= deadline:
                 return record
 
-    async def _unqueued(self, task_id: str) -> None:
-        """Fails a task whose turn couldn't be queued, while no runner has it and it
-        isn't terminal. A failure here is logged, redacted, and never raised: the
-        queue's error is the one the caller gets."""
+    async def _unqueued(self, task_id: str, message_id: str) -> None:
+        """Fails a task whose turn couldn't be queued (``_end_unrun``): the queue's
+        error is the one the caller gets."""
+        await self._end_unrun(
+            task_id,
+            message_id,
+            {"state": TaskState.FAILED, "status_message": NOT_QUEUED},
+            "it wasn't failed unqueued",
+        )
 
-        def fail(old: TaskRecord) -> TaskRecord | None:
-            if old.state in TERMINAL_STATES or old.runner_key is not None:
+    async def _end_unrun(
+        self,
+        task_id: str,
+        message_id: str,
+        ending: dict[str, object],
+        what: str,
+    ) -> TaskRecord | None:
+        """Writes ``ending`` on a path B task whose turn never ran, while ``_unsent``
+        holds with no runner: a turn a worker claimed is left to it, and a task
+        another request moved on, or that ended, is left as it is. An answer's take
+        kept the inputs it answered pending, for the backend: an ended task has none.
+
+        A failure is logged, redacted, and never raised: the caller's own error, or
+        its cancellation, is the one that goes on. Returns the task as written, or
+        None when nothing was (an id no key can hold included, for which the store
+        isn't asked)."""
+        if not is_key_safe(task_id):
+            return None
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _unsent(old, message_id, None)
+            if not wrote:
                 return None
-            return old.model_copy(
-                update={"state": TaskState.FAILED, "status_message": NOT_QUEUED}
-            )
+            return old.model_copy(update={**ending, "pending_inputs": []})
 
         try:
-            await self._records.update(task_id, fail)
-        except Exception as exc:  # noqa: BLE001 - the queue's error is raised instead
-            _log_failure(logging.WARNING, task_id, "it wasn't failed unqueued", exc)
+            stored = await self._records.update(task_id, end)
+        except Exception as exc:  # noqa: BLE001 - the caller's error is raised instead
+            _log_failure(logging.WARNING, task_id, what, exc)
+            return None
+        return stored if wrote else None
 
     async def get(
         self, caller: str, task_id: str, *, agent: str | None = None
@@ -984,13 +1045,7 @@ class Hub:
 
         def end(old: TaskRecord) -> TaskRecord | None:
             nonlocal wrote
-            users = [m.message_id for m in old.messages if m.role == "user"]
-            wrote = (
-                old.state in (TaskState.SUBMITTED, TaskState.WORKING)
-                and old.runner_key in (None, runner)
-                and users[-1:] == [message_id]
-                and old.backend_state.get("sent_turn") != turn_of(old, message_id)
-            )
+            wrote = _unsent(old, message_id, runner)
             if not wrote:
                 return None
             return old.model_copy(update={**self._ended(), "runner_key": None})
