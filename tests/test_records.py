@@ -145,12 +145,14 @@ async def test_progress_sets_the_message_only_while_working(records) -> None:
 async def test_records_expire(state) -> None:
     from kubed.hotline.hub import TaskRecords
 
-    records = await state(task_ttl=1, context_ttl=1).resolve(TaskRecords)
+    records = await state(
+        task_ttl=2, context_ttl=1, members={"undelivered_ttl": 1}
+    ).resolve(TaskRecords)
     t = task()
     await records.create(t)
     await records.put_context("alice", "assistant", "ctx_1", context())
     assert await records.get(t.task_id) == t
-    await asyncio.sleep(2.5)
+    await asyncio.sleep(3)
     assert await records.get(t.task_id) is None
     assert await records.context("alice", "assistant", "ctx_1") is None
 
@@ -162,7 +164,7 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
 
     from kubed.hotline.hub import TaskRecords
 
-    app = state(task_ttl=1, context_ttl=1)
+    app = state(task_ttl=2, context_ttl=1, members={"undelivered_ttl": 1})
     records = await app.resolve(TaskRecords)
     store = await app.resolve(Store)
     t = task()
@@ -174,7 +176,7 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
     assert await store.get(task_key(t.task_id)) is not None
     for key in keys:
         assert await store.get(key) is not None, key
-    await asyncio.sleep(2.5)
+    await asyncio.sleep(3)
     assert await store.get(task_key(t.task_id)) is None
     for key in keys:
         assert await store.get(key) is None, key

@@ -1,0 +1,850 @@
+"""The Members service: register, join, heartbeat, bind, leave, find (MBR-1, MBR-2,
+MBR-15 to MBR-17, MBR-20 to MBR-22, MAIL-15)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
+from pydantic import ValidationError
+
+from kubed.hotline.domain import (
+    Heartbeat,
+    InvalidRequest,
+    Joined,
+    MemberForbidden,
+    MemberNotFound,
+    NameTaken,
+    Registration,
+    slug_of,
+)
+from kubed.hotline.hub import MemberRecords, Members
+from kubed.hotline.hub import members as members_module
+from kubed.hotline.hub.member_records import presence_key
+
+pytestmark = pytest.mark.unit
+
+ENDS = 5.0
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(members_module, "BACKOFF", (0,) * members_module.ATTEMPTS)
+
+
+@pytest.fixture
+async def service(app) -> Members:
+    return await app.resolve(Members)
+
+
+def join(name: str = "code-1", namespace: str = "ops", **kw: Any) -> Registration:
+    return Registration(namespace=namespace, name=name, **kw)
+
+
+def session(
+    member_id: str = "claude:s1", namespace: str = "ops", **kw: Any
+) -> Registration:
+    return Registration(
+        namespace=namespace, member_id=member_id, harness="claude", **kw
+    )
+
+
+SECRET = "secret"
+BAD: list[dict[str, Any]] = [
+    {"namespace": "ops"},
+    {"namespace": "ops", "name": "a", "alias": "b"},
+    {"namespace": "ops", "member_id": "claude:s", "harness": "claude", "name": "a"},
+    {"namespace": "ops", "name": "Ops" + SECRET},
+    {"namespace": "ops", "name": "a/b" + SECRET},
+    {"namespace": "ops", "name": "a" * 65},
+    {"namespace": "Ops" + SECRET, "name": "a"},
+    {"namespace": "ops", "member_id": "claude:a b" + SECRET, "harness": "claude"},
+    {"namespace": "ops", "member_id": "agy:x" + SECRET, "harness": "claude"},
+    {"namespace": "ops", "member_id": "claude:" + "x" * 201, "harness": "claude"},
+    {"namespace": "ops", "member_id": "claude:s"},
+    {"namespace": "ops", "name": "a", "harness": "Claude" + SECRET},
+    {"namespace": "ops", "name": "a", "labels": {f"k{i}": SECRET for i in range(33)}},
+    {"namespace": "ops", "name": "a", "labels": {"-x" + SECRET: "v"}},
+    {"namespace": "ops", "name": "a", "labels": {"k": SECRET * 100}},
+    {"namespace": "ops", "name": "a", "labels": {"k" + SECRET: 5}},
+    {"namespace": "ops", "name": "a", "labels": {"k": "a\n" + SECRET}},
+    {"namespace": "ops", "name": "a", "status": "offline"},
+    {"namespace": "ops", "name": "a", SECRET: 1},
+    {"namespace": "ops", "name": "a", "title": "a\x07" + SECRET},
+]
+
+
+@pytest.mark.parametrize("fields", BAD)
+def test_a_bad_registration_is_refused_without_quoting(fields: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Registration(**fields)
+    assert SECRET not in str(caught.value)
+
+
+def test_heartbeat_is_strict() -> None:
+    with pytest.raises(ValidationError):
+        Heartbeat(status="offline")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Heartbeat(nope=1)  # type: ignore[call-arg]
+
+
+def test_slug_of() -> None:
+    assert slug_of("Fix the login bug!") == "fix-the-login-bug"
+    assert slug_of("!!!") == ""
+    assert len(slug_of("a" * 100)) == 64
+    assert not slug_of("a" * 63 + " b").endswith("-")
+
+
+async def test_join_holds_a_name_and_returns_credentials(service: Members) -> None:
+    labels = {"role": "code", "number": "245"}
+    got = await service.register(
+        Registration(namespace="selenium-flow", name="code-245", labels=labels)
+    )
+    assert isinstance(got, Joined)
+    assert got.address == "selenium-flow/code-245"
+    assert got.member_key.startswith("mbr_")
+    assert got.member_token.startswith("mtk_")
+    found = await service.find("selenium-flow", "code-245")
+    assert found is not None
+    assert found.online
+    assert found.record.status == "online"
+    assert found.record.labels == labels
+    assert found.record.joined is True
+    assert got.member_token not in found.record.model_dump_json()
+
+
+async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:
+    app = state(members={"ttl": 5, "join_ttl": 50})
+    service = await app.resolve(Members)
+    store = await app.resolve(Store)
+    seen: list[tuple[str, Any]] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        seen.append((key, kw.get("ttl")))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    got = await service.register(join())
+    assert (presence_key(got.member_key), 50) in seen
+    seen.clear()
+    await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    assert (presence_key(got.member_key), 5) in seen
+
+
+async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
+    first = await service.register(join(labels={"a": "1"}, member_id=None))
+    await service.heartbeat(first.member_key, first.member_token, Heartbeat())
+    # bind an id, then be replaced
+    await service.heartbeat(
+        first.member_key, first.member_token, Heartbeat(member_id="claude:s1")
+    )
+    second = await service.register(join(labels={"b": "2"}))
+    assert second.member_key == first.member_key
+    assert second.member_token != first.member_token
+    found = await service.find("ops", "code-1")
+    assert found is not None
+    assert found.record.labels == {"b": "2"}
+    assert found.record.member_id is None
+    assert await members.key_of_member_id("claude:s1") is None
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(first.member_key, first.member_token, Heartbeat())
+    await service.heartbeat(second.member_key, second.member_token, Heartbeat())
+
+
+async def test_register_derives_a_name(service) -> None:
+    got = await service.register(session("claude:a", title="Fix the login bug!"))
+    assert got.address == "ops/fix-the-login-bug"
+    plain = await service.register(session("claude:b"))
+    ns, name = plain.address.split("/")
+    assert ns == "ops"
+    assert name.startswith("claude-ops-") and len(name) == len("claude-ops-") + 4
+    empty = await service.register(
+        Registration(namespace="ops", member_id="agy:c", harness="agy", title="!!!")
+    )
+    assert empty.address.startswith("ops/agy-ops-")
+    again = await service.register(session("claude:d", title="Fix the login bug!"))
+    assert again.address.startswith("ops/fix-the-login-bug-")
+    assert len(again.address) == len("ops/fix-the-login-bug-") + 4
+    taken = await service.register(session("claude:e", alias="fix-the-login-bug-x"))
+    assert taken.address == "ops/fix-the-login-bug-x"
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:f", alias="fix-the-login-bug"))
+    same = await service.register(session("claude:a", alias="fix-the-login-bug"))
+    assert same.address == "ops/fix-the-login-bug"
+
+
+async def test_a_re_register_keeps_key_and_name_and_mints_a_token(service) -> None:
+    first = await service.register(session(title="Work"))
+    second = await service.register(session())
+    assert second.member_key == first.member_key
+    assert second.address == first.address
+    assert second.member_token != first.member_token
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(first.member_key, first.member_token, Heartbeat())
+    renamed = await service.register(session(alias="new-name"))
+    assert renamed.member_key == first.member_key
+    assert renamed.address == "ops/new-name"
+    assert await service.find("ops", "work") is None
+    member = await service.find("ops", "new-name")
+    assert member is not None and member.record.member_key == first.member_key
+    # the old name is free again
+    other = await service.register(session("claude:other", alias="work"))
+    assert other.address == "ops/work"
+
+
+async def test_a_configured_agents_name_is_taken(service) -> None:
+    for name in ("assistant", "reviewer"):
+        with pytest.raises(NameTaken):
+            await service.register(join(name, namespace="default"))
+        with pytest.raises(NameTaken):
+            await service.register(session("claude:s", namespace="default", alias=name))
+    assert (await service.register(join("assistant", namespace="ops"))).address == (
+        "ops/assistant"
+    )
+    derived = await service.register(
+        session("claude:t", namespace="default", title="assistant")
+    )
+    assert derived.address.startswith("default/assistant-")
+
+
+async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 60})
+    service = await app.resolve(Members)
+    got = await service.register(join())
+    await service.heartbeat(
+        got.member_key, got.member_token, Heartbeat(title="T", status="busy")
+    )
+    found = await service.find("ops", "code-1")
+    assert found is not None
+    assert (found.record.title, found.record.status, found.online) == (
+        "T",
+        "busy",
+        True,
+    )
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(1.2)
+    lapsed = await service.find("ops", "code-1")
+    assert lapsed is not None and not lapsed.online
+    await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    revived = await service.find("ops", "code-1")
+    assert revived is not None and revived.online
+    assert revived.record.title == "T"
+
+
+async def test_heartbeat_on_an_expired_record_is_not_found(
+    state, members: MemberRecords
+) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    service = await app.resolve(Members)
+    records = await app.resolve(MemberRecords)
+    got = await service.register(join())
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(2.3)
+    with pytest.raises(MemberNotFound):
+        await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    assert await records.get(got.member_key) is None
+    assert await records.present([got.member_key]) == [False]
+    assert await service.find("ops", "code-1") is None
+    with pytest.raises(MemberNotFound):
+        await service.heartbeat("mbr_unknown", "mtk_x", Heartbeat())
+    del members
+
+
+@pytest.mark.parametrize("which", ["none", "empty", "other"])
+async def test_heartbeat_with_the_wrong_or_no_token_is_forbidden(
+    service, which: str
+) -> None:
+    mine = await service.register(join())
+    other = await service.register(join("code-2"))
+    token = {"none": None, "empty": "", "other": other.member_token}[which]
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(mine.member_key, token, Heartbeat())
+    with pytest.raises(MemberForbidden):
+        await service.leave(mine.member_key, token)
+
+
+async def test_binding(service, members) -> None:
+    one = await service.register(join("one"))
+    two = await service.register(join("two"))
+    await service.heartbeat(
+        one.member_key, one.member_token, Heartbeat(member_id="claude:s1")
+    )
+    assert await members.key_of_member_id("claude:s1") == one.member_key
+    with pytest.raises(NameTaken):
+        await service.heartbeat(
+            two.member_key, two.member_token, Heartbeat(member_id="claude:s1")
+        )
+    await service.heartbeat(
+        one.member_key, one.member_token, Heartbeat(member_id="claude:s2")
+    )
+    assert await members.key_of_member_id("claude:s1") is None
+    assert await members.key_of_member_id("claude:s2") == one.member_key
+    reg = await service.register(session("claude:r"))
+    with pytest.raises(InvalidRequest):
+        await service.heartbeat(
+            reg.member_key, reg.member_token, Heartbeat(member_id="claude:other")
+        )
+    await service.heartbeat(
+        reg.member_key, reg.member_token, Heartbeat(member_id="claude:r")
+    )
+
+
+async def test_leave(service, members) -> None:
+    got = await service.register(join())
+    await service.leave(got.member_key, got.member_token)
+    found = await service.find("ops", "code-1")
+    assert found is not None
+    assert not found.online and found.record.left is True
+    assert await members.present([got.member_key]) == [False]
+    await service.leave(got.member_key, got.member_token)  # a second leave: a no-op
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    with pytest.raises(MemberNotFound):
+        await service.leave("mbr_unknown", got.member_token)
+    again = await service.register(join())
+    assert again.member_key == got.member_key
+    back = await service.find("ops", "code-1")
+    assert back is not None and back.record.left is False and back.online
+
+
+async def test_roster_is_newest_first_and_skips_expired_records(state) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    service = await app.resolve(Members)
+    old = await service.register(join("old"))
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(2.3)
+    await service.register(join("one"))
+    await service.register(join("two"))
+    names = [m.record.name for m in await service.roster()]
+    assert names == ["two", "one"]
+    assert old.member_key not in [m.record.member_key for m in await service.roster()]
+
+
+async def test_find_is_none_for_an_unknown_name(service) -> None:
+    assert await service.find("ops", "nobody") is None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_concurrent_joins_of_one_name_make_one_key(service, members) -> None:
+    async with asyncio.timeout(ENDS * 3):
+        got = await asyncio.gather(*(service.register(join()) for _ in range(12)))
+    assert {g.member_key for g in got} == {got[0].member_key}
+    key = got[0].member_key
+    works: list[bool] = []
+    for g in got:
+        try:
+            await service.heartbeat(key, g.member_token, Heartbeat())
+            works.append(True)
+        except MemberForbidden:
+            works.append(False)
+    assert works.count(True) == 1
+    assert [m.record.member_key for m in await service.roster()] == [key]
+    assert await members.key_of("ops", "code-1") == key
+
+
+@pytest.mark.usefixtures("racy")
+async def test_concurrent_registers_of_one_alias_leave_one_winner(
+    service, members
+) -> None:
+    async with asyncio.timeout(ENDS * 3):
+        got = await asyncio.gather(
+            *(
+                service.register(session(f"claude:s{i}", alias="the-one"))
+                for i in range(10)
+            ),
+            return_exceptions=True,
+        )
+    won = [g for g in got if isinstance(g, Joined)]
+    assert len(won) == 1
+    assert all(isinstance(g, NameTaken) for g in got if not isinstance(g, Joined))
+    roster = await service.roster()
+    assert [m.record.member_key for m in roster] == [won[0].member_key]
+    assert await members.key_of("ops", "the-one") == won[0].member_key
+
+
+@pytest.mark.usefixtures("racy")
+async def test_concurrent_registers_of_one_session_make_one_key(service) -> None:
+    async with asyncio.timeout(ENDS * 3):
+        got = await asyncio.gather(*(service.register(session()) for _ in range(8)))
+    assert len({g.member_key for g in got}) == 1
+    assert len({g.address for g in got}) == 1
+    assert len(await service.roster()) == 1
+
+
+async def test_a_join_of_a_held_name_leaves_no_orphan(service, members) -> None:
+    first = await service.register(join())
+    await service.register(join())
+    await service.register(join())
+    assert [m.record.member_key for m in await service.roster()] == [first.member_key]
+    assert await members.key_of("ops", "code-1") == first.member_key
+
+
+# -- deterministic interleavings: one call runs to completion inside another's step --
+
+
+def around(obj: Any, method: str, run: Any, *, after: bool = False, when: Any = None):
+    """The first matching call of ``obj.method`` runs ``run()`` to completion just
+    before it (or, with ``after``, just after it)."""
+    real = getattr(obj, method)
+    fired: list[int] = []
+
+    async def wrapper(*args: Any, **kw: Any) -> Any:
+        hit = not fired and (when is None or when(*args, **kw))
+        if hit:
+            fired.append(1)
+            if not after:
+                await run()
+        result = await real(*args, **kw)
+        if hit and after:
+            await run()
+        return result
+
+    setattr(obj, method, wrapper)
+
+
+def spy_writes(members: MemberRecords) -> list[str]:
+    """The key of every record ``members.write`` is given, candidates included."""
+    written: list[str] = []
+    real = members.write
+
+    async def write(record: Any) -> Any:
+        written.append(record.member_key)
+        return await real(record)
+
+    members.write = write  # type: ignore[method-assign]
+    return written
+
+
+async def test_a_leave_inside_a_heartbeat_leaves_no_present_left_member(
+    service, members
+) -> None:
+    got = await service.register(join())
+    around(members, "update", lambda: service.leave(got.member_key, got.member_token))
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    record = await members.get(got.member_key)
+    assert record is not None and record.left
+    assert await members.present([got.member_key]) == [False]
+
+
+async def test_a_leave_after_a_heartbeats_write_drops_the_presence(
+    service, members
+) -> None:
+    got = await service.register(join())
+    around(
+        members,
+        "set_presence",
+        lambda: service.leave(got.member_key, got.member_token),
+    )
+    await service.heartbeat(got.member_key, got.member_token, Heartbeat())
+    record = await members.get(got.member_key)
+    assert record is not None and record.left
+    assert await members.present([got.member_key]) == [False]
+
+
+async def test_a_stale_leave_cannot_end_a_newer_join(service, members) -> None:
+    first = await service.register(join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(join())
+
+    around(members, "update", second)
+    with pytest.raises(MemberForbidden):
+        await service.leave(first.member_key, first.member_token)
+    new = out["j"]
+    record = await members.get(new.member_key)
+    assert record is not None and not record.left
+    assert await members.present([new.member_key]) == [True]
+    await service.heartbeat(new.member_key, new.member_token, Heartbeat())
+
+
+async def test_a_join_between_a_stale_leaves_write_and_its_presence_drop(
+    service, members
+) -> None:
+    first = await service.register(join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(join())
+
+    around(members, "drop_presence", second)
+    await service.leave(first.member_key, first.member_token)
+    new = out["j"]
+    assert new.member_key == first.member_key
+    record = await members.get(new.member_key)
+    assert record is not None and not record.left
+    assert await members.present([new.member_key]) == [True]
+    await service.heartbeat(new.member_key, new.member_token, Heartbeat())
+
+
+async def test_a_join_between_a_stale_heartbeats_write_and_its_presence(
+    state,
+) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 60})
+    service = await app.resolve(Members)
+    members = await app.resolve(MemberRecords)
+    first = await service.register(join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(join())
+
+    around(members, "set_presence", second)
+    await service.heartbeat(first.member_key, first.member_token, Heartbeat())
+    new = out["j"]
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(1.2)  # past ttl: the join's own 60 s must still hold
+    assert await members.present([new.member_key]) == [True]
+
+
+async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(
+    service, members
+) -> None:
+    first = await service.register(join())
+
+    async def second() -> None:
+        await service.register(join())
+
+    around(members, "update", second)
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(
+            first.member_key, first.member_token, Heartbeat(member_id="claude:stale")
+        )
+    record = await members.get(first.member_key)
+    assert record is not None and record.member_id is None
+    assert await members.key_of_member_id("claude:stale") is None
+
+
+async def test_a_join_of_the_old_name_during_a_rename_keeps_the_old_name(
+    service, members
+) -> None:
+    first = await service.register(session(alias="old"))
+    out: dict[str, Joined] = {}
+
+    async def joiner() -> None:
+        out["j"] = await service.register(join("old"))
+
+    around(members, "update", joiner)  # between the new claim and the record write
+    renamed = await service.register(session(alias="new"))
+    joined = out["j"]
+    assert joined.address == "ops/old"
+    assert await members.key_of("ops", "old") == joined.member_key
+    record = await members.get(joined.member_key)
+    assert record is not None and record.name == "old" and record.joined
+    # the session got the name it asked for, under a key of its own
+    assert renamed.address == "ops/new"
+    assert renamed.member_key != joined.member_key
+    assert await members.key_of("ops", "new") == renamed.member_key
+    assert first.member_key == joined.member_key
+    await service.heartbeat(joined.member_key, joined.member_token, Heartbeat())
+
+
+async def test_a_join_between_a_registers_claim_and_write_wins_cleanly(
+    service, members
+) -> None:
+    out: dict[str, Joined] = {}
+
+    async def joiner() -> None:
+        out["j"] = await service.register(join("x"))
+
+    around(members, "update", joiner)
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:e", alias="x"))
+    joined = out["j"]
+    record = await members.get(joined.member_key)
+    assert record is not None and record.joined and record.name == "x"
+    assert await members.key_of("ops", "x") == joined.member_key
+    assert await members.key_of_member_id("claude:e") is None
+
+
+async def test_an_abandoned_registration_leaves_an_adopted_record(
+    service, members
+) -> None:
+    await service.register(join("taken"))
+    out: dict[str, Joined] = {}
+
+    async def adopter() -> None:
+        out["r2"] = await service.register(session("claude:m", alias="free"))
+
+    around(members, "claim_name", adopter, when=lambda ns, name, key: name == "taken")
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:m", alias="taken"))
+    adopted = out["r2"]
+    assert await members.get(adopted.member_key) is not None
+    assert await members.key_of_member_id("claude:m") == adopted.member_key
+    await service.heartbeat(adopted.member_key, adopted.member_token, Heartbeat())
+
+
+async def test_a_register_of_a_bound_joined_member_is_refused(service, members) -> None:
+    job = await service.register(join("code-245", namespace="selenium-flow"))
+    await service.heartbeat(
+        job.member_key, job.member_token, Heartbeat(member_id="claude:b")
+    )
+    before = await members.get(job.member_key)
+    with pytest.raises(NameTaken) as caught:
+        await service.register(session("claude:b", namespace="other", title="Some"))
+    assert "heartbeats with that member's token" in str(caught.value)
+    assert await members.get(job.member_key) == before
+    assert await members.key_of("selenium-flow", "code-245") == job.member_key
+    assert await members.key_of("other", "some") is None
+    await service.heartbeat(job.member_key, job.member_token, Heartbeat())
+    await service.leave(job.member_key, job.member_token)
+
+
+async def losers_leave_nothing(members: MemberRecords, written: list[str], winner: str):
+    for key in written:
+        if key != winner:
+            assert await members.get(key) is None, "a candidate record was left behind"
+
+
+async def test_a_join_that_loses_its_claim_adopts_the_winner_and_leaves_no_record(
+    service, members
+) -> None:
+    written = spy_writes(members)
+
+    async def rival() -> None:
+        await service.register(join())
+
+    around(members, "claim_name", rival)  # the rival wins before the first claims
+    got = await service.register(join())
+    assert len(written) == 2
+    assert await members.key_of("ops", "code-1") == got.member_key
+    assert [m.record.member_key for m in await service.roster()] == [got.member_key]
+    await losers_leave_nothing(members, written, got.member_key)
+
+
+async def test_a_join_whose_claim_is_won_is_a_holder_for_a_joiner_right_after(
+    service, members
+) -> None:
+    written = spy_writes(members)
+    out: dict[str, Joined] = {}
+
+    async def rival() -> None:
+        out["r"] = await service.register(join())
+
+    # The rival runs just after the first join's claim: its record must be there.
+    around(members, "claim_name", rival, after=True)
+    got = await service.register(join())
+    assert out["r"].member_key == got.member_key
+    assert len(written) == 1
+    assert [m.record.member_key for m in await service.roster()] == [got.member_key]
+
+
+async def test_a_session_that_loses_its_id_claim_adopts_the_winner(
+    service, members
+) -> None:
+    written = spy_writes(members)
+
+    async def rival() -> None:
+        await service.register(session())
+
+    around(members, "claim_member_id", rival)
+    got = await service.register(session())
+    assert await members.key_of_member_id("claude:s1") == got.member_key
+    assert len(await service.roster()) == 1
+    await losers_leave_nothing(members, written, got.member_key)
+
+
+async def test_a_session_whose_id_claim_is_won_is_a_holder_right_after(
+    service, members
+) -> None:
+    out: dict[str, Joined] = {}
+
+    async def rival() -> None:
+        out["r"] = await service.register(session())
+
+    around(members, "claim_member_id", rival, after=True)
+    got = await service.register(session())
+    assert out["r"].member_key == got.member_key
+    assert len(await service.roster()) == 1
+
+
+async def test_a_register_that_loses_its_alias_leaves_no_record(
+    service, members
+) -> None:
+    written = spy_writes(members)
+    won = await service.register(session("claude:a", alias="the-one"))
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:b", alias="the-one"))
+    assert len(written) == 2
+    await losers_leave_nothing(members, written, won.member_key)
+    assert await members.key_of_member_id("claude:b") is None
+
+
+@pytest.mark.parametrize("failing", ["claim_name", "claim_member_id"])
+@pytest.mark.parametrize("kind", ["join", "session"])
+async def test_a_claim_that_raises_leaves_no_record(
+    service, members, failing: str, kind: str
+) -> None:
+    if kind == "join" and failing == "claim_member_id":
+        pytest.skip("a join claims no id")
+    written = spy_writes(members)
+
+    async def boom(*args: Any, **kw: Any) -> Any:
+        raise StoreConflict("lost")
+
+    setattr(members, failing, boom)
+    reg = join() if kind == "join" else session()
+    with pytest.raises(StoreConflict):
+        await service.register(reg)
+    assert written
+    await losers_leave_nothing(members, written, "")
+
+
+async def test_a_busy_store_is_a_store_conflict_not_a_409(service, members) -> None:
+    await service.register(join())
+
+    async def boom(*args: Any, **kw: Any) -> Any:
+        raise StoreConflict("lost")
+
+    members.update = boom  # type: ignore[method-assign]
+    with pytest.raises(StoreConflict):
+        await service.register(join())
+
+
+async def test_an_explicit_configured_alias_is_refused_before_any_write(
+    service, members
+) -> None:
+    written = spy_writes(members)
+    with pytest.raises(NameTaken):
+        await service.register(
+            session("claude:q", namespace="default", alias="assistant")
+        )
+    assert written == []
+    assert await members.key_of_member_id("claude:q") is None
+
+
+async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    service = await app.resolve(Members)
+    records = await app.resolve(MemberRecords)
+    dead = await service.register(join("dead"))
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(2.3)
+    a = await service.register(join("a"))
+    await service.register(join("b"))
+    await service.register(join("a"))
+    assert [m.record.name for m in await service.roster()] == ["a", "b"]
+    assert await records.listing() == [
+        a.member_key,
+        (await service.find("ops", "b")).record.member_key,
+    ]
+    assert dead.member_key not in await records.listing()
+
+
+async def test_a_join_of_the_old_name_inside_a_rename_is_refused_not_taken(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+    seen: dict[str, Any] = {}
+
+    async def joiner() -> None:
+        # The record already says "new"; the claim on "old" is not yet released.
+        try:
+            await service.register(join("old"))
+        except StoreConflict as lost:
+            seen["error"] = lost
+
+    around(members, "release_name", joiner)
+    renamed = await service.register(session(alias="new"))
+    assert isinstance(seen.get("error"), StoreConflict)
+    record = await members.get(renamed.member_key)
+    assert record is not None
+    assert (record.name, record.member_id, record.joined) == (
+        "new",
+        "claude:s1",
+        False,
+    )
+    # the rename finished: "old" is free, and a join of it makes a key of its own
+    assert await members.key_of("ops", "old") is None
+    later = await service.register(join("old"))
+    assert later.member_key != renamed.member_key
+
+
+async def test_a_failed_release_of_the_old_name_is_retried_not_reported(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+    real = members.release_name
+    failures: list[int] = []
+
+    async def flaky(*args: Any, **kw: Any) -> Any:
+        if not failures:
+            failures.append(1)
+            raise StoreConflict("lost")
+        return await real(*args, **kw)
+
+    members.release_name = flaky  # type: ignore[method-assign]
+    renamed = await service.register(session(alias="new"))
+    assert renamed.address == "ops/new"
+    assert await members.key_of("ops", "old") is None
+    later = await service.register(join("old"))
+    assert later.member_key != renamed.member_key
+
+
+async def test_a_rename_that_cannot_release_never_reports_success(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+
+    async def broken(*args: Any, **kw: Any) -> Any:
+        raise StoreConflict("lost")
+
+    members.release_name = broken  # type: ignore[method-assign]
+    with pytest.raises(StoreConflict):
+        await service.register(session(alias="new"))
+
+
+async def test_a_register_whose_final_write_fails_leaves_no_record_or_claim(
+    service, members
+) -> None:
+    written = spy_writes(members)
+    real = members.update
+
+    async def down(*args: Any, **kw: Any) -> Any:
+        raise StoreUnavailable("down")
+
+    members.update = down  # type: ignore[method-assign]
+    with pytest.raises(StoreUnavailable):
+        await service.register(session("claude:m2", alias="m2"))
+    members.update = real  # type: ignore[method-assign]
+    assert written
+    await losers_leave_nothing(members, written, "")
+    assert await members.key_of("ops", "m2") is None
+    assert await members.key_of_member_id("claude:m2") is None
+    assert (await service.register(session("claude:m2", alias="m2"))).address == (
+        "ops/m2"
+    )
+
+
+async def test_a_stale_bind_does_not_lock_the_session_out(service, members) -> None:
+    job = await service.register(join())
+    await service.heartbeat(
+        job.member_key, job.member_token, Heartbeat(member_id="claude:x")
+    )
+
+    async def takeover() -> None:
+        await service.register(join())
+
+    # A takeover join lands inside a heartbeat that re-binds the id it already had.
+    around(members, "claim_member_id", takeover)
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(
+            job.member_key, job.member_token, Heartbeat(member_id="claude:x")
+        )
+    assert await members.key_of_member_id("claude:x") is None
+    got = await service.register(session("claude:x", title="Work"))
+    assert got.address == "ops/work"
+
+
+@pytest.mark.parametrize("key", ["a b", "\x00", "k" * 5000, "mbr_" + "a" * 31])
+async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
+    with pytest.raises(MemberNotFound) as lost:
+        await service.heartbeat(key, "t", Heartbeat())
+    assert str(lost.value) == "no such member"
+    with pytest.raises(MemberNotFound):
+        await service.leave(key, "t")

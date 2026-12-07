@@ -36,6 +36,10 @@ class AgentView(BaseModel):
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities
+    labels: dict[str, str] = Field(
+        description="A member's labels: shown, never a credential. Empty for a "
+        "configured agent."
+    )
 
     @classmethod
     def of(cls, card: AgentCard) -> AgentView:

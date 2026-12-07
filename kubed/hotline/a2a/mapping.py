@@ -21,13 +21,26 @@ AWAITING = (
     "{decision: approve | reject, inputId}."
 )
 JSON = "application/json"
+MAIL_EXTENSION = "https://github.com/kubed-io/hotline/wiki/Mail"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
 
 
 def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
-    wire."""
+    wire. A member's card declares the Mail extension with its labels and presence
+    (A2A-19); a configured agent's declares none."""
+    extensions = None
+    if card.kind == "member":
+        extensions = [
+            wire.AgentExtension(
+                uri=MAIL_EXTENSION,
+                params={
+                    "labels": dict(card.labels),
+                    "presence": "offline" if card.status == "offline" else "online",
+                },
+            )
+        ]
     return wire.AgentCard(
         name=card.title,
         description=card.description,
@@ -37,7 +50,11 @@ def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
                 url=f"{base_url}/agents/{card.namespace}/{card.name}/a2a"
             )
         ],
-        capabilities=wire.AgentCapabilities(streaming=True, push_notifications=False),
+        capabilities=wire.AgentCapabilities(
+            streaming=card.capabilities.streaming,
+            push_notifications=card.capabilities.push_notifications,
+            extensions=extensions,
+        ),
         skills=[
             wire.AgentSkill(
                 id=skill.id,

@@ -44,7 +44,7 @@ A2A 1.0 clients (HTTP/SSE) ──┘   (MCP + A2A) ├── GitHub Actions / CI
 
 ## 🚧 Project status
 
-**Epic 1 is built.** Hotline serves MCP and A2A 1.0 in front of the agents in its config, reaches them through its first backend, `openai_responses`, and keeps every task and conversation on one store: in memory, or on Redis for several replicas. Members, mail and more backends come next.
+**Epic 1 is built.** Hotline serves MCP and A2A 1.0 in front of the agents in its config, reaches them through its first backend, `openai_responses`, and keeps every task and conversation on one store: in memory, or on Redis for several replicas. Members' directory and identity are built too (`hotline member`); mail and more backends come next.
 
 The architecture and roadmap live in the [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) wiki page — new capabilities land incrementally as issues and PRs.
 
@@ -53,6 +53,11 @@ The architecture and roadmap live in the [Architecture](https://github.com/kubed
 - **MCP** at `/mcp`, or on stdio: the tools `list_agents`, `send_message` and `get_task`, and the `task://` and `card://` resources. A client picks a tool mode with `Hotline-Tools`: `directory` (the default), `agents` (a tool per agent) or `off`.
 - **A2A 1.0:** one Agent Card and one JSON-RPC endpoint per agent, at `/agents/{name}/.well-known/agent-card.json` and `/agents/{name}/a2a` for an agent in the `default` namespace, and `/agents/{namespace}/{name}/…` for one in any other. `/.well-known/agent-card.json` and `/a2a` serve the default agent: `a2a.default_agent`, or the sole agent when it's unset. With several agents and no `default_agent`, they answer 404.
 - **HTTP:** `GET /agents` (the roster as JSON), `/health`, and the OpenAPI document at `/openapi.yaml`.
+- **Members:** a session or a runner job joins the pool as `<namespace>/<name>` with `hotline member join`, and appears in `list_agents` and `GET /agents` (filter with `label=KEY=VALUE`) and as an Agent Card. `join` takes `--name`, `--namespace`, `--label KEY=VALUE`, `--harness` and `--env-file`; `heartbeat` and `leave` keep and end it. It reaches Hotline at `HOTLINE_URL` (`HOTLINE_TOKEN` as the gateway's bearer), or a Redis store directly (which needs the server's own config: `CONFIG_FILE`, or the same environment). Details are in the [wiki](https://github.com/kubed-io/hotline/wiki).
+
+```bash
+HOTLINE_URL=https://hotline.example.com hotline member join --name reviewer --label team=docs
+```
 
 ---
 

@@ -43,6 +43,7 @@ from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
+    AgentCard,
     ContextBusy,
     ContextNotFound,
     ContextRecord,
@@ -132,6 +133,7 @@ def _age(timestamp: str) -> float:
 
 
 NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
+MEMBER_MAIL = "'{agent}' is a member, and mail to members isn't served yet."
 DECISION_NEEDS_TASK = (
     "{decision} requires {task_id} for an input_required approval task."
 )
@@ -291,6 +293,7 @@ class Hub:
             HotlineError: one of MCP-9's refusals, by its type.
         """
         card = await self.directory.require(request.to, scope=scope)
+        self._refuse_member(card)
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
@@ -301,6 +304,13 @@ class Hub:
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
         return await self._open(caller, agent, shown, request, message_id, task_id)
+
+    def _refuse_member(self, card: AgentCard) -> None:
+        """Mail to a member isn't served yet: #15 replaces this with its delivery."""
+        if card.kind == "member":
+            raise InvalidRequest.worded(
+                MEMBER_MAIL, agent=display(card.namespace, card.name)
+            )
 
     async def _answer(
         self, caller: str, agent: str, request: SendRequest, message_id: str

@@ -38,9 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /agents` lists every agent's card, and filters by `namespace` and `status`.
 - The OpenAPI document names its server, description and MIT license, and the config's JSON Schema has an `$id`.
 - `SendStreamingMessage` honours `configuration.historyLength`, and `ListTasks` filters by `statusTimestampAfter`.
+- `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
+- `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
+- Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence; `GET /agents` filters by `label=KEY=VALUE`.
+- The `members` config section: `ttl`, `join_ttl`, `undelivered_ttl` and the names of `namespaces`.
 
 ### Changed
 
+- A config whose `hub.task_ttl` is at or below `members.undelivered_ttl` (default 43200) no longer loads.
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.

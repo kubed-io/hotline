@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 
 
 NAMESPACE = Param("namespace", in_="query", description="Only this namespace's agents.")
+LABEL = Param(
+    "label",
+    in_="query",
+    description="KEY=VALUE, repeatable; every pair must match, a key once (else 400).",
+)
 STATUS = Param(
     "status",
     in_="query",
@@ -33,16 +38,17 @@ def register(mcp: QuickMCP) -> None:
         "GET",
         "/agents",
         response=AgentList,
-        parameters=[NAMESPACE, STATUS],
+        parameters=[NAMESPACE, STATUS, LABEL],
         errors={400: "A filter's value isn't one this route takes."},
         tags=["agents"],
         public=True,
     )
     async def agents(request: Request) -> Response:
-        """Every agent's card, filtered by namespace and status.
+        """Every agent's card, filtered by namespace, status and label.
 
         Whatever its status, unless `status` says otherwise: what `list_agents`
-        returns.
+        returns. Members follow the configured agents; `label` keeps the members with
+        every pair.
         """
         status = request.query_params.get("status", "all")
         if status not in get_args(STATUS.schema):
@@ -53,9 +59,20 @@ def register(mcp: QuickMCP) -> None:
                 },
                 status_code=400,
             )
+        labels: dict[str, str] = {}
+        for pair in request.query_params.getlist("label"):
+            key, equals, value = pair.partition("=")
+            if not equals or not key or key in labels:
+                return JSONResponse(
+                    {"error": "invalid_request", "detail": "label must be KEY=VALUE."},
+                    status_code=400,
+                )
+            labels[key] = value
         hub = await mcp.resolve(Hub)
         cards = await hub.directory.cards(
-            status=status, namespace=request.query_params.get("namespace")
+            status=status,
+            namespace=request.query_params.get("namespace"),
+            labels=labels,
         )
         body = AgentList(agents=[AgentView.of(card) for card in cards])
         return JSONResponse(body.model_dump(mode="json"))

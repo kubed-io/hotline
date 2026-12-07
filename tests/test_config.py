@@ -392,8 +392,11 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
 def test_each_item_reads_its_env_var_and_its_flag(
     env: str, arg: str, section: str, field: str, raw: str, value: Any
 ) -> None:
-    assert getattr(getattr(load(environ={env: raw}), section), field) == value
-    assert getattr(getattr(load([arg, raw]), section), field) == value
+    # members.undelivered_ttl must stay under hub.task_ttl (CFG-13), so a small
+    # task_ttl is loaded with a smaller one beside it.
+    beside = {"MEMBERS_UNDELIVERED_TTL": "1"}
+    assert getattr(getattr(load(environ={env: raw, **beside}), section), field) == value
+    assert getattr(getattr(load([arg, raw], beside), section), field) == value
 
 
 def test_a_flag_beats_env_beats_the_file(tmp_path) -> None:

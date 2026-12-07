@@ -90,10 +90,12 @@ paths:
   /agents:
     get:
       operationId: agents
-      summary: Every agent's card, filtered by namespace and status.
+      summary: Every agent's card, filtered by namespace, status and label.
       description: 'Whatever its status, unless `status` says otherwise: what `list_agents`
 
-        returns.'
+        returns. Members follow the configured agents; `label` keeps the members with
+
+        every pair.'
       tags:
       - agents
       parameters:
@@ -114,9 +116,15 @@ paths:
           - offline
           - all
           type: string
+      - name: label
+        in: query
+        required: false
+        description: KEY=VALUE, repeatable; every pair must match, a key once (else 400).
+        schema:
+          type: string
       responses:
         '200':
-          description: Every agent's card, filtered by namespace and status.
+          description: Every agent's card, filtered by namespace, status and label.
           content:
             application/json:
               schema:
@@ -335,6 +343,136 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+  /members/register:
+    post:
+      operationId: register_member
+      summary: Joins a name, or registers a session with its `member_id`.
+      description: 'Every call mints a new token and returns it once; a holder of the name, or an
+
+        earlier registration of the session, keeps its `member_key` and loses its
+
+        token. Without `member_id` it is a join and `name` is required; with one,
+
+        `harness` is required and `alias` optional.'
+      tags:
+      - members
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Registration'
+      responses:
+        '200':
+          description: Joins a name, or registers a session with its `member_id`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Joined'
+        '400':
+          description: The body isn't a join or a registration.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The name is taken, or the member_id is a joined member's.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}:
+    delete:
+      operationId: leave
+      summary: 'Ends a member''s presence. Idempotent: leaving again is a 204.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      responses:
+        '204':
+          description: The member has left; a second leave is the same.
+        '403':
+          description: The token is missing, wrong or superseded.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, or its record expired.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/heartbeat:
+    post:
+      operationId: heartbeat
+      summary: Refreshes a member's presence, and may change its title, status or binding.
+      description: The body may be empty. A lapsed presence is revived while the record lives.
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Heartbeat'
+      responses:
+        '204':
+          description: The presence is refreshed.
+        '400':
+          description: The body isn't a heartbeat.
+          content:
+            application/json:
+              schema: *id001
+        '403':
+          description: The token is missing, wrong or superseded, or the member left.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, or its record expired.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: That member_id is bound to another member.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -440,6 +578,32 @@ components:
       - skills
       title: AgentCard
       type: object
+    AgentExtension:
+      properties:
+        uri:
+          title: Uri
+          type: string
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Description
+        required:
+          default: false
+          title: Required
+          type: boolean
+        params:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          title: Params
+      required:
+      - uri
+      title: AgentExtension
+      type: object
     AgentInterface:
       properties:
         url:
@@ -503,6 +667,12 @@ components:
           type: array
         capabilities:
           $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentCapabilities'
+        labels:
+          additionalProperties:
+            type: string
+          description: 'A member''s labels: shown, never a credential. Empty for a configured agent.'
+          title: Labels
+          type: object
       required:
       - namespace
       - name
@@ -512,6 +682,7 @@ components:
       - status
       - skills
       - capabilities
+      - labels
       title: AgentView
       type: object
     ComponentFailed:
@@ -670,6 +841,14 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
+        members:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Members
         TasksComponent:
           anyOf:
           - additionalProperties: true
@@ -679,6 +858,51 @@ components:
           default: null
           title: Taskscomponent
       title: HealthComponents
+      type: object
+    Heartbeat:
+      additionalProperties: false
+      description: What a heartbeat may change; nothing given changes nothing but the presence.
+      properties:
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Title
+        status:
+          anyOf:
+          - enum:
+            - online
+            - busy
+            type: string
+          - type: 'null'
+          default: null
+          title: Status
+        member_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Member Id
+      title: Heartbeat
+      type: object
+    Joined:
+      description: 'What a register or join answers: the key, the token (once) and the address.'
+      properties:
+        member_key:
+          title: Member Key
+          type: string
+        member_token:
+          title: Member Token
+          type: string
+        address:
+          title: Address
+          type: string
+      required:
+      - member_key
+      - member_token
+      - address
+      title: Joined
       type: object
     JsonRpcError:
       properties:
@@ -788,6 +1012,67 @@ components:
       - components
       title: Ready
       type: object
+    Registration:
+      additionalProperties: false
+      description: 'A join or a session''s registration (MBR-3, MBR-20). Without ``member_id`` it is
+
+        a join: ``name`` is required and ``alias`` refused. With one it is a session
+
+        registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
+
+        Every refusal''s text is fixed: it quotes nothing the client sent.'
+      properties:
+        member_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Member Id
+        harness:
+          anyOf:
+          - pattern: ^[a-z][a-z0-9-]{0,31}$
+            type: string
+          - type: 'null'
+          default: null
+          title: Harness
+        namespace:
+          pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
+          title: Namespace
+          type: string
+        name:
+          anyOf:
+          - pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
+            type: string
+          - type: 'null'
+          default: null
+          title: Name
+        alias:
+          anyOf:
+          - pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
+            type: string
+          - type: 'null'
+          default: null
+          title: Alias
+        title:
+          default: ''
+          title: Title
+          type: string
+        status:
+          default: online
+          enum:
+          - online
+          - busy
+          title: Status
+          type: string
+        labels:
+          additionalProperties:
+            type: string
+          title: Labels
+          type: object
+      required:
+      - namespace
+      title: Registration
+      type: object
     Started:
       description: Whether every component has started.
       properties:
@@ -840,6 +1125,14 @@ components:
           default: false
           title: Pushnotifications
           type: boolean
+        extensions:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/AgentExtension'
+            type: array
+          - type: 'null'
+          default: null
+          title: Extensions
       title: AgentCapabilities
       type: object
     kubed__hotline__a2a__wire__AgentSkill:

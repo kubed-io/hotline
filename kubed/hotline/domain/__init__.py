@@ -27,6 +27,9 @@ from .errors import (
     HotlineError,
     InvalidRequest,
     InvalidSelection,
+    MemberForbidden,
+    MemberNotFound,
+    NameTaken,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
@@ -36,6 +39,17 @@ from .errors import (
     Words,
 )
 from .ids import new_id, utc_now
+from .members import (
+    Heartbeat,
+    Joined,
+    MemberRecord,
+    MemberStatus,
+    Registration,
+    hash_token,
+    new_token,
+    slug_of,
+    token_matches,
+)
 from .records import ContextRecord, TaskPage, TaskRecord
 from .selection import EVERY, AgentTool, Selection, SelectionItem
 from .states import (
@@ -67,12 +81,20 @@ __all__ = [
     "Decision",
     "DecisionRequired",
     "Given",
+    "Heartbeat",
     "HotlineError",
     "InvalidRequest",
     "InvalidSelection",
+    "Joined",
+    "MemberForbidden",
+    "MemberNotFound",
+    "MemberRecord",
+    "MemberStatus",
     "Message",
+    "NameTaken",
     "Part",
     "PendingInput",
+    "Registration",
     "Selection",
     "SelectionItem",
     "SendRequest",
@@ -89,6 +111,10 @@ __all__ = [
     "WatchStopped",
     "Words",
     "agent_message",
+    "hash_token",
     "new_id",
+    "new_token",
+    "slug_of",
+    "token_matches",
     "utc_now",
 ]

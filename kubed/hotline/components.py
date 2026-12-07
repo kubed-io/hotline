@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from kubed.mcp import Component
 from pydantic import BaseModel
 
-from .config import A2ASettings, HotlineConfig, HubSettings, display
+from .config import A2ASettings, HotlineConfig, HubSettings, MembersSettings, display
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -139,6 +139,20 @@ class McpComponent(Component):
         mcp.add_middleware(HotlineVisibility(lambda: mcp.resolve(Directory)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
+
+
+class MembersComponent(Component):
+    """The members' directory (CFG-13): its config section and its control plane."""
+
+    section = MembersSettings
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .http import members
+        from .hub import MemberRecords, Members
+
+        mcp.singleton(MemberRecords)
+        mcp.singleton(Members)
+        members.register(mcp)
 
 
 class TasksComponent(Component):
