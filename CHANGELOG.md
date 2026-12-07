@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.
+- A2A errors name A2A's fields and methods (`message.contextId`, `inputId`, `SendMessage`, `GET /agents`, `pageToken`), never MCP's.
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.

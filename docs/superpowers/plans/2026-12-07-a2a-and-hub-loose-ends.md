@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Close #39's deferred gaps (#42). Each door words the hub's refusals in its own terms. A path B send whose caller hangs up before its turn is queued no longer strands its task. A2A streams end on a closed bus instead of spinning. `historyLength` (streaming) and `statusTimestampAfter` (`ListTasks`) are honoured. A message to a finished task is -32004. The route test reads only operations.
+**Goal:** Close #39's deferred gaps (#42). Each door words the hub's refusals in its own terms. A path B send whose caller hangs up before its turn is queued no longer strands its task. No wait spins on a closed bus: an A2A stream ends naming the task to poll, and a blocking send returns the task as it is. `historyLength` (streaming) and `statusTimestampAfter` (`ListTasks`) are honoured. A message to a finished task is -32004. The route test reads only operations.
 
 **Architecture:**
 - **The words, not the rules, move to the doors.** A `HotlineError` built with `worded(template, **values)` keeps its template. `str()` renders it in MCP's words, so MCP doesn't change. `a2a.errors.refusals` renders it in A2A's.
 - **The rest are local fixes:**
   - `Hub.send` handles its own cancellation, shielded, as `Hub.abandon` does for path A;
-  - `a2a.service.frames` times its waits;
+  - `TaskRecords.wait` tells a closed bus from a wait that ran out;
   - two request fields reach the hub;
   - one new `TaskNotAcceptingInput` subclass;
   - one test helper.
@@ -122,15 +122,24 @@ class Given:
   - If the enqueue landed anyway, the queued claim finds the task terminal and sends nothing (`_released` → the claim returns).
   - If a worker already claimed it, `runner_key` is set, so `_end_unrun` writes nothing and the turn runs on.
 
-### 3. `frames` on a closed bus (accepted)
+### 3. No wait spins on a closed bus (accepted; widened by Dr K)
 
-**Found:** on a closed bus, kubed-mcp 0.10's `Bus.wait_for` returns None at once. `records.wait` then re-reads the unchanged record, and `frames` yields a keep-alive and loops with no wait.
+**Found:**
+- On a closed bus, kubed-mcp 0.10.2's `Bus.wait_for` returns None at once (`if self._closed: return None`, read in the installed source). Bus has no public `closed`.
+- `records.wait` then re-reads the unchanged record, and `frames` yields a keep-alive and loops with no wait.
+- **Two more loops spin the same way (Found in planning; added by Dr K, 2026-12-07 00:56):**
+  - `Hub.send`'s wait after `start` loops until `hub.max_wait` runs out.
+  - `mcp/tools.py`'s `deliver` path A redelivery wait (`while record.state == WORKING`) loops with no limit.
 
-**Decided:**
-- `frames` takes `started = monotonic()` before each `hub.wait`.
-- A woken record with the same `version` is still a keep-alive when the wait took at least `KEEPALIVE / 2`.
-- When it took less, the bus is closed. `frames` logs one WARNING (`task %s: the bus closed under a stream; ending it`) and raises `A2AError(INTERNAL_ERROR, POLL_STOPPED.format(task_id=record.task_id))`, with `POLL_STOPPED = "Hotline stopped watching the task; poll GetTask with id '{task_id}'."` in `a2a/errors.py`.
-- That error passes through `refusals` unchanged, and `rpc._events` sends it as the stream's last event (A2A-10). It is #35's wording: the task exists, so it names how to poll it.
+**Decided: one guard, in `TaskRecords.wait`, which all three loops go through.**
+- It takes `started = monotonic()` before `Bus.wait_for`. A None from the bus in under half the `timeout`, with the record unchanged (same `version`, not settled), means the bus is closed: it raises `WatchStopped`.
+- `WatchStopped(Exception)` lives in `domain/errors.py`. It is not a `HotlineError`, because it refuses nothing: "the bus closed under a wait, and no change will wake it again".
+- `Hub.wait` lets it through. Each caller of a wait decides what it means:
+  - **`frames`** logs one WARNING (`task %s: the bus closed under a stream; ending it`) and raises `A2AError(INTERNAL_ERROR, POLL_STOPPED.format(task_id=record.task_id))`, with `POLL_STOPPED = "Hotline stopped watching the task; poll GetTask with id '{task_id}'."` in `a2a/errors.py`. That error passes through `refusals` unchanged, and `rpc._events` sends it as the stream's last event (A2A-10). It is #35's wording: the task exists, so it names how to poll it.
+  - **`Hub.send`** logs the same WARNING and returns the task as it is, as a wait that ran out does (MCP-13). MCP's caller gets `STILL_WORKING`; A2A's blocking `SendMessage` gets the working task.
+  - **`deliver`'s redelivery wait** returns the task as it is, so its caller gets `STILL_WORKING` with the task to poll.
+  - **Every other caller** of `Hub.wait` (`get_task`'s single wait, and any the Task 4 run finds by `grep -rn "\.wait(" kubed/`) returns the record as it read it, as a timeout does.
+- A wait whose `timeout` is 0 never raises: half of nothing is nothing.
 
 ### 4. The two ignored fields (ruling: yes)
 
@@ -363,18 +372,26 @@ class Given:
 - [ ] **Step 5: Checks.** Run `ruff check .`, `pytest` (with the Redis env if one is at hand), both `--check`s and the Redocly lint.
 - [ ] **Step 6: Commit.** `fix(hub): a path B send hung up before its turn is queued ends its task, shielded`
 
-### Task 4: A stream ends on a closed bus
+### Task 4: No wait spins on a closed bus
 
 **Files:**
-- Modify: `kubed/hotline/a2a/service.py` (`frames`), `kubed/hotline/a2a/errors.py` (`POLL_STOPPED`)
-- Test: `tests/test_a2a_stream.py`
+- Modify:
+  - `kubed/hotline/domain/errors.py`, `kubed/hotline/domain/__init__.py` (`WatchStopped`);
+  - `kubed/hotline/hub/records.py` (`wait`'s guard);
+  - `kubed/hotline/hub/hub.py` (`send`'s wait loop);
+  - `kubed/hotline/mcp/tools.py` (`deliver`'s redelivery wait, `get_task`'s wait);
+  - `kubed/hotline/a2a/service.py` (`frames`), `kubed/hotline/a2a/errors.py` (`POLL_STOPPED`).
+- Test: `tests/test_records.py`, `tests/test_hub_turns.py`, `tests/test_tools.py`, `tests/test_a2a_stream.py`
 - Wiki (`issue-42`): A2A-10's closed-bus sentence and the `server.graceful_timeout` note (item 6).
 
 **Interfaces:**
-- Produces: `a2a.errors.POLL_STOPPED`.
+- Produces: `domain.WatchStopped`, `a2a.errors.POLL_STOPPED`.
 - `frames`' signature is unchanged here; Task 5 adds `history_length`.
 
-- [ ] **Step 1: Write the failing tests.**
+- [ ] **Step 1: Write the failing tests.** Every closed bus is `monkeypatch.setattr(Bus, "wait_for", closed)`, where `async def closed(self, *args, **kwargs): return None` is what a closed bus answers.
+  - `tests/test_records.py::test_a_wait_on_a_closed_bus_raises_watch_stopped` (`engine`): a `submitted` task, `wait(..., timeout=ENDS)` raises `WatchStopped` well within `ENDS`; with `timeout=0` it returns the record.
+  - `tests/test_hub_turns.py::test_a_send_on_a_closed_bus_returns_the_task_as_it_is`: `hub.send(..., wait=ENDS)` with `docket` not wired returns the `submitted` task within `ENDS`, and one WARNING names it.
+  - `tests/test_tools.py::test_a_redelivered_turn_on_a_closed_bus_is_still_working`: path A's redelivery (the task `working` under another runner, as #35's redelivery test sets it) returns `STILL_WORKING` within `ENDS`.
   - `test_a_closed_bus_ends_the_stream` (`docket` not wired, so the task stays `submitted`):
     - `monkeypatch.setattr(Bus, "wait_for", closed)`, where `async def closed(self, *args, **kwargs): return None` is what a closed bus answers (kubed-mcp 0.10);
     - `rpc(client, "SendStreamingMessage", message())` returns within `ENDS`;
@@ -387,12 +404,12 @@ class Given:
     - the stream's last event is a `TASK_STATE_COMPLETED` status update, and no event is an error.
     - This is the one assertion on timing: a live wait runs its whole timeout.
   - `test_keep_alive` passes unchanged.
-- [ ] **Step 2: Run them.** Run `pytest tests/test_a2a_stream.py -v`. Expected: the closed-bus tests FAIL by timing out on `ENDS` (the spin).
-- [ ] **Step 3: Implement** per Design §3. `from time import monotonic`, and a module `log = logging.getLogger(__name__)`.
+- [ ] **Step 2: Run them.** Run `pytest tests/test_records.py tests/test_hub_turns.py tests/test_tools.py tests/test_a2a_stream.py -v`. Expected: the closed-bus tests FAIL, by `WatchStopped` not existing or by timing out on `ENDS` (the spin).
+- [ ] **Step 3: Implement** per Design §3. `from time import monotonic` in `records.py`, and a module `log = logging.getLogger(__name__)` in `service.py`. `grep -rn "\.wait(" kubed/` lists every caller of a wait; each one handles `WatchStopped` as §3 says.
 - [ ] **Step 4: Run them.** Run the Step 2 command, then `pytest tests/test_a2a_conformance.py tests/test_e2e.py -v`. Expected: PASS.
 - [ ] **Step 5: Docs.** Wiki A2A-10: the closed-bus sentence and the `server.graceful_timeout` note, per Design "Docs". The README line is already there (Design §6).
 - [ ] **Step 6: Checks.** Run `ruff check .`, `pytest`, both `--check`s and the Redocly lint.
-- [ ] **Step 7: Commit.** `fix(a2a): a stream ends, naming the task to poll, when the bus closes under it`
+- [ ] **Step 7: Commit.** `fix: no wait spins on a closed bus; a stream ends naming the task to poll`
 
 ### Task 5: `historyLength` on the streaming send, `statusTimestampAfter` on `ListTasks`
 

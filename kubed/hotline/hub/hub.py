@@ -48,6 +48,7 @@ from ..domain import (
     ContextRecord,
     DataPart,
     DecisionRequired,
+    Given,
     InvalidRequest,
     Message,
     Part,
@@ -128,19 +129,38 @@ def _age(timestamp: str) -> float:
     return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
 
+NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
+DECISION_NEEDS_TASK = (
+    "{decision} requires {task_id} for an input_required approval task."
+)
+NO_INPUT = (
+    "Task '{task}' is {state} and takes no input. "
+    "Send with {context} to start a new turn."
+)
+NOT_ONE_PENDING = (
+    "Task '{task}' has pending inputs {pending}: pass {input_id}, one of them."
+)
+ANSWER_WITH_DECISION = (
+    "Task '{task}' is waiting on input {pending}: answer it with {decision}."
+)
+NO_CONTEXT = (
+    "Context '{context}' not found for agent '{agent}'; "
+    "omit {context_id} to start a new conversation."
+)
+
+
 def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
-    return TaskNotAcceptingInput(
-        f"Task '{record.task_id}' is {record.state} and takes no input. "
-        f"Send with context_id='{record.context_id}' to start a new turn."
+    return TaskNotAcceptingInput.worded(
+        NO_INPUT,
+        task=record.task_id,
+        state=f"{record.state}",
+        context=Given("context_id", record.context_id),
     )
 
 
 def _not_pending(record: TaskRecord) -> InvalidRequest:
     pending = ", ".join(p.input_id for p in record.pending_inputs)
-    return InvalidRequest(
-        f"Task '{record.task_id}' has pending inputs {pending}: "
-        "pass input_id, one of them."
-    )
+    return InvalidRequest.worded(NOT_ONE_PENDING, task=record.task_id, pending=pending)
 
 
 def _secrets_of(line: Line) -> list[str]:
@@ -256,13 +276,9 @@ class Hub:
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
-            raise InvalidRequest(
-                "send_message needs a message, or a decision with task_id."
-            )
+            raise InvalidRequest.worded(NO_MESSAGE)
         if request.decision is not None and request.task_id is None:
-            raise InvalidRequest(
-                "decision requires task_id for an input_required approval task."
-            )
+            raise InvalidRequest.worded(DECISION_NEEDS_TASK)
         message_id = message_id_for(task_id)
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
@@ -283,9 +299,8 @@ class Hub:
             raise _no_input(record)
         pending = [p.input_id for p in record.pending_inputs]
         if request.decision is None:
-            raise DecisionRequired(
-                f"Task '{task_id}' is waiting on input {', '.join(pending)}: "
-                "answer it with decision."
+            raise DecisionRequired.worded(
+                ANSWER_WITH_DECISION, task=task_id, pending=", ".join(pending)
             )
         input_id = request.input_id
         if input_id is None and len(pending) == 1:
@@ -407,10 +422,7 @@ class Hub:
             else None
         )
         if ctx is None:
-            raise ContextNotFound(
-                f"Context '{context_id}' not found for agent '{shown}'; "
-                "omit context_id to start a new conversation."
-            )
+            raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
         busy = await self._busy(ctx, own=own)
         if busy is not None:
             raise _context_busy(context_id, *busy)

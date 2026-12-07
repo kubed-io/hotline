@@ -27,6 +27,9 @@ from ..domain import (
     utc_now,
 )
 
+# The refusal of a page token, in Words' placeholders.
+NOT_OUR_TOKEN = "{page_token} is not one this server issued"
+
 # How many entries an index keeps (STA-1).
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
@@ -80,7 +83,7 @@ def _after(token: str) -> tuple[str, str]:
         or len(key) != 2
         or not all(isinstance(part, str) for part in key)
     ):
-        raise InvalidRequest("page_token is not one this server issued")
+        raise InvalidRequest.worded(NOT_OUR_TOKEN)
     return key[0], key[1]
 
 

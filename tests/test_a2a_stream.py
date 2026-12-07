@@ -251,7 +251,7 @@ async def test_a_streaming_refusal_is_plain_json(app, hub, docket, scripted) -> 
         "error": {
             "code": -32602,
             "message": "Context 'ctx_missing' not found for agent 'assistant'; "
-            "omit context_id to start a new conversation.",
+            "omit message.contextId to start a new conversation.",
         },
     }
     assert docket.added == []

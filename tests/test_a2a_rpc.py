@@ -508,8 +508,8 @@ async def test_list_tasks_with_an_empty_context_id_has_no_filter(http, hub) -> N
 
 
 async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:
-    code, _ = error_of(await rpc(http, "ListTasks", {"pageToken": "bm90IG91cnM="}))
-    assert code == -32602
+    answer = await rpc(http, "ListTasks", {"pageToken": "bm90IG91cnM="})
+    assert error_of(answer) == (-32602, "pageToken is not one this server issued")
 
 
 # --- CancelTask (A2A-14) ---

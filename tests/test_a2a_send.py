@@ -200,6 +200,33 @@ async def test_a_send_stops_at_input_required(http, hub, docket, scripted) -> No
     assert [d["inputId"] for d in data] == ["call-1"]
 
 
+async def test_an_answer_without_a_decision_names_the_decision_part(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [asking("call-1")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    params = message({"text": "yes"}, taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32602,
+        f"Task '{first['id']}' is waiting on input call-1: "
+        "answer it with a decision data part.",
+    )
+
+
+async def test_a_decision_for_an_input_not_pending_names_input_id(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [asking("a", "b")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    params = message(decision(decision="approve"), taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32602,
+        f"Task '{first['id']}' has pending inputs a, b: pass inputId, one of them.",
+    )
+
+
 @pytest.mark.parametrize(
     ("given", "answered"),
     [
@@ -270,7 +297,7 @@ async def test_context_id_continues_and_an_unknown_context_is_32602(
     assert error_of(await rpc(http, "SendMessage", unknown)) == (
         -32602,
         "Context 'ctx_missing' not found for agent 'assistant'; "
-        "omit context_id to start a new conversation.",
+        "omit message.contextId to start a new conversation.",
     )
     assert scripted.sent == ["hello", "again"]
 
@@ -322,15 +349,15 @@ async def test_an_empty_context_or_task_id_is_unset(
             ONE_DECISION,
             id="two-decisions",
         ),
-        # The hub's own texts (MCP-9), which name MCP's arguments.
+        # The hub's own texts (MCP-9), in A2A's words.
         pytest.param(
             {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": []}},
-            "send_message needs a message, or a decision with task_id.",
+            "SendMessage needs a message, or a decision with message.taskId.",
             id="no-parts",
         ),
         pytest.param(
             message(decision(decision="approve", inputId="call-1")),
-            "decision requires task_id for an input_required approval task.",
+            "a decision data part requires message.taskId for an input_required approval task.",
             id="a-decision-without-a-task-id",
         ),
     ],

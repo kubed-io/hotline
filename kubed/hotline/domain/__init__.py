@@ -18,10 +18,12 @@ from .content import (
     agent_message,
 )
 from .errors import (
+    MCP_WORDS,
     AgentOffline,
     ContextBusy,
     ContextNotFound,
     DecisionRequired,
+    Given,
     HotlineError,
     InvalidRequest,
     InvalidSelection,
@@ -29,6 +31,7 @@ from .errors import (
     TaskNotCancelable,
     TaskNotFound,
     UnknownAgent,
+    Words,
 )
 from .ids import new_id, utc_now
 from .records import ContextRecord, TaskPage, TaskRecord
@@ -46,6 +49,7 @@ __all__ = [
     "EVERY",
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
+    "MCP_WORDS",
     "TERMINAL_STATES",
     "AgentCapabilities",
     "AgentCard",
@@ -60,6 +64,7 @@ __all__ = [
     "DataPart",
     "Decision",
     "DecisionRequired",
+    "Given",
     "HotlineError",
     "InvalidRequest",
     "InvalidSelection",
@@ -78,6 +83,7 @@ __all__ = [
     "TaskState",
     "TextPart",
     "UnknownAgent",
+    "Words",
     "agent_message",
     "new_id",
     "utc_now",

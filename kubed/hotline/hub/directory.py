@@ -27,6 +27,11 @@ from ..domain import (
 
 logger = logging.getLogger(__name__)
 
+# The unknown-agent refusal, in Words' placeholders.
+UNKNOWN_AGENT = (
+    "Unknown agent '{agent}'. {where}: {listed}. Call {list_agents} to inspect."
+)
+
 # The longest name a tool may have.
 MAX_TOOL = 64
 
@@ -139,8 +144,8 @@ class Directory:
             where = "Available agents"
         else:
             where = "Available agents in this session's Hotline-Agents selection"
-        return UnknownAgent(
-            f"Unknown agent '{shown}'. {where}: {listed}. Call list_agents to inspect."
+        return UnknownAgent.worded(
+            UNKNOWN_AGENT, agent=shown, where=where, listed=listed
         )
 
     async def cards(
