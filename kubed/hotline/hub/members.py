@@ -13,6 +13,7 @@ Two rules keep a name to one key under a race, whatever the store:
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -49,6 +50,9 @@ ATTEMPTS = 8
 # join that is about to finish), one per pass. Bounded, so it is a 503 and never a
 # takeover: a holder mid-rename can't be told from a leftover claim. Tests patch it.
 BACKOFF = (0.005, 0.01, 0.02, 0.04, 0.04, 0.04, 0.04, 0.04)
+
+# What new_id("mbr") mints; anything else is no member, and never reaches the store.
+MEMBER_KEY = re.compile(r"mbr_[0-9a-f]{32}")
 
 SLICES = 8  # a member key is 32 hex digits: eight slices of four
 
@@ -362,6 +366,8 @@ class Members:
     # -- heartbeat, bind, leave ---------------------------------------------
 
     async def _authorised(self, key: str, token: str | None) -> MemberRecord:
+        if not MEMBER_KEY.fullmatch(key):
+            raise MemberNotFound("no such member")
         record = await self._records.get(key)
         if record is None:
             raise MemberNotFound("no such member")

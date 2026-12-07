@@ -800,3 +800,12 @@ async def test_a_stale_bind_does_not_lock_the_session_out(service, members) -> N
     assert await members.key_of_member_id("claude:x") is None
     got = await service.register(session("claude:x", title="Work"))
     assert got.address == "ops/work"
+
+
+@pytest.mark.parametrize("key", ["a b", "\x00", "k" * 5000, "mbr_" + "a" * 31])
+async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
+    with pytest.raises(MemberNotFound) as lost:
+        await service.heartbeat(key, "t", Heartbeat())
+    assert str(lost.value) == "no such member"
+    with pytest.raises(MemberNotFound):
+        await service.leave(key, "t")

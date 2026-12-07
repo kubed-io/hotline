@@ -110,7 +110,7 @@ async def _read(request: Request, model: type[M], empty_ok: bool) -> M:
         return model.model_validate({})
     try:
         data: Any = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise InvalidRequest("the body is not JSON") from None
     if not isinstance(data, dict):
         raise InvalidRequest("the body is not a JSON object")
@@ -146,7 +146,9 @@ def register(mcp: QuickMCP) -> None:
             reg = await _read(request, Registration, empty_ok=False)
             members = await mcp.resolve(Members)
             joined = await members.register(reg)
-            out.response = JSONResponse(joined.model_dump(mode="json"))
+            out.response = JSONResponse(
+                joined.model_dump(mode="json"), headers={"Cache-Control": "no-store"}
+            )
         assert out.response is not None
         return out.response
 

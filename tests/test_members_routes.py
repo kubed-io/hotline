@@ -307,3 +307,33 @@ async def test_the_token_is_never_logged(web, caplog: pytest.LogCaptureFixture) 
     token = got["member_token"]
     assert all(token not in r.getMessage() for r in caplog.records)
     assert all(token not in str(r.__dict__) for r in caplog.records)
+
+
+@pytest.mark.parametrize("key", ["a b", "%00", "k" * 5000, "mbr_" + "a" * 31])
+async def test_a_malformed_member_key_is_a_404(web, key: str) -> None:
+    got = await join(web)
+    for reply in (
+        await web.delete(f"/members/{key}", headers=auth(got)),
+        await web.post(f"/members/{key}/heartbeat", json={}, headers=auth(got)),
+    ):
+        assert reply.status_code == 404
+        assert reply.json() == {"error": "not_found", "detail": "no such member"}
+
+
+async def test_a_deeply_nested_body_is_a_400(web) -> None:
+    got = await join(web)
+    deep = b"[" * 200000
+    for url, headers in (
+        ("/members/register", {}),
+        (f"/members/{got['member_key']}/heartbeat", auth(got)),
+    ):
+        reply = await web.post(url, content=deep, headers=headers)
+        assert reply.status_code == 400
+
+
+async def test_the_token_answer_is_no_store(web) -> None:
+    reply = await web.post(
+        "/members/register", json={"namespace": "ops", "name": "code-1"}
+    )
+    assert reply.status_code == 200
+    assert reply.headers["cache-control"] == "no-store"
