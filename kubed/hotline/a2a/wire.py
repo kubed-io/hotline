@@ -86,9 +86,17 @@ class AgentInterface(Wire):
     protocol_version: str = PROTOCOL_VERSION
 
 
+class AgentExtension(Wire):
+    uri: str
+    description: str | None = None
+    required: bool = False
+    params: dict[str, Any] | None = None
+
+
 class AgentCapabilities(Wire):
     streaming: bool = True
     push_notifications: bool = False
+    extensions: list[AgentExtension] | None = None
 
 
 class AgentSkill(Wire):

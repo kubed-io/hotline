@@ -448,6 +448,32 @@ components:
       - skills
       title: AgentCard
       type: object
+    AgentExtension:
+      properties:
+        uri:
+          title: Uri
+          type: string
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Description
+        required:
+          default: false
+          title: Required
+          type: boolean
+        params:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          title: Params
+      required:
+      - uri
+      title: AgentExtension
+      type: object
     AgentInterface:
       properties:
         url:
@@ -863,6 +889,14 @@ components:
           default: false
           title: Pushnotifications
           type: boolean
+        extensions:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/AgentExtension'
+            type: array
+          - type: 'null'
+          default: null
+          title: Extensions
       title: AgentCapabilities
       type: object
     kubed__hotline__a2a__wire__AgentSkill:
