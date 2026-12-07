@@ -211,7 +211,7 @@ async def test_a_configured_agents_name_is_taken(service) -> None:
 
 
 async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 60})
     service = await app.resolve(Members)
     got = await service.register(join())
     await service.heartbeat(
@@ -460,6 +460,45 @@ async def test_a_stale_leave_cannot_end_a_newer_join(service, members) -> None:
     assert record is not None and not record.left
     assert await members.present([new.member_key]) == [True]
     await service.heartbeat(new.member_key, new.member_token, Heartbeat())
+
+
+async def test_a_join_between_a_stale_leaves_write_and_its_presence_drop(
+    service, members
+) -> None:
+    first = await service.register(join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(join())
+
+    around(members, "drop_presence", second)
+    await service.leave(first.member_key, first.member_token)
+    new = out["j"]
+    assert new.member_key == first.member_key
+    record = await members.get(new.member_key)
+    assert record is not None and not record.left
+    assert await members.present([new.member_key]) == [True]
+    await service.heartbeat(new.member_key, new.member_token, Heartbeat())
+
+
+async def test_a_join_between_a_stale_heartbeats_write_and_its_presence(
+    state,
+) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 60})
+    service = await app.resolve(Members)
+    members = await app.resolve(MemberRecords)
+    first = await service.register(join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(join())
+
+    around(members, "set_presence", second)
+    await service.heartbeat(first.member_key, first.member_token, Heartbeat())
+    new = out["j"]
+    async with asyncio.timeout(ENDS):
+        await asyncio.sleep(1.2)  # past ttl: the join's own 60 s must still hold
+    assert await members.present([new.member_key]) == [True]
 
 
 async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(

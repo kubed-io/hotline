@@ -205,7 +205,14 @@ class Directory:
         else:
             cards = [chosen.card for chosen in await self.select(scope)]
         if members and scope.items is None and kind in (None, "member"):
-            cards += [self.member_card(m) for m in await self._members.roster()]
+            # A configured agent holds its address: a member record under it (written
+            # by a direct-mode join that did not load the server's config) is hidden.
+            held = {(a.namespace, a.name) for a in self._backends.agents}
+            cards += [
+                self.member_card(m)
+                for m in await self._members.roster()
+                if (m.record.namespace, m.record.name) not in held
+            ]
         wanted = labels or {}
         return [
             card

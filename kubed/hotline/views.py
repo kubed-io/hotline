@@ -37,7 +37,7 @@ class AgentView(BaseModel):
     skills: list[AgentSkill]
     capabilities: AgentCapabilities
     labels: dict[str, str] = Field(
-        description="A member's labels: shown, never a credential. None for a "
+        description="A member's labels: shown, never a credential. Empty for a "
         "configured agent."
     )
 

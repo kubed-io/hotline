@@ -130,7 +130,7 @@ class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
 
     # The rest of CFG-13 (bus_ingress, namespaces[].mailbox and .wake, the wake
-    # webhook) lands in #15 and #16, when they read it.
+    # webhook) lands in #15, #16 and #17, when they read it.
 
     model_config = STRICT
 

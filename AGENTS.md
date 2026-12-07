@@ -19,7 +19,7 @@ is the overview.
 |---|---|
 | `kubed/hotline/main.py` | The whole composition: `components()`, `build`, the `cli` console script, which dispatches `member` to `member_cli` |
 | `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
-| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, and the root's `backends` and `agents`) |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `members`, and the root's `backends` and `agents`) |
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
@@ -144,11 +144,12 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **Replica tests run on Redis only** (`tests/test_replicas.py`): replicas are a Redis deployment, and two memory apps in one loop share everything under one `store.prefix` (Docket keeps one burner-redis per `memory://` URL and loop), which no deployment can do. Every request in one names the same `Hotline-Agent`, because MCP's anonymous caller isn't A2A's.
 - **Every caller of a task wait handles `WatchStopped`** (the bus closed as the server stops), and only `TaskRecords.wait` decides it: a None from the bus in under half the `timeout`, the record unchanged. A stream ends with `POLL_STOPPED`; a send, a redelivery wait and `get_task` return the task as it is. A `timeout` of 0 never raises.
 - **A measured figure goes in CI's JUnit XML through `record_testsuite_property`**, never `record_property`: CI's `--junit-xml` is xunit2, which drops `record_property`.
-- **Member records live in `hub/member_records.py`.** Only it, and `hub/records.py`, builds a key or reads a TTL. A member is keyed by `member_key`, never by its address.
+- **Member records live in `hub/member_records.py`.** Only it, and `hub/records.py`, builds a key or reads a record TTL; `Members` reads `ttl` and `join_ttl` only to hand them to `set_presence`. A member is keyed by `member_key`, never by its address.
 - **A member's token is stored only as its SHA-256** and travels in `Hotline-Member-Token`, never `Authorization`. No text, log or refusal holds it.
 - **Every member compare-and-set re-checks what it authorised:** the token hash, `left`, the name and the `member_id`, retrying on a mismatch. A claimant writes its record before it claims a name or an id, so a claim whose holder has no record can be taken over.
 - **`Members` refuses a key that isn't `mbr_` plus 32 hex digits** (a `MemberNotFound`, a fixed 404) before any store call. Front doors hold no key rule.
 - **`main.cli` is a dispatcher:** `hotline member …` goes to `member_cli.run`, because a kubed-mcp `Command` cannot take its own arguments (0.10.2). Everything else is the `Cli`. kubed-io/quick-mcp#170 asks upstream for it; when that ships the dispatcher is deleted and `member` becomes a real command.
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(members=False)`.
 - **A send to a member is refused in `Hub._refuse_member`** until #15 serves mail.
-- **Direct-store mode refuses a memory store:** its members would die with the process.
+- **Direct-store mode refuses a memory store:** its members would die with the process. It loads the server's own config (`CONFIG_FILE`, or the same environment), or it doesn't know the configured agents or the member TTLs; `Directory` also hides a member under a configured agent's address, so a stray record never shadows it.
+- **A presence carries the token hash that set it** (MBR-15). `set_presence` and `drop_presence` act only on a presence holding the caller's hash; only a join or a registration (`takeover=True`) writes over another's.

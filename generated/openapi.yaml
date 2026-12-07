@@ -119,7 +119,7 @@ paths:
       - name: label
         in: query
         required: false
-        description: KEY=VALUE, repeatable; every pair must match.
+        description: KEY=VALUE, repeatable; every pair must match, a key once (else 400).
         schema:
           type: string
       responses:
@@ -670,7 +670,7 @@ components:
         labels:
           additionalProperties:
             type: string
-          description: 'A member''s labels: shown, never a credential. None for a configured agent.'
+          description: 'A member''s labels: shown, never a credential. Empty for a configured agent.'
           title: Labels
           type: object
       required:

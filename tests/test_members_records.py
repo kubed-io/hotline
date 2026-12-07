@@ -72,7 +72,7 @@ async def test_write_get_and_ttl(state) -> None:
 async def test_presence_lapses_and_the_record_stays(members) -> None:
     m = member()
     await members.write(m)
-    await members.set_presence(m.member_key, 1)
+    await members.set_presence(m.member_key, "h", 1)
     assert await members.present([m.member_key, "mbr_other"]) == [True, False]
     async with asyncio.timeout(ENDS):
         await asyncio.sleep(1.2)
@@ -81,9 +81,23 @@ async def test_presence_lapses_and_the_record_stays(members) -> None:
 
 
 async def test_drop_presence(members) -> None:
-    await members.set_presence("mbr_1", 60)
-    await members.drop_presence("mbr_1")
+    await members.set_presence("mbr_1", "h1", 60)
+    await members.drop_presence("mbr_1", "h1")
     assert await members.present(["mbr_1"]) == [False]
+
+
+async def test_presence_is_changed_only_by_the_hash_it_holds(members) -> None:
+    assert await members.set_presence("mbr_1", "h1", 60)
+    assert not await members.set_presence("mbr_1", "h2", 60)
+    await members.drop_presence("mbr_1", "h2")
+    assert await members.present(["mbr_1"]) == [True]
+    assert await members.set_presence("mbr_1", "h1", 60)
+    assert await members.set_presence("mbr_1", "h2", 60, takeover=True)
+    await members.drop_presence("mbr_1", "h1")
+    assert await members.present(["mbr_1"]) == [True]
+    await members.drop_presence("mbr_1", "h2")
+    assert await members.present(["mbr_1"]) == [False]
+    await members.drop_presence("mbr_1", "h2")  # nothing there: no error
 
 
 async def test_claim_name_gives_one_key(members) -> None:

@@ -372,6 +372,65 @@ def test_direct_mode_over_redis(capsys) -> None:
     assert run(["leave"], mine) == 0
 
 
+def test_a_configured_agents_name_is_refused_in_both_modes(
+    setup: Setup, capsys
+) -> None:
+    argv = ["join", "--namespace", "default", "--name", "assistant"]
+    assert setup.cli(argv, setup.env()) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == (
+        "hotline member: the name is held by a configured agent, "
+        "or the member id is bound elsewhere"
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
+)
+def test_direct_mode_with_the_servers_config_file_refuses_a_configured_name(
+    tmp_path: Path, capsys
+) -> None:
+    config = tmp_path / "hotline.yaml"
+    config.write_text(
+        "backends:\n"
+        "- name: main\n"
+        "  kind: openai_responses\n"
+        "  url: https://example.com/v1\n"
+        "agents:\n"
+        "- name: assistant\n"
+        "  description: A general assistant.\n"
+        "  backend: main\n"
+    )
+    env = {
+        "CONFIG_FILE": str(config),
+        "STORE_ENGINE": "redis",
+        "REDIS_HOST": os.environ["HOTLINE_TEST_REDIS_HOST"],
+        "REDIS_PORT": os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379",
+        "STORE_PREFIX": f"hotline-test-{uuid4().hex}",
+    }
+    argv = ["join", "--namespace", "default", "--name", "assistant"]
+    assert run(argv, env) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "held by a configured agent" in captured.err
+    assert run(["join", "--namespace", "default", "--name", "other"], env) == 0
+
+
+@pytest.mark.parametrize("var", ["HOTLINE_MEMBER_TOKEN", "HOTLINE_TOKEN"])
+def test_a_non_ascii_token_is_a_fixed_refusal(setup: Setup, var: str, capsys) -> None:
+    if setup.mode != "http":
+        pytest.skip("a header exists only over HTTP")
+    secret = "mtk_sekret\u00c9"
+    env = setup.env(HOTLINE_MEMBER_KEY="mbr_" + "0" * 32, **{var: secret})
+    env.setdefault("HOTLINE_MEMBER_TOKEN", "mtk_ok")
+    assert setup.cli(["heartbeat"], env) == 1
+    captured = capsys.readouterr()
+    shown = captured.out + captured.err
+    assert "not a valid header value" in shown
+    assert "sekret" not in shown and "Traceback" not in shown
+
+
 def test_the_dispatcher_sends_member_here_and_the_rest_to_the_server(capsys) -> None:
     assert cli(["member", "wave"], {}) == 2
     assert "hotline member" in capsys.readouterr().err

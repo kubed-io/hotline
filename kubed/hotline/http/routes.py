@@ -23,7 +23,7 @@ NAMESPACE = Param("namespace", in_="query", description="Only this namespace's a
 LABEL = Param(
     "label",
     in_="query",
-    description="KEY=VALUE, repeatable; every pair must match.",
+    description="KEY=VALUE, repeatable; every pair must match, a key once (else 400).",
 )
 STATUS = Param(
     "status",
@@ -62,7 +62,7 @@ def register(mcp: QuickMCP) -> None:
         labels: dict[str, str] = {}
         for pair in request.query_params.getlist("label"):
             key, equals, value = pair.partition("=")
-            if not equals or not key:
+            if not equals or not key or key in labels:
                 return JSONResponse(
                     {"error": "invalid_request", "detail": "label must be KEY=VALUE."},
                     status_code=400,

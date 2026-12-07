@@ -20,7 +20,7 @@ a2a:
 
 members:
   ttl: 300               # seconds a member's presence lasts after its last heartbeat
-  join_ttl: 3600         # seconds a joined member's record is kept
+  join_ttl: 3600         # seconds a joined member's first presence lasts
   undelivered_ttl: 43200 # seconds a record to an unreachable member is kept (< hub.task_ttl)
   namespaces:
   - name: ops

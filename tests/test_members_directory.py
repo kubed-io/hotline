@@ -12,13 +12,17 @@ from kubed.hotline.domain import (
     Heartbeat,
     InvalidRequest,
     Joined,
+    MemberRecord,
     Registration,
     Selection,
     SendRequest,
     TaskQuery,
     UnknownAgent,
+    hash_token,
+    new_id,
+    utc_now,
 )
-from kubed.hotline.hub import Directory, Hub, Members, TaskRecords
+from kubed.hotline.hub import Directory, Hub, MemberRecords, Members, TaskRecords
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
 
@@ -66,6 +70,42 @@ async def test_a_member_is_listed_with_its_labels_and_status(
     await service.leave(joined.member_key, joined.member_token)
     assert (await directory.cards(status="all"))[-1].status == "offline"
     assert names(await directory.cards()) == ["default/assistant"]
+
+
+async def stray(app, name: str = "assistant") -> str:
+    """A member record under a configured agent's address, as a direct-mode join that
+    did not load the server's config writes it."""
+    records = await app.resolve(MemberRecords)
+    key = new_id("mbr")
+    now = utc_now()
+    record = MemberRecord(
+        member_key=key,
+        namespace="default",
+        name=name,
+        token_hash=hash_token("mtk_x"),
+        joined=True,
+        created_at=now,
+        updated_at=now,
+    )
+    await records.write(record)
+    await records.claim_name("default", name, key)
+    await records.set_presence(key, record.token_hash, 60, takeover=True)
+    await records.index(key)
+    return key
+
+
+async def test_a_configured_agent_wins_over_a_member_record_at_its_address(
+    app, directory, client
+) -> None:
+    await stray(app)
+    cards = await directory.cards(status="all")
+    assert names(cards) == ["default/assistant", "default/reviewer"]
+    assert {c.kind for c in cards} != {"member"}
+    assert (await directory.card("assistant")).kind != "member"
+    assert (await directory.require("assistant")).kind != "member"
+    listed = (await client.get("/agents")).json()["agents"]
+    assert [a["name"] for a in listed].count("assistant") == 1
+    assert next(a for a in listed if a["name"] == "assistant")["kind"] != "member"
 
 
 async def test_a_busy_member_is_busy(directory, service) -> None:
@@ -127,7 +167,9 @@ async def test_label_filter_pairs(client, service, query, found) -> None:
     assert [a["name"] for a in body["agents"]] == (["x"] if found else [])
 
 
-@pytest.mark.parametrize("query", ["label=x", "label==v", "label="])
+@pytest.mark.parametrize(
+    "query", ["label=x", "label==v", "label=", "label=a=1&label=a=2"]
+)
 async def test_a_malformed_label_filter_is_a_400_quoting_nothing(
     client, service, query
 ) -> None:

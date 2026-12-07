@@ -36,8 +36,7 @@ def member_id_key(member_id: str) -> str:
 
 
 class MemberRecords:
-    """Every write is a ``Store.update``, except that a leave deletes the presence.
-    No method lists keys."""
+    """Every write is a ``Store.update``. No method lists keys."""
 
     def __init__(self, store: Store, settings: MembersSettings) -> None:
         self._store = store
@@ -191,13 +190,36 @@ class MemberRecords:
     async def release_member_id(self, member_id: str, key: str) -> None:
         await self._release(member_id_key(member_id), key)
 
-    async def set_presence(self, key: str, ttl: int) -> None:
-        await self._store.update(
-            presence_key(key), lambda _old: {"at": utc_now()}, create=True, ttl=ttl
-        )
+    async def set_presence(
+        self, key: str, token_hash: str, ttl: int, *, takeover: bool = False
+    ) -> bool:
+        """Starts or refreshes the presence for the holder of ``token_hash``. The
+        value carries that hash, and a presence another hash holds is left alone,
+        so a superseded token's late call cannot shorten or replace a newer
+        holder's. A ``takeover`` (a join or a registration, which just replaced the
+        record's hash) writes over any. True when it wrote."""
+        wrote: list[bool] = []
 
-    async def drop_presence(self, key: str) -> None:
-        await self._store.delete(presence_key(key))
+        def write(stored: Any) -> Any:
+            wrote.clear()
+            ours = stored is None or stored.get("token_hash") == token_hash
+            wrote.append(takeover or ours)
+            if not wrote[0]:
+                return Store.KEEP
+            return {"at": utc_now(), "token_hash": token_hash}
+
+        await self._store.update(presence_key(key), write, create=True, ttl=ttl)
+        return bool(wrote and wrote[0])
+
+    async def drop_presence(self, key: str, token_hash: str) -> None:
+        """Deletes the presence, only while it holds ``token_hash``: a join that took
+        the name over since has a presence of its own."""
+
+        def write(stored: Any) -> Any:
+            same = stored.get("token_hash") == token_hash
+            return Store.DELETE if same else Store.KEEP
+
+        await self._store.update(presence_key(key), write)
 
     async def present(self, keys: list[str]) -> list[bool]:
         found = await self._store.get_many(presence_key(k) for k in keys)

@@ -55,6 +55,7 @@ NO_TRANSPORT = (
     "STORE_ENGINE=redis (with REDIS_HOST) to act on its store directly"
 )
 UNREACHABLE = "Hotline is unreachable at HOTLINE_URL"
+BAD_HEADER = "HOTLINE_MEMBER_TOKEN or HOTLINE_TOKEN is not a valid header value"
 
 USAGE = (
     "hotline member join --name NAME [--namespace NS] [--label KEY=VALUE]... "
@@ -139,6 +140,8 @@ class HttpTransport:
         try:
             with self._client as client:
                 reply = client.request(method, path, headers=headers, **kw)
+        except UnicodeEncodeError:
+            raise Refused(BAD_HEADER) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
         if reply.status_code in REFUSED:
@@ -237,6 +240,8 @@ def _transport(
             return HttpTransport(
                 url, environ.get("HOTLINE_TOKEN") or None, factory or httpx2.Client
             )
+        except UnicodeEncodeError:
+            raise Refused(BAD_HEADER) from None
         except (httpx2.InvalidURL, ValueError):
             raise Refused(UNREACHABLE) from None
     if members_of is not None or environ.get("STORE_ENGINE") == "redis":

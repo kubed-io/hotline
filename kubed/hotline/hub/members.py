@@ -118,7 +118,9 @@ class Members:
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
         """Where a presence starts: #16's wake and ``lapse:`` timer hang here
         (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
-        await self._records.set_presence(record.member_key, ttl)
+        await self._records.set_presence(
+            record.member_key, record.token_hash, ttl, takeover=True
+        )
         await self._records.index(record.member_key)
         await self._records.refresh(record)
 
@@ -417,11 +419,19 @@ class Members:
             raise MemberForbidden("the member token is superseded, or it has left")
         if bound is not None and record.member_id not in (None, bound):
             await self._records.release_member_id(record.member_id, key)
-        await self._records.set_presence(key, self._settings.ttl)
-        # A leave may have landed since the write: it must not stay present.
+        ttl = self._settings.ttl
+        if not await self._records.set_presence(key, record.token_hash, ttl):
+            # Another token's presence is there: a join took the name over since the
+            # write above (leave it be), or a stale write left its own over ours.
+            now = await self._records.get(key)
+            if now is None or now.token_hash != record.token_hash or now.left:
+                return
+            await self._records.set_presence(key, record.token_hash, ttl, takeover=True)
+        # A leave or a join may have landed since the write: this token's presence
+        # must not stay beside a record that is left or another's.
         now = await self._records.get(key)
-        if now is None or now.left:
-            await self._records.drop_presence(key)
+        if now is None or now.left or now.token_hash != record.token_hash:
+            await self._records.drop_presence(key, record.token_hash)
             return
         await self._records.refresh(updated)
 
@@ -442,7 +452,7 @@ class Members:
             return
         if not applied:
             raise MemberForbidden("the member token is superseded")
-        await self._records.drop_presence(key)
+        await self._records.drop_presence(key, record.token_hash)
         await self._records.refresh(updated)
 
     # -- read ---------------------------------------------------------------
