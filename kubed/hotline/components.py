@@ -147,8 +147,9 @@ class MembersComponent(Component):
     section = MembersSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        # Nothing yet: Task 3 registers the Members service here.
-        pass
+        from .hub import MemberRecords
+
+        mcp.singleton(MemberRecords)
 
 
 class TasksComponent(Component):

@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store
 
-from kubed.hotline.hub import Hub, TaskRecords
+from kubed.hotline.hub import Hub, MemberRecords, TaskRecords
 from kubed.hotline.main import create_app
 from tests.fakes import FakeDocket, Scripted
 from tests.served import fast_polls  # noqa: F401 - a fixture every module takes by name
@@ -96,6 +96,12 @@ def app(state):
 @pytest.fixture
 async def records(app) -> TaskRecords:
     return await app.resolve(TaskRecords)
+
+
+@pytest.fixture
+async def members(app) -> MemberRecords:
+    """The member records of ``app``, on the same store as ``store`` and ``racy``."""
+    return await app.resolve(MemberRecords)
 
 
 @pytest.fixture

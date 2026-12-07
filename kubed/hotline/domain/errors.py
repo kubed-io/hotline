@@ -132,3 +132,15 @@ class DecisionRequired(HotlineError):
 
 class TaskNotCancelable(HotlineError):
     """The task is already terminal."""
+
+
+class MemberNotFound(HotlineError):
+    """No such member, or its record has expired."""
+
+
+class MemberForbidden(HotlineError):
+    """The member token is missing, wrong or superseded, or the member has left."""
+
+
+class NameTaken(HotlineError):
+    """Another member holds the name."""
