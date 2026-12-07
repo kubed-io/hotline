@@ -16,7 +16,6 @@ from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import httpx2
 import pytest
@@ -348,8 +347,8 @@ def test_a_refusal_reads_the_same_on_every_status(capsys, loop: Loop) -> None:
 @pytest.mark.skipif(
     not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
 )
-def test_direct_mode_over_redis(capsys) -> None:
-    prefix = f"hotline-test-{uuid4().hex}"
+def test_direct_mode_over_redis(capsys, own_prefix) -> None:
+    prefix = own_prefix
     env = {
         "STORE_ENGINE": "redis",
         "REDIS_HOST": os.environ["HOTLINE_TEST_REDIS_HOST"],
@@ -396,7 +395,7 @@ def test_a_configured_agents_name_is_refused_in_both_modes(
     not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
 )
 def test_direct_mode_with_the_servers_config_file_refuses_a_configured_name(
-    tmp_path: Path, capsys
+    tmp_path: Path, capsys, own_prefix: str
 ) -> None:
     config = tmp_path / "hotline.yaml"
     config.write_text(
@@ -414,7 +413,7 @@ def test_direct_mode_with_the_servers_config_file_refuses_a_configured_name(
         "STORE_ENGINE": "redis",
         "REDIS_HOST": os.environ["HOTLINE_TEST_REDIS_HOST"],
         "REDIS_PORT": os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379",
-        "STORE_PREFIX": f"hotline-test-{uuid4().hex}",
+        "STORE_PREFIX": own_prefix,
     }
     argv = ["join", "--namespace", "default", "--name", "assistant"]
     assert run(argv, env) == 1
@@ -663,14 +662,14 @@ def test_take_ack_reply_usage_errors_exit_2(setup: Setup, argv, capsys) -> None:
 @pytest.mark.skipif(
     not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
 )
-def test_take_ack_and_reply_in_direct_mode_over_redis(capsys) -> None:
+def test_take_ack_and_reply_in_direct_mode_over_redis(capsys, own_prefix) -> None:
     import json
 
     from kubed.mcp.tasks import Docket
 
     from tests.fakes import FakeDocket
 
-    prefix = f"hotline-test-{uuid4().hex}"
+    prefix = own_prefix
     host = os.environ["HOTLINE_TEST_REDIS_HOST"]
     port = os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379"
     env = {

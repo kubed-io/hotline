@@ -88,6 +88,18 @@ def _batches(keys: Any, size: int = 500) -> Iterator[list[Any]]:
         yield batch
 
 
+@pytest.fixture
+def own_prefix() -> Iterator[str]:
+    """A store prefix of the test's own, for a test that builds its own Redis config.
+    On the test Redis its keys are unlinked afterwards, as ``engine``'s are."""
+    prefix = f"hotline-test-{uuid4().hex}"
+    try:
+        yield prefix
+    finally:
+        if REDIS_HOST:
+            sweep(prefix)
+
+
 @pytest.fixture(params=ENGINES)
 def engine(request) -> Iterator[dict[str, Any]]:
     """The config fragment that picks a store engine, under a prefix of its own.

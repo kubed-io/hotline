@@ -28,7 +28,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
 import httpx2
 import pytest
@@ -67,14 +66,14 @@ WAKE_WAIT = ENDS * 3 / 4
 
 
 @pytest.fixture
-def shared() -> dict[str, Any]:
+def shared(own_prefix: str) -> dict[str, Any]:
     """The store and redis sections both replicas load: one Redis, and a prefix of
     the test's own."""
     if not REDIS_HOST:
         pytest.skip("HOTLINE_TEST_REDIS_HOST is not set")
     port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
     return {
-        "store": {"engine": "redis", "prefix": f"hotline-test-{uuid4().hex}"},
+        "store": {"engine": "redis", "prefix": own_prefix},
         "redis": {"host": REDIS_HOST, "port": port},
     }
 
