@@ -18,6 +18,7 @@ from kubed.hotline.domain import (
     MemberNotFound,
     NameTaken,
     Registration,
+    new_id,
     slug_of,
     token_matches,
 )
@@ -982,3 +983,83 @@ async def test_two_joins_adopting_one_open_key_leave_one_member(state) -> None:
     assert found is not None
     tokens = [g.member_token for g in got]
     assert sum(1 for t in tokens if token_matches(found.record, t)) == 1
+
+
+# -- a failed adoption keeps the box ------------------------------------------
+
+
+def _name_ttls(store: Store) -> list[Any]:
+    seen: list[Any] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        if key.startswith("name:"):
+            seen.append(kw.get("ttl"))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    return seen
+
+
+async def test_a_join_failing_after_adopting_keeps_the_open_box(
+    state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = state(members={**OPEN, "undelivered_ttl": 60})
+    store = await app.resolve(Store)
+    service = await app.resolve(Members)
+    records = await app.resolve(MemberRecords)
+    key = await service.box_for("ops", "future")
+    real = records.claim_name
+
+    async def boom(*args: Any) -> str:
+        await real(*args)  # the claim is rewritten with the record's TTL, then fails
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(records, "claim_name", boom)
+    ttls = _name_ttls(store)
+    with pytest.raises(RuntimeError):
+        await service.register(join("future"))
+    monkeypatch.undo()
+    assert ttls[-1] <= 60
+    assert await service.find("ops", "future") is None
+    assert await service.box_for("ops", "future") == key
+    assert (await service.register(join("future"))).member_key == key
+
+
+async def test_a_registration_failing_after_adopting_keeps_the_open_box(
+    state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = state(members={**OPEN, "undelivered_ttl": 60})
+    store = await app.resolve(Store)
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+
+    async def boom(*args: Any, **kw: Any) -> Any:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(service, "_update_if", boom)
+    ttls = _name_ttls(store)
+    with pytest.raises(RuntimeError):
+        await service.register(session("claude:f1", alias="future"))
+    monkeypatch.undo()
+    assert ttls[-1] <= 60
+    assert await service.find("ops", "future") is None
+    assert await service.box_for("ops", "future") == key
+    assert (await service.register(join("future"))).member_key == key
+
+
+async def test_a_crashed_claim_only_join_does_not_block_the_name(
+    service: Members, members: MemberRecords
+) -> None:
+    ghost = new_id("mbr")
+    await members.claim_name("ops", "x", ghost)  # claim written, no record
+    assert await service.box_for("ops", "x") is None  # registered: no box
+    assert (await service.register(join("x"))).member_key == ghost
+
+
+async def test_renaming_a_member_onto_an_open_box_is_name_taken(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    await service.register(session("claude:r1", alias="before"))
+    assert await service.box_for("ops", "future") is not None
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:r1", alias="future"))

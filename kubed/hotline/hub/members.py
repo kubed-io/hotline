@@ -212,12 +212,16 @@ class Members:
             won = await self._records.claim_name(namespace, name, key) == key
         except Exception:
             await self._records.discard(key, token_hash)
+            if adopting:
+                await self._records.revert_open(namespace, name, key)
             raise
         if won:
             await self._begin(candidate, self._settings.join_ttl)
             return _joined_of(candidate, token)
         # Lost the race: the winner's record is live (it was written first).
         await self._records.discard(key, token_hash)
+        if adopting:
+            await self._records.revert_open(namespace, name, key)
         return None
 
     def _derived(self, reg: Registration, key: str) -> Iterator[str]:
@@ -256,6 +260,7 @@ class Members:
             await self._records.release_member_id(member_id, old.member_key)
             old = None
         adopted = None
+        first_name = None
         if old is None:
             # An open name's box has a key already: the registration takes it (MAIL-6).
             # Only the first name tried can: later derived names hang off the key.
@@ -263,6 +268,7 @@ class Members:
             if first_name and not self._configured(namespace, first_name):
                 adopted = await self._records.adoptable(namespace, first_name)
         key = old.member_key if old is not None else adopted or new_id("mbr")
+        adopted_name = first_name if adopted is not None else None
         if reg.alias is not None:
             names: Iterator[str] = iter([reg.alias])
         elif old is not None and old.namespace == namespace:
@@ -302,7 +308,9 @@ class Members:
             got = await self._claim_a_name(reg, key, names, retry=old is None)
             if got is None:
                 # An alias a box holds, made since the pass began: look again.
-                await self._abandon(key, token_hash, member_id, namespace, None)
+                await self._abandon(
+                    key, token_hash, member_id, namespace, None, adopted_name
+                )
                 return None
             won = chosen = got
 
@@ -326,7 +334,9 @@ class Members:
             )
         except Exception:
             if old is None:
-                await self._abandon(key, token_hash, member_id, namespace, won)
+                await self._abandon(
+                    key, token_hash, member_id, namespace, won, adopted_name
+                )
             raise
         if updated is None or not applied:
             # The record expired, or a join took it: look again. A name claimed for a
@@ -381,13 +391,17 @@ class Members:
         member_id: str,
         namespace: str,
         name: str | None,
+        adopted_name: str | None = None,
     ) -> None:
         """A registration that failed leaves nothing behind: no record, no id claim,
         no name claim. A record another registration adopted meanwhile (its hash is no
-        longer ours) is theirs."""
+        longer ours) is theirs. A name it adopted from an open box goes back to being
+        one (``revert_open``), so the mail waiting in it stays reachable."""
         if await self._records.discard(key, token_hash):
             await self._records.release_member_id(member_id, key)
-            if name is not None:
+            if adopted_name is not None:
+                await self._records.revert_open(namespace, adopted_name, key)
+            if name is not None and name != adopted_name:
                 await self._records.release_name(namespace, name, key)
 
     # -- heartbeat, bind, leave ---------------------------------------------

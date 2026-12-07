@@ -243,9 +243,17 @@ class MemberRecords:
         await self._store.update(claim, write, ttl=self._settings.undelivered_ttl)
         if not (held and held[0]):
             return False
+        # A join may adopt the key between the check and the write: the claim then
+        # has undelivered_ttl for a moment, until this renews it.
         if await self.get(key) is not None:
-            await self._renew(claim, key)  # a join adopted it meanwhile
+            await self._renew(claim, key)
         return True
+
+    async def revert_open(self, namespace: str, name: str, key: str) -> None:
+        """Puts a claim an adopting join or registration wrote back to an open
+        name's box (record-less, ``undelivered_ttl``), after that adoption failed.
+        Only while the claim still names ``key`` and no record carries it."""
+        await self.touch_open(namespace, name, key)
 
     async def release_name(self, namespace: str, name: str, key: str) -> None:
         """Deletes the claim, only while it holds ``key``."""
