@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - `send_message` delivers a message to a configured agent and returns its reply, or a task to poll with `get_task`; approvals are answered with `decision`.
