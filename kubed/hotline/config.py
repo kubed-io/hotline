@@ -144,7 +144,7 @@ class MembersSettings(BaseModel):
     join_ttl: int = Item(
         3600,
         gt=0,
-        doc="Seconds a joined member's record is kept after its last write.",
+        doc="Seconds a joined member stays present after it joins, before a heartbeat.",
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )

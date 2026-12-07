@@ -44,7 +44,7 @@ A2A 1.0 clients (HTTP/SSE) ──┘   (MCP + A2A) ├── GitHub Actions / CI
 
 ## 🚧 Project status
 
-**Epic 1 is built.** Hotline serves MCP and A2A 1.0 in front of the agents in its config, reaches them through its first backend, `openai_responses`, and keeps every task and conversation on one store: in memory, or on Redis for several replicas. Members, mail and more backends come next.
+**Epic 1 is built.** Hotline serves MCP and A2A 1.0 in front of the agents in its config, reaches them through its first backend, `openai_responses`, and keeps every task and conversation on one store: in memory, or on Redis for several replicas. Members' directory and identity are built too (`hotline member`); mail and more backends come next.
 
 The architecture and roadmap live in the [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) wiki page — new capabilities land incrementally as issues and PRs.
 

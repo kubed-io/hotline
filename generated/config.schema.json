@@ -456,7 +456,7 @@
         "join_ttl": {
           "arg": "--members-join-ttl",
           "default": 3600,
-          "description": "Seconds a joined member's record is kept after its last write.",
+          "description": "Seconds a joined member stays present after it joins, before a heartbeat.",
           "env": "MEMBERS_JOIN_TTL",
           "exclusiveMinimum": 0,
           "title": "Join Ttl",
