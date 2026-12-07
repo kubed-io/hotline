@@ -58,6 +58,9 @@ jobs:
     secrets: inherit
     permissions:
       contents: read
+      # `Test results` publishes a check run and a sticky comment.
+      checks: write
+      pull-requests: write
 
   lint:
     name: Lint

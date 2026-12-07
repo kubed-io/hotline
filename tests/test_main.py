@@ -1,0 +1,116 @@
+"""The entry point: commands, help and the exit code of a config that doesn't load."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+
+import httpx2
+import pytest
+
+from kubed.hotline.main import cli, create_app
+from kubed.hotline.names import package_version
+
+pytestmark = pytest.mark.unit
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def test_schema_prints_the_composed_config(capsys) -> None:
+    assert cli(["schema"], {}) == 0
+    schema = json.loads(capsys.readouterr().out)
+    assert {
+        "backends",
+        "agents",
+        "transport",
+        "server",
+        "hub",
+        "a2a",
+        "telemetry",
+        "delivery",
+        "logging",
+        "store",
+        "redis",
+    } <= set(schema["properties"])
+    assert "serving" not in schema["properties"]
+    assert "OpenAIResponsesConfig" in schema["$defs"], "each kind's own fields"
+
+
+def test_help_lists_every_item_with_its_flag_and_env(capsys) -> None:
+    assert cli(["--help"], {}) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("usage: hotline [<command>]")
+    lines = out.splitlines()
+    for flag, env in (
+        ("--agents", "HOTLINE_AGENTS"),
+        ("--hub-max-wait", "HUB_MAX_WAIT"),
+    ):
+        assert any(flag in line and env in line for line in lines), flag
+
+
+def test_version_is_the_distributions(capsys) -> None:
+    assert cli(["--version"], {}) == 0
+    assert capsys.readouterr().out == f"hotline {package_version()}\n"
+
+
+def test_a_config_that_does_not_load_exits_2_with_no_traceback(capsys) -> None:
+    """CFG-12: the whole message, its first line prefixed once (kubed-mcp CLI-7)."""
+    assert cli(["--hub-task-ttl", "0", "--nope", "1"], {}) == 2
+    err = capsys.readouterr().err
+    first, *rest = err.splitlines()
+    assert first.startswith("hotline: ")
+    assert rest and all(line.startswith("  ") for line in rest)
+    assert any("hub.task_ttl" in line for line in rest)
+    assert "Traceback" not in err
+
+
+def test_a_plain_hotline_serves_stdio() -> None:
+    assert create_app().config.transport == "stdio"
+
+
+@pytest.mark.parametrize("config", [{"nope": 1}, {"serving": {"port": 8000}}])
+def test_an_unknown_key_fails_the_load(config: dict) -> None:
+    with pytest.raises(ValueError, match=next(iter(config))):
+        create_app(config)
+
+
+async def test_the_probes_answer_once_started() -> None:
+    """kubed-mcp's health built-in owns them; a second /health fails the boot."""
+    asgi = create_app().server.http_app()
+    async with asgi.router.lifespan_context(asgi):
+        transport = httpx2.ASGITransport(app=asgi)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as c:
+            for path in ("/started", "/health", "/ready"):
+                assert (await c.get(path)).status_code == 200, path
+
+
+def test_schema_loads_no_fastmcp() -> None:
+    """The compose stage imports no FastMCP (kubed-mcp CLI-4)."""
+    code = (
+        "import sys, io, contextlib\n"
+        "from kubed.hotline.main import cli\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        "    cli(['schema'], {})\n"
+        "sys.exit(1 if 'fastmcp' in sys.modules else 0)\n"
+    )
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_generated_is_current() -> None:
+    from kubed.mcp.generate import main as generate
+
+    out = str(REPO / "generated")
+    assert generate(["kubed.hotline.main:create_app", "--check", "--out", out]) == 0, (
+        "generated/ is stale: run "
+        "`python -m kubed.mcp.generate kubed.hotline.main:create_app --write`"
+    )
+
+
+def test_serve_is_the_default_command(capsys) -> None:
+    assert cli(["serve", "--port", "nine"], {}) == 2
+    named = capsys.readouterr().err
+    assert cli(["--port", "nine"], {}) == 2
+    assert capsys.readouterr().err == named
+    assert "server.port (arg --port)" in named

@@ -20,19 +20,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `send_message` delivers a message to a configured agent and returns its reply, or a task to poll with `get_task`; approvals are answered with `decision`.
+- MCP clients that support tasks get `send_message` as an MCP task, with progress every 5 seconds and `tasks/cancel`.
+- The `task://<task_id>` resource, and a bundled `hotline` skill.
+- `Hotline-Tools: directory | agents | off` chooses whether the model sees Hotline's tools, and `Hotline-Tasks: off` keeps calls synchronous.
+- `Hotline-Tools: agents` shows each selected agent as a tool of its own, which sends to that agent as `send_message` does.
+- `Hotline-Agents` (or `?agents=`) scopes a session to some agents, with aliases (`reviewer=ns/name`) and whole namespaces (`ns/*`).
+- Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
+- `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
-- `hotline check` and `hotline schema` commands, and logging, store and telemetry flags (see `hotline --help`).
+- A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
+- The config's JSON Schema at `generated/config.schema.json`, for editors, beside the OpenAPI document at `generated/openapi.yaml`.
+- An agent's `params` value may be `{env: NAME}`, for a credential in a URL, and is kept out of logs.
+- A2A 1.0 for every agent: a JSON-RPC endpoint at `/agents/{namespace}/{name}/a2a` (and `/agents/{name}/a2a`), with SendMessage, streaming, GetTask, ListTasks, CancelTask and SubscribeToTask.
+- An Agent Card per agent at `/agents/{namespace}/{name}/.well-known/agent-card.json`, and the default agent's card at `/.well-known/agent-card.json`, with its endpoint at `/a2a`.
+- The `card://{namespace}/{name}` resource: an agent's Agent Card over MCP.
+- `GET /agents` lists every agent's card, and filters by `namespace` and `status`.
+- The OpenAPI document names its server, description and MIT license, and the config's JSON Schema has an `$id`.
+- `SendStreamingMessage` honours `configuration.historyLength`, and `ListTasks` filters by `statusTimestampAfter`.
 
 ### Changed
 
+- The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
+- A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
+- `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.
+- A2A errors name A2A's fields and methods (`message.contextId`, `inputId`, `SendMessage`, `GET /agents`, `pageToken`), never MCP's.
+- A message to a finished task is A2A error -32004 (`UnsupportedOperationError`), as a2a-sdk answers; a task still running stays -32602.
 - `/health` reports `name` in place of `service`, and each component's status under `components`, the store's engine and key prefix included.
 - A plain `hotline` serves stdio, and `--transport http` binds 127.0.0.1 unless `--host` is given (it was http on 0.0.0.0); the image is unchanged.
 - Per-request access log lines show only at `--log-level DEBUG`.
 - hotline reads kubed-mcp's settings from the environment, `REDIS_*` included: beside a Kubernetes Service named `redis`, set `enableServiceLinks: false` or its injected `REDIS_PORT` stops the boot.
+- A backend that times out reading or writing fails its task with "the agent took too long to answer", not "lost the connection to the agent".
+- A store or queue failure tells the caller to poll the task it already created (`get_task(task_id=...)`), and reads "try again" when no task was made.
+- A cancelled task says it was cancelled by the caller, and a turn cut off by a shutdown says the server stopped.
 
 ### Fixed
 
 - A telemetry address (`TELEMETRY_PROFILES` or an OTLP endpoint) whose credentials end in `%40` instead of `@` is no longer shown in the log.
+- A send (A2A, or MCP without tasks) whose caller hangs up before its turn is queued ends its task as cancelled, so it no longer holds the conversation until it expires.
+- Streams, sends and MCP's redelivery wait no longer spin while the server stops: a stream ends naming the task to poll, and a send returns the task as it is.
+- A cancelled, failed or stopped task lists no pending inputs.
 
 ## [0.1.0] - 2026-12-02
 

@@ -1,0 +1,912 @@
+openapi: 3.1.0
+info:
+  title: hotline
+  version: 0.0.0
+  description: An A2A and MCP hub that bridges interactive coding agents with cluster and remote agentic
+    backends.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+- url: /
+paths:
+  /.well-known/agent-card.json:
+    get:
+      operationId: default_agent_card
+      summary: The default agent's A2A Agent Card.
+      tags:
+      - a2a
+      responses:
+        '200':
+          description: The default agent's A2A Agent Card.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentCard'
+        '404':
+          description: No default agent.
+          content:
+            application/json:
+              schema: &id001
+                $ref: '#/components/schemas/Error'
+  /a2a:
+    post:
+      operationId: default_agent_rpc
+      summary: A2A 1.0 over JSON-RPC 2.0.
+      description: 'SendStreamingMessage and SubscribeToTask answer `text/event-stream`, each
+
+        event''s data one JSON-RPC response whose result is a StreamResponse.'
+      tags:
+      - a2a
+      parameters:
+      - name: A2A-Version
+        in: header
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: A2A-Version
+        in: query
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: The caller. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+      responses:
+        '200':
+          description: A2A 1.0 over JSON-RPC 2.0.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '400':
+          description: The body isn't JSON, or isn't a JSON-RPC 2.0 request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '404':
+          description: No default agent.
+          content:
+            application/json:
+              schema: *id001
+  /agents:
+    get:
+      operationId: agents
+      summary: Every agent's card, filtered by namespace and status.
+      description: 'Whatever its status, unless `status` says otherwise: what `list_agents`
+
+        returns.'
+      tags:
+      - agents
+      parameters:
+      - name: namespace
+        in: query
+        required: false
+        description: Only this namespace's agents.
+        schema:
+          type: string
+      - name: status
+        in: query
+        required: false
+        description: Only agents with this status. Every agent by default.
+        schema:
+          enum:
+          - online
+          - busy
+          - offline
+          - all
+          type: string
+      responses:
+        '200':
+          description: Every agent's card, filtered by namespace and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentList'
+        '400':
+          description: A filter's value isn't one this route takes.
+          content:
+            application/json:
+              schema: *id001
+  /agents/{namespace}/{name}/.well-known/agent-card.json:
+    get:
+      operationId: namespaced_agent_card
+      summary: An agent's A2A Agent Card, by namespace and name.
+      tags:
+      - a2a
+      x-mcp-resource: card://{namespace}/{name}
+      parameters:
+      - name: namespace
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: An agent's A2A Agent Card, by namespace and name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentCard'
+        '404':
+          description: No such agent, or it is disabled.
+          content:
+            application/json:
+              schema: *id001
+  /agents/{namespace}/{name}/a2a:
+    post:
+      operationId: namespaced_agent_rpc
+      summary: A2A 1.0 over JSON-RPC 2.0.
+      description: 'SendStreamingMessage and SubscribeToTask answer `text/event-stream`, each
+
+        event''s data one JSON-RPC response whose result is a StreamResponse.'
+      tags:
+      - a2a
+      parameters:
+      - name: namespace
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: A2A-Version
+        in: header
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: A2A-Version
+        in: query
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: The caller. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+      responses:
+        '200':
+          description: A2A 1.0 over JSON-RPC 2.0.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '400':
+          description: The body isn't JSON, or isn't a JSON-RPC 2.0 request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '404':
+          description: No such agent.
+          content:
+            application/json:
+              schema: *id001
+  /agents/{name}/.well-known/agent-card.json:
+    get:
+      operationId: agent_card
+      summary: An agent's A2A Agent Card, in the default namespace.
+      tags:
+      - a2a
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: An agent's A2A Agent Card, in the default namespace.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentCard'
+        '404':
+          description: No such agent, or it is disabled.
+          content:
+            application/json:
+              schema: *id001
+  /agents/{name}/a2a:
+    post:
+      operationId: agent_rpc
+      summary: A2A 1.0 over JSON-RPC 2.0.
+      description: 'SendStreamingMessage and SubscribeToTask answer `text/event-stream`, each
+
+        event''s data one JSON-RPC response whose result is a StreamResponse.'
+      tags:
+      - a2a
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: A2A-Version
+        in: header
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: A2A-Version
+        in: query
+        required: false
+        description: 1.0 or 1.0.x; one of the header or the query is required.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: The caller. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+      responses:
+        '200':
+          description: A2A 1.0 over JSON-RPC 2.0.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '400':
+          description: The body isn't JSON, or isn't a JSON-RPC 2.0 request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '404':
+          description: No such agent.
+          content:
+            application/json:
+              schema: *id001
+  /config.schema.json:
+    get:
+      operationId: config_schema_json
+      summary: The config's JSON Schema, with the server's components' sections.
+      responses:
+        '200':
+          description: The config's JSON Schema, with the server's components' sections.
+          content:
+            application/schema+json:
+              schema:
+                type: object
+  /health:
+    get:
+      operationId: health
+      summary: What each component reports; 200 for as long as the server serves.
+      tags:
+      - probes
+      responses:
+        '200':
+          description: What each component reports; 200 for as long as the server serves.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /openapi.json:
+    get:
+      operationId: openapi_json
+      summary: The OpenAPI document, as JSON.
+      responses:
+        '200':
+          description: The OpenAPI document, as JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+  /openapi.yaml:
+    get:
+      operationId: openapi_yaml
+      summary: The OpenAPI document, as YAML.
+      responses:
+        '200':
+          description: The OpenAPI document, as YAML.
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /ready:
+    get:
+      operationId: ready
+      summary: 'Whether every component can serve now: 503 when one has failed.'
+      tags:
+      - probes
+      responses:
+        '200':
+          description: 'Whether every component can serve now: 503 when one has failed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+  /started:
+    get:
+      operationId: started
+      summary: 'Whether every component has started: 503 until it has.'
+      tags:
+      - probes
+      responses:
+        '200':
+          description: 'Whether every component has started: 503 until it has.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Started'
+        '503':
+          description: Starting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Started'
+security: []
+components:
+  schemas:
+    AgentCard:
+      properties:
+        name:
+          title: Name
+          type: string
+        description:
+          title: Description
+          type: string
+        version:
+          title: Version
+          type: string
+        supportedInterfaces:
+          items:
+            $ref: '#/components/schemas/AgentInterface'
+          title: Supportedinterfaces
+          type: array
+        capabilities:
+          $ref: '#/components/schemas/kubed__hotline__a2a__wire__AgentCapabilities'
+        defaultInputModes:
+          items:
+            type: string
+          title: Defaultinputmodes
+          type: array
+        defaultOutputModes:
+          items:
+            type: string
+          title: Defaultoutputmodes
+          type: array
+        skills:
+          items:
+            $ref: '#/components/schemas/kubed__hotline__a2a__wire__AgentSkill'
+          title: Skills
+          type: array
+      required:
+      - name
+      - description
+      - version
+      - supportedInterfaces
+      - capabilities
+      - skills
+      title: AgentCard
+      type: object
+    AgentInterface:
+      properties:
+        url:
+          title: Url
+          type: string
+        protocolBinding:
+          default: JSONRPC
+          title: Protocolbinding
+          type: string
+        protocolVersion:
+          default: '1.0'
+          title: Protocolversion
+          type: string
+      required:
+      - url
+      title: AgentInterface
+      type: object
+    AgentList:
+      additionalProperties: false
+      properties:
+        agents:
+          items:
+            $ref: '#/components/schemas/AgentView'
+          title: Agents
+          type: array
+      required:
+      - agents
+      title: AgentList
+      type: object
+    AgentView:
+      additionalProperties: false
+      description: 'An agent''s card as a caller sees it: DOM-1 without ``metadata``.'
+      properties:
+        namespace:
+          description: The namespace the agent is addressed in.
+          title: Namespace
+          type: string
+        name:
+          title: Name
+          type: string
+        title:
+          title: Title
+          type: string
+        description:
+          title: Description
+          type: string
+        kind:
+          title: Kind
+          type: string
+        status:
+          enum:
+          - online
+          - busy
+          - offline
+          title: Status
+          type: string
+        skills:
+          items:
+            $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentSkill'
+          title: Skills
+          type: array
+        capabilities:
+          $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentCapabilities'
+      required:
+      - namespace
+      - name
+      - title
+      - description
+      - kind
+      - status
+      - skills
+      - capabilities
+      title: AgentView
+      type: object
+    ComponentFailed:
+      description: What ``/health`` reports for a component whose ``health()`` failed.
+      properties:
+        status:
+          const: failed
+          title: Status
+          type: string
+        detail:
+          default: null
+          title: Detail
+          type: 'null'
+      required:
+      - status
+      title: ComponentFailed
+      type: object
+    Error:
+      description: The body of an answer a route's ``errors`` describe.
+      properties:
+        error:
+          title: Error
+          type: string
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Detail
+      required:
+      - error
+      title: Error
+      type: object
+    Health:
+      properties:
+        status:
+          const: ok
+          title: Status
+          type: string
+        name:
+          title: Name
+          type: string
+        version:
+          title: Version
+          type: string
+        components:
+          $ref: '#/components/schemas/HealthComponents'
+      required:
+      - status
+      - name
+      - version
+      - components
+      title: Health
+      type: object
+    HealthComponents:
+      properties:
+        server:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Server
+        telemetry:
+          anyOf:
+          - $ref: '#/components/schemas/TelemetryHealth'
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Telemetry
+        delivery:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Delivery
+        logging:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Logging
+        openapi:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Openapi
+        health:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Health
+        redis:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Redis
+        store:
+          anyOf:
+          - $ref: '#/components/schemas/StoreHealth'
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Store
+        agents:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Agents
+        hub:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Hub
+        McpComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Mcpcomponent
+        a2a:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: A2A
+        HttpComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Httpcomponent
+        TasksComponent:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Taskscomponent
+      title: HealthComponents
+      type: object
+    JsonRpcError:
+      properties:
+        code:
+          title: Code
+          type: integer
+        message:
+          title: Message
+          type: string
+        data:
+          default: null
+          title: Data
+      required:
+      - code
+      - message
+      title: JsonRpcError
+      type: object
+    JsonRpcRequest:
+      properties:
+        jsonrpc:
+          const: '2.0'
+          title: Jsonrpc
+          type: string
+        method:
+          title: Method
+          type: string
+        params:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          title: Params
+        id:
+          anyOf:
+          - type: string
+          - type: integer
+          - type: 'null'
+          default: null
+          title: Id
+      required:
+      - jsonrpc
+      - method
+      title: JsonRpcRequest
+      type: object
+    JsonRpcResponse:
+      properties:
+        jsonrpc:
+          const: '2.0'
+          default: '2.0'
+          title: Jsonrpc
+          type: string
+        id:
+          anyOf:
+          - type: string
+          - type: integer
+          - type: 'null'
+          default: null
+          title: Id
+        result:
+          default: null
+          title: Result
+        error:
+          anyOf:
+          - $ref: '#/components/schemas/JsonRpcError'
+          - type: 'null'
+          default: null
+      title: JsonRpcResponse
+      type: object
+    Readiness:
+      description: 'Whether a component can serve now: ``ok``, ``degraded`` or ``failed``.'
+      properties:
+        status:
+          enum:
+          - ok
+          - degraded
+          - failed
+          title: Status
+          type: string
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Detail
+      required:
+      - status
+      title: Readiness
+      type: object
+    Ready:
+      description: Each component's readiness and the worst of them.
+      properties:
+        status:
+          enum:
+          - ok
+          - degraded
+          - failed
+          title: Status
+          type: string
+        components:
+          additionalProperties:
+            $ref: '#/components/schemas/Readiness'
+          title: Components
+          type: object
+      required:
+      - status
+      - components
+      title: Ready
+      type: object
+    Started:
+      description: Whether every component has started.
+      properties:
+        status:
+          enum:
+          - starting
+          - started
+          title: Status
+          type: string
+      required:
+      - status
+      title: Started
+      type: object
+    StoreHealth:
+      description: The store's engine and the prefix of every key it writes.
+      properties:
+        engine:
+          title: Engine
+          type: string
+        prefix:
+          title: Prefix
+          type: string
+      required:
+      - engine
+      - prefix
+      title: StoreHealth
+      type: object
+    TelemetryHealth:
+      description: The signals that are on.
+      properties:
+        signals:
+          items:
+            enum:
+            - profiles
+            - otel
+            type: string
+          title: Signals
+          type: array
+      required:
+      - signals
+      title: TelemetryHealth
+      type: object
+    kubed__hotline__a2a__wire__AgentCapabilities:
+      properties:
+        streaming:
+          default: true
+          title: Streaming
+          type: boolean
+        pushNotifications:
+          default: false
+          title: Pushnotifications
+          type: boolean
+      title: AgentCapabilities
+      type: object
+    kubed__hotline__a2a__wire__AgentSkill:
+      properties:
+        id:
+          title: Id
+          type: string
+        name:
+          title: Name
+          type: string
+        description:
+          title: Description
+          type: string
+        tags:
+          items:
+            type: string
+          title: Tags
+          type: array
+      required:
+      - id
+      - name
+      - description
+      - tags
+      title: AgentSkill
+      type: object
+    kubed__hotline__domain__cards__AgentCapabilities:
+      additionalProperties: false
+      description: What Hotline offers a caller for this agent, not what its backend does.
+      properties:
+        streaming:
+          default: true
+          title: Streaming
+          type: boolean
+        multi_turn:
+          default: true
+          title: Multi Turn
+          type: boolean
+        approvals:
+          default: true
+          title: Approvals
+          type: boolean
+        push_notifications:
+          default: false
+          title: Push Notifications
+          type: boolean
+      title: AgentCapabilities
+      type: object
+    kubed__hotline__domain__cards__AgentSkill:
+      additionalProperties: false
+      properties:
+        id:
+          title: Id
+          type: string
+        name:
+          title: Name
+          type: string
+        description:
+          title: Description
+          type: string
+        tags:
+          items:
+            type: string
+          title: Tags
+          type: array
+      required:
+      - id
+      - name
+      - description
+      title: AgentSkill
+      type: object

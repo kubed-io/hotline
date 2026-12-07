@@ -28,7 +28,17 @@ maintainers = [{ name = "kubed-io" }]
 dependencies = [
   # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
   # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
-  "kubed-mcp>=0.10.2,<0.11",
+  # The store engines and Docket come with the tasks and store extras (PKG-5).
+  "kubed-mcp[tasks,store]>=0.10.2,<0.11",
+  # Every config section, domain record and wire model is a pydantic model.
+  "pydantic>=2.12,<3",
+  # The backends call it directly. It is the client the MCP SDK under FastMCP
+  # already requires, so no second HTTP client is installed.
+  "httpx2>=2.10",
+  # Timeouts and cancel scopes around a backend exchange.
+  "anyio>=4.9",
+  # Route handlers take and return its Request and Response.
+  "starlette>=0.48",
 ]
 
 [project.optional-dependencies]
@@ -49,8 +59,11 @@ test = [
   "pytest-asyncio",
   "ruff",
   "uvicorn",
-  "httpx",
   "pyyaml>=6.0",
+  # test_packaging reads the dependency ranges with it.
+  "packaging",
+  # A released A2A 1.0 client, to call the A2A routes as a client would (#7).
+  "a2a-sdk>=1.4,<2",
 ]
 
 [build-system]
@@ -64,7 +77,13 @@ Issues = "https://github.com/kubed-io/hotline/issues"
 Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 
 [project.scripts]
+# The object is the entry point, as kubed-mcp's Cli will be (its CLI-2).
 hotline = "kubed.hotline.main:cli"
+
+# The backends: one class per kind of remote agent, each a kubed.hotline.backends
+# Backend. Another distribution adds a kind by naming its own class in this group.
+[project.entry-points."backends.hotline.kubed.io"]
+openai_responses = "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend"
 
 [tool.setuptools_scm]
 
@@ -74,16 +93,37 @@ hotline = "kubed.hotline.main:cli"
 # open for kubed.mcp, kubed.mcp_kb and kubed.selenium_flow.
 packages = [
   "kubed.hotline",
+  "kubed.hotline.a2a",
+  "kubed.hotline.backends",
+  "kubed.hotline.domain",
+  "kubed.hotline.http",
+  "kubed.hotline.hub",
+  "kubed.hotline.mcp",
+  # The hotline skill's directory is data with no __init__.py; it is listed so
+  # setuptools ships it without a warning.
+  "kubed.hotline.plugin.skills.hotline",
 ]
 
 [tool.setuptools.package-data]
+# plugin/ is the hotline skill (MCP-21): data, not code, so it has no __init__.py;
+# each directory that holds its files is listed in `packages`.
 "kubed.hotline" = ["py.typed"]
+"kubed.hotline.plugin.skills.hotline" = ["*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
 asyncio_mode = "auto"
 addopts = "--verbose"
 testpaths = ["tests"]
+# The repo root, so a test imports the shared fakes as ``tests.fakes`` under a bare
+# ``pytest`` too, not only ``python -m pytest``.
+pythonpath = ["."]
+# a2a-sdk (a test dependency) warns once, when imported, that its legacy tracing is
+# deprecated. Hotline never uses that tracing; only the full run hid the warning, by
+# test_a2a_conformance's importorskip importing a2a first.
+filterwarnings = [
+  "ignore:Legacy A2A tracing is deprecated:DeprecationWarning",
+]
 markers = [
   "unit: mark a test as a unit test",
   "integration: mark a test as an integration test",

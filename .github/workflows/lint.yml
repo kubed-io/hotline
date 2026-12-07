@@ -1,6 +1,7 @@
 name: 🧹 Lint
 
-# Static gates: ruff, dependency vulnerability audit (pip-audit) and Dockerfile lint (hadolint).
+# Static gates, each its own job so a red names what is wrong: Ruff (lint and format),
+# Dependency Audit (pip-audit over the runtime set) and Dockerfile Lint (hadolint).
 
 on:
   push:
@@ -15,7 +16,7 @@ jobs:
 
   ruff:
     name: Ruff
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -34,12 +35,17 @@ jobs:
     - name: Install Ruff
       run: pip install ruff
 
+    # No paths: the ruff config covers the whole checkout, so naming directories here
+    # would be a second list to keep in sync with it.
     - name: Lint
       run: ruff check --output-format=github .
 
+    - name: Format
+      run: ruff format --check .
+
   deps:
     name: Dependency Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -79,7 +85,7 @@ jobs:
 
   docker:
     name: Dockerfile Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:

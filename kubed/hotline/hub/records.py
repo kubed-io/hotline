@@ -1,0 +1,372 @@
+"""Tasks and contexts in kubed-mcp's ``Store``, and waiting on its ``Bus`` (STA-1 to
+STA-5). The only module that knows a key or a TTL.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import unicodedata
+from collections.abc import Callable
+from datetime import datetime
+from time import monotonic
+from typing import Any
+
+from kubed.mcp.bus import Bus
+from kubed.mcp.store import Store
+
+from ..config import HubSettings, canonical
+from ..domain import (
+    INTERRUPTED_STATES,
+    TERMINAL_STATES,
+    ContextRecord,
+    InvalidRequest,
+    TaskPage,
+    TaskQuery,
+    TaskRecord,
+    TaskState,
+    WatchStopped,
+    utc_now,
+)
+
+# The refusal of a page token, in Words' placeholders.
+NOT_OUR_TOKEN = "{page_token} is not one this server issued"
+
+# How many entries an index keeps (STA-1).
+CALLER_INDEX_MAX = 500
+CONTEXT_INDEX_MAX = 100
+
+
+# A waiter returns on these whatever the version: the task needs nothing more from
+# the backend until the caller acts.
+SETTLED = TERMINAL_STATES | INTERRUPTED_STATES
+
+
+def is_key_safe(part: str) -> bool:
+    """Whether a client's task or context id can be part of a key: not empty, and
+    with no whitespace or control character, which kubed-mcp's store refuses in a
+    key. An id that isn't names nothing stored: the hub answers it as missing
+    before the store is asked."""
+    return bool(part) and not any(
+        c.isspace() or unicodedata.category(c) == "Cc" for c in part
+    )
+
+
+def task_key(task_id: str) -> str:
+    return f"task:{task_id}"
+
+
+def context_key(caller: str, agent: str, context_id: str) -> str:
+    return f"ctx:{caller}:{agent}:{context_id}"
+
+
+def caller_index_key(caller: str) -> str:
+    return f"idx:caller:{caller}"
+
+
+def context_index_key(caller: str, agent: str, context_id: str) -> str:
+    return f"idx:ctx:{caller}:{agent}:{context_id}"
+
+
+def _token(record: TaskRecord) -> str:
+    """The opaque page token that names ``record``'s place in the sort order."""
+    raw = json.dumps([record.created_at, record.task_id])
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _after(token: str) -> tuple[str, str]:
+    """The ``(created_at, task_id)`` a page token names."""
+    try:
+        key = json.loads(base64.b64decode(token, altchars=b"-_", validate=True))
+    except (binascii.Error, ValueError, TypeError, RecursionError):
+        key = None
+    if (
+        not isinstance(key, list)
+        or len(key) != 2
+        or not all(isinstance(part, str) for part in key)
+    ):
+        raise InvalidRequest.worded(NOT_OUR_TOKEN)
+    return key[0], key[1]
+
+
+def changed_topic(task_id: str) -> str:
+    """The bus topic a task write notifies (BUS-5)."""
+    return f"changed:{task_key(task_id)}"
+
+
+def cancel_topic(task_id: str) -> str:
+    """The bus topic that asks the replica running a task's turn to stop (STA-13)."""
+    return f"cancel:task:{task_id}"
+
+
+def _woken(record: TaskRecord, after: int) -> bool:
+    """A wait past ``after`` ends on ``record``: it changed since, or it settled."""
+    return record.version > after or record.state in SETTLED
+
+
+class TaskRecords:
+    """Every write is a ``Store.update``, except that a forgotten context is deleted.
+    Task writes notify, and only ``update`` raises ``version``: ``create`` keeps the
+    version it is given (STA-2, STA-5). No method lists keys (STA-4)."""
+
+    def __init__(self, store: Store, bus: Bus, settings: HubSettings) -> None:
+        self._store = store
+        self._bus = bus
+        self._settings = settings
+
+    async def create(self, record: TaskRecord) -> TaskRecord:
+        """Writes a new task, then prepends it to both indexes (STA-3). An id that
+        exists is kept as it is, and its record is the one returned."""
+        record = record.model_copy(update={"agent": canonical(record.agent)})
+        seen: list[TaskRecord] = []
+
+        def write(existing: Any) -> Any:
+            seen.clear()
+            if existing is None:
+                seen.append(record)
+                return record.model_dump(mode="json")
+            seen.append(TaskRecord.model_validate(existing))
+            return Store.KEEP
+
+        ttl = self._settings.task_ttl
+        await self._store.update(
+            task_key(record.task_id), write, create=True, ttl=ttl, notify=True
+        )
+        # The record that is there, never the argument, names the indexes.
+        stored = seen[0]
+        await self._prepend(
+            caller_index_key(stored.caller),
+            [stored.task_id, stored.created_at],
+            task_id=stored.task_id,
+            cap=CALLER_INDEX_MAX,
+            ttl=ttl,
+        )
+        await self._prepend(
+            context_index_key(stored.caller, stored.agent, stored.context_id),
+            stored.task_id,
+            task_id=stored.task_id,
+            cap=CONTEXT_INDEX_MAX,
+            ttl=self._settings.context_ttl,
+        )
+        return stored
+
+    async def _prepend(
+        self, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
+    ) -> None:
+        """Puts ``entry`` first in the index at ``key``, without ``task_id``'s older
+        entry and without the tasks that have expired. Cut to ``cap``."""
+
+        def id_of(item: Any) -> str:
+            return item[0] if isinstance(item, list) else item
+
+        current = await self._store.get(key) or []
+        ids = [id_of(item) for item in current]
+        found = await self._store.get_many(task_key(i) for i in ids)
+        dead = {i for i, value in zip(ids, found, strict=True) if value is None}
+        drop = dead | {task_id}
+
+        def write(index: Any) -> list[Any]:
+            kept = [item for item in index or [] if id_of(item) not in drop]
+            return [entry, *kept][:cap]
+
+        await self._store.update(key, write, create=True, ttl=ttl)
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        value = await self._store.get(task_key(task_id))
+        return None if value is None else TaskRecord.model_validate(value)
+
+    async def update(
+        self, task_id: str, change: Callable[[TaskRecord], TaskRecord | None]
+    ) -> TaskRecord | None:
+        """A compare-and-set on one task. ``change`` returns the new record, or None
+        to leave it as it is. It may run more than once. None when there is no task."""
+        seen: list[TaskRecord] = []
+
+        def write(stored: Any) -> Any:
+            seen.clear()
+            old = TaskRecord.model_validate(stored)
+            new = change(old)
+            if new is None:
+                seen.append(old)
+                return Store.KEEP
+            new = new.model_copy(
+                update={"version": old.version + 1, "updated_at": utc_now()}
+            )
+            seen.append(new)
+            return new.model_dump(mode="json")
+
+        result = await self._store.update(
+            task_key(task_id), write, ttl=self._settings.task_ttl, notify=True
+        )
+        return None if result is None else seen[0]
+
+    async def wait(
+        self, task_id: str, *, after: int, timeout: float
+    ) -> TaskRecord | None:
+        """The record once its ``version`` is past ``after`` or it is terminal or
+        ``input_required``; the record as it is after ``timeout`` seconds (STA-5).
+
+        Raises:
+            WatchStopped: the bus closed under the wait (the server stopping): it
+                answered in under half of ``timeout`` with the record unchanged, which
+                a live bus never does. A ``timeout`` of 0 never raises.
+        """
+        record = await self.get(task_id)
+        if record is None or _woken(record, after):
+            return record
+
+        async def check() -> TaskRecord | None:
+            record = await self.get(task_id)
+            return record if record is not None and _woken(record, after) else None
+
+        started = monotonic()
+        woken = await self._bus.wait_for(changed_topic(task_id), check, timeout=timeout)
+        if woken is not None:
+            return woken
+        record = await self.get(task_id)
+        if (
+            record is not None
+            and not _woken(record, after)
+            and monotonic() - started < timeout / 2
+        ):
+            raise WatchStopped(task_id)
+        return record
+
+    async def progress(self, task_id: str, text: str) -> None:
+        """Sets a working task's ``status_message`` from a backend that streams."""
+
+        def set_message(old: TaskRecord) -> TaskRecord | None:
+            if old.state != TaskState.WORKING:
+                return None
+            return old.model_copy(update={"status_message": text})
+
+        await self.update(task_id, set_message)
+
+    async def list(self, caller: str, query: TaskQuery) -> TaskPage:
+        """A caller's tasks from its index, newest first (STA-1, STA-3)."""
+        agent = canonical(query.agent)
+        after = _after(query.page_token) if query.page_token else None
+        if query.context_id is None:
+            entries = await self._store.get(caller_index_key(caller)) or []
+            ids = [entry[0] for entry in entries]
+        elif is_key_safe(query.context_id):
+            key = context_index_key(caller, agent, query.context_id)
+            ids = await self._store.get(key) or []
+        else:
+            ids = []  # no conversation is under it
+        found = await self._store.get_many(task_key(i) for i in ids)
+        matches = [
+            record
+            for record in (TaskRecord.model_validate(v) for v in found if v is not None)
+            if record.caller == caller
+            and record.agent == agent
+            and (query.context_id is None or record.context_id == query.context_id)
+            and (query.state is None or record.state == query.state)
+            and (
+                query.updated_after is None
+                or datetime.fromisoformat(record.updated_at) >= query.updated_after
+            )
+        ]
+        matches.sort(key=lambda r: (r.created_at, r.task_id), reverse=True)
+        size = max(1, min(query.page_size, CALLER_INDEX_MAX))
+        rest = [
+            r for r in matches if after is None or (r.created_at, r.task_id) < after
+        ]
+        served = rest[:size]
+        more = len(rest) > size
+        return TaskPage(
+            tasks=served,
+            next_page_token=_token(served[-1]) if more else "",
+            total=len(matches),
+        )
+
+    async def context(
+        self, caller: str, agent: str, context_id: str
+    ) -> ContextRecord | None:
+        value = await self._store.get(context_key(caller, canonical(agent), context_id))
+        return None if value is None else ContextRecord.model_validate(value)
+
+    async def put_context(
+        self, caller: str, agent: str, context_id: str, record: ContextRecord
+    ) -> None:
+        """A blind write, for setup. The hub writes a context only through
+        ``claim_context`` and ``set_cursor``."""
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            lambda _old: record.model_dump(mode="json"),
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
+
+    async def claim_context(
+        self,
+        caller: str,
+        agent: str,
+        context_id: str,
+        *,
+        task_id: str,
+        expected: str | None,
+    ) -> bool:
+        """Makes ``task_id`` the conversation's latest task, keeping its cursor, only
+        while its latest is ``expected``; ``expected=None`` claims a new conversation.
+
+        A compare-and-set, so of two senders that read the same latest task one wins.
+        True when it wrote, or when ``task_id`` is the latest already (a redelivery).
+        """
+        claimed: list[bool] = []
+
+        def claim(stored: Any) -> Any:
+            claimed.clear()
+            old = None if stored is None else ContextRecord.model_validate(stored)
+            if old is not None and old.latest_task_id == task_id:
+                claimed.append(True)
+                return Store.KEEP
+            if (None if old is None else old.latest_task_id) != expected:
+                claimed.append(False)
+                return Store.KEEP
+            claimed.append(True)
+            return ContextRecord(
+                latest_task_id=task_id,
+                backend_cursor=None if old is None else old.backend_cursor,
+                updated_at=utc_now(),
+            ).model_dump(mode="json")
+
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            claim,
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
+        return claimed[0]
+
+    async def set_cursor(
+        self, caller: str, agent: str, context_id: str, cursor: str, *, task_id: str
+    ) -> None:
+        """Stores the backend's cursor on the conversation (BCK-19), and changes
+        nothing else, so it never undoes a newer task's claim. A conversation that
+        is gone is made again with ``task_id`` as its latest."""
+
+        def write(stored: Any) -> Any:
+            if stored is None:
+                record = ContextRecord(
+                    latest_task_id=task_id, backend_cursor=cursor, updated_at=utc_now()
+                )
+            else:
+                record = ContextRecord.model_validate(stored).model_copy(
+                    update={"backend_cursor": cursor, "updated_at": utc_now()}
+                )
+            return record.model_dump(mode="json")
+
+        await self._store.update(
+            context_key(caller, canonical(agent), context_id),
+            write,
+            create=True,
+            ttl=self._settings.context_ttl,
+        )
+
+    async def forget_context(self, caller: str, agent: str, context_id: str) -> None:
+        """Drops a conversation the backend no longer has (BCK-19)."""
+        agent = canonical(agent)
+        await self._store.delete(context_key(caller, agent, context_id))
+        await self._store.delete(context_index_key(caller, agent, context_id))

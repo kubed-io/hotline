@@ -10,18 +10,30 @@ a rule that is easy to break by accident.
 is an A2A + MCP hub built on `kubed-mcp` (`kubed-io/quick-mcp`). It serves MCP and A2A on
 the front and normalizes heterogeneous agentic backends into an A2A-style model.
 
-Design context lives in the wiki submodule (`wiki/Architecture.md`).
+The spec lives in the wiki submodule (`wiki/superpowers/specs/`); `wiki/Architecture.md`
+is the overview.
 
 ## Layout
 
 | Path | Owns |
 |---|---|
-| `kubed/hotline/app.py` | `QuickMCP` server wiring and MCP tools (probes come from kubed-mcp) |
-| `kubed/hotline/main.py` | `hotline` console script: kubed-mcp's `Cli` around `create_app` |
+| `kubed/hotline/main.py` | The whole composition: `components()`, `build`, the `cli` console script |
+| `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, and the root's `backends` and `agents`) |
+| `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
+| `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
+| `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
+| `kubed/hotline/mcp/` | The MCP front door: tools, resources, visibility, instructions |
+| `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
+| `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
+| `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
+| `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
-| `scripts/generate_wiki.py` | Renders generated wiki pages (`wiki/Tools.md`) from the live server |
+| `scripts/generate_wiki.py` | A thin wrapper over `kubed.mcp.docs`: renders the wiki's `Tools`, `Configuration` and `Endpoints` pages from the live server |
+| `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
+| `examples/config.yaml` | An example config that loads. A test holds it |
 | `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
-| `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`) |
+| `wiki/` | GitHub wiki submodule (`kubed-io/hotline.wiki.git`); the spec is `wiki/superpowers/specs/` |
 
 ## Non-negotiable rules
 
@@ -32,9 +44,10 @@ Design context lives in the wiki submodule (`wiki/Architecture.md`).
    than pinning `fastmcp` directly. `kubed-mcp` owns the FastMCP pin.
 3. **Python 3.11 floor:** PRs test on 3.11 and 3.14; `main` and releases sweep 3.11–3.14.
    Avoid 3.12+ syntax.
-4. **Wiki stays in sync:** Whenever tools or documented surfaces change, run
-   `python scripts/generate_wiki.py`. Hand-written prose for generated pages goes in
-   `wiki/notes/<Page>.notes.md` (never `wiki/notes/<Page>.md`, which shadows the page).
+4. **Wiki stays in sync:** Whenever tools, configuration or HTTP routes change, run
+   `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Configuration` and `Endpoints`
+   pages. Hand-written prose for generated pages goes in `wiki/notes/<Page>.notes.md` (never
+   `wiki/notes/<Page>.md`, which shadows the page).
 5. **Changelog discipline:** Only edit `[Unreleased]` in `CHANGELOG.md` (short, user-facing
    lines). Never edit released sections or bump versions by hand. Internal-only PRs use the
    `no changelog` label.
@@ -48,8 +61,82 @@ pip install -e ".[test,build]"
 ruff check .
 pytest
 python scripts/generate_wiki.py --check
+python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 ```
 
 ## Learned invariants
 
+- **A blank names its work.** Unbuilt code raises `NotImplementedError("<spec rows>:
+  kubed-io/hotline#<issue>")`. `grep -rn NotImplementedError kubed/` is what is left; fill a
+  blank, and replace its skeleton test with the behaviour's own.
+  `test_no_blank_of_issue_7_is_left` holds that #7's are all filled.
+- **Components are the only wiring.** A new part is a `Component` in `components.py`, listed
+  in `main.components()`. Its `__init__` does nothing, `register` gives the container recipes
+  by type and builds nothing, and what it registers is imported inside `register`, so
+  `hotline schema` loads no FastMCP (a test holds this).
+- **Nothing is passed down by hand.** A class takes what it needs as annotated `__init__`
+  parameters and the container builds it. A tool takes `Inject[T]`. A test swaps a part with
+  `mcp.override(T, fake)`.
+- **Front doors hold no rules.** MCP tools, A2A methods and HTTP routes translate their wire
+  to a `domain` command, call `Hub`, and translate the answer. A refusal is a
+  `domain.HotlineError` subclass, mapped per front door.
+- **A backend is an entry point.** It subclasses `backends.Backend`, and its distribution
+  names it in `[project.entry-points."backends.hotline.kubed.io"]`. Entry points exist only
+  once the package is installed: use `pip install -e .`, never a bare `PYTHONPATH`.
+- **Discovery is kubed-mcp's `Group`.** `backends.discovery.BACKENDS` plus Hotline's checks;
+  the container builds a backend through `Implementations[Backend]`. A test adds a backend
+  with `with BACKENDS.add(name, cls):`, never by editing entry points; `discover()` isn't
+  cached, so the addition is seen only inside the block.
+- **`upstream/` is gone (#8).** A kubed-mcp feature Hotline needs before its release is
+  asked for upstream, never stood in for here.
+- **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
+  default); the container serves http.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
+- **A config check is a validator that quotes no value.** It goes on the model that owns the field and raises `ValueError`; kubed-mcp keeps its text as written. A check that reads two sections or two entries goes on the root section, which the composed config subclasses, and stays idempotent: kubed-mcp may validate it twice. An `{env: NAME}` reference reads `os.environ`, so a test sets it with `monkeypatch.setenv`.
+- **A backend's methods get the resolved config, never an entry.** `resolve(entry, backend)` (BCK-27) fills the placeholders and applies the agent's `agent_fields`; the root validator runs it at load, so an unresolvable agent never boots.
+- **A test never serves.** `cli([...])` with a config that loads runs the server and never returns, unless the command is `check` or `schema`. Load with `create_app({...})`, or with `load_config(...)` as `Cli` calls it.
+- **A change to a route or to the config regenerates `generated/` in the same PR** (`python -m kubed.mcp.generate kubed.hotline.main:create_app --write`).
+- **Records live in `hub/records.py`.** Only it builds a key or reads a TTL, every task, context and index write is a `Store.update` (a forgotten context is a `Store.delete`), and no module calls `Store.keys()`.
+- **Hotline never registers `Store` or `Bus`.** kubed-mcp's store built-in does. Import them from `kubed.mcp.store` and `kubed.mcp.bus`. A record test takes the `engine` fixture, so it runs on memory and, in CI, on Redis.
+- **A race test on the memory engine takes the `racy` fixture.** burner-redis never yields to the event loop, so without it concurrent writers never interleave and a missing compare-and-set passes.
+- **`openai_responses` builds a URL under a configured one only with `_join`**, which keeps the configured query (Azure's `?api-version=`) at the end, and a failed turn's background cancel is `_exchange`'s one shielded cancel step: never a second `_post_cancel` in a new branch.
+- **An address is canonicalised only through `config.address()`** (`canonical`, `display`). Records and keys hold `<namespace>/<name>`. Messages and `/health` show `display`.
+- **A turn runs only as Docket work** (`Turns.enqueue`), or inside path A's own execution, never in a request handler (QUE-10). Path A's runner key is `mcp:<request id>`, path B's `turn:<task_id>:<n>`.
+- **A cancel from any replica reaches path B by `docket.cancel(runner_key)`** and path A over the bus topic `cancel:task:<id>`.
+- **`run_turn` claims, marks sent, sends, then writes.** It writes the context (`set_cursor` / `forget_context`, shielded) *before* it applies the result, so a send that finds the task finished never copies a stale cursor.
+- **`run_turn` applies a result only while the task is `working` under its runner**, so a cancel that wrote first wins. It skips an answered turn, and a runner clears its own `runner_key` on every exit through its cleanup; a caller's cancel recovers the rest, such as a store error after the mark.
+- **The hub replaces `pending_inputs`, never merges them.** An answer's write also requires its `input_id` to still be pending.
+- **An ended task keeps no pending inputs:** every write that makes a task terminal sets `pending_inputs: []` (`_ended()`, `Hub.cancel`, `_interrupted`, `stop`, `_end_unrun`).
+- **A `StoreConflict` that outlives kubed-mcp's retries** is the tool error "Hotline's store is busy; try again." before a task exists; once `deliver` has accepted one, its text names the task to poll ("...; poll get_task(task_id='<id>')."), never a second send. Any other failure under `refusals()` is a fixed text too (`StoreUnavailable`'s, or one naming only its type): its own text may name a host.
+- **The hub writes a context only through `claim_context`** (a compare-and-set from the latest task it read, made before the task is created) and `set_cursor`. Never `put_context`: it is a blind write for test setup.
+- **An agent tool goes through `mcp/tools.py`'s `deliver()`.** `send_message` reads its caller with `caller_of()` in its body, not `Inject[Caller]`: a path A worker has no per-call `Caller`, and there `caller_of()` reads the carried agent while a live request ignores `hotline-carried-*`.
+- **Hotline's `TasksComponent` wraps kubed-mcp's inside `register`, and is last in `main.components()`.** Inside `register` so `hotline schema` loads no FastMCP; last so `HotlineVisibility` runs before kubed-mcp's header carry, which would turn a refusal into an internal error.
+- **A backend failure shows the caller only `the agent's backend failed (<Type>)`.** The traceback is logged, redacted with the agent's secrets (CFG-2).
+- **Docket resolves only while serving.** `Turns` resolves it per use; nothing else takes `Docket` at construction.
+- **Hotline serves no `agent://`:** kubed-mcp's PLUG-72 reserves it for plugins. An agent's card is `card://{namespace}/{name}`, registered by `A2AComponent`.
+- **A2A refusals go through `a2a/errors.py`.** `CODES` maps a `HotlineError` to its JSON-RPC code, `refusals(taken)` renders a refusal with `text_for(WORDS)`, and it gives a store failure #35's fixed texts: "try again" before a task exists, "poll GetTask with id …" after. No JSON-RPC text quotes a header, the version, an unknown method's name, or a params value other than a task or context id, which a refusal names as on MCP. An agent or a method a text names is one the server knows: the configured agent the URL matched, or a method in `UNSUPPORTED`.
+- **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
+- **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
+- **A hub text that names an argument or a tool is a template:** `HotlineError.worded(template, **values)` with `Words`' placeholders, never an f-string. `str()` is MCP's words, and each door renders its own (`a2a.errors.WORDS`). A client's id is a value, never part of the template.
+- **A message to a terminal task is `TaskTerminal`** (-32004 on A2A). A `submitted` or `working` task stays `TaskNotAcceptingInput` (-32602).
+- **A2A reads only the caller's agent:** `caller.agent_of(request, default=A2A_ANONYMOUS)`. No other Hotline header is read or refused on A2A, which routes by its URL.
+- **A client's task or context id is checked with `records.is_key_safe` before the store is asked.** One no key can hold is not found, never a store `ValueError`.
+- **On the A2A wire an empty string is unset**, as protobuf's default is: `contextId`, `taskId`, a decision's `message`.
+- **A completed task's A2A `status.message` is its latest agent message** (its last, when the agent wrote it), what a streaming client reads. The reply stays in `history` too.
+- **An agent tool is never registered.** `HotlineVisibility` copies `send_message`'s `Tool` per selected agent, and rewrites the call to `send_message` with `to` set before the tasks extension. Matching, naming and the unknown-agent text are `Directory`'s (`select`, `unknown`).
+- **A worker has no query string.** The mode and the selection reach it through the carry (`hotline-carried-tools`, `hotline-carried-agents`), as the agent does.
+- **Every directory under `plugin/` that holds a file is in `packages`**, with
+  package-data `["*"]`, and still has no `__init__.py`: setuptools' way to ship a data
+  directory without a warning. `"*"` doesn't recurse, so a new subdirectory needs its own
+  entry; `tests/test_packaging.py` builds the wheel and says so.
+- **`BackendsComponent` holds the HTTP client's loggers** (`httpx2` at `WARNING`,
+  `httpcore2` at `INFO`) through `mcp.logs.hold`: httpx2's request line quotes the whole
+  URL, and an agent's `params` put secrets in its query; httpcore2's DEBUG traces show
+  response headers. Never open them in a default.
+- **Tests import shared fakes as `tests.fakes`** (`pythonpath = ["."]` in `pyproject`, so bare `pytest` finds them). They may import `fastmcp.Client`, `fastmcp.client.transports` and `fastmcp_tasks.client` directly, for the in-process client only: kubed-mcp ships no client. Production code still goes through `kubed.mcp`.
+- **Path A's `accept` and `run_turn` are abandoned on cancellation through `Hub.abandon`, shielded, in `deliver`.** It never ends a sent turn, another runner's, or one whose latest user message is another request's. The redelivery wait is not abandoned: that turn is another runner's.
+- **A path B `Hub.send` mints its id before `accept`, and ends its own unrun task on cancellation, shielded** (`_end_unrun`, under `abandon`'s `_unsent` with no runner). One `try` covers `accept`, `accepted` and `start`, never the wait: a queued turn outlives its caller's hang-up.
+- **An end-to-end test fakes nothing inside Hotline.** `tests/served.py`'s `serving` overrides only `httpx2.AsyncClient` (with `client_for(mock.app)`) and runs the app's lifespan, so the real backend runs under the real Docket. Use it with `async with` in the test, never in a fixture: `StreamingASGITransport` opens its task group in the task that enters it.
+- **Replica tests run on Redis only** (`tests/test_replicas.py`): replicas are a Redis deployment, and two memory apps in one loop share everything under one `store.prefix` (Docket keeps one burner-redis per `memory://` URL and loop), which no deployment can do. Every request in one names the same `Hotline-Agent`, because MCP's anonymous caller isn't A2A's.
+- **Every caller of a task wait handles `WatchStopped`** (the bus closed as the server stops), and only `TaskRecords.wait` decides it: a None from the bus in under half the `timeout`, the record unchanged. A stream ends with `POLL_STOPPED`; a send, a redelivery wait and `get_task` return the task as it is. A `timeout` of 0 never raises.
+- **A measured figure goes in CI's JUnit XML through `record_testsuite_property`**, never `record_property`: CI's `--junit-xml` is xunit2, which drops `record_property`.

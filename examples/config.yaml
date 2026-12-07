@@ -1,0 +1,76 @@
+# yaml-language-server: $schema=../generated/config.schema.json
+# An example Hotline config. Run it with: hotline --config-file examples/config.yaml
+# Every item also has an env var and a flag (hotline --help), and a flag beats an
+# env var, which beats this file.
+
+transport: http
+server: {host: 0.0.0.0, port: 8000}
+
+hub:
+  task_ttl: 86400        # seconds a task record is kept after its last write
+  context_ttl: 604800    # seconds a conversation is kept after its last turn
+  poll_interval: 1.0     # seconds an MCP tasks client waits between polls
+  default_wait: 30.0     # seconds send_message waits when wait_seconds isn't given
+  max_wait: 90.0         # the most a caller's wait_seconds is honoured for
+
+a2a:
+  enabled: true
+  public_url: https://hotline.example.com
+  # default_agent: assistant   # or namespace/name; the sole agent when unset
+
+# store: {engine: memory}   # or redis, with a redis: section
+
+# Connections. One entry serves every agent that names it; a {key} in a URL is filled
+# from the agent's params, then from its name and namespace.
+backends:
+# n8n standalone Agents behind their webhook channel, one per agent id.
+- name: n8n
+  kind: openai_responses
+  url: https://agents.example.com/agent-webhook/{agent_id}/responses
+  approvals_url: https://agents.example.com/agent-webhook/{agent_id}/approvals
+  continuity: conversation    # n8n ignores previous_response_id (BCK-29)
+  auth:
+    type: bearer
+    token:
+      env: ASSISTANT_TOKEN    # read from the environment at load
+  # n8n serves no stream, background or cancel: leave those unset.
+# An OpenAI-style Responses endpoint. OpenAI never makes a conversation, so Hotline
+# does, once per context, at conversations_url.
+- name: openai
+  kind: openai_responses
+  # A credential an endpoint takes in the query (a SAS sig=, an n8n ?token=) is a
+  # placeholder too: the agent's params give it through {env: NAME}.
+  url: https://openai.example.com/v1/responses?key={key}
+  conversations_url: https://openai.example.com/v1/conversations?key={key}
+  continuity: conversation
+  auth:
+    type: bearer
+    token:
+      env: OPENAI_API_KEY
+
+# Agents. Each names a backend; model and body may also be set here, and win.
+agents:
+- name: assistant
+  title: Assistant
+  description: General-purpose assistant with the team's tools and workflows.
+  backend: n8n
+  params:
+    agent_id: abc123
+  skills:
+  - id: general
+    name: General assistant
+    description: Answers questions and runs the configured tools and workflows.
+- name: ops
+  description: Reads the cluster's state and answers questions about it.
+  backend: n8n
+  params:
+    agent_id: def456
+- name: researcher
+  description: Research agent that answers with sources.
+  backend: openai
+  params:
+    key: {env: RESEARCHER_KEY}  # any credential in params goes through {env:}
+  model: gpt-5
+  body:                       # merged into every request body; Hotline's own keys win
+    instructions: Answer with sources.
+    tools: []

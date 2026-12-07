@@ -1,0 +1,61 @@
+"""The plain HTTP routes, for callers that speak neither MCP nor A2A (HTTP-2).
+
+``/health`` is kubed-mcp's, from what the components report. Epic 2's ``/peers/*``
+and ``/hooks/*`` join this package.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal, get_args
+
+from kubed.mcp.openapi import Param
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from ..hub import Hub
+from ..views import AgentList, AgentView
+
+if TYPE_CHECKING:
+    from kubed.mcp import QuickMCP
+
+
+NAMESPACE = Param("namespace", in_="query", description="Only this namespace's agents.")
+STATUS = Param(
+    "status",
+    in_="query",
+    schema=Literal["online", "busy", "offline", "all"],
+    description="Only agents with this status. Every agent by default.",
+)
+
+
+def register(mcp: QuickMCP) -> None:
+    @mcp.route(
+        "GET",
+        "/agents",
+        response=AgentList,
+        parameters=[NAMESPACE, STATUS],
+        errors={400: "A filter's value isn't one this route takes."},
+        tags=["agents"],
+        public=True,
+    )
+    async def agents(request: Request) -> Response:
+        """Every agent's card, filtered by namespace and status.
+
+        Whatever its status, unless `status` says otherwise: what `list_agents`
+        returns.
+        """
+        status = request.query_params.get("status", "all")
+        if status not in get_args(STATUS.schema):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "detail": "status must be online, busy, offline or all.",
+                },
+                status_code=400,
+            )
+        hub = await mcp.resolve(Hub)
+        cards = await hub.directory.cards(
+            status=status, namespace=request.query_params.get("namespace")
+        )
+        body = AgentList(agents=[AgentView.of(card) for card in cards])
+        return JSONResponse(body.model_dump(mode="json"))

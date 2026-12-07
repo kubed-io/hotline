@@ -1,0 +1,1145 @@
+"""The hub: the one service every front door calls.
+
+MCP tools, A2A methods and HTTP routes each translate their own wire into a
+``SendRequest`` or a task id, call a method here, and translate the ``TaskRecord``
+that comes back. The rules about who may send what to which task (MCP-9) are written
+here and nowhere else. A refusal is a ``domain.HotlineError``.
+
+How a message becomes a reply::
+
+    accept()   validate, then create the task or take the answer        any replica
+    start()    queue the turn on Docket                                 any replica
+    run_turn() claim the task, call the backend, store the result       a worker
+    wait()     return when the task changes                             any replica
+
+``send`` is accept, start and wait: what a plain call does (path B, MCP-13). An MCP
+task runs accept and ``run_turn`` inside its own execution and never waits on a
+second queued task (path A, STA-7).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import traceback
+from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from time import monotonic
+
+import anyio
+from kubed.mcp.bus import Bus
+from kubed.mcp.store import StoreConflict
+
+from ..backends import (
+    BackendRegistry,
+    Line,
+    Progress,
+    TurnResult,
+    UnknownInputError,
+)
+from ..backends.sanitize import redact, secrets_of
+from ..config import HubSettings, address, canonical, display
+from ..domain import (
+    EVERY,
+    TERMINAL_STATES,
+    ContextBusy,
+    ContextNotFound,
+    ContextRecord,
+    DataPart,
+    DecisionRequired,
+    Given,
+    InvalidRequest,
+    Message,
+    Part,
+    Selection,
+    SendRequest,
+    TaskNotAcceptingInput,
+    TaskNotCancelable,
+    TaskNotFound,
+    TaskPage,
+    TaskQuery,
+    TaskRecord,
+    TaskState,
+    TaskTerminal,
+    TextPart,
+    WatchStopped,
+    new_id,
+    utc_now,
+)
+from .directory import Directory
+from .records import SETTLED, TaskRecords, cancel_topic, is_key_safe
+from .turns import Turns
+
+log = logging.getLogger(__name__)
+
+# Seconds a context claimed for a task that has no record yet stays busy: its sender
+# is between the claim and the create. A sender that died there blocks it this long,
+# by the clocks of two replicas (``_age``): their skew shortens or lengthens it.
+CLAIM_GRACE = 10.0
+
+# How many more times ``accept`` creates a task after a ``StoreConflict``.
+CREATE_RETRIES = 3
+
+# The states that keep a conversation's latest task in the way of a new one.
+_BUSY_STATES = frozenset(
+    {TaskState.SUBMITTED, TaskState.WORKING, TaskState.INPUT_REQUIRED}
+)
+
+INTERRUPTED = "interrupted by a restart; send again"
+NOT_PENDING = "that input is no longer pending; send again"
+CANCELLED_BY_CALLER = "cancelled by the caller"
+SERVER_STOPPED = "the server stopped; send again"
+NOT_QUEUED = "the turn couldn't be queued; send again"
+
+# The runner key of a turn an MCP task runs inline (path A): this and the carried id.
+# Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
+MCP_RUNNER = "mcp:"
+
+
+@dataclass(frozen=True)
+class Accepted:
+    """A request the hub took: its task, and the turn its user message starts."""
+
+    record: TaskRecord
+    turn: int
+
+
+def turn_of(record: TaskRecord, message_id: str) -> int | None:
+    """The turn the user message ``message_id`` starts: its 1-based place among the
+    record's user messages. None when the record has no such user message."""
+    users = [m.message_id for m in record.messages if m.role == "user"]
+    return users.index(message_id) + 1 if message_id in users else None
+
+
+def message_id_for(request_id: str | None) -> str:
+    """The id of a request's user message: ``msg_`` and the hex of the request's
+    carried id (``tsk_<hex>``), so a redelivered request finds its own message; a
+    new id when nothing is carried."""
+    if request_id is None:
+        return new_id("msg")
+    return "msg_" + request_id.rpartition("_")[2]
+
+
+def _age(timestamp: str) -> float:
+    """Seconds since ``timestamp``, an ISO-8601 UTC time as ``utc_now`` writes it.
+
+    The time may be another replica's, so this compares two clocks: their skew
+    shortens or lengthens ``CLAIM_GRACE`` by as much, and a skew beyond it can undo
+    the grace or double it."""
+    now = datetime.fromisoformat(utc_now())
+    return (now - datetime.fromisoformat(timestamp)).total_seconds()
+
+
+NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
+DECISION_NEEDS_TASK = (
+    "{decision} requires {task_id} for an input_required approval task."
+)
+NO_INPUT = (
+    "Task '{task}' is {state} and takes no input. "
+    "Send with {context} to start a new turn."
+)
+NOT_ONE_PENDING = (
+    "Task '{task}' has pending inputs {pending}: pass {input_id}, one of them."
+)
+ANSWER_WITH_DECISION = (
+    "Task '{task}' is waiting on input {pending}: answer it with {decision}."
+)
+NO_CONTEXT = (
+    "Context '{context}' not found for agent '{agent}'; "
+    "omit {context_id} to start a new conversation."
+)
+
+
+def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
+    refusal = TaskTerminal if record.state in TERMINAL_STATES else TaskNotAcceptingInput
+    return refusal.worded(
+        NO_INPUT,
+        task=record.task_id,
+        state=f"{record.state}",
+        context=Given("context_id", record.context_id),
+    )
+
+
+def _not_pending(record: TaskRecord) -> InvalidRequest:
+    pending = ", ".join(p.input_id for p in record.pending_inputs)
+    return InvalidRequest.worded(NOT_ONE_PENDING, task=record.task_id, pending=pending)
+
+
+def _secrets_of(line: Line) -> list[str]:
+    """What a text about this agent must not show: the resolved config's secrets
+    and its entry's (a ``params`` value given as ``{env: NAME}``)."""
+    return secrets_of(line.agent) + secrets_of(line.entry)
+
+
+def _log_failure(
+    level: int,
+    task_id: str,
+    what: str,
+    exc: BaseException,
+    secrets: Iterable[str] = (),
+) -> None:
+    """Logs ``exc`` with its traceback, redacted: an exception's text may carry a
+    credential, and none is ever logged (CFG-2)."""
+    trace = redact("".join(traceback.format_exception(exc)), secrets)
+    log.log(level, "task %s: %s\n%s", task_id, what, trace.rstrip("\n"))
+
+
+def _holds(record: TaskRecord, runner: str) -> bool:
+    """The task is working under ``runner``: only then may that runner write it."""
+    return record.state == TaskState.WORKING and record.runner_key == runner
+
+
+def _released(record: TaskRecord, runner: str) -> TaskRecord | None:
+    """A task that ended under ``runner``, by a cancel, with ``runner``'s key
+    cleared; None when there is nothing to clear. The runner clears its own key."""
+    if record.state in TERMINAL_STATES and record.runner_key == runner:
+        return record.model_copy(update={"runner_key": None})
+    return None
+
+
+def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
+    """The task's turn never ran, and the request whose user message is
+    ``message_id`` may end it: it is submitted or working, unclaimed or under
+    ``runner``, its latest user message is ``message_id`` (a turn another request
+    started is never ended), and that message's turn isn't marked sent (a sent turn's
+    outcome is unknown: it stays STA-11's, or the caller's cancel)."""
+    users = [m.message_id for m in old.messages if m.role == "user"]
+    return (
+        old.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        and old.runner_key in (None, runner)
+        and users[-1:] == [message_id]
+        and old.backend_state.get("sent_turn") != turn_of(old, message_id)
+    )
+
+
+def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
+    """User message number ``number``'s text, and its decision's data when it is an
+    answer."""
+    message = [m for m in record.messages if m.role == "user"][number - 1]
+    text = "\n".join(p.text for p in message.parts if isinstance(p, TextPart))
+    decision = next(
+        (
+            p.data
+            for p in message.parts
+            if isinstance(p, DataPart)
+            and isinstance(p.data, dict)
+            and "decision" in p.data
+        ),
+        None,
+    )
+    return text, decision
+
+
+def _context_busy(context_id: str, task_id: str, state: TaskState) -> ContextBusy:
+    return ContextBusy(
+        f"Context '{context_id}' is busy with task '{task_id}' ({state}); "
+        "poll or answer it first."
+    )
+
+
+class Hub:
+    def __init__(
+        self,
+        settings: HubSettings,
+        directory: Directory,
+        backends: BackendRegistry,
+        records: TaskRecords,
+        turns: Turns,
+        bus: Bus,
+    ) -> None:
+        self.settings = settings
+        self.directory = directory
+        self._backends = backends
+        self._records = records
+        self._turns = turns
+        self._bus = bus
+        # Task id to the runner key of each turn this replica runs, for ``stop``.
+        self._running: dict[str, str] = {}
+        # Set by ``stop``: a turn ended from now on fails with STA-14's reason.
+        self._stopping = False
+
+    def clamp_wait(self, wait_seconds: float | None) -> float:
+        """``wait_seconds`` within ``[0, max_wait]``; ``default_wait`` when None
+        (MCP-10)."""
+        if wait_seconds is None:
+            return self.settings.default_wait
+        return min(max(wait_seconds, 0), self.settings.max_wait)
+
+    async def accept(
+        self,
+        caller: str,
+        request: SendRequest,
+        *,
+        task_id: str | None = None,
+        scope: Selection = EVERY,
+    ) -> Accepted:
+        """Validates ``request`` and records it: a new task, or an answer on one.
+
+        ``task_id`` is the id minted before the work was deferred (STA-10). For a
+        new task it is the task's id, and a record already under it is returned as
+        it is. For an answer it names only the request's message, by which a
+        redelivered answer finds itself.
+
+        ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
+        outside it is unknown, an answer's too.
+
+        A new task on a conversation claims it first (``claim_context``), so of two
+        senders on one conversation one is accepted and the other is ``ContextBusy``.
+
+        Raises:
+            HotlineError: one of MCP-9's refusals, by its type.
+        """
+        card = await self.directory.require(request.to, scope=scope)
+        agent = canonical(request.to)
+        shown = display(card.namespace, card.name)
+        if not request.message and request.decision is None:
+            raise InvalidRequest.worded(NO_MESSAGE)
+        if request.decision is not None and request.task_id is None:
+            raise InvalidRequest.worded(DECISION_NEEDS_TASK)
+        message_id = message_id_for(task_id)
+        if request.task_id is not None:
+            return await self._answer(caller, agent, request, message_id)
+        return await self._open(caller, agent, shown, request, message_id, task_id)
+
+    async def _answer(
+        self, caller: str, agent: str, request: SendRequest, message_id: str
+    ) -> Accepted:
+        """A request naming a task: the answer to one of its pending inputs."""
+        task_id = request.task_id or ""
+        record = await self._records.get(task_id) if is_key_safe(task_id) else None
+        if record is None or record.caller != caller or record.agent != agent:
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        turn = turn_of(record, message_id)
+        if turn is not None:
+            return Accepted(record, turn)
+        if record.state != TaskState.INPUT_REQUIRED:
+            raise _no_input(record)
+        pending = [p.input_id for p in record.pending_inputs]
+        if request.decision is None:
+            raise DecisionRequired.worded(
+                ANSWER_WITH_DECISION, task=task_id, pending=", ".join(pending)
+            )
+        input_id = request.input_id
+        if input_id is None and len(pending) == 1:
+            input_id = pending[0]
+        if input_id is None or input_id not in pending:
+            raise _not_pending(record)
+        parts: list[Part] = [
+            DataPart(data={"input_id": input_id, "decision": request.decision})
+        ]
+        if request.message:
+            parts.append(TextPart(text=request.message))
+        answer = Message(
+            message_id=message_id, role="user", parts=parts, created_at=utc_now()
+        )
+
+        def take(old: TaskRecord) -> TaskRecord | None:
+            if turn_of(old, message_id) is not None:
+                return None  # the same answer, redelivered, got here first
+            if old.state != TaskState.INPUT_REQUIRED:
+                return None
+            if input_id not in {p.input_id for p in old.pending_inputs}:
+                return None  # answered, or replaced, since it was read
+            return old.model_copy(
+                update={
+                    "state": TaskState.WORKING,
+                    "status_message": None,
+                    "messages": [*old.messages, answer],
+                }
+            )
+
+        updated = await self._records.update(task_id, take)
+        if updated is None:
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        turn = turn_of(updated, message_id)
+        if turn is None and updated.state == TaskState.INPUT_REQUIRED:
+            raise _not_pending(updated)
+        if turn is None:
+            raise _no_input(updated)
+        return Accepted(updated, turn)
+
+    async def _open(
+        self,
+        caller: str,
+        agent: str,
+        shown: str,
+        request: SendRequest,
+        message_id: str,
+        task_id: str | None,
+    ) -> Accepted:
+        """A request naming no task: a new task, on a new or a given conversation."""
+        if task_id is not None:
+            found = await self._records.get(task_id)
+            if found is not None:
+                if found.caller != caller or found.agent != agent:
+                    raise TaskNotFound(f"Task '{task_id}' not found.")
+                return Accepted(found, 1)
+        new = task_id or new_id("tsk")
+        context_id = new_id("ctx") if request.context_id is None else request.context_id
+        ctx: ContextRecord | None = None
+        if request.context_id is not None:
+            ctx = await self._free_context(caller, agent, shown, context_id, own=new)
+        claimed = await self._records.claim_context(
+            caller,
+            agent,
+            context_id,
+            task_id=new,
+            expected=None if ctx is None else ctx.latest_task_id,
+        )
+        if not claimed:
+            # Another sender moved the conversation on since it was read: refuse as
+            # a moment later, or name the claim whose task isn't created yet.
+            again = await self._free_context(caller, agent, shown, context_id, own=new)
+            raise _context_busy(context_id, again.latest_task_id, TaskState.SUBMITTED)
+        now = utc_now()
+        record = TaskRecord(
+            task_id=new,
+            context_id=context_id,
+            agent=agent,
+            caller=caller,
+            state=TaskState.SUBMITTED,
+            turn=0,
+            messages=[
+                Message(
+                    message_id=message_id,
+                    role="user",
+                    parts=[TextPart(text=request.message or "")],
+                    created_at=now,
+                )
+            ],
+            backend_state=(
+                {"cursor": ctx.backend_cursor}
+                if ctx is not None and ctx.backend_cursor is not None
+                else {}
+            ),
+            created_at=now,
+            updated_at=now,
+        )
+        retries = 0
+        while True:
+            try:
+                return Accepted(await self._records.create(record), 1)
+            except StoreConflict:
+                retries += 1
+                if retries > CREATE_RETRIES:
+                    raise
+
+    async def _free_context(
+        self, caller: str, agent: str, shown: str, context_id: str, *, own: str
+    ) -> ContextRecord:
+        """The conversation ``context_id``, when a new task ``own`` may join it.
+
+        Raises:
+            ContextNotFound: there is no such conversation.
+            ContextBusy: its latest task is in the way (``_busy``).
+        """
+        ctx = (
+            await self._records.context(caller, agent, context_id)
+            if is_key_safe(context_id)
+            else None
+        )
+        if ctx is None:
+            raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
+        busy = await self._busy(ctx, own=own)
+        if busy is not None:
+            raise _context_busy(context_id, *busy)
+        return ctx
+
+    async def _busy(
+        self, ctx: ContextRecord, *, own: str
+    ) -> tuple[str, TaskState] | None:
+        """The task that keeps the conversation busy, with its state, or None.
+
+        That is its latest task while it is submitted, working or waiting on an
+        input; or, for a latest task with no record, a claim younger than
+        ``CLAIM_GRACE``, whose sender is still creating it. ``own``, the task being
+        accepted, is never in its own way.
+        """
+        if ctx.latest_task_id == own:
+            return None
+        latest = await self._records.get(ctx.latest_task_id)
+        if latest is not None:
+            if latest.state in _BUSY_STATES:
+                return latest.task_id, latest.state
+            return None
+        if _age(ctx.updated_at) < CLAIM_GRACE:
+            return ctx.latest_task_id, TaskState.SUBMITTED
+        return None
+
+    async def start(self, task_id: str, turn: int) -> str:
+        """Queues turn ``turn`` of the task on Docket (STA-7); returns its key."""
+        return await self._turns.enqueue(task_id, turn)
+
+    async def run_turn(
+        self,
+        task_id: str,
+        number: int,
+        *,
+        runner: str,
+        progress: Progress | None = None,
+    ) -> TaskRecord:
+        """Runs turn ``number`` to its result and stores it; returns the record.
+
+        Claims the task for ``runner`` before sending, and never sends a turn twice:
+        a redelivered turn is marked failed (STA-9, STA-11). Stores the backend's
+        cursor on the context, or forgets the context (BCK-19), before the result,
+        so the context stays busy until the task is. Whatever backend answered, its
+        ``status_message`` is stored with URL userinfo and the agent's secrets
+        removed (BCK-15). Cancelled, it marks the task cancelled and re-raises.
+
+        An ``mcp:`` runner (path A) listens on ``cancel_topic`` from before its
+        claim, so ``cancel`` on any replica reaches it. That cancel ends the turn the
+        same way, and the cancelled record is returned: the execution itself was not
+        cancelled.
+
+        Raises:
+            TaskNotFound: there is no such task.
+        """
+        if not runner.startswith(MCP_RUNNER):
+            return await self._claim_and_run(task_id, number, runner, progress, None)
+        # Open before the claim: a cancel published once the task names this runner
+        # is always heard.
+        async with self._bus.listen(cancel_topic(task_id)) as cancels:
+            return await self._claim_and_run(task_id, number, runner, progress, cancels)
+
+    async def _claim_and_run(
+        self,
+        task_id: str,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+        cancels: AsyncIterator[object] | None,
+    ) -> TaskRecord:
+        def claim(old: TaskRecord) -> TaskRecord | None:
+            if old.state in TERMINAL_STATES:
+                return _released(old, runner)  # a cancel left this runner's key
+            if sum(m.role == "user" for m in old.messages) > number:
+                return None  # this turn was answered: a later turn is the task's
+            if old.runner_key not in (None, runner):
+                return None  # another runner holds it
+            if old.turn >= number and old.state != TaskState.WORKING:
+                return None  # this turn is done already
+            return old.model_copy(
+                update={
+                    "runner_key": runner,
+                    "turn": number,
+                    "state": TaskState.WORKING,
+                }
+            )
+
+        record = self._found(task_id, await self._records.update(task_id, claim))
+        if not (_holds(record, runner) and record.turn == number):
+            return record
+        self._running[task_id] = runner
+        try:
+            return await self._run_claimed(record, number, runner, progress, cancels)
+        finally:
+            if self._running.get(task_id) == runner:
+                del self._running[task_id]
+
+    async def _interrupted(self, record: TaskRecord, runner: str) -> TaskRecord:
+        """STA-11: the turn was sent by a runner that never stored its result, so
+        what the backend did is unknown. It fails rather than send again."""
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            if not _holds(old, runner):
+                return _released(old, runner)  # a cancel came first
+            return old.model_copy(
+                update={
+                    "state": TaskState.FAILED,
+                    "status_message": INTERRUPTED,
+                    "pending_inputs": [],
+                    "runner_key": None,
+                }
+            )
+
+        return self._found(
+            record.task_id, await self._records.update(record.task_id, fail)
+        )
+
+    async def _run_claimed(
+        self,
+        record: TaskRecord,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+        cancels: AsyncIterator[object] | None,
+    ) -> TaskRecord:
+        """Step 2's guard (STA-11), or steps 3 to 7, of a claimed turn, and the cleanup
+        when it is cancelled (STA-13, MCP-17): the task is marked cancelled and the
+        backend told, shielded, then the cancellation goes on.
+
+        With ``cancels``, a message naming ``runner`` cancels steps 3 to 7 alone: the
+        same cleanup runs, and the record is returned."""
+        try:
+            if record.backend_state.get("sent_turn") == number:
+                return await self._interrupted(record, runner)
+            if cancels is None:
+                return await self._send_and_store(record, number, runner, progress)
+            return await self._send_listening(record, number, runner, progress, cancels)
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._cancelled(record, runner)
+            raise
+
+    async def _send_listening(
+        self,
+        record: TaskRecord,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+        cancels: AsyncIterator[object],
+    ) -> TaskRecord:
+        """``_send_and_store`` beside a listener on ``cancels`` (Branch 2). A message
+        naming ``runner`` cancels the send's scope, not the caller's."""
+        send = anyio.CancelScope()
+
+        async def listen() -> None:
+            try:
+                async for message in cancels:
+                    if message == runner:
+                        send.cancel()
+                        return
+            except Exception as exc:  # noqa: BLE001 - the store's guards still hold a cancel
+                _log_failure(
+                    logging.WARNING, record.task_id, "its cancel listener failed", exc
+                )
+
+        applied: TaskRecord | None = None
+        failure: BaseException | None = None
+        async with anyio.create_task_group() as group:
+            group.start_soon(listen)
+            try:
+                with send:
+                    applied = await self._send_and_store(
+                        record, number, runner, progress
+                    )
+            except anyio.get_cancelled_exc_class():
+                raise  # the caller's cancel (MCP-17): the group lets it through
+            except BaseException as exc:  # noqa: BLE001 - raised below, outside the group
+                failure = exc
+            finally:
+                group.cancel_scope.cancel()
+        # Raised inside, the task group would wrap it in an exception group.
+        if failure is not None:
+            raise failure
+        if applied is not None:
+            return applied
+        # The hub's cancel: the same cleanup as MCP-17's, without the re-raise.
+        with anyio.CancelScope(shield=True):
+            return await self._cancelled(record, runner)
+
+    async def _send_and_store(
+        self,
+        record: TaskRecord,
+        number: int,
+        runner: str,
+        progress: Progress | None,
+    ) -> TaskRecord:
+        """Marks the turn sent, sends it, stores the context, then the result."""
+        task_id = record.task_id
+        wrote = False
+
+        def mark(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = False
+            if not _holds(old, runner):
+                return _released(old, runner)  # a cancel came first
+            if old.backend_state.get("sent_turn") == number:
+                return None  # a duplicate under the same key marked it first
+            wrote = True
+            return old.model_copy(
+                update={"backend_state": {**old.backend_state, "sent_turn": number}}
+            )
+
+        marked = self._found(task_id, await self._records.update(task_id, mark))
+        if not (wrote and _holds(marked, runner)):
+            return marked
+
+        line: Line | None = None
+        secrets: list[str] = []
+        interval = self.settings.poll_interval
+        reported_at = -math.inf
+
+        async def report(text: str) -> None:
+            # A streaming backend reports every delta: store at most one text per
+            # poll_interval, the latest, and drop the rest. Apply overwrites the
+            # status at the end. The caller's hook follows the same throttle.
+            nonlocal reported_at
+            now = monotonic()
+            if now - reported_at < interval:
+                return
+            reported_at = now
+            shown = redact(text, secrets)
+            try:
+                await self._records.progress(task_id, shown)
+            except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
+                _log_failure(
+                    logging.WARNING, task_id, "its progress wasn't stored", exc, secrets
+                )
+            if progress is not None:
+                try:
+                    await progress(shown)
+                except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
+                    _log_failure(
+                        logging.WARNING,
+                        task_id,
+                        "a progress callback failed",
+                        exc,
+                        secrets,
+                    )
+
+        try:
+            line = await self._line(marked.agent)
+            secrets = _secrets_of(line)
+            text, decision = _turn_input(marked, number)
+            if decision is not None:
+                result = await line.answer(
+                    marked,
+                    decision["input_id"],
+                    decision["decision"] == "approve",
+                    text or None,
+                    progress=report,
+                )
+            else:
+                result = await line.send(marked, text, progress=report)
+        except UnknownInputError:
+            result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
+        except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
+            _log_failure(
+                logging.ERROR, task_id, "the agent's backend failed", exc, secrets
+            )
+            result = TurnResult(
+                state=TaskState.FAILED,
+                status_message=f"the agent's backend failed ({type(exc).__name__})",
+            )
+
+        # The context first: until the result is applied the task is working, so
+        # no new task can start on the context and copy its previous cursor.
+        # Shielded: the backend answered, so its conversation moved, and a cancel
+        # landing now still writes the cursor (or forgets the context).
+        with anyio.CancelScope(shield=True):
+            if result.forget_context:
+                await self._records.forget_context(
+                    marked.caller, marked.agent, marked.context_id
+                )
+            elif result.cursor is not None:
+                await self._records.set_cursor(
+                    marked.caller,
+                    marked.agent,
+                    marked.context_id,
+                    result.cursor,
+                    task_id=task_id,
+                )
+
+        status = (
+            None
+            if result.status_message is None
+            else redact(result.status_message, secrets)
+        )
+        backend_state = {
+            k: v for k, v in result.backend_state.items() if k != "sent_turn"
+        }
+
+        def apply(old: TaskRecord) -> TaskRecord | None:
+            if not _holds(old, runner):
+                return _released(old, runner)  # a cancel won
+            update = {
+                "state": result.state,
+                "artifacts": [*old.artifacts, *result.artifacts],
+                "pending_inputs": list(result.pending_inputs),
+                "status_message": status,
+                "backend_state": backend_state,
+                "runner_key": None,
+            }
+            if result.message is not None:
+                update["messages"] = [*old.messages, result.message]
+            return old.model_copy(update=update)
+
+        applied = self._found(task_id, await self._records.update(task_id, apply))
+
+        # #32: a failed turn may have left a background response running.
+        if (
+            line is not None
+            and result.state == TaskState.FAILED
+            and "response_id" in result.backend_state
+        ):
+            try:
+                await line.cancel(applied)
+            except Exception as exc:  # noqa: BLE001 - cancel is best effort (#32)
+                _log_failure(
+                    logging.WARNING,
+                    task_id,
+                    "its backend's cancel failed",
+                    exc,
+                    secrets,
+                )
+        return applied
+
+    def _ended(self) -> dict[str, object]:
+        """How a turn this replica stops ends: failed with STA-14's reason while the
+        server stops, else cancelled by its caller (STA-13). Either way it keeps no
+        pending inputs."""
+        if self._stopping:
+            return {
+                "state": TaskState.FAILED,
+                "status_message": SERVER_STOPPED,
+                "pending_inputs": [],
+            }
+        return {
+            "state": TaskState.CANCELLED,
+            "status_message": CANCELLED_BY_CALLER,
+            "pending_inputs": [],
+        }
+
+    async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
+        """A cancelled turn's cleanup: the task ended with its reason (``_ended``)
+        unless it is terminal, the runner's claim released, then the backend told,
+        best effort. A cancel that wrote first keeps its own text. Returns the task
+        as stored, or ``record`` when it couldn't be written."""
+
+        def stop(old: TaskRecord) -> TaskRecord | None:
+            update: dict = {}
+            if old.state not in TERMINAL_STATES:
+                update.update(self._ended())
+            if old.runner_key == runner:
+                update["runner_key"] = None
+            return old.model_copy(update=update) if update else None
+
+        task_id = record.task_id
+        secrets: list[str] = []
+        stored: TaskRecord | None = None
+        try:
+            stored = await self._records.update(task_id, stop)
+            line = await self._line(record.agent)
+            secrets = _secrets_of(line)
+            await line.cancel(stored or record)
+        except Exception as exc:  # noqa: BLE001 - cleanup is best effort (STA-13)
+            _log_failure(
+                logging.WARNING,
+                task_id,
+                "a cancelled turn's cleanup failed",
+                exc,
+                secrets,
+            )
+        return stored or record
+
+    async def _cancel_backend(self, record: TaskRecord, what: str) -> None:
+        """Tells the task's backend to stop, best effort: a failure is logged,
+        redacted, and never raised."""
+        secrets: list[str] = []
+        try:
+            line = await self._line(record.agent)
+            secrets = _secrets_of(line)
+            await line.cancel(record)
+        except Exception as exc:  # noqa: BLE001 - a backend's cancel is best effort
+            _log_failure(logging.WARNING, record.task_id, what, exc, secrets)
+
+    async def _line(self, agent: str) -> Line:
+        namespace, name = address(agent)
+        return await self._backends.line(name, namespace)
+
+    @staticmethod
+    def _found(task_id: str, record: TaskRecord | None) -> TaskRecord:
+        if record is None:
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        return record
+
+    async def send(
+        self,
+        caller: str,
+        request: SendRequest,
+        *,
+        wait: float | None = None,
+        accepted: Callable[[TaskRecord], None] | None = None,
+        scope: Selection = EVERY,
+    ) -> TaskRecord:
+        """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
+        terminal, or waiting on an input. A task still working then is returned as
+        it is, never as an error (MCP-13), and so is one whose wait the bus's closing
+        stopped (the server stopping), with a warning.
+
+        ``accepted`` is called with the accepted task before its turn is queued.
+
+        A turn that can't be queued would never run, and its task would hold the
+        conversation until it expired: the task is failed, best effort, and the
+        queue's error raised. A caller that hangs up before the turn is queued, inside
+        ``accept`` included, leaves it the same way: the task is ended, shielded, as
+        ``_ended`` says (cancelled by the caller, or failed while the server stops),
+        and the cancellation goes on. A turn a worker has claimed runs on, and one
+        queued anyway finds its task ended and sends nothing. Once the turn is queued,
+        a hang-up ends only the wait (A2A-10).
+        """
+        # Minted first, as path A's carried id: a cancel inside ``accept`` still
+        # knows its task, and its own message.
+        request_id = new_id("tsk")
+        task_id = request.task_id or request_id
+        message_id = message_id_for(request_id)
+        try:
+            a = await self.accept(caller, request, task_id=request_id, scope=scope)
+            if accepted is not None:
+                accepted(a.record)
+            try:
+                await self.start(task_id, a.turn)
+            except Exception:
+                await self._unqueued(task_id, message_id)
+                raise
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._end_unrun(
+                    task_id,
+                    message_id,
+                    self._ended(),
+                    "a hung-up send's task wasn't ended",
+                )
+            raise
+        deadline = monotonic() + self.clamp_wait(wait)
+        record = a.record
+        while True:
+            # Every write wakes a wait, the claim's and progress's too: wait on past
+            # them until the task settles or the time is up.
+            try:
+                woken = await self._records.wait(
+                    task_id,
+                    after=record.version,
+                    timeout=max(deadline - monotonic(), 0),
+                )
+            except WatchStopped:
+                # The server is stopping: the task as it is, as when the wait runs
+                # out (MCP-13), never a spin until it does.
+                log.warning(
+                    "task %s: the bus closed under a send; returning the task as it is",
+                    task_id,
+                )
+                return record
+            record = self._found(task_id, woken)
+            if record.state in SETTLED or monotonic() >= deadline:
+                return record
+
+    async def _unqueued(self, task_id: str, message_id: str) -> None:
+        """Fails a task whose turn couldn't be queued (``_end_unrun``): the queue's
+        error is the one the caller gets."""
+        await self._end_unrun(
+            task_id,
+            message_id,
+            {"state": TaskState.FAILED, "status_message": NOT_QUEUED},
+            "it wasn't failed unqueued",
+        )
+
+    async def _end_unrun(
+        self,
+        task_id: str,
+        message_id: str,
+        ending: dict[str, object],
+        what: str,
+    ) -> TaskRecord | None:
+        """Writes ``ending`` on a path B task whose turn never ran, while ``_unsent``
+        holds with no runner: a turn a worker claimed is left to it, and a task
+        another request moved on, or that ended, is left as it is. An answer's take
+        kept the inputs it answered pending, for the backend: an ended task has none.
+
+        A failure is logged, redacted, and never raised: the caller's own error, or
+        its cancellation, is the one that goes on. Returns the task as written, or
+        None when nothing was (an id no key can hold included, for which the store
+        isn't asked)."""
+        if not is_key_safe(task_id):
+            return None
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _unsent(old, message_id, None)
+            if not wrote:
+                return None
+            return old.model_copy(update={**ending, "pending_inputs": []})
+
+        try:
+            stored = await self._records.update(task_id, end)
+        except Exception as exc:  # noqa: BLE001 - the caller's error is raised instead
+            _log_failure(logging.WARNING, task_id, what, exc)
+            return None
+        return stored if wrote else None
+
+    async def get(
+        self, caller: str, task_id: str, *, agent: str | None = None
+    ) -> TaskRecord:
+        """The caller's task (MCP-18); with ``agent``, only that agent's (an A2A
+        endpoint's scope).
+
+        Raises:
+            TaskNotFound: no such task, or it is another caller's or, with ``agent``,
+                another agent's. An id no key can hold is one, and the store isn't
+                asked.
+        """
+        if not is_key_safe(task_id):
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        record = await self._records.get(task_id)
+        if (
+            record is None
+            or record.caller != caller
+            or (agent is not None and record.agent != canonical(agent))
+        ):
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        return record
+
+    async def wait(
+        self,
+        caller: str,
+        task_id: str,
+        *,
+        after: int | None = None,
+        timeout: float,
+        agent: str | None = None,
+    ) -> TaskRecord:
+        """The caller's task once it is past ``after`` (its version now when None),
+        terminal or waiting on an input, or as it is after ``timeout`` seconds
+        (STA-5).
+
+        Raises:
+            TaskNotFound: as ``get``, or it expired while waited on.
+            WatchStopped: the bus closed under the wait (``TaskRecords.wait``): each
+                caller decides what it means.
+        """
+        record = await self.get(caller, task_id, agent=agent)
+        woken = await self._records.wait(
+            task_id,
+            after=record.version if after is None else after,
+            timeout=timeout,
+        )
+        if woken is None:
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        return woken
+
+    async def cancel(
+        self, caller: str, task_id: str, *, agent: str | None = None
+    ) -> TaskRecord:
+        """Cancels the caller's task from any replica (STA-13).
+
+        The task is marked cancelled first, so its result is never applied and a
+        queued turn's claim finds it cancelled. Then the runner is reached: a path A
+        turn over the bus, a Docket turn through Docket, and with no runner the
+        backend itself, best effort. The runner's cleanup releases its claim.
+
+        Raises:
+            TaskNotFound: as ``get``.
+            TaskNotCancelable: it is already terminal.
+        """
+        await self.get(caller, task_id, agent=agent)
+        wrote = False
+
+        def cancel(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = old.state not in TERMINAL_STATES
+            if not wrote:
+                return None
+            # The runner_key stays: the runner clears its own.
+            return old.model_copy(
+                update={
+                    "state": TaskState.CANCELLED,
+                    "status_message": CANCELLED_BY_CALLER,
+                    "pending_inputs": [],
+                }
+            )
+
+        record = self._found(task_id, await self._records.update(task_id, cancel))
+        if not wrote:
+            raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
+        await self._reach_runner(record)
+        return record
+
+    async def abandon(
+        self, task_id: str, runner: str, *, message_id: str
+    ) -> TaskRecord | None:
+        """Ends a task a path A execution was cancelled on before its turn ran (its
+        claim may be written): as ``_cancelled`` does, cancelled by the caller, or
+        failed while the server stops. Nothing was sent, so no backend is told.
+
+        Only while the task is submitted or working, unclaimed or under ``runner``,
+        its latest user message is ``message_id``, the execution's own (an abandoned
+        answer never ends a turn another request started), and the turn that message
+        starts isn't marked sent: a sent turn's outcome is unknown, so it stays
+        STA-11's (failed on redelivery) or the caller's cancel. Returns the task as
+        written, or None when nothing was (a missing task included, and an id no key
+        can hold, for which the store isn't asked).
+        """
+        if not is_key_safe(task_id):
+            return None
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _unsent(old, message_id, runner)
+            if not wrote:
+                return None
+            return old.model_copy(update={**self._ended(), "runner_key": None})
+
+        stored = await self._records.update(task_id, end)
+        return stored if wrote else None
+
+    async def _reach_runner(self, record: TaskRecord) -> None:
+        """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a
+        failure is logged, and the record already says cancelled. A path A runner
+        nobody hears is gone, so its key is cleared here."""
+        key = record.runner_key
+
+        def release(old: TaskRecord) -> TaskRecord | None:
+            if old.runner_key != key:
+                return None
+            return old.model_copy(update={"runner_key": None})
+
+        try:
+            if key is None:
+                await self._cancel_backend(record, "its backend's cancel failed")
+            elif key.startswith(MCP_RUNNER):
+                heard = await self._bus.publish(cancel_topic(record.task_id), key)
+                if not heard:
+                    # The replica that ran it is gone: nobody else will tell the
+                    # backend, or clear its key.
+                    await self._cancel_backend(record, "its backend's cancel failed")
+                    await self._records.update(record.task_id, release)
+            else:
+                await self._turns.cancel(key)
+        except Exception as exc:  # noqa: BLE001 - the cancel is stored already (STA-13)
+            _log_failure(logging.WARNING, record.task_id, "its runner wasn't told", exc)
+
+    async def list_tasks(self, caller: str, query: TaskQuery) -> TaskPage:
+        """The caller's tasks for one agent (A2A-13)."""
+        return await self._records.list(caller, query)
+
+    async def stop(self) -> None:
+        """Fails every turn this replica can't finish before it stops (STA-14).
+
+        Each task still working under the runner here is failed, and its backend
+        told, best effort; nothing is raised. Queued turns stay on Docket. The drain
+        then waits for the running turns, never cancelling them (Docket's worker
+        gathers its active work): each ends when its backend answers, and finds its
+        task terminal, so its result is never applied. A turn claimed after this loop
+        (claims are never refused) and then cancelled is failed the same way by its
+        cleanup, which reads ``_stopping``.
+        """
+        self._stopping = True
+        for task_id, runner in list(self._running.items()):
+            failed = False
+
+            def fail(old: TaskRecord, runner: str = runner) -> TaskRecord | None:
+                nonlocal failed
+                failed = _holds(old, runner)
+                if not failed:
+                    return None
+                return old.model_copy(
+                    update={
+                        "state": TaskState.FAILED,
+                        "status_message": SERVER_STOPPED,
+                        "pending_inputs": [],
+                        "runner_key": None,
+                    }
+                )
+
+            try:
+                record = await self._records.update(task_id, fail)
+            except Exception as exc:  # noqa: BLE001 - stop never raises (STA-14)
+                _log_failure(logging.WARNING, task_id, "it wasn't failed at stop", exc)
+                continue
+            if record is not None and failed:
+                await self._cancel_backend(record, "its backend's cancel failed")

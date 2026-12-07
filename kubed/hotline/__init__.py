@@ -1,14 +1,12 @@
-"""kubed.hotline: A2A and MCP hub built on kubed-mcp."""
+"""kubed.hotline: an A2A and MCP hub, built on kubed-mcp.
+
+Importing the package loads no FastMCP. The entry point is ``kubed.hotline.main``.
+"""
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
+from .names import package_version
 
-from .app import create_app
+__version__ = package_version()
 
-try:
-    __version__ = version("kubed-hotline")
-except PackageNotFoundError:
-    __version__ = "0.0.0.dev0"
-
-__all__ = ["__version__", "create_app"]
+__all__ = ["__version__"]
