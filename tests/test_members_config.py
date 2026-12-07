@@ -92,3 +92,21 @@ def test_the_example_config_loads_with_a_members_section(monkeypatch) -> None:
     config = load(["--config-file", str(EXAMPLE)])
     assert config.members.ttl == 300
     assert [entry.name for entry in config.members.namespaces] == ["ops"]
+
+
+def test_a_namespace_mailbox_defaults_to_registered_and_can_be_open() -> None:
+    config = load(
+        environ={
+            "MEMBERS_NAMESPACES": '[{"name": "n8n", "mailbox": "open"}, {"name": "ops"}]'
+        }
+    )
+    assert [entry.mailbox for entry in config.members.namespaces] == [
+        "open",
+        "registered",
+    ]
+
+
+def test_a_mailbox_mode_is_one_of_two() -> None:
+    with pytest.raises(ValueError) as info:
+        load(environ={"MEMBERS_NAMESPACES": '[{"name": "ops", "mailbox": "closed"}]'})
+    assert "members.namespaces" in str(info.value)

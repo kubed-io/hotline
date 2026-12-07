@@ -27,6 +27,10 @@ class TaskRecord(BaseModel):
     runner_key: str | None = Field(
         None, description="The Docket key running the current turn (STA-9)."
     )
+    box: str | None = Field(
+        None,
+        description="The member key whose mailbox holds its mail; None for a turn.",
+    )
     status_message: str | None = None
     messages: list[Message] = Field(default_factory=list)
     artifacts: list[Artifact] = Field(default_factory=list)

@@ -14,7 +14,7 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
@@ -123,14 +123,19 @@ class NamespaceEntry(BaseModel):
     model_config = STRICT
 
     name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
+    mailbox: Literal["registered", "open"] = Field(
+        "registered",
+        description="Whose name has a mailbox: a registered member's only, or any "
+        "well-formed name's (open).",
+    )
 
 
 @config("members")
 class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
 
-    # The rest of CFG-13 (bus_ingress, namespaces[].mailbox and .wake, the wake
-    # webhook) lands in #15, #16 and #17, when they read it.
+    # The rest of CFG-13 (bus_ingress, namespaces[].wake, the wake webhook) lands
+    # in #16 and #17, when they read it.
 
     model_config = STRICT
 

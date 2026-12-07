@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
@@ -60,24 +61,48 @@ class FakeDocket:
     ``add(fn, key=...)`` returns a callable that records ``(key, args)``. Given
     ``run``, it also schedules ``run(*args, key)`` as an asyncio task kept by key,
     which ``cancel(key)`` cancels.
+
+    ``add(fn, when=dt, key=...)`` is a timer: the call records ``(key, args)`` and
+    ``when`` (``whens[key]``) and keeps ``(fn, args)`` in ``timers[key]``, running
+    nothing. ``fire(key)`` awaits it once and forgets it; ``cancel(key)`` forgets it.
     """
 
     def __init__(self, run: Callable[..., Awaitable[Any]] | None = None) -> None:
         self.added: list[tuple[str, tuple]] = []
         self.cancelled: list[str] = []
         self.tasks: dict[str, asyncio.Task] = {}
+        self.timers: dict[str, tuple[Callable[..., Any], tuple]] = {}
+        self.whens: dict[str, datetime] = {}
         self._run = run
 
-    def add(self, function: Callable[..., Any], *, key: str) -> Callable[..., Any]:
+    def add(
+        self,
+        function: Callable[..., Any],
+        when: datetime | None = None,
+        key: str | None = None,
+    ) -> Callable[..., Any]:
         async def call(*args: Any) -> None:
             self.added.append((key, args))
-            if self._run is not None and key not in self.tasks:
+            if when is not None:
+                self.whens[key] = when
+                self.timers[key] = (function, args)
+            elif self._run is not None and key not in self.tasks:
                 self.tasks[key] = asyncio.ensure_future(self._run(*args, key))
 
         return call
 
+    async def fire(self, key: str) -> None:
+        """Run the timer scheduled under ``key`` once, awaited, and forget it."""
+        function, args = self.timers.pop(key)
+        self.whens.pop(key, None)
+        result = function(*args)
+        if inspect.isawaitable(result):
+            await result
+
     async def cancel(self, key: str) -> None:
         self.cancelled.append(key)
+        self.timers.pop(key, None)
+        self.whens.pop(key, None)
         task = self.tasks.get(key)
         if task is not None:
             task.cancel()

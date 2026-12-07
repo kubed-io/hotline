@@ -678,3 +678,9 @@ async def test_a_page_token_with_stray_characters_is_refused(records) -> None:
         await records.list(
             "alice", TaskQuery(agent="assistant", page_token=token + "!")
         )
+
+
+def test_a_task_record_round_trips_its_box() -> None:
+    assert task().box is None
+    record = task(box="mbr_abc")
+    assert TaskRecord.model_validate_json(record.model_dump_json()).box == "mbr_abc"
