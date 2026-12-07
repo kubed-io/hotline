@@ -47,3 +47,22 @@ async def test_fire_of_an_unknown_key_says_what_is_scheduled() -> None:
     await docket.add(expire, when=datetime.now(UTC), key="expire:t3")()
     with pytest.raises(KeyError, match=r"no timer under 'expire:t9'.*expire:t3"):
         await docket.fire("expire:t9")
+
+
+async def test_add_under_a_key_that_exists_keeps_the_first_timer_and_replace_replaces() -> (
+    None
+):
+    """pydocket 0.33.2: ``add`` of a scheduled key is ignored (ALREADY_SCHEDULED)."""
+    docket = FakeDocket()
+    first_when = datetime(2026, 12, 7, tzinfo=UTC)
+    second_when = datetime(2026, 12, 8, tzinfo=UTC)
+
+    async def expire(*args: str) -> None: ...
+
+    await docket.add(expire, when=first_when, key="expire:t4")("t4", "a")
+    await docket.add(expire, when=second_when, key="expire:t4")("t4", "b")
+    assert docket.timers["expire:t4"][1] == ("t4", "a")
+    assert docket.whens["expire:t4"] == first_when
+    await docket.replace(expire, second_when, "expire:t4")("t4", "c")
+    assert docket.timers["expire:t4"][1] == ("t4", "c")
+    assert docket.whens["expire:t4"] == second_when

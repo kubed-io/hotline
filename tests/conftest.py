@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from uuid import uuid4
 
@@ -59,17 +59,50 @@ ENGINES = [
 ]
 
 
+def sweep(prefix: str) -> int:
+    """Unlinks the keys under ``prefix`` on the test Redis: a test's own prefix and
+    nothing else, never a flush. Two SCANs: the store's ``<prefix>:*`` and Docket's,
+    which kubed-mcp keeps under ``<prefix>-tasks:*``. How many went."""
+    import redis
+
+    port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
+    client = redis.Redis(host=REDIS_HOST, port=port)
+    try:
+        gone = 0
+        for match in (f"{prefix}:*", f"{prefix}-tasks:*"):
+            for batch in _batches(client.scan_iter(match=match, count=500)):
+                gone += client.unlink(*batch)
+        return gone
+    finally:
+        client.close()
+
+
+def _batches(keys: Any, size: int = 500) -> Iterator[list[Any]]:
+    batch: list[Any] = []
+    for key in keys:
+        batch.append(key)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
 @pytest.fixture(params=ENGINES)
-def engine(request) -> dict[str, Any]:
+def engine(request) -> Iterator[dict[str, Any]]:
     """The config fragment that picks a store engine, under a prefix of its own.
-    Neither engine needs the server's lifespan: both connect on first use."""
-    fragment: dict[str, Any] = {
-        "store": {"engine": request.param, "prefix": f"hotline-test-{uuid4().hex}"}
-    }
+    Neither engine needs the server's lifespan: both connect on first use. On redis
+    the test's own keys are unlinked afterwards: boxes and records never expire."""
+    prefix = f"hotline-test-{uuid4().hex}"
+    fragment: dict[str, Any] = {"store": {"engine": request.param, "prefix": prefix}}
     if request.param == "redis":
         port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
         fragment["redis"] = {"host": REDIS_HOST, "port": port}
-    return fragment
+    try:
+        yield fragment
+    finally:
+        if request.param == "redis":
+            sweep(prefix)
 
 
 @pytest.fixture

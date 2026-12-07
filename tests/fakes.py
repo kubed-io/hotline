@@ -62,7 +62,8 @@ class FakeDocket:
     ``run``, it also schedules ``run(*args, key)`` as an asyncio task kept by key,
     which ``cancel(key)`` cancels.
 
-    ``add(fn, when=dt, key=...)`` is a timer: the call records ``(key, args)`` and
+    ``add(fn, when=dt, key=...)`` is a timer, kept only when the key has none (as
+    Docket does): the call records ``(key, args)`` and
     ``when`` (``whens[key]``) and keeps ``(fn, args)`` in ``timers[key]``, running
     nothing. ``fire(key)`` awaits it once and forgets it; ``cancel(key)`` forgets it.
     """
@@ -89,8 +90,11 @@ class FakeDocket:
         async def call(*args: Any) -> None:
             self.added.append((key, args))
             if when is not None:
-                self.whens[key] = when
-                self.timers[key] = (function, args)
+                # pydocket 0.33.2: a key that is scheduled already keeps its first
+                # timer (``ALREADY_SCHEDULED``); only ``replace`` puts another.
+                if key not in self.timers:
+                    self.whens[key] = when
+                    self.timers[key] = (function, args)
             elif self._run is not None and key not in self.tasks:
                 self.tasks[key] = asyncio.ensure_future(self._run(*args, key))
 

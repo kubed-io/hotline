@@ -41,6 +41,9 @@ from ..domain import (
 from ..domain.members import NAME_MAX, SLUG
 from .member_records import MemberRecords
 
+# What a left member is told by every call that needs it present (MBR-3).
+LEFT = "the member has left"
+
 # Each pass of a join or a registration sees what the last one lost to, so the passes
 # end; only a store that keeps answering StoreConflict (many writers of one record)
 # can use them all, and then the caller gets that StoreConflict.
@@ -426,7 +429,7 @@ class Members:
         ``left`` it was authorised on, as another call may land in between."""
         record = await self.authorise(key, token)
         if record.left:
-            raise MemberForbidden("the member has left")
+            raise MemberForbidden(LEFT)
         bound = change.member_id
         if bound is not None:
             if not record.joined:

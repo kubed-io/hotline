@@ -333,8 +333,17 @@ class Hub:
             )
         except BaseException:
             with anyio.CancelScope(shield=True):
-                if await self._records.get(new) is None:
-                    await self._mail.disarm(new)
+                # A cleanup that fails must not replace what is propagating (a
+                # cancellation, above all): log it and let the original go on.
+                try:
+                    if await self._records.get(new) is None:
+                        await self._mail.disarm(new)
+                except Exception as exc:  # noqa: BLE001 - the original is raised
+                    log.warning(
+                        "task %s: an unused expiry wasn't cleaned up (%s)",
+                        new,
+                        type(exc).__name__,
+                    )
             raise
         if fresh:
             await self._post(opened.record, message_id)

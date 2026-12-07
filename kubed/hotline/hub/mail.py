@@ -23,6 +23,7 @@ from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
     TERMINAL_STATES,
     InvalidRequest,
+    MemberForbidden,
     TaskNotFound,
     TaskRecord,
     TaskState,
@@ -30,7 +31,7 @@ from ..domain import (
     TextPart,
     agent_message,
 )
-from .members import Members
+from .members import LEFT, Members
 from .records import TaskRecords, finished, is_key_safe
 
 log = logging.getLogger(__name__)
@@ -39,7 +40,10 @@ log = logging.getLogger(__name__)
 # (MBR-4): a hook that died before acking gets its mail back.
 RETAKE_IDLE = 30
 
-BAD_COUNT = "count must be a whole number, at least 1"
+# The most one take or one ack carries.
+MAX_COUNT = 1000
+
+BAD_COUNT = f"count must be a whole number, from 1 to {MAX_COUNT}"
 BAD_WAIT = "wait must be a number of seconds, 0 or more"
 BAD_IDS = "ids must be message ids a take returned"
 BLANK_REPLY = "a reply needs text"
@@ -48,16 +52,20 @@ ENDED = "the task has ended"
 
 
 def _is_count(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_COUNT
+    )
 
 
 def _is_wait(value: Any) -> bool:
-    return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:  # an int too big for a float
+        return False
 
 
 def expire_key(task_id: str) -> str:
@@ -99,8 +107,15 @@ class MailTimers:
         )(task_id, box, message_id)
 
     async def cancel(self, task_id: str) -> None:
-        """Cancels the timer, best effort: one already fired finds nothing to do."""
-        await (await self._docket()).cancel(expire_key(task_id))
+        """Cancels the timer, best effort: one already fired finds nothing to do.
+        Outside a serving app (``hotline member`` on the store) there is no Docket
+        and so no timer: nothing is cancelled, and nothing is said."""
+        try:
+            docket = await self._docket()
+        except LookupError:
+            log.debug("task %s: no Docket here, so no expiry to cancel", task_id)
+            return
+        await docket.cancel(expire_key(task_id))
 
 
 class Mail:
@@ -150,9 +165,10 @@ class Mail:
         The message is ``{task_id, context_id, from, text}``.
 
         Raises whatever the box or the queue raised. A send that fails leaves no
-        message, and its timer is cancelled. A replace that fails leaves the message
-        and the id-less timer: that timer fails the task, and a take skips the
-        message once the task is terminal.
+        message, and its id-less timer is left armed: the caller fails the task at
+        once (``NOT_POSTED``), and the timer finds it ended. A replace that fails
+        leaves the message and the id-less timer too: the caller fails the task, and
+        a take skips the message once the task is terminal.
         """
         assert record.box is not None  # a caller posts mail tasks only
         text = "\n".join(
@@ -162,29 +178,31 @@ class Mail:
             for part in message.parts
             if isinstance(part, TextPart)
         )
-        try:
-            message_id = await self._inbox.send(
-                record.box,
-                {
-                    "task_id": record.task_id,
-                    "context_id": record.context_id,
-                    "from": record.caller,
-                    "text": text,
-                },
-            )
-        except Exception:
-            await self.disarm(record.task_id)
-            raise
+        message_id = await self._inbox.send(
+            record.box,
+            {
+                "task_id": record.task_id,
+                "context_id": record.context_id,
+                "from": record.caller,
+                "text": text,
+            },
+        )
         await self._timers.replace(record.task_id, record.box, message_id, self._due())
 
     async def expire(self, task_id: str, box: str, message_id: str | None) -> None:
-        """The ``expire:`` timer fired (MAIL-5). The message, when the timer knows
-        it, leaves the box. A task still ``submitted`` fails with ``never picked
-        up``; a taken, a finished or a missing one is left as it is."""
-        if message_id is not None:
-            await self._inbox.ack(box, [message_id])
+        """The ``expire:`` timer fired (MAIL-5). A task still ``submitted`` fails with
+        ``never picked up``; a taken, a finished or a missing one is left as it is.
+
+        The compare-and-set comes first, and the message leaves the box only once the
+        task is no longer waiting for it: ``submitted`` (now failed), finished or
+        missing. A task ``working`` has had its message taken and not acknowledged,
+        and that message stays for its member (MBR-4), whatever raced this timer.
+        """
+        taken = False
 
         def fail(old: TaskRecord) -> TaskRecord | None:
+            nonlocal taken
+            taken = old.box == box and old.state == TaskState.WORKING
             if old.state != TaskState.SUBMITTED or old.box != box:
                 return None
             return old.model_copy(
@@ -196,6 +214,8 @@ class Mail:
             )
 
         await self._records.update(task_id, fail)
+        if message_id is not None and not taken:
+            await self._inbox.ack(box, [message_id])
 
     # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
 
@@ -213,14 +233,16 @@ class Mail:
         record is gone takes nothing and recreates no box.
 
         Raises:
-            MemberNotFound, MemberForbidden: the key or the token.
-            InvalidRequest: ``count`` is below 1.
+            MemberNotFound, MemberForbidden: the key or the token, or the member
+                has left.
+            InvalidRequest: ``count`` isn't from 1 to ``MAX_COUNT``, or ``wait``
+                isn't a number of seconds.
         """
         if not _is_count(count):
             raise InvalidRequest(BAD_COUNT)
         if not _is_wait(wait):
             raise InvalidRequest(BAD_WAIT)
-        await self._members.authorise(key, token)
+        await self._active(key, token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(wait, self._hub.max_wait)
         while True:
@@ -237,6 +259,12 @@ class Mail:
             if taken or not given:
                 return taken
             # Every message was skipped: look again, within the one deadline.
+
+    async def _active(self, key: str, token: str | None) -> None:
+        """``Members.authorise``, and a member that has left is refused as
+        ``heartbeat`` refuses it: the mail waits for a later join."""
+        if (await self._members.authorise(key, token)).left:
+            raise MemberForbidden(LEFT)
 
     async def _start(
         self, key: str, message_id: str, body: Any
@@ -282,7 +310,7 @@ class Mail:
             MemberNotFound, MemberForbidden: the key or the token.
             InvalidRequest: an id isn't one a take returns.
         """
-        await self._members.authorise(key, token)
+        await self._active(key, token)
         try:
             return await self._inbox.ack(key, ids)
         except (ValueError, TypeError):
@@ -299,7 +327,7 @@ class Mail:
             TaskTerminal: the task has ended.
             InvalidRequest: ``text`` is blank.
         """
-        await self._members.authorise(key, token)
+        await self._active(key, token)
         if not text.strip():
             raise InvalidRequest(BLANK_REPLY)
         if not is_key_safe(task_id):

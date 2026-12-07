@@ -38,21 +38,16 @@ async def join(served: Served, namespace: str, name: str) -> dict[str, str]:
 
 
 async def take(served: Served, joined: dict[str, str]) -> list[dict[str, Any]]:
-    """The member's mail, taken over HTTP once some has arrived."""
-    found: list[dict[str, Any]] = []
-
-    async def arrived() -> bool:
-        reply = await served.http.post(
-            f"/members/{joined['member_key']}/inbox/take",
-            json={},
-            headers={TOKEN: joined["member_token"]},
-        )
-        if reply.status_code == 200:
-            found.extend(reply.json()["messages"])
-        return bool(found)
-
-    await until(arrived, timeout=ENDS)
-    return found
+    """The member's mail, taken over HTTP: the route waits for it."""
+    async with asyncio.timeout(ENDS):
+        while True:
+            reply = await served.http.post(
+                f"/members/{joined['member_key']}/inbox/take",
+                json={"wait": 1},
+                headers={TOKEN: joined["member_token"]},
+            )
+            if reply.status_code == 200:
+                return list(reply.json()["messages"])
 
 
 async def test_an_untaken_mail_expires_on_the_real_worker(engine) -> None:
