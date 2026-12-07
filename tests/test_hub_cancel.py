@@ -22,7 +22,7 @@ from kubed.hotline.domain import (
     TaskState,
     TaskTerminal,
 )
-from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
+from kubed.hotline.hub import Directory, Hub, Mail, TaskRecords, Turns, turn_key
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import completed, new_task, pending, until, wire
@@ -60,6 +60,7 @@ async def hub2(app, hub: Hub) -> Hub:
         records=await app.resolve(TaskRecords),
         turns=await app.resolve(Turns),
         bus=await app.resolve(Bus),
+        mail=await app.resolve(Mail),
     )
     assert other is not hub
     return other

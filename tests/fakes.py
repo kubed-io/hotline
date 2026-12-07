@@ -73,13 +73,17 @@ class FakeDocket:
         self.tasks: dict[str, asyncio.Task] = {}
         self.timers: dict[str, tuple[Callable[..., Any], tuple]] = {}
         self.whens: dict[str, datetime] = {}
+        # What a timer's function takes by name besides its args, as a worker injects
+        # it (``Inject[Mail]``): ``wire`` fills it.
+        self.provided: dict[str, Any] = {}
         self._run = run
 
     def add(
         self,
         function: Callable[..., Any],
         when: datetime | None = None,
-        key: str | None = None,
+        *,
+        key: str,
     ) -> Callable[..., Any]:
         async def call(*args: Any) -> None:
             self.added.append((key, args))
@@ -93,9 +97,16 @@ class FakeDocket:
 
     async def fire(self, key: str) -> None:
         """Run the timer scheduled under ``key`` once, awaited, and forget it."""
+        if key not in self.timers:
+            raise KeyError(
+                f"no timer under {key!r}: scheduled are {sorted(self.timers)}"
+            )
         function, args = self.timers.pop(key)
         self.whens.pop(key, None)
-        result = function(*args)
+        named = inspect.signature(function).parameters
+        result = function(
+            *args, **{k: v for k, v in self.provided.items() if k in named}
+        )
         if inspect.isawaitable(result):
             await result
 
@@ -108,8 +119,10 @@ class FakeDocket:
             task.cancel()
 
 
-def wire(docket: FakeDocket, hub: Hub) -> None:
-    """``docket`` runs each queued turn on ``hub``, as a worker does."""
+def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
+    """``docket`` runs each queued turn on ``hub``, as a worker does, and a fired timer
+    gets the ``hub`` and the ``mail`` its function takes by those names."""
+    docket.provided.update(hub=hub, **({} if mail is None else {"mail": mail}))
 
     async def turn(task_id: str, number: int, key: str) -> None:
         await hub.run_turn(task_id, number, runner=key)

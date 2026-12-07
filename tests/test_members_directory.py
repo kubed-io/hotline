@@ -10,7 +10,6 @@ from kubed.hotline.a2a.service import A2A
 from kubed.hotline.domain import (
     AgentOffline,
     Heartbeat,
-    InvalidRequest,
     Joined,
     MemberRecord,
     Registration,
@@ -211,15 +210,35 @@ async def test_card_and_require_find_a_member_without_listing(
     assert prefixes == [("get", "name"), ("get", "member"), ("get_many", "presence")]
 
 
-async def test_require_an_offline_member_is_agent_offline_and_an_unknown_one_unknown(
+async def test_require_an_offline_member_takes_mail_and_an_unknown_one_is_unknown(
     directory, service
 ) -> None:
     joined = await join(service)
     await service.leave(joined.member_key, joined.member_token)
-    with pytest.raises(AgentOffline):
-        await directory.require("ops/x")
+    card = await directory.require("ops/x")
+    assert (card.kind, card.status) == ("member", "offline")
     with pytest.raises(UnknownAgent):
         await directory.require("ops/nobody")
+
+
+async def test_require_a_disabled_configured_agent_is_still_offline(
+    directory,
+) -> None:
+    with pytest.raises(AgentOffline):
+        await directory.require("reviewer")
+
+
+async def test_an_open_name_nobody_holds_has_a_synthesized_card(state) -> None:
+    app = state(members={"namespaces": [{"name": "open", "mailbox": "open"}]})
+    directory = await app.resolve(Directory)
+    card = await directory.require("open/ghost")
+    assert (card.kind, card.status, card.labels) == ("member", "offline", {})
+    assert (card.namespace, card.name) == ("open", "ghost")
+    assert [s.id for s in card.skills] == ["mail"]
+    # Nothing lists it: it is not a member.
+    assert "open/ghost" not in names(await directory.cards(status="all"))
+    with pytest.raises(UnknownAgent):
+        await directory.require("ops/ghost")
 
 
 async def test_a_scope_with_items_reaches_configured_agents_only(
@@ -244,16 +263,14 @@ async def test_the_default_agent_still_counts_configured_agents_only(
     assert await (await app.resolve(A2A)).default_agent() == "default/assistant"
 
 
-async def test_a_send_to_a_member_is_refused(app, hub: Hub, service) -> None:
-    await join(service)
-    with pytest.raises(InvalidRequest) as caught:
-        await hub.accept("alice", SendRequest(to="ops/x", message="hi"))
-    assert (
-        str(caught.value)
-        == "'ops/x' is a member, and mail to members isn't served yet."
-    )
+async def test_a_send_to_a_member_is_mail_not_a_refusal(app, hub: Hub, service) -> None:
+    joined = await join(service)
+    accepted = await hub.accept("alice", SendRequest(to="ops/x", message="hi"))
+    assert accepted.mail
+    assert accepted.record.box == joined.member_key
     records = await app.resolve(TaskRecords)
-    assert (await records.list("alice", TaskQuery(agent="ops/x"))).tasks == []
+    tasks = (await records.list("alice", TaskQuery(agent="ops/x"))).tasks
+    assert [t.task_id for t in tasks] == [accepted.record.task_id]
     assert (await records.list("alice", TaskQuery(agent="assistant"))).tasks == []
 
 

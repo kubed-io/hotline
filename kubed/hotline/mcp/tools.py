@@ -156,7 +156,8 @@ async def deliver(
 
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
-    the bus closes under the wait (the server stopping); it never queues one. Called
+    the bus closes under the wait (the server stopping); it never queues one. Mail to
+    a member runs no turn: it waits up to ``wait_seconds``, as path B does. Called
     plainly (path B) it is ``Hub.send``. Either way a turn still working after the
     wait comes back with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
@@ -197,7 +198,10 @@ async def deliver(
                         caller.agent, request, task_id=request_id, scope=caller.agents
                     )
                     accepted(a.record)
-                    record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
+                    if not a.mail:
+                        record = await hub.run_turn(
+                            a.record.task_id, a.turn, runner=runner
+                        )
                 except anyio.get_cancelled_exc_class():
                     # An answer's task is the one it names; a new task's is the
                     # carried id. A cancel after the claim is ``run_turn``'s own, and
@@ -210,6 +214,11 @@ async def deliver(
                             message_id_for(request_id),
                         )
                     raise
+                if a.mail:
+                    # Mail runs no turn, and a worker is never held for an
+                    # undelivered one: the wait is bounded, as path B's is. A
+                    # hang-up ends only the wait: the message stays in its box.
+                    return _answer(await hub.settle(a.record, wait_seconds), via)
                 # Another runner holds the turn (a redelivery): wait for its end.
                 # Not abandoned when cancelled: the turn is that runner's.
                 while record.state == TaskState.WORKING:

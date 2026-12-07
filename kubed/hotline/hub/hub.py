@@ -43,7 +43,6 @@ from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
-    AgentCard,
     ContextBusy,
     ContextNotFound,
     ContextRecord,
@@ -69,6 +68,7 @@ from ..domain import (
     utc_now,
 )
 from .directory import Directory
+from .mail import Mail
 from .records import SETTLED, TaskRecords, cancel_topic, is_key_safe
 from .turns import Turns
 
@@ -92,6 +92,7 @@ NOT_PENDING = "that input is no longer pending; send again"
 CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
+NOT_POSTED = "the mail couldn't be posted; send again"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -104,6 +105,11 @@ class Accepted:
 
     record: TaskRecord
     turn: int
+
+    @property
+    def mail(self) -> bool:
+        """The task is mail to a member's box: it runs no turn (MAIL-3)."""
+        return self.record.box is not None
 
 
 def turn_of(record: TaskRecord, message_id: str) -> int | None:
@@ -133,7 +139,6 @@ def _age(timestamp: str) -> float:
 
 
 NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
-MEMBER_MAIL = "'{agent}' is a member, and mail to members isn't served yet."
 DECISION_NEEDS_TASK = (
     "{decision} requires {task_id} for an input_required approval task."
 )
@@ -249,6 +254,7 @@ class Hub:
         records: TaskRecords,
         turns: Turns,
         bus: Bus,
+        mail: Mail,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -256,6 +262,7 @@ class Hub:
         self._records = records
         self._turns = turns
         self._bus = bus
+        self._mail = mail
         # Task id to the runner key of each turn this replica runs, for ``stop``.
         self._running: dict[str, str] = {}
         # Set by ``stop``: a turn ended from now on fails with STA-14's reason.
@@ -293,7 +300,6 @@ class Hub:
             HotlineError: one of MCP-9's refusals, by its type.
         """
         card = await self.directory.require(request.to, scope=scope)
-        self._refuse_member(card)
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
@@ -303,14 +309,32 @@ class Hub:
         message_id = message_id_for(task_id)
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
-        return await self._open(caller, agent, shown, request, message_id, task_id)
-
-    def _refuse_member(self, card: AgentCard) -> None:
-        """Mail to a member isn't served yet: #15 replaces this with its delivery."""
+        box = None
         if card.kind == "member":
-            raise InvalidRequest.worded(
-                MEMBER_MAIL, agent=display(card.namespace, card.name)
+            box = await self._mail.box_for(card.namespace, card.name)
+            if box is None:
+                raise await self.directory.unknown(request.to, scope)
+        opened, fresh = await self._open(
+            caller, agent, shown, request, message_id, task_id, box
+        )
+        if box is not None and fresh:
+            await self._post(opened.record, message_id)
+        return opened
+
+    async def _post(self, record: TaskRecord, message_id: str) -> None:
+        """Puts a new mail task's message in its box (``Mail.post``). A failure
+        fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
+        else would end a task that holds its conversation."""
+        try:
+            await self._mail.post(record)
+        except Exception:
+            await self._end_unrun(
+                record.task_id,
+                message_id,
+                {"state": TaskState.FAILED, "status_message": NOT_POSTED},
+                "it wasn't failed unposted",
             )
+            raise
 
     async def _answer(
         self, caller: str, agent: str, request: SendRequest, message_id: str
@@ -377,14 +401,17 @@ class Hub:
         request: SendRequest,
         message_id: str,
         task_id: str | None,
-    ) -> Accepted:
-        """A request naming no task: a new task, on a new or a given conversation."""
+        box: str | None = None,
+    ) -> tuple[Accepted, bool]:
+        """A request naming no task: a new task, on a new or a given conversation.
+        ``box`` is the member key of mail (MAIL-3). Also says whether this call
+        made the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(task_id)
             if found is not None:
                 if found.caller != caller or found.agent != agent:
                     raise TaskNotFound(f"Task '{task_id}' not found.")
-                return Accepted(found, 1)
+                return Accepted(found, 1), False
         new = task_id or new_id("tsk")
         context_id = new_id("ctx") if request.context_id is None else request.context_id
         ctx: ContextRecord | None = None
@@ -418,6 +445,7 @@ class Hub:
                     created_at=now,
                 )
             ],
+            box=box,
             backend_state=(
                 {"cursor": ctx.backend_cursor}
                 if ctx is not None and ctx.backend_cursor is not None
@@ -429,7 +457,8 @@ class Hub:
         retries = 0
         while True:
             try:
-                return Accepted(await self._records.create(record), 1)
+                created = await self._records.create(record)
+                return Accepted(created, 1), created.created_at == now
             except StoreConflict:
                 retries += 1
                 if retries > CREATE_RETRIES:
@@ -839,6 +868,8 @@ class Hub:
         """Tells the task's backend to stop, best effort: a failure is logged,
         redacted, and never raised."""
         secrets: list[str] = []
+        if record.box is not None:
+            return  # mail has no backend to tell
         try:
             line = await self._line(record.agent)
             secrets = _secrets_of(line)
@@ -890,11 +921,12 @@ class Hub:
             a = await self.accept(caller, request, task_id=request_id, scope=scope)
             if accepted is not None:
                 accepted(a.record)
-            try:
-                await self.start(task_id, a.turn)
-            except Exception:
-                await self._unqueued(task_id, message_id)
-                raise
+            if not a.mail:  # mail runs no turn: a member takes it (MAIL-3)
+                try:
+                    await self.start(task_id, a.turn)
+                except Exception:
+                    await self._unqueued(task_id, message_id)
+                    raise
         except anyio.get_cancelled_exc_class():
             with anyio.CancelScope(shield=True):
                 await self._end_unrun(
@@ -904,8 +936,14 @@ class Hub:
                     "a hung-up send's task wasn't ended",
                 )
             raise
+        return await self.settle(a.record, wait)
+
+    async def settle(self, record: TaskRecord, wait: float | None) -> TaskRecord:
+        """Waits up to ``wait`` seconds (``clamp_wait``) for ``record``'s task to
+        settle, and returns it as it is then: what ``send`` does after its turn is
+        queued, and what a send of mail does in place of a turn."""
+        task_id = record.task_id
         deadline = monotonic() + self.clamp_wait(wait)
-        record = a.record
         while True:
             # Every write wakes a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.

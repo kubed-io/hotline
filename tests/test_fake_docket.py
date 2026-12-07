@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from tests.fakes import FakeDocket
 
 
@@ -35,3 +37,13 @@ async def test_cancel_removes_a_scheduled_timer_and_records_it() -> None:
     await docket.cancel("expire:t2")
     assert docket.cancelled == ["expire:t2"]
     assert docket.timers == {}
+
+
+async def test_fire_of_an_unknown_key_says_what_is_scheduled() -> None:
+    docket = FakeDocket()
+
+    async def expire() -> None: ...
+
+    await docket.add(expire, when=datetime.now(UTC), key="expire:t3")()
+    with pytest.raises(KeyError, match=r"no timer under 'expire:t9'.*expire:t3"):
+        await docket.fire("expire:t9")
