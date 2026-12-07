@@ -314,10 +314,24 @@ class Hub:
             box = await self._mail.box_for(card.namespace, card.name)
             if box is None:
                 raise await self.directory.unknown(request.to, scope)
-        opened, fresh = await self._open(
-            caller, agent, shown, request, message_id, task_id, box
-        )
-        if box is not None and fresh:
+        if box is None:
+            opened, _ = await self._open(
+                caller, agent, shown, request, message_id, task_id
+            )
+            return opened
+        # The expiry first, so every later crash is ended by it (MAIL-5).
+        new = task_id or new_id("tsk")
+        await self._mail.arm(new, box)
+        try:
+            opened, fresh = await self._open(
+                caller, agent, shown, request, message_id, new, box
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                if await self._records.get(new) is None:
+                    await self._mail.disarm(new)
+            raise
+        if fresh:
             await self._post(opened.record, message_id)
         return opened
 

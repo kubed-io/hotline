@@ -41,13 +41,24 @@ class MailTimers:
         self._docket = docket
 
     async def schedule(
-        self, task_id: str, box: str, message_id: str, when: datetime
+        self, task_id: str, box: str, message_id: str | None, when: datetime
     ) -> None:
-        """Queues ``work.expire_mail`` for ``when`` under ``expire:<task_id>``."""
+        """Queues ``work.expire_mail`` for ``when`` under ``expire:<task_id>``. A
+        timer under the key already is kept."""
         from . import work
 
         await (await self._docket()).add(
             work.expire_mail, when=when, key=expire_key(task_id)
+        )(task_id, box, message_id)
+
+    async def replace(
+        self, task_id: str, box: str, message_id: str | None, when: datetime
+    ) -> None:
+        """Puts the timer under ``expire:<task_id>`` in place of the one there."""
+        from . import work
+
+        await (await self._docket()).replace(
+            work.expire_mail, when, expire_key(task_id)
         )(task_id, box, message_id)
 
     async def cancel(self, task_id: str) -> None:
@@ -74,13 +85,35 @@ class Mail:
         """The box that takes mail for the address, or None (MAIL-4)."""
         return await self._members.box_for(namespace, name)
 
-    async def post(self, record: TaskRecord) -> None:
-        """Puts the mail task ``record`` in its box and schedules its expiry
-        (MAIL-3, MAIL-5). The message is ``{task_id, context_id, from, text}``.
+    def _due(self) -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=self._settings.undelivered_ttl)
 
-        Raises whatever the box or the queue raised. A message that reached the box
-        but wasn't scheduled is removed again, best effort, so none waits that no
-        timer will end.
+    async def arm(self, task_id: str, box: str) -> None:
+        """Schedules ``expire:<task_id>`` before the task exists, with no message id
+        yet, so a crash at any later point is ended by it (MAIL-5): it fails a task
+        still ``submitted`` and acks nothing."""
+        await self._timers.schedule(task_id, box, None, self._due())
+
+    async def disarm(self, task_id: str) -> None:
+        """Cancels ``arm``'s timer when no task was made, best effort."""
+        try:
+            await self._timers.cancel(task_id)
+        except Exception as exc:  # noqa: BLE001 - the caller's error is raised
+            log.warning(
+                "task %s: an unused expiry wasn't cancelled (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def post(self, record: TaskRecord) -> None:
+        """Puts the mail task ``record`` in its box (``arm`` came first) and
+        replaces its timer with one that carries the message's id (MAIL-3, MAIL-5).
+        The message is ``{task_id, context_id, from, text}``.
+
+        Raises whatever the box or the queue raised. A send that fails leaves no
+        message, and its timer is cancelled. A replace that fails leaves the message
+        and the id-less timer: that timer fails the task, and a take skips the
+        message once the task is terminal.
         """
         assert record.box is not None  # a caller posts mail tasks only
         text = "\n".join(
@@ -90,34 +123,27 @@ class Mail:
             for part in message.parts
             if isinstance(part, TextPart)
         )
-        message_id = await self._inbox.send(
-            record.box,
-            {
-                "task_id": record.task_id,
-                "context_id": record.context_id,
-                "from": record.caller,
-                "text": text,
-            },
-        )
-        when = datetime.now(UTC) + timedelta(seconds=self._settings.undelivered_ttl)
         try:
-            await self._timers.schedule(record.task_id, record.box, message_id, when)
+            message_id = await self._inbox.send(
+                record.box,
+                {
+                    "task_id": record.task_id,
+                    "context_id": record.context_id,
+                    "from": record.caller,
+                    "text": text,
+                },
+            )
         except Exception:
-            try:
-                await self._inbox.ack(record.box, [message_id])
-            except Exception as exc:  # noqa: BLE001 - the queue's error is raised
-                log.warning(
-                    "task %s: an unscheduled message wasn't removed (%s)",
-                    record.task_id,
-                    type(exc).__name__,
-                )
+            await self.disarm(record.task_id)
             raise
+        await self._timers.replace(record.task_id, record.box, message_id, self._due())
 
-    async def expire(self, task_id: str, box: str, message_id: str) -> None:
-        """The ``expire:`` timer fired (MAIL-5). The message leaves the box. A task
-        still ``submitted`` fails with ``never picked up``; a taken, a finished or a
-        missing one is left as it is."""
-        await self._inbox.ack(box, [message_id])
+    async def expire(self, task_id: str, box: str, message_id: str | None) -> None:
+        """The ``expire:`` timer fired (MAIL-5). The message, when the timer knows
+        it, leaves the box. A task still ``submitted`` fails with ``never picked
+        up``; a taken, a finished or a missing one is left as it is."""
+        if message_id is not None:
+            await self._inbox.ack(box, [message_id])
 
         def fail(old: TaskRecord) -> TaskRecord | None:
             if old.state != TaskState.SUBMITTED or old.box != box:

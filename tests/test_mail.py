@@ -358,10 +358,12 @@ async def test_a_failed_post_fails_the_task_with_a_fixed_text(
     assert record.state == TaskState.FAILED
     assert record.status_message == "the mail couldn't be posted; send again"
     assert "example.com" not in (record.status_message or "")
-    assert docket.added == []
+    # The expiry armed before the task is cancelled with the failed send.
+    assert docket.cancelled == [f"expire:{record.task_id}"]
+    assert docket.timers == {}
 
 
-async def test_a_failed_schedule_removes_the_message_and_fails_the_task(
+async def test_a_failed_arm_makes_no_task_and_no_message(
     hub: Hub, docket, inbox, service, monkeypatch
 ) -> None:
     key = await join(service)
@@ -373,8 +375,213 @@ async def test_a_failed_schedule_removes_the_message_and_fails_the_task(
     with pytest.raises(ConnectionError):
         await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     assert await inbox.size(key) == 0
+    assert (await hub.list_tasks("alice", _query("ops/x"))).tasks == []
+
+
+async def test_a_failed_replace_fails_the_task_and_the_timer_still_ends_it(
+    hub: Hub, docket, inbox, mail, records, service, monkeypatch
+) -> None:
+    wire(docket, hub, mail)
+    key = await join(service)
+
+    def broken(*args: Any, **kwargs: Any):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(docket, "replace", broken)
+    with pytest.raises(ConnectionError):
+        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
     assert record.state == TaskState.FAILED
+    assert await inbox.size(key) == 1  # a take skips it: its task is terminal
+    await docket.fire(f"expire:{record.task_id}")
+    assert (await records.get(record.task_id)).state == TaskState.FAILED
+
+
+class Crash(BaseException):
+    """A process dying: nothing in Hotline catches it."""
+
+
+async def test_a_crash_after_the_record_still_ends_by_the_expiry(
+    hub: Hub, docket, inbox, mail, records, service, monkeypatch
+) -> None:
+    wire(docket, hub, mail)
+    key = await join(service)
+    real = records.create
+
+    async def create_then_die(record):
+        await real(record)
+        raise Crash
+
+    monkeypatch.setattr(records, "create", create_then_die)
+    with pytest.raises(Crash):
+        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
+    assert record.state == TaskState.SUBMITTED
+    assert await inbox.size(key) == 0
+    [(armed, args)] = docket.added
+    assert armed == f"expire:{record.task_id}"
+    assert args == (record.task_id, key, None)
+    await docket.fire(armed)
+    stored = await records.get(record.task_id)
+    assert stored.state == TaskState.FAILED
+    assert stored.status_message == "never picked up: ops/x"
+
+
+async def test_a_crash_after_the_send_still_ends_by_the_expiry(
+    hub: Hub, docket, inbox, mail, records, service, monkeypatch
+) -> None:
+    wire(docket, hub, mail)
+    key = await join(service)
+
+    def die(*args: Any, **kwargs: Any):
+        raise Crash
+
+    monkeypatch.setattr(docket, "replace", die)
+    with pytest.raises(Crash):
+        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
+    assert record.state == TaskState.SUBMITTED
+    assert await inbox.size(key) == 1
+    await docket.fire(f"expire:{record.task_id}")
+    stored = await records.get(record.task_id)
+    assert stored.state == TaskState.FAILED
+    assert stored.status_message == "never picked up: ops/x"
+    # An id-less timer acks nothing: the message stays, for a take to skip.
+    assert await inbox.size(key) == 1
+
+
+async def test_a_posted_message_replaces_the_timer_with_its_id(
+    hub: Hub, docket, service
+) -> None:
+    key = await join(service)
+    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    [(armed, first)] = docket.added
+    assert first == (record.task_id, key, None)
+    [(replaced, second)] = docket.replaced
+    assert replaced == armed
+    assert second[:2] == (record.task_id, key) and second[2] is not None
+
+
+async def test_a_refused_send_cancels_its_armed_expiry(
+    hub: Hub, docket, service
+) -> None:
+    await join(service)
+    await hub.send("alice", SendRequest(to="ops/x", message="one"), wait=0)
+    context = (await hub.list_tasks("alice", _query("ops/x"))).tasks[0].context_id
+    from kubed.hotline.domain import ContextBusy
+
+    with pytest.raises(ContextBusy):
+        await hub.send(
+            "alice",
+            SendRequest(to="ops/x", message="two", context_id=context),
+            wait=0,
+        )
+    armed = [k for k, _ in docket.added]
+    assert len(armed) == 2
+    assert docket.cancelled == [armed[1]]
+
+
+# --- Reads write nothing ---
+
+
+async def test_reading_an_open_name_claims_nothing_and_a_send_claims_it(
+    app, hub: Hub, store, service, asked
+) -> None:
+    from kubed.hotline.hub import Directory
+
+    directory = await app.resolve(Directory)
+    asked.clear()
+    card = await directory.card("open/ghost")
+    await directory.require("open/ghost")
+    assert (card.kind, card.status) == ("member", "offline")
+    assert [call for call, _ in asked if call != "get" and call != "get_many"] == []
+    asked.clear()
+    record = await hub.send("alice", SendRequest(to="open/ghost", message="hi"), wait=0)
+    assert any(call == "update" for call, _ in asked)
+    assert record.box is not None
+    assert await join(service, "ghost", "open") == record.box
+
+
+# --- An offline member takes mail at every door ---
+
+
+async def offline(service: Members) -> str:
+    joined = await service.register(Registration(namespace="ops", name="x"))
+    await service.leave(joined.member_key, joined.member_token)
+    return joined.member_key
+
+
+async def test_mcp_send_to_an_offline_member_posts_mail(
+    app, hub: Hub, docket, inbox, service
+) -> None:
+    key = await offline(service)
+    result = await app.server.call_tool(
+        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
+    )
+    assert result.structured_content["state"] == "submitted"
+    assert len(await waiting(inbox, key)) == 1
+
+
+async def test_a2a_sends_to_an_offline_member_post_mail(
+    app, hub: Hub, docket, inbox, service
+) -> None:
+    key = await offline(service)
+    params = {
+        "message": {
+            "messageId": "m1",
+            "role": "ROLE_USER",
+            "parts": [{"text": "hello"}],
+        },
+        "configuration": {"returnImmediately": True},
+    }
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
+        answer = await rpc(http, "SendMessage", params, path="/agents/ops/x/a2a")
+        task = answer.json()["result"]["task"]
+        assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+        # The card of an offline member is still a 404 (A2A-5).
+        card = await http.get("/agents/ops/x/.well-known/agent-card.json")
+        assert card.status_code == 404
+    assert len(await waiting(inbox, key)) == 1
+    assert not any(k.startswith("turn:") for k, _ in docket.added)
+
+
+async def test_a2a_streaming_send_to_an_offline_member_posts_mail(
+    app, hub: Hub, docket, inbox, service
+) -> None:
+    from tests.streaming_asgi import StreamingASGITransport
+
+    key = await offline(service)
+    body = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "SendStreamingMessage",
+        "params": {
+            "message": {
+                "messageId": "m1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "hello"}],
+            }
+        },
+    }
+    transport = StreamingASGITransport(app.server.http_app())
+    async with asyncio.timeout(ENDS):
+        async with (
+            httpx2.AsyncClient(transport=transport, base_url="http://test") as http,
+            http.stream(
+                "POST",
+                "/agents/ops/x/a2a",
+                json=body,
+                headers={"A2A-Version": "1.0"},
+            ) as stream,
+        ):
+            assert stream.status_code == 200
+            async for line in stream.aiter_lines():
+                if line.startswith("data:"):
+                    assert "TASK_STATE_SUBMITTED" in line
+                    break
+    assert len(await waiting(inbox, key)) == 1
+    assert not any(k.startswith("turn:") for k, _ in docket.added)
 
 
 async def test_a_redelivered_send_posts_once(hub: Hub, docket, inbox, service) -> None:

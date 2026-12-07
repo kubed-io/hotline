@@ -69,6 +69,7 @@ class FakeDocket:
 
     def __init__(self, run: Callable[..., Awaitable[Any]] | None = None) -> None:
         self.added: list[tuple[str, tuple]] = []
+        self.replaced: list[tuple[str, tuple]] = []
         self.cancelled: list[str] = []
         self.tasks: dict[str, asyncio.Task] = {}
         self.timers: dict[str, tuple[Callable[..., Any], tuple]] = {}
@@ -109,6 +110,19 @@ class FakeDocket:
         )
         if inspect.isawaitable(result):
             await result
+
+    def replace(
+        self, function: Callable[..., Any], when: datetime, key: str
+    ) -> Callable[..., Any]:
+        """``Docket.replace``: the timer under ``key`` becomes this one. Recorded in
+        ``replaced`` as ``(key, args)``, with the new ``when`` in ``whens``."""
+
+        async def call(*args: Any) -> None:
+            self.replaced.append((key, args))
+            self.whens[key] = when
+            self.timers[key] = (function, args)
+
+        return call
 
     async def cancel(self, key: str) -> None:
         self.cancelled.append(key)

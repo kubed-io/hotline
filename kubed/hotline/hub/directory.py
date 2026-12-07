@@ -259,7 +259,7 @@ class Directory:
                 name,
             ):
                 return self.member_card(found)
-            if found is None and await self._members.box_for(namespace, name):
+            if found is None and await self._members.would_box(namespace, name):
                 return self.open_card(namespace, name)
         raise await self.unknown(agent, scope)
 

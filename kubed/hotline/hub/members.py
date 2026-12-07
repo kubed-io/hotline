@@ -535,6 +535,20 @@ class Members:
                 return fresh
         raise StoreConflict("the directory is busy; try again")
 
+    async def would_box(self, namespace: str, name: str) -> bool:
+        """Whether ``box_for`` would give the name a box, by reading only: it claims
+        nothing, so a card read leaves the store as it was."""
+        if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
+            return False
+        key = await self._records.key_of(namespace, name)
+        if key is not None and await self._records.get(key) is not None:
+            return True
+        opened = any(
+            e.name == namespace and e.mailbox == "open"
+            for e in self._settings.namespaces
+        )
+        return opened and (key is not None or not self._configured(namespace, name))
+
     async def roster(self) -> list[Member]:
         """Every member whose record lives, newest first."""
         keys = await self._records.listing()
