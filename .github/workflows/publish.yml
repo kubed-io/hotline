@@ -35,6 +35,11 @@ jobs:
   test:
     name: Test
     uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+      # `Test results` publishes a check run and a sticky comment.
+      checks: write
+      pull-requests: write
 
   version:
     name: Version
