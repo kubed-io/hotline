@@ -36,7 +36,8 @@ def member_id_key(member_id: str) -> str:
 
 
 class MemberRecords:
-    """Every write is a ``Store.update``, except that a leave deletes the presence.
+    """Every write is a ``Store.update``, except that a leave deletes the presence and a
+    candidate that lost its claim deletes its own record.
     No method lists keys."""
 
     def __init__(self, store: Store, settings: MembersSettings) -> None:
@@ -65,6 +66,11 @@ class MemberRecords:
             ttl=self._record_ttl,
         )
         return record
+
+    async def discard(self, key: str) -> None:
+        """Deletes a record that lost its claim, so a candidate leaves nothing behind.
+        Only the one who wrote it, before any claim of its was won, may call this."""
+        await self._store.delete(member_key_of(key))
 
     async def update(
         self, key: str, change: Callable[[MemberRecord], MemberRecord | None]

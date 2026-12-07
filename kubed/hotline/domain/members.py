@@ -8,12 +8,62 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MemberStatus = Literal["online", "busy"]
+
+# ``backends.base.SLUG``: this package imports no backend.
+SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
+HARNESS = r"^[a-z][a-z0-9-]{0,31}$"
+LABEL_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$")
+MAX_LABELS = 32
+MAX_LABEL_VALUE = 256
+MAX_TITLE = 200
+MAX_MEMBER_ID = 200
+NAME_MAX = 64
+
+
+def slug_of(text: str) -> str:
+    """A name from free text: lowercase, runs of anything but ``a-z0-9`` as one
+    ``-``, trimmed of ``-``, cut to 64 and trimmed again. Empty when nothing is left."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:NAME_MAX].strip("-")
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+
+
+def _known_fields_only(model: type[BaseModel], data: Any) -> Any:
+    """An unknown field is refused with a fixed text: pydantic's own names the field
+    the client sent."""
+    if isinstance(data, dict) and not set(data) <= set(model.model_fields):
+        raise ValueError("an unknown field")
+    return data
+
+
+def _check_member_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) > MAX_MEMBER_ID:
+        raise ValueError("member_id is at most 200 characters")
+    if _has_control(value) or any(c.isspace() for c in value):
+        raise ValueError("member_id holds no whitespace or control character")
+    return value
+
+
+def _check_title(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) > MAX_TITLE:
+        raise ValueError("title is at most 200 characters")
+    if _has_control(value):
+        raise ValueError("title holds no control character")
+    return value
 
 
 class MemberRecord(BaseModel):
@@ -57,3 +107,81 @@ def token_matches(record: MemberRecord, token: str | None) -> bool:
     if not token:
         return False
     return hmac.compare_digest(hash_token(token), record.token_hash)
+
+
+class Registration(BaseModel):
+    """A join or a session's registration (MBR-3, MBR-20). Without ``member_id`` it is
+    a join: ``name`` is required and ``alias`` refused. With one it is a session
+    registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
+    Every refusal's text is fixed: it quotes nothing the client sent."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    member_id: str | None = None
+    harness: str | None = Field(None, pattern=HARNESS)
+    namespace: str = Field(pattern=SLUG)
+    name: str | None = Field(None, pattern=SLUG)
+    alias: str | None = Field(None, pattern=SLUG)
+    title: str = ""
+    status: MemberStatus = "online"
+    labels: dict[str, str] = Field(default_factory=dict)
+
+    _member_id = field_validator("member_id")(staticmethod(_check_member_id))
+    _title = field_validator("title")(staticmethod(_check_title))
+
+    @field_validator("labels")
+    @classmethod
+    def _labels(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > MAX_LABELS:
+            raise ValueError("labels hold at most 32 keys")
+        for key, text in value.items():
+            if not LABEL_KEY.fullmatch(key):
+                raise ValueError(
+                    "a label key is 1 to 63 of A-Za-z0-9._/- from a letter or digit"
+                )
+            if len(text) > MAX_LABEL_VALUE:
+                raise ValueError("a label value is at most 256 characters")
+            if _has_control(text):
+                raise ValueError("a label value holds no control character")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
+
+    @model_validator(mode="after")
+    def _join_or_session(self) -> Self:
+        if self.member_id is None:
+            if self.name is None:
+                raise ValueError("name is required for a join")
+            if self.alias is not None:
+                raise ValueError(
+                    "alias is for a registering session; a join takes name"
+                )
+            return self
+        if self.harness is None:
+            raise ValueError("harness is required with a member_id")
+        if self.name is not None:
+            raise ValueError("name is for a join; a registering session takes alias")
+        if not self.member_id.startswith(f"{self.harness}:"):
+            raise ValueError("member_id starts with the harness and a colon")
+        return self
+
+
+class Heartbeat(BaseModel):
+    """What a heartbeat may change; nothing given changes nothing but the presence."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    title: str | None = None
+    status: MemberStatus | None = None
+    member_id: str | None = None
+
+    _member_id = field_validator("member_id")(staticmethod(_check_member_id))
+    _title = field_validator("title")(staticmethod(_check_title))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
