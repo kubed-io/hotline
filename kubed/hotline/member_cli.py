@@ -38,7 +38,6 @@ from .domain import (
     TaskNotFound,
     TaskTerminal,
 )
-from .hub.mail import NO_SUCH_TASK
 from .workspace import workspace_namespace
 
 TIMEOUT = 10.0
@@ -57,6 +56,7 @@ REFUSED: dict[int, str] = {
 # A reply's own refusals: its 404 may be the member's or the task's, and its 409 is
 # always the task's.
 NO_TASK = "no such task in this member's mail"
+UNWRITABLE = "the mail could not be written to the output"
 TASK_ENDED = "the task has already ended"
 NO_TRANSPORT = (
     "no way to reach Hotline: set HOTLINE_URL to its address, or set "
@@ -171,10 +171,10 @@ MailOf = Callable[[], Awaitable[Any]]
 
 
 def _says_no_task(reply: httpx2.Response) -> bool:
-    """Both 404s of a reply carry ``not_found``; the task's is told by its fixed
-    detail, which quotes nothing."""
+    """A reply's two 404s are told apart by the body's ``error`` code: the member's
+    is ``not_found``, the task's ``task_not_found``."""
     try:
-        return bool(reply.json().get("detail") == NO_SUCH_TASK)
+        return bool(reply.json().get("error") == "task_not_found")
     except (ValueError, AttributeError):
         return False
 
@@ -449,10 +449,16 @@ def _append_env(fd: int, joined: Joined) -> None:
 
 
 def _print_mail(taken: list[dict[str, Any]]) -> None:
-    """One JSON line a message, flushed: it is out before the ack."""
-    for one in taken:
-        shown = {k: one.get(k) for k in ("id", "from", "task_id", "context_id", "text")}
-        print(json.dumps(shown, ensure_ascii=False), flush=True)
+    """One JSON line a message, flushed: it is out before the ack. A write that
+    fails is a ``Refused``, so the ack never runs."""
+    try:
+        for one in taken:
+            shown = {
+                k: one.get(k) for k in ("id", "from", "task_id", "context_id", "text")
+            }
+            print(json.dumps(shown, ensure_ascii=False), flush=True)
+    except OSError:  # a closed pipe, a full disk: the mail stays unacked
+        raise Refused(UNWRITABLE) from None
 
 
 async def _execute(

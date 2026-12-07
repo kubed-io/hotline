@@ -62,7 +62,7 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (MemberForbidden, 403, "forbidden"),
     (NameTaken, 409, "conflict"),
     (TaskTerminal, 409, "conflict"),
-    (TaskNotFound, 404, "not_found"),
+    (TaskNotFound, 404, "task_not_found"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
     (StoreConflict, 503, "unavailable"),
@@ -138,7 +138,8 @@ def _token(request: Request) -> str | None:
 
 def _sealed(response: Response | None) -> Response:
     """``response`` marked ``no-store``: mail and its refusals are never cached."""
-    assert response is not None
+    if response is None:
+        raise RuntimeError("a members route ended with no response")
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -244,11 +245,12 @@ def register(mcp: QuickMCP) -> None:
         tags=["members"],
     )
     async def take(request: Request) -> Response:
-        """Takes up to `count` messages from the member's box, waiting up to `wait`
-        seconds when it is empty.
+        """Takes the member's mail, waiting for some when the box is empty.
 
-        The body may be empty. Mail taken and not acknowledged within 30 seconds is
-        handed over again by a later take. Taking starts each message's task.
+        Up to `count` messages come back, and the call waits up to `wait` seconds when
+        the box is empty. The body may be empty. Mail taken and not acknowledged
+        within 30 seconds is handed over again by a later take. Taking starts each
+        message's task.
         """
         with refusals() as out:
             ask = await _read(request, TakeRequest, empty_ok=True)
@@ -293,7 +295,7 @@ def register(mcp: QuickMCP) -> None:
         parameters=[MEMBER_TOKEN],
         errors={
             **mail_errors,
-            404: "No such member, or no such task for it.",
+            404: "No such member (`not_found`), or no such task (`task_not_found`).",
             409: "The task has ended.",
         },
         tags=["members"],

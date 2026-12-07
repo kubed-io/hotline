@@ -152,12 +152,13 @@ async def test_another_members_task_is_404_and_a_terminal_one_409(web, hub) -> N
     body = {"task_id": task_id, "text": "done"}
     stranger = await web.post(url(other, "reply"), json=body, headers=auth(other))
     assert stranger.status_code == 404
-    assert stranger.json()["error"] == "not_found"
+    assert stranger.json()["error"] == "task_not_found"
     assert task_id not in stranger.text
     missing = await web.post(
         url(mine, "reply"), json={"task_id": "nope", "text": "x"}, headers=auth(mine)
     )
     assert missing.status_code == 404
+    assert missing.json()["error"] == "task_not_found"
     first = await web.post(url(mine, "reply"), json=body, headers=auth(mine))
     assert first.status_code == 204
     second = await web.post(url(mine, "reply"), json=body, headers=auth(mine))
@@ -241,3 +242,52 @@ async def test_the_document_lists_the_three_routes(web) -> None:
         assert {"400", "403", "404", "503"} <= set(op["responses"])
         assert any(p["name"] == TOKEN for p in op["parameters"])
     assert "409" in reply["responses"]
+
+
+async def test_a_member_404_stays_not_found(web) -> None:
+    got = await join(web)
+    gone = await web.post(
+        "/members/mbr_nobody/reply", json=BODIES["reply"], headers=auth(got)
+    )
+    assert gone.status_code == 404
+    assert gone.json()["error"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"wait": 1' + "0" * 400 + "}",
+        '{"count": 1' + "0" * 30 + "}",
+        '{"count": 1001}',
+    ],
+)
+async def test_a_huge_number_in_a_take_is_a_400(web, raw: str) -> None:
+    got = await join(web)
+    reply = await web.post(
+        url(got, "inbox/take"),
+        content=raw,
+        headers={**auth(got), "content-type": "application/json"},
+    )
+    assert reply.status_code == 400
+    assert reply.json()["error"] == "invalid_request"
+    assert reply.headers["cache-control"] == NO_STORE
+
+
+@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack", "reply"])
+async def test_a_member_that_has_left_is_403(web, tail) -> None:
+    got = await join(web)
+    left = await web.delete(f"/members/{got['member_key']}", headers=auth(got))
+    assert left.status_code == 204
+    reply = await web.post(url(got, tail), json=BODIES[tail], headers=auth(got))
+    assert reply.status_code == 403
+    assert reply.json()["error"] == "forbidden"
+    assert reply.headers["cache-control"] == NO_STORE
+
+
+async def test_the_take_summary_is_a_whole_sentence(web) -> None:
+    take = (await web.get("/openapi.json")).json()["paths"][
+        "/members/{member_key}/inbox/take"
+    ]["post"]
+    # ``mcp.route`` marks every body required: the take's says it may be empty.
+    assert "may be empty" in take["description"]
+    assert take["summary"].endswith(".")

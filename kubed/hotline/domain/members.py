@@ -213,7 +213,9 @@ class TakeRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    count: StrictInt = Field(10, description="At most this many messages; 1 or more.")
+    count: StrictInt = Field(
+        10, ge=1, le=1000, description="At most this many messages; 1 to 1000."
+    )
     wait: StrictInt | StrictFloat = Field(
         0, description="Seconds to wait when the box is empty; capped by the hub."
     )

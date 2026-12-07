@@ -528,13 +528,14 @@ paths:
   /members/{member_key}/inbox/take:
     post:
       operationId: take
-      summary: Takes up to `count` messages from the member's box, waiting up to `wait`
-      description: 'seconds when it is empty.
+      summary: Takes the member's mail, waiting for some when the box is empty.
+      description: 'Up to `count` messages come back, and the call waits up to `wait` seconds when
 
+        the box is empty. The body may be empty. Mail taken and not acknowledged
 
-        The body may be empty. Mail taken and not acknowledged within 30 seconds is
+        within 30 seconds is handed over again by a later take. Taking starts each
 
-        handed over again by a later take. Taking starts each message''s task.'
+        message''s task.'
       tags:
       - members
       parameters:
@@ -622,7 +623,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such member, or no such task for it.
+          description: No such member (`not_found`), or no such task (`task_not_found`).
           content:
             application/json:
               schema: *id001
@@ -1344,7 +1345,9 @@ components:
       properties:
         count:
           default: 10
-          description: At most this many messages; 1 or more.
+          description: At most this many messages; 1 to 1000.
+          maximum: 1000
+          minimum: 1
           title: Count
           type: integer
         wait:
