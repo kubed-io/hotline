@@ -104,11 +104,12 @@ class MemberRecords:
         )
         return None if result is None else seen[0]
 
-    async def _claim(self, claim: str, key: str) -> str:
+    async def _claim(self, claim: str, key: str, *, takeover: bool = True) -> str:
         """Writes the claim for ``key`` and returns the holder's key. The same key
-        again re-writes it, which refreshes its TTL. A holder whose record is gone is
-        replaced, by a compare-and-set that swaps only while the claim still names
-        that dead key (keys are never reused, so it cannot revive)."""
+        again re-writes it, which refreshes its TTL. With ``takeover``, a holder whose
+        record is gone is replaced, by a compare-and-set that swaps only while the
+        claim still names that dead key (keys are never reused, so it cannot
+        revive)."""
         ttl = self._record_ttl
         seen: list[str] = []
 
@@ -122,7 +123,9 @@ class MemberRecords:
 
         await self._store.update(claim, write, create=True, ttl=ttl)
         holder = seen[0]
-        if holder == key or await self._store.get(member_key_of(holder)) is not None:
+        if holder == key or not takeover:
+            return holder
+        if await self._store.get(member_key_of(holder)) is not None:
             return holder
 
         def take(stored: Any) -> Any:
@@ -175,10 +178,74 @@ class MemberRecords:
         return None if value is None else value["key"]
 
     async def claim_name(self, namespace: str, name: str, key: str) -> str:
-        """Writes the claim when none exists, or its holder's record is gone; returns
-        the key that holds it after. A live holder's key is returned and nothing is
-        written: the caller reuses it or refuses."""
-        return await self._claim(name_key(namespace, name), key)
+        """Writes the claim when none exists; returns the key that holds it after.
+        Another key's is returned and nothing is written: the caller reuses it or
+        refuses. A holder with no record is an open name's box (MAIL-6): it is never
+        taken over, a joiner adopts its key (``adoptable``)."""
+        return await self._claim(name_key(namespace, name), key, takeover=False)
+
+    async def adoptable(self, namespace: str, name: str) -> str | None:
+        """The key a name claim holds while no member record carries it: an open
+        name's box, which a join adopts (MAIL-6). None otherwise."""
+        key = await self.key_of(namespace, name)
+        if key is None or await self._store.get(member_key_of(key)) is not None:
+            return None
+        return key
+
+    async def create(self, record: MemberRecord) -> bool:
+        """Writes ``member:<key>`` only while there is none. False when one exists:
+        another join or registration adopted the key first."""
+        made: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            made.clear()
+            made.append(stored is None)
+            return record.model_dump(mode="json") if stored is None else Store.KEEP
+
+        await self._store.update(
+            member_key_of(record.member_key), write, create=True, ttl=self._record_ttl
+        )
+        return bool(made and made[0])
+
+    async def claim_open(self, namespace: str, name: str, key: str) -> str:
+        """An open name's box: the claim for ``key`` with no record, living
+        ``undelivered_ttl``. Written only while there is no claim; returns the holder
+        (``key`` when written), so two racing callers agree on one."""
+        seen: list[str] = []
+
+        def write(stored: Any) -> Any:
+            seen.clear()
+            seen.append(key if stored is None else stored["key"])
+            return {"key": key} if stored is None else Store.KEEP
+
+        await self._store.update(
+            name_key(namespace, name),
+            write,
+            create=True,
+            ttl=self._settings.undelivered_ttl,
+        )
+        return seen[0]
+
+    async def touch_open(self, namespace: str, name: str, key: str) -> bool:
+        """Gives the claim ``undelivered_ttl`` more, while it names ``key``, and only
+        while no record carries ``key``: a member's claim keeps its own TTL. False
+        when the claim names another key or is gone."""
+        claim = name_key(namespace, name)
+        if await self.get(key) is not None:
+            return await self.key_of(namespace, name) == key
+        held: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            held.clear()
+            held.append(stored["key"] == key)
+            return {"key": key} if held[0] else Store.KEEP
+
+        await self._store.update(claim, write, ttl=self._settings.undelivered_ttl)
+        if not (held and held[0]):
+            return False
+        if await self.get(key) is not None:
+            await self._renew(claim, key)  # a join adopted it meanwhile
+        return True
 
     async def release_name(self, namespace: str, name: str, key: str) -> None:
         """Deletes the claim, only while it holds ``key``."""

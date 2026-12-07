@@ -38,7 +38,7 @@ from ..domain import (
     token_matches,
     utc_now,
 )
-from ..domain.members import NAME_MAX
+from ..domain.members import NAME_MAX, SLUG
 from .member_records import MemberRecords
 
 # Each pass of a join or a registration sees what the last one lost to, so the passes
@@ -185,7 +185,10 @@ class Members:
                 )
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
-        key = new_id("mbr")
+        # A claim with no record is an open name's box: its key is adopted, so the
+        # mail waiting in it stays reachable (MAIL-6).
+        adopting = holder_key is not None
+        key = holder_key if holder_key is not None else new_id("mbr")
         now = utc_now()
         candidate = MemberRecord(
             member_key=key,
@@ -200,7 +203,11 @@ class Members:
             created_at=now,
             updated_at=now,
         )
-        await self._records.write(candidate)  # before the claim
+        if adopting:
+            if not await self._records.create(candidate):  # before the claim
+                return None  # another join adopted it first: look again
+        else:
+            await self._records.write(candidate)  # before the claim
         try:
             won = await self._records.claim_name(namespace, name, key) == key
         except Exception:
@@ -248,7 +255,14 @@ class Members:
             # The claim is a stale bind (a join took the member since): let it go.
             await self._records.release_member_id(member_id, old.member_key)
             old = None
-        key = new_id("mbr") if old is None else old.member_key
+        adopted = None
+        if old is None:
+            # An open name's box has a key already: the registration takes it (MAIL-6).
+            # Only the first name tried can: later derived names hang off the key.
+            first_name = reg.alias or slug_of(reg.title)
+            if first_name and not self._configured(namespace, first_name):
+                adopted = await self._records.adoptable(namespace, first_name)
+        key = old.member_key if old is not None else adopted or new_id("mbr")
         if reg.alias is not None:
             names: Iterator[str] = iter([reg.alias])
         elif old is not None and old.namespace == namespace:
@@ -259,21 +273,23 @@ class Members:
             first = next(names)
             names = _chain([first], names)
             now = utc_now()
-            await self._records.write(  # before any claim
-                MemberRecord(
-                    member_key=key,
-                    namespace=namespace,
-                    name=first,  # tentative: set for good once the claim is won
-                    member_id=member_id,
-                    harness=reg.harness,
-                    title=reg.title,
-                    status=reg.status,
-                    labels=reg.labels,
-                    token_hash=token_hash,
-                    created_at=now,
-                    updated_at=now,
-                )
+            record = MemberRecord(
+                member_key=key,
+                namespace=namespace,
+                name=first,  # tentative: set for good once the claim is won
+                member_id=member_id,
+                harness=reg.harness,
+                title=reg.title,
+                status=reg.status,
+                labels=reg.labels,
+                token_hash=token_hash,
+                created_at=now,
+                updated_at=now,
             )
+            if adopted is None:
+                await self._records.write(record)  # before any claim
+            elif not await self._records.create(record):
+                return None  # another join or registration adopted it first
         won: str | None = None
         try:
             if (
@@ -283,8 +299,12 @@ class Members:
                 # Another registration of this session won: join its record.
                 await self._records.discard(key, token_hash)
                 return None
-            won = await self._claim_a_name(reg, key, names)
-            chosen = won
+            got = await self._claim_a_name(reg, key, names, retry=old is None)
+            if got is None:
+                # An alias a box holds, made since the pass began: look again.
+                await self._abandon(key, token_hash, member_id, namespace, None)
+                return None
+            won = chosen = got
 
             def replace(rec: MemberRecord) -> MemberRecord:
                 return rec.model_copy(
@@ -338,14 +358,19 @@ class Members:
         return _joined_of(record, token)
 
     async def _claim_a_name(
-        self, reg: Registration, key: str, names: Iterator[str]
-    ) -> str:
+        self, reg: Registration, key: str, names: Iterator[str], *, retry: bool
+    ) -> str | None:
+        """The first name that is free; None when an alias is held by an open box a
+        new registration could adopt, so the caller looks again."""
         for name in names:
             if self._configured(reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
-            if await self._records.claim_name(reg.namespace, name, key) == key:
+            holder = await self._records.claim_name(reg.namespace, name, key)
+            if holder == key:
                 return name
             if reg.alias is not None:
+                if retry and await self._records.adoptable(reg.namespace, name):
+                    return None
                 raise NameTaken("that name is taken")
         raise NameTaken("no free name; give an alias")
 
@@ -466,6 +491,35 @@ class Members:
             return None
         (online,) = await self._records.present([key])
         return Member(record, online)
+
+    async def box_for(self, namespace: str, name: str) -> str | None:
+        """The member key whose box takes mail for ``namespace/name``, or None when
+        the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
+        online or not. In an ``open`` namespace a well-formed name no configured
+        agent holds and no member has gets a key with no record, living
+        ``undelivered_ttl`` and renewed by each call; a later join adopts it."""
+        if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
+            return None  # no key is built from what is not a slug
+        opened = any(
+            e.name == namespace and e.mailbox == "open"
+            for e in self._settings.namespaces
+        )
+        for _ in range(ATTEMPTS):
+            key = await self._records.key_of(namespace, name)
+            if key is not None:
+                if await self._records.get(key) is not None:
+                    return key
+                if not opened:
+                    return None
+                if await self._records.touch_open(namespace, name, key):
+                    return key
+                continue
+            if not opened or self._configured(namespace, name):
+                return None
+            fresh = new_id("mbr")
+            if await self._records.claim_open(namespace, name, fresh) == fresh:
+                return fresh
+        raise StoreConflict("the directory is busy; try again")
 
     async def roster(self) -> list[Member]:
         """Every member whose record lives, newest first."""

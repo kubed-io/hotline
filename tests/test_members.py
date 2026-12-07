@@ -19,6 +19,7 @@ from kubed.hotline.domain import (
     NameTaken,
     Registration,
     slug_of,
+    token_matches,
 )
 from kubed.hotline.hub import MemberRecords, Members
 from kubed.hotline.hub import members as members_module
@@ -848,3 +849,136 @@ async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
     assert str(lost.value) == "no such member"
     with pytest.raises(MemberNotFound):
         await service.leave(key, "t")
+
+
+# -- boxes (MAIL-4, MAIL-6, MAIL-15) -------------------------------------------
+
+OPEN = {"namespaces": [{"name": "ops", "mailbox": "open"}], "undelivered_ttl": 60}
+
+
+async def test_registered_box_is_a_members_key_online_or_not(service: Members) -> None:
+    got = await service.register(join("code-1"))
+    assert await service.box_for("ops", "code-1") == got.member_key
+    await service.leave(got.member_key, got.member_token)  # left, record lives
+    assert await service.box_for("ops", "code-1") == got.member_key
+    sess = await service.register(session("claude:b1"))
+    name = sess.address.split("/")[1]
+    assert await service.box_for("ops", name) == sess.member_key
+
+
+async def test_registered_box_is_none_without_a_member(service: Members) -> None:
+    assert await service.box_for("ops", "nobody") is None
+    assert await service.box_for("unlisted", "nobody") is None
+    assert await service.box_for("ops", "Not Valid") is None
+
+
+async def test_open_box_gives_one_key_until_it_expires(state) -> None:
+    app = state(members={**OPEN, "undelivered_ttl": 1})
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+    assert key is not None and key.startswith("mbr_")
+    assert await service.box_for("ops", "future") == key
+    assert await service.find("ops", "future") is None  # a box, not a member
+    await asyncio.sleep(1.2)
+    assert await service.box_for("ops", "future") != key
+
+
+async def test_open_box_is_refreshed_by_each_call(state, store: Store) -> None:
+    app = state(members={**OPEN, "undelivered_ttl": 2})
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+    await asyncio.sleep(1.2)
+    assert await service.box_for("ops", "future") == key
+    await asyncio.sleep(1.2)  # 2.4s since the first, 1.2 since the refresh
+    assert await service.box_for("ops", "future") == key
+
+
+async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    assert await service.box_for("ops", "Not Valid") is None
+    assert await service.box_for("ops", "a" * 65) is None
+    assert await service.box_for("other", "future") is None  # unlisted
+    default = await state(
+        members={"namespaces": [{"name": "default", "mailbox": "open"}]}
+    ).resolve(Members)
+    assert await default.box_for("default", "assistant") is None  # configured
+    assert await default.box_for("default", "reviewer") is None  # disabled too
+    assert await default.find("default", "assistant") is None
+
+
+async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    got = await service.register(join("future"))
+    assert got.member_key == key
+    found = await service.find("ops", "future")
+    assert found is not None and found.record.member_key == key and found.online
+    assert await service.box_for("ops", "future") == key
+    assert await service.register(join("future")) is not None  # a rejoin: same key
+    assert (await service.box_for("ops", "future")) == key
+
+
+async def test_a_registration_adopts_an_open_boxs_key(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    got = await service.register(session("claude:o1", alias="future"))
+    assert got.member_key == key
+    other = await service.box_for("ops", "fix-login")
+    got = await service.register(session("claude:o2", title="Fix login"))
+    assert got.address == "ops/fix-login" and got.member_key == other
+
+
+async def test_box_for_never_shortens_a_members_claim(state, store: Store) -> None:
+    app = state(members={**OPEN, "ttl": 5, "join_ttl": 50})
+    service = await app.resolve(Members)
+    got = await service.register(join("code-1"))
+    seen: list[tuple[str, Any]] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        seen.append((key, kw.get("ttl")))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    assert await service.box_for("ops", "code-1") == got.member_key
+    assert seen == []  # nothing written for a member that has a record
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_box_for_calls_of_one_open_name_agree(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            *(service.box_for("ops", "future") for _ in range(8))
+        )
+    assert len(set(got)) == 1 and got[0] is not None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_join_racing_box_for_ends_with_one_key(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    async with asyncio.timeout(ENDS):
+        keys, joined = await asyncio.gather(
+            asyncio.gather(*(service.box_for("ops", "future") for _ in range(4))),
+            service.register(join("future")),
+        )
+    final = await service.box_for("ops", "future")
+    assert final == joined.member_key
+    # A box_for that ran first handed out the key the join adopted, and one that ran
+    # after gives the member's: never a third.
+    assert set(keys) <= {joined.member_key}
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_joins_adopting_one_open_key_leave_one_member(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            *(service.register(join("future")) for _ in range(4)),
+        )
+    assert {g.member_key for g in got} == {key}
+    found = await service.find("ops", "future")
+    assert found is not None
+    tokens = [g.member_token for g in got]
+    assert sum(1 for t in tokens if token_matches(found.record, t)) == 1

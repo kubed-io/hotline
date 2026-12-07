@@ -210,11 +210,14 @@ def test_no_module_lists_keys() -> None:
     assert "keys(" not in Path(module.__file__).read_text()
 
 
-async def test_a_claim_by_a_new_key_takes_over_a_dead_holder(members) -> None:
+async def test_a_name_claim_is_not_taken_from_a_record_less_holder(members) -> None:
+    # A record-less name claim is an open box: its key is adopted (MAIL-6), never
+    # replaced. A member id claim still is, as before.
     dead, new = new_id("mbr"), new_id("mbr")
     assert await members.claim_name("ops", "a", dead) == dead  # no record for it
-    assert await members.claim_name("ops", "a", new) == new
-    assert await members.key_of("ops", "a") == new
+    assert await members.claim_name("ops", "a", new) == dead
+    assert await members.adoptable("ops", "a") == dead
+    assert await members.key_of("ops", "a") == dead
     assert await members.claim_member_id("claude:s", dead) == dead
     assert await members.claim_member_id("claude:s", new) == new
 
@@ -266,3 +269,28 @@ def test_joined_hides_its_token() -> None:
     assert "mtk_" not in repr(joined)
     assert "mtk_" not in str(joined)
     assert joined.member_token == "mtk_secret"
+
+
+async def test_create_writes_only_while_there_is_no_record(members) -> None:
+    first, second = member(), member(member_key=new_id("mbr"))
+    assert await members.create(first)
+    assert not await members.create(first.model_copy(update={"title": "x"}))
+    assert (await members.get(first.member_key)).title == first.title
+    assert await members.create(second)
+
+
+async def test_adoptable_is_a_claim_without_a_record(members) -> None:
+    live = member()
+    await members.write(live)
+    await members.claim_name("ops", "a", live.member_key)
+    assert await members.adoptable("ops", "a") is None
+    assert await members.adoptable("ops", "nobody") is None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_open_claims_agree_on_one_key(members) -> None:
+    keys = [new_id("mbr") for _ in range(20)]
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(*(members.claim_open("ops", "a", k) for k in keys))
+    assert len(set(got)) == 1
+    assert got[0] in keys
