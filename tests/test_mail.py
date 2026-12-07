@@ -756,11 +756,111 @@ async def test_a_take_honours_count(hub: Hub, mail, service) -> None:
     assert len(await mail.take(key, token, count=2)) == 1
 
 
-async def test_a_take_with_a_bad_count_is_invalid(mail, service) -> None:
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"count": 0},
+        {"count": -1},
+        {"count": True},
+        {"count": 1.5},
+        {"count": "2"},
+        {"wait": -1},
+        {"wait": True},
+        {"wait": float("nan")},
+        {"wait": float("inf")},
+        {"wait": "1"},
+    ],
+)
+async def test_a_take_with_bad_arguments_is_invalid_before_any_store_call(
+    mail, service, arguments, monkeypatch
+) -> None:
     key, token = await enrol(service)
-    for bad in (0, -1):
-        with pytest.raises(InvalidRequest):
-            await mail.take(key, token, count=bad)
+
+    async def touched(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a bad take reads nothing")
+
+    monkeypatch.setattr(mail._members, "authorise", touched)
+    monkeypatch.setattr(mail._inbox, "take", touched)
+    monkeypatch.setattr(mail._inbox, "retake", touched)
+    with pytest.raises(InvalidRequest):
+        await mail.take(key, token, **arguments)
+
+
+async def test_a_retake_cancels_the_expiry_a_first_take_failed_to(
+    hub: Hub, docket, mail, service, monkeypatch
+) -> None:
+    wire(docket, hub, mail)
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    timers = mail._timers
+    real = timers.cancel
+    calls = 0
+
+    async def flaky(task_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("docket down")
+        await real(task_id)
+
+    monkeypatch.setattr(timers, "cancel", flaky)
+    [first] = await mail.take(key, token)
+    assert f"expire:{record.task_id}" in docket.timers  # the cancel failed
+    [again] = await mail.take(key, token)
+    assert again["id"] == first["id"]
+    assert calls == 2
+    assert f"expire:{record.task_id}" not in docket.timers
+    with pytest.raises(KeyError):
+        await docket.fire(f"expire:{record.task_id}")
+
+
+async def test_a_failure_mid_batch_loses_nothing(
+    hub: Hub, mail, inbox, records, service, monkeypatch
+) -> None:
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    key, token = await enrol(service)
+    sent = [
+        await hub.send(f"c{n}", SendRequest(to="ops/x", message=str(n)), wait=0)
+        for n in range(3)
+    ]
+    real = records.update
+    calls = 0
+
+    async def failing(task_id: str, change: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("store down")
+        return await real(task_id, change)
+
+    monkeypatch.setattr(records, "update", failing)
+    with pytest.raises(RuntimeError):
+        await mail.take(key, token)
+    monkeypatch.setattr(records, "update", real)
+    again = await mail.take(key, token)
+    assert sorted(m["task_id"] for m in again) == sorted(r.task_id for r in sent)
+    for r in sent:
+        stored = await records.get(r.task_id)
+        assert stored is not None and stored.state == TaskState.WORKING
+    assert await inbox.size(key) == 3
+
+
+async def test_skipped_messages_do_not_extend_the_wait(
+    app_short, service_short, mail_short
+) -> None:
+    key, token = await enrol(service_short)
+    inbox = await app_short.resolve(Inbox)
+    for n in range(3):
+        await inbox.send(
+            key,
+            {"task_id": f"tsk_gone{n}", "context_id": "c", "from": "a", "text": "x"},
+        )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    taken = await mail_short.take(key, token, wait=3600)
+    assert taken == []
+    assert loop.time() - started < 5
 
 
 # --- Authorisation ---

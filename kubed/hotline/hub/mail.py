@@ -8,7 +8,9 @@ undelivered post ends it here.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,11 +39,25 @@ log = logging.getLogger(__name__)
 # (MBR-4): a hook that died before acking gets its mail back.
 RETAKE_IDLE = 30
 
-BAD_COUNT = "count must be at least 1"
+BAD_COUNT = "count must be a whole number, at least 1"
+BAD_WAIT = "wait must be a number of seconds, 0 or more"
 BAD_IDS = "ids must be message ids a take returned"
 BLANK_REPLY = "a reply needs text"
 NO_SUCH_TASK = "no such task"
 ENDED = "the task has ended"
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_wait(value: Any) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
 
 
 def expire_key(task_id: str) -> str:
@@ -200,27 +216,27 @@ class Mail:
             MemberNotFound, MemberForbidden: the key or the token.
             InvalidRequest: ``count`` is below 1.
         """
-        await self._members.authorise(key, token)
-        if count < 1:
+        if not _is_count(count):
             raise InvalidRequest(BAD_COUNT)
-        seconds = min(max(wait, 0), self._hub.max_wait)
-        given: list[tuple[str, Any]] = []
+        if not _is_wait(wait):
+            raise InvalidRequest(BAD_WAIT)
+        await self._members.authorise(key, token)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(wait, self._hub.max_wait)
         while True:
             # Retake before take, so a dead hook's mail isn't left behind a queue.
             given = await self._inbox.retake(
                 key, reader=key, idle=RETAKE_IDLE, count=count
             )
             if len(given) < count:
+                owed = 0 if given else max(deadline - loop.time(), 0)
                 given += await self._inbox.take(
-                    key,
-                    reader=key,
-                    count=count - len(given),
-                    wait=0 if given else seconds,
+                    key, reader=key, count=count - len(given), wait=owed
                 )
             taken = [one for one in [await self._start(key, *m) for m in given] if one]
             if taken or not given:
                 return taken
-            # Every message was skipped: look again, the wait still owed is whole.
+            # Every message was skipped: look again, within the one deadline.
 
     async def _start(
         self, key: str, message_id: str, body: Any
@@ -229,14 +245,10 @@ class Mail:
         acknowledging a message that has none to start."""
         task_id = body.get("task_id") if isinstance(body, dict) else None
         record = None
-        started = False
 
         def start(old: TaskRecord) -> TaskRecord | None:
-            nonlocal started
-            started = False
             if old.box != key or old.state != TaskState.SUBMITTED:
                 return None
-            started = True
             return old.model_copy(update={"state": TaskState.WORKING})
 
         if isinstance(task_id, str) and is_key_safe(task_id):
@@ -244,8 +256,9 @@ class Mail:
         if record is None or record.box != key or record.state in TERMINAL_STATES:
             await self._inbox.ack(key, [message_id])
             return None
-        if started:
-            await self._cancel_expiry(task_id)
+        # Every message, not only a start: the cancel is idempotent, and a retake
+        # retries one that failed, so the expiry never acks a taken message.
+        await self._cancel_expiry(task_id)
         return {
             "id": message_id,
             "from": body.get("from"),
