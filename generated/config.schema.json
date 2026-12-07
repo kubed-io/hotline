@@ -90,7 +90,7 @@
     },
     "AgentEntry": {
       "additionalProperties": false,
-      "description": "One entry of the config's ``agents`` (CFG-8): the agent's card fields, the\nbackend that carries it, and its ``params``.\n\nAny other key is a per-agent setting, which the backend's kind must list in its\n``agent_fields``; resolving the agent checks it (BCK-27).",
+      "description": "One entry of the config's ``agents`` (CFG-8): the agent's card fields, the\nbackend that carries it, and its ``params``.\n\nThe schema also lists each installed kind's ``agent_fields`` (``model`` and ``body``\nfor ``openai_responses``), the settings an agent may set for itself. A setting its\nbackend's kind doesn't list fails the load naming it (BCK-27).",
       "properties": {
         "name": {
           "description": "Unique within its namespace.",

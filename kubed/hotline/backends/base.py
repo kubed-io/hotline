@@ -218,8 +218,9 @@ class AgentEntry(BaseModel):
     """One entry of the config's ``agents`` (CFG-8): the agent's card fields, the
     backend that carries it, and its ``params``.
 
-    Any other key is a per-agent setting, which the backend's kind must list in its
-    ``agent_fields``; resolving the agent checks it (BCK-27).
+    The schema also lists each installed kind's ``agent_fields`` (``model`` and ``body``
+    for ``openai_responses``), the settings an agent may set for itself. A setting its
+    backend's kind doesn't list fails the load naming it (BCK-27).
     """
 
     # Undeclared keys are kept in settings: kubed-mcp refuses a config model that
