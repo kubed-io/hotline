@@ -51,6 +51,8 @@ POLL_DOWN = "Hotline's store can't be reached; poll GetTask with id '{task_id}'.
 POLL_FAILED = (
     "Hotline couldn't finish the call ({type}); poll GetTask with id '{task_id}'."
 )
+# A stream whose wake-ups stopped: the bus closed as the server stops (A2A-10).
+POLL_STOPPED = "Hotline stopped watching the task; poll GetTask with id '{task_id}'."
 
 # A2A's names for what a hub refusal mentions (``HotlineError.worded``).
 WORDS = Words(

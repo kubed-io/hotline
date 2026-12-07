@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from kubed.mcp.bus import Bus
 
 from kubed.hotline.domain import (
     ContextRecord,
@@ -17,6 +18,7 @@ from kubed.hotline.domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    WatchStopped,
     new_id,
     utc_now,
 )
@@ -27,8 +29,12 @@ from kubed.hotline.hub.records import (
     is_key_safe,
     task_key,
 )
+from tests.fakes import closed
 
 pytestmark = pytest.mark.unit
+
+# Every bounded wait in this module: none of them is an assertion on timing.
+ENDS = 5.0
 
 
 def task(**overrides: Any) -> TaskRecord:
@@ -590,6 +596,44 @@ async def test_wait_on_a_settled_task_reads_it_once(records, monkeypatch) -> Non
     monkeypatch.setattr(records._store, "get", counting_get)
     assert await records.wait(t.task_id, after=0, timeout=5) == t
     assert reads.count(task_key(t.task_id)) == 1
+
+
+async def test_a_wait_on_a_closed_bus_raises_watch_stopped(
+    records, monkeypatch
+) -> None:
+    """A None from the bus well inside the wait, the record unchanged, is a closed
+    bus, never a wait that ran out. A wait of 0 never raises."""
+    t = task()
+    await records.create(t)
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    async with asyncio.timeout(ENDS):
+        with pytest.raises(WatchStopped):
+            await records.wait(t.task_id, after=0, timeout=ENDS)
+        assert await records.wait(t.task_id, after=0, timeout=0) == t
+
+
+async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
+    app, engine, store
+) -> None:
+    """The premise, against kubed-mcp itself: a ``Bus`` left (as the server's is when
+    it stops) answers a wait at once. A bus of its own on the app's engine, so the
+    app's bus is left open for teardown."""
+    from kubed.mcp.entrypoints import Implementations
+    from kubed.mcp.store import Engine
+
+    from kubed.hotline.config import HubSettings
+    from kubed.hotline.hub import TaskRecords
+
+    engines = await app.resolve(Implementations[Engine])
+    shared = await engines.load(engine["store"]["engine"])
+    async with Bus(shared, prefix=engine["store"]["prefix"]) as bus:
+        pass
+    records = TaskRecords(store, bus, await app.resolve(HubSettings))
+    t = task()
+    await records.create(t)
+    async with asyncio.timeout(ENDS):
+        with pytest.raises(WatchStopped):
+            await records.wait(t.task_id, after=0, timeout=ENDS)
 
 
 async def test_a_page_token_with_stray_characters_is_refused(records) -> None:

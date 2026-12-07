@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import traceback
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
@@ -35,7 +35,15 @@ from pydantic import Field
 from ..backends.sanitize import redact
 from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
-from ..domain import Decision, HotlineError, SendRequest, TaskRecord, TaskState, new_id
+from ..domain import (
+    Decision,
+    HotlineError,
+    SendRequest,
+    TaskRecord,
+    TaskState,
+    WatchStopped,
+    new_id,
+)
 from ..hub import Hub
 from ..hub.hub import MCP_RUNNER, message_id_for
 from ..views import AgentList, AgentView, TaskView
@@ -147,10 +155,11 @@ async def deliver(
     name, which the view tells the caller to answer an approval with.
 
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
-    as ``mcp:<that id>``, waiting with no cap on a turn another runner holds; it never
-    queues one. Called plainly (path B) it is ``Hub.send``, and a turn still working
-    after the wait comes back with how to poll it. Either way it reports progress
-    every few seconds while it waits (MCP-14).
+    as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
+    the bus closes under the wait (the server stopping); it never queues one. Called
+    plainly (path B) it is ``Hub.send``. Either way a turn still working after the
+    wait comes back with how to poll it, and the call reports progress every few
+    seconds while it waits (MCP-14).
 
     A failure once the hub has accepted the request is a tool error naming the task
     to poll (``refusals``), never one inviting a second send.
@@ -204,12 +213,21 @@ async def deliver(
                 # Another runner holds the turn (a redelivery): wait for its end.
                 # Not abandoned when cancelled: the turn is that runner's.
                 while record.state == TaskState.WORKING:
-                    record = await hub.wait(
-                        caller.agent,
-                        record.task_id,
-                        after=record.version,
-                        timeout=hub.settings.max_wait,
-                    )
+                    try:
+                        record = await hub.wait(
+                            caller.agent,
+                            record.task_id,
+                            after=record.version,
+                            timeout=hub.settings.max_wait,
+                        )
+                    except WatchStopped:
+                        # The server is stopping: the task to poll, as it is.
+                        log.warning(
+                            "task %s: the bus closed under a redelivered turn's "
+                            "wait; returning the task as it is",
+                            record.task_id,
+                        )
+                        return _answer(record, via)
             return TaskView.of(record, via=via)
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
             record = await hub.send(
@@ -219,6 +237,11 @@ async def deliver(
                 accepted=accepted,
                 scope=caller.agents,
             )
+    return _answer(record, via)
+
+
+def _answer(record: TaskRecord, via: str) -> TaskView:
+    """The view of a send's task, which names how to poll one still running."""
     view = TaskView.of(record, via=via)
     if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
         return view.model_copy(
@@ -360,12 +383,15 @@ async def get_task(
             record = await hub.get(caller.agent, task_id)
             if wait_seconds:
                 # After the version read here, so a change in between is not missed.
-                record = await hub.wait(
-                    caller.agent,
-                    task_id,
-                    after=record.version,
-                    timeout=hub.clamp_wait(wait_seconds),
-                )
+                # The bus closing (the server stopping) leaves the task as read, as
+                # a wait that runs out does.
+                with suppress(WatchStopped):
+                    record = await hub.wait(
+                        caller.agent,
+                        task_id,
+                        after=record.version,
+                        timeout=hub.clamp_wait(wait_seconds),
+                    )
         via = await via_of(hub, caller, record.agent)
     return TaskView.of(record, via=via)
 

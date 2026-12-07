@@ -45,6 +45,12 @@ MCP_WORDS = Words(
 )
 
 
+class WatchStopped(Exception):
+    """The bus closed under a wait on a task, as the server stops, and no change will
+    wake it again. Not a ``HotlineError``: it refuses nothing, and each caller of a
+    wait decides what it means. Only ``TaskRecords.wait`` raises it."""
+
+
 class HotlineError(Exception):
     """A request the hub refuses. Its text is written for the caller.
 

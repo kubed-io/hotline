@@ -32,6 +32,7 @@ from .errors import (
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
+    WatchStopped,
     Words,
 )
 from .ids import new_id, utc_now
@@ -85,6 +86,7 @@ __all__ = [
     "TaskTerminal",
     "TextPart",
     "UnknownAgent",
+    "WatchStopped",
     "Words",
     "agent_message",
     "new_id",

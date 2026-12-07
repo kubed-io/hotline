@@ -14,6 +14,7 @@ from typing import Any
 import httpx2
 import pytest
 from kubed.mcp import QuickMCP
+from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreUnavailable
 
 from kubed.hotline.a2a import errors, service
@@ -30,7 +31,7 @@ from kubed.hotline.hub import Hub
 from kubed.hotline.main import create_app
 from tests.a2a_client import VERSION, rpc
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import Scripted, completed, pending, until, wire
+from tests.fakes import Scripted, closed, completed, pending, until, wire
 from tests.streaming_asgi import StreamingASGITransport
 
 pytestmark = pytest.mark.unit
@@ -278,6 +279,84 @@ async def test_keep_alive(app, hub, docket, scripted, monkeypatch) -> None:
     assert state_in(events(seen)[-1]) == "TASK_STATE_COMPLETED"
     monkeypatch.undo()
     assert service.KEEPALIVE == 15.0
+
+
+def stopped(answer: httpx2.Response, task_id: str, id: int = 1) -> None:
+    """``answer`` is the task, then the error naming it to poll, with no keep-alive
+    between: the stream never spun."""
+    got = events(answer)
+    assert len(got) == 2, got
+    assert kind_of(got[0]) == "task"
+    assert got[0]["result"]["task"]["id"] == task_id
+    assert got[1] == {
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32603,
+            "message": errors.POLL_STOPPED.format(task_id=task_id),
+        },
+    }
+    assert ": keep-alive" not in answer.text
+
+
+def warned_once(caplog: pytest.LogCaptureFixture, task_id: str) -> None:
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1, [r.getMessage() for r in warned]
+    assert task_id in warned[0].getMessage()
+
+
+async def test_a_closed_bus_ends_the_stream(
+    app, hub, docket, scripted, monkeypatch, caplog
+) -> None:
+    """The bus closed (the server stopping): the stream ends with an error naming the
+    task to poll, never spinning on keep-alives. ``docket`` isn't wired, so the task
+    stays submitted."""
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    with caplog.at_level(logging.WARNING):
+        async with asyncio.timeout(ENDS), client_of(app) as client:
+            answer = await rpc(client, "SendStreamingMessage", message())
+            task_id = await only_task(hub)
+    stopped(answer, task_id)
+    warned_once(caplog, task_id)
+
+
+async def test_a_closed_bus_ends_a_subscription(
+    app, hub, docket, scripted, monkeypatch, caplog
+) -> None:
+    sent = await hub.send("a2a", SendRequest(to="assistant", message="hi"), wait=0)
+    assert sent.state == TaskState.SUBMITTED
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    with caplog.at_level(logging.WARNING):
+        async with asyncio.timeout(ENDS), client_of(app) as client:
+            answer = await rpc(client, "SubscribeToTask", {"id": sent.task_id})
+    stopped(answer, sent.task_id)
+    warned_once(caplog, sent.task_id)
+
+
+async def test_a_slow_stream_is_never_taken_for_a_closed_bus(
+    app, hub, docket, scripted, monkeypatch
+) -> None:
+    """Review Focus 5: a live wait runs its whole timeout, so a slow agent's stream
+    gets keep-alives and ends with its reply, never with the closed-bus error. The
+    one assertion on timing in this module."""
+    monkeypatch.setattr(service, "KEEPALIVE", 0.05, raising=False)
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    seen: list[str] = []
+    async with asyncio.timeout(ENDS), client_of(app) as client:
+        async with opened(client, "SendStreamingMessage", message()) as (_, lines):
+            async for line in lines:
+                seen.append(line)
+                if seen.count(": keep-alive") == 3:
+                    scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+
+    assert seen.count(": keep-alive") >= 3
+    got = events(seen)
+    assert all("error" not in e for e in got), got
+    assert kind_of(got[-1]) == "statusUpdate"
+    assert state_in(got[-1]) == "TASK_STATE_COMPLETED"
 
 
 # --- SubscribeToTask ---

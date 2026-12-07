@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import anyio
 import pytest
+from kubed.mcp.bus import Bus
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
@@ -25,9 +26,21 @@ from kubed.hotline.hub import Hub, TaskRecords, turn_key
 from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS
-from tests.fakes import FakeDocket, Scripted, completed, new_task, pending, until, wire
+from tests.fakes import (
+    FakeDocket,
+    Scripted,
+    closed,
+    completed,
+    new_task,
+    pending,
+    until,
+    wire,
+)
 
 pytestmark = pytest.mark.unit
+
+# Every bounded wait in this module: none of them is an assertion on timing.
+ENDS = 5.0
 
 
 class Crash(BaseException):
@@ -714,6 +727,25 @@ async def test_send_returns_the_reply_in_time(hub, scripted, docket) -> None:
     assert record.messages[-1].parts == [TextPart(text="hi there")]
     assert seen == [record.task_id]
     assert docket.added == [(turn_key(record.task_id, 1), (record.task_id, 1))]
+
+
+async def test_a_send_on_a_closed_bus_returns_the_task_as_it_is(
+    hub, docket, monkeypatch, caplog
+) -> None:
+    """The bus closed (the server stopping): ``send`` returns the task as a wait that
+    ran out does, never spinning until ``max_wait``. ``docket`` isn't wired, so the
+    task stays submitted."""
+
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        async with asyncio.timeout(ENDS):
+            record = await hub.send(
+                "alice", SendRequest(to="assistant", message="hello"), wait=ENDS
+            )
+    assert record.state == TaskState.SUBMITTED
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1
+    assert record.task_id in warned[0].getMessage()
 
 
 class QueueDown(RuntimeError):

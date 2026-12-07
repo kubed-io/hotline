@@ -63,6 +63,7 @@ from ..domain import (
     TaskState,
     TaskTerminal,
     TextPart,
+    WatchStopped,
     new_id,
     utc_now,
 )
@@ -846,7 +847,8 @@ class Hub:
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
-        it is, never as an error (MCP-13).
+        it is, never as an error (MCP-13), and so is one whose wait the bus's closing
+        stopped (the server stopping), with a warning.
 
         ``accepted`` is called with the accepted task before its turn is queued.
 
@@ -887,11 +889,20 @@ class Hub:
         while True:
             # Every write wakes a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.
-            woken = await self._records.wait(
-                task_id,
-                after=record.version,
-                timeout=max(deadline - monotonic(), 0),
-            )
+            try:
+                woken = await self._records.wait(
+                    task_id,
+                    after=record.version,
+                    timeout=max(deadline - monotonic(), 0),
+                )
+            except WatchStopped:
+                # The server is stopping: the task as it is, as when the wait runs
+                # out (MCP-13), never a spin until it does.
+                log.warning(
+                    "task %s: the bus closed under a send; returning the task as it is",
+                    task_id,
+                )
+                return record
             record = self._found(task_id, woken)
             if record.state in SETTLED or monotonic() >= deadline:
                 return record
@@ -977,6 +988,8 @@ class Hub:
 
         Raises:
             TaskNotFound: as ``get``, or it expired while waited on.
+            WatchStopped: the bus closed under the wait (``TaskRecords.wait``): each
+                caller decides what it means.
         """
         record = await self.get(caller, task_id, agent=agent)
         woken = await self._records.wait(

@@ -8,6 +8,7 @@ answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import NamedTuple
@@ -24,17 +25,27 @@ from ..domain import (
     SendRequest,
     TaskQuery,
     TaskRecord,
+    WatchStopped,
 )
 from ..hub import Hub
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
-from .errors import UNSUPPORTED_OPERATION, A2AError, invalid_params, refusals
+from .errors import (
+    INTERNAL_ERROR,
+    POLL_STOPPED,
+    UNSUPPORTED_OPERATION,
+    A2AError,
+    invalid_params,
+    refusals,
+)
 from .mapping import artifact_of, card_of, state_of, task_of, task_status_of
 
 # ListTasks' pageSize: its default, and the most it may be (A2A-13).
 PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
+
+log = logging.getLogger(__name__)
 
 # SendMessage's refusals of the message it reads (A2A-9).
 NOT_A_USER = "message.role must be ROLE_USER."
@@ -122,16 +133,25 @@ async def frames(
 
     Raises:
         TaskNotFound: the task expired, or is no longer this caller's.
+        A2AError: the bus closed under the wait (the server stopping), so no change
+            would reach the stream again: ``POLL_STOPPED`` names the task to poll.
     """
     yield wire.StreamResponse(task=task_of(record))
     while record.state not in SETTLED:
-        woken = await hub.wait(
-            caller.agent,
-            record.task_id,
-            after=record.version,
-            timeout=KEEPALIVE,
-            agent=agent,
-        )
+        try:
+            woken = await hub.wait(
+                caller.agent,
+                record.task_id,
+                after=record.version,
+                timeout=KEEPALIVE,
+                agent=agent,
+            )
+        except WatchStopped:
+            log.warning(
+                "task %s: the bus closed under a stream; ending it", record.task_id
+            )
+            text = POLL_STOPPED.format(task_id=record.task_id)
+            raise A2AError(INTERNAL_ERROR, text) from None
         if woken.version == record.version:
             yield None
             continue
