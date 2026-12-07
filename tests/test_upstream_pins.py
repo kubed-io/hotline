@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib.metadata
 import inspect
 import json
 import os
@@ -1366,11 +1367,12 @@ def test_docs_appends_notes_after_a_rule(written: Path) -> None:
 
 
 def test_the_pages_embed_no_package_version(written: Path) -> None:
+    spec = yaml.safe_load((ROOT / "generated" / "openapi.yaml").read_text())
+    versions = {spec["info"]["version"], importlib.metadata.version("kubed-hotline")}
     for page in ("Tools.md", "Configuration.md", "Endpoints.md"):
         text = (written / page).read_text()
-        assert 'importlib.metadata.version("kubed-hotline")' not in text
-        assert "version: 0.0.0" not in text
-        assert '"0.0.0"' not in text
+        for version in versions:
+            assert version not in text, f"{page} embeds {version}"
 
 
 def test_a_server_built_with_no_config_lists_the_a2a_routes(written: Path) -> None:
