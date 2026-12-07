@@ -69,7 +69,7 @@ from ..domain import (
 )
 from .directory import Directory
 from .mail import Mail
-from .records import SETTLED, TaskRecords, cancel_topic, is_key_safe
+from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
 
 log = logging.getLogger(__name__)
@@ -295,6 +295,11 @@ class Hub:
 
         A new task on a conversation claims it first (``claim_context``), so of two
         senders on one conversation one is accepted and the other is ``ContextBusy``.
+
+        A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
+        first (``Mail.arm``), then the task is recorded, then its message is posted
+        (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
+        turn: a member takes it (``Mail.take``) and replies (``Mail.reply``).
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
@@ -791,24 +796,11 @@ class Hub:
             if result.status_message is None
             else redact(result.status_message, secrets)
         )
-        backend_state = {
-            k: v for k, v in result.backend_state.items() if k != "sent_turn"
-        }
 
         def apply(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
                 return _released(old, runner)  # a cancel won
-            update = {
-                "state": result.state,
-                "artifacts": [*old.artifacts, *result.artifacts],
-                "pending_inputs": list(result.pending_inputs),
-                "status_message": status,
-                "backend_state": backend_state,
-                "runner_key": None,
-            }
-            if result.message is not None:
-                update["messages"] = [*old.messages, result.message]
-            return old.model_copy(update=update)
+            return finished(old, result, status)
 
         applied = self._found(task_id, await self._records.update(task_id, apply))
 

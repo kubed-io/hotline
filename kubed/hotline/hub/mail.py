@@ -11,16 +11,37 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..config import MembersSettings, address, display
-from ..domain import TaskRecord, TaskState, TextPart
+from ..backends.base import TurnResult
+from ..config import HubSettings, MembersSettings, address, display
+from ..domain import (
+    TERMINAL_STATES,
+    InvalidRequest,
+    TaskNotFound,
+    TaskRecord,
+    TaskState,
+    TaskTerminal,
+    TextPart,
+    agent_message,
+)
 from .members import Members
-from .records import TaskRecords
+from .records import TaskRecords, finished, is_key_safe
 
 log = logging.getLogger(__name__)
+
+# Seconds a taken message waits for its ack before a later take hands it over again
+# (MBR-4): a hook that died before acking gets its mail back.
+RETAKE_IDLE = 30
+
+BAD_COUNT = "count must be at least 1"
+BAD_IDS = "ids must be message ids a take returned"
+BLANK_REPLY = "a reply needs text"
+NO_SUCH_TASK = "no such task"
+ENDED = "the task has ended"
 
 
 def expire_key(task_id: str) -> str:
@@ -73,12 +94,14 @@ class Mail:
         records: TaskRecords,
         members: Members,
         settings: MembersSettings,
+        hub: HubSettings,
         timers: MailTimers,
     ) -> None:
         self._inbox = inbox
         self._records = records
         self._members = members
         self._settings = settings
+        self._hub = hub
         self._timers = timers
 
     async def box_for(self, namespace: str, name: str) -> str | None:
@@ -157,3 +180,134 @@ class Mail:
             )
 
         await self._records.update(task_id, fail)
+
+    # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
+
+    async def take(
+        self, key: str, token: str | None, *, count: int = 10, wait: float = 0
+    ) -> list[dict[str, Any]]:
+        """Up to ``count`` messages for the member, each ``{id, from, task_id,
+        context_id, text}``, waiting up to ``wait`` seconds (capped at
+        ``hub.max_wait``) when there is none.
+
+        Mail a taker held for ``RETAKE_IDLE`` seconds without acknowledging comes
+        first (MBR-4). Each message starts its task (``submitted`` to ``working``,
+        its ``expire:`` timer cancelled); a message whose task is gone or ended is
+        acknowledged and skipped. The member's record is read first, so a key whose
+        record is gone takes nothing and recreates no box.
+
+        Raises:
+            MemberNotFound, MemberForbidden: the key or the token.
+            InvalidRequest: ``count`` is below 1.
+        """
+        await self._members.authorise(key, token)
+        if count < 1:
+            raise InvalidRequest(BAD_COUNT)
+        seconds = min(max(wait, 0), self._hub.max_wait)
+        given: list[tuple[str, Any]] = []
+        while True:
+            # Retake before take, so a dead hook's mail isn't left behind a queue.
+            given = await self._inbox.retake(
+                key, reader=key, idle=RETAKE_IDLE, count=count
+            )
+            if len(given) < count:
+                given += await self._inbox.take(
+                    key,
+                    reader=key,
+                    count=count - len(given),
+                    wait=0 if given else seconds,
+                )
+            taken = [one for one in [await self._start(key, *m) for m in given] if one]
+            if taken or not given:
+                return taken
+            # Every message was skipped: look again, the wait still owed is whole.
+
+    async def _start(
+        self, key: str, message_id: str, body: Any
+    ) -> dict[str, Any] | None:
+        """The wire message for ``body`` once its task is working, or None after
+        acknowledging a message that has none to start."""
+        task_id = body.get("task_id") if isinstance(body, dict) else None
+        record = None
+        started = False
+
+        def start(old: TaskRecord) -> TaskRecord | None:
+            nonlocal started
+            started = False
+            if old.box != key or old.state != TaskState.SUBMITTED:
+                return None
+            started = True
+            return old.model_copy(update={"state": TaskState.WORKING})
+
+        if isinstance(task_id, str) and is_key_safe(task_id):
+            record = await self._records.update(task_id, start)
+        if record is None or record.box != key or record.state in TERMINAL_STATES:
+            await self._inbox.ack(key, [message_id])
+            return None
+        if started:
+            await self._cancel_expiry(task_id)
+        return {
+            "id": message_id,
+            "from": body.get("from"),
+            "task_id": task_id,
+            "context_id": body.get("context_id"),
+            "text": body.get("text", ""),
+        }
+
+    async def _cancel_expiry(self, task_id: str) -> None:
+        try:
+            await self._timers.cancel(task_id)
+        except Exception as exc:  # noqa: BLE001 - a timer left finds the task working
+            log.warning(
+                "task %s: its expiry wasn't cancelled (%s)", task_id, type(exc).__name__
+            )
+
+    async def ack(self, key: str, token: str | None, ids: list[str]) -> int:
+        """Removes the messages ``ids`` from the member's own box; how many went.
+
+        Raises:
+            MemberNotFound, MemberForbidden: the key or the token.
+            InvalidRequest: an id isn't one a take returns.
+        """
+        await self._members.authorise(key, token)
+        try:
+            return await self._inbox.ack(key, ids)
+        except (ValueError, TypeError):
+            raise InvalidRequest(BAD_IDS) from None
+
+    async def reply(self, key: str, token: str | None, task_id: str, text: str) -> None:
+        """Completes the member's task ``task_id`` with ``text`` (MBR-5), taken or
+        not, and cancels its ``expire:`` timer. The write is a compare-and-set, so a
+        racing expiry or reply loses cleanly.
+
+        Raises:
+            MemberNotFound, MemberForbidden: the key or the token.
+            TaskNotFound: no such task, or another box's.
+            TaskTerminal: the task has ended.
+            InvalidRequest: ``text`` is blank.
+        """
+        await self._members.authorise(key, token)
+        if not text.strip():
+            raise InvalidRequest(BLANK_REPLY)
+        if not is_key_safe(task_id):
+            raise TaskNotFound(NO_SUCH_TASK)
+        outcome = "gone"
+        result = TurnResult(state=TaskState.COMPLETED, message=agent_message(text))
+
+        def complete(old: TaskRecord) -> TaskRecord | None:
+            nonlocal outcome
+            if old.box != key:
+                outcome = "gone"
+                return None
+            if old.state in TERMINAL_STATES:
+                outcome = "ended"
+                return None
+            outcome = "done"
+            return finished(old, result, None)
+
+        await self._records.update(task_id, complete)
+        if outcome == "gone":
+            raise TaskNotFound(NO_SUCH_TASK)
+        if outcome == "ended":
+            raise TaskTerminal(ENDED)
+        await self._cancel_expiry(task_id)

@@ -16,6 +16,7 @@ from typing import Any
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
+from ..backends.base import TurnResult
 from ..config import HubSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
@@ -41,6 +42,27 @@ CONTEXT_INDEX_MAX = 100
 # A waiter returns on these whatever the version: the task needs nothing more from
 # the backend until the caller acts.
 SETTLED = TERMINAL_STATES | INTERRUPTED_STATES
+
+
+def finished(old: TaskRecord, result: TurnResult, status: str | None) -> TaskRecord:
+    """``old`` with ``result`` applied, as a backend's completion writes it: the state,
+    its artifacts and message, the inputs it waits on, ``status`` (the result's own
+    text, redacted by the caller), and the backend's state less the hub's ``sent_turn``
+    mark. The runner's claim is cleared. A reply from a member is a result too
+    (MBR-5)."""
+    update: dict[str, Any] = {
+        "state": result.state,
+        "artifacts": [*old.artifacts, *result.artifacts],
+        "pending_inputs": list(result.pending_inputs),
+        "status_message": status,
+        "backend_state": {
+            k: v for k, v in result.backend_state.items() if k != "sent_turn"
+        },
+        "runner_key": None,
+    }
+    if result.message is not None:
+        update["messages"] = [*old.messages, result.message]
+    return old.model_copy(update=update)
 
 
 def is_key_safe(part: str) -> bool:

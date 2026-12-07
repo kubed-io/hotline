@@ -406,7 +406,10 @@ class Members:
 
     # -- heartbeat, bind, leave ---------------------------------------------
 
-    async def _authorised(self, key: str, token: str | None) -> MemberRecord:
+    async def authorise(self, key: str, token: str | None) -> MemberRecord:
+        """The record of ``key`` when ``token`` is its current one. A key that isn't
+        one, or whose record is gone, is ``MemberNotFound``; a wrong or superseded
+        token is ``MemberForbidden``."""
         if not MEMBER_KEY.fullmatch(key):
             raise MemberNotFound("no such member")
         record = await self._records.get(key)
@@ -421,7 +424,7 @@ class Members:
         and changes the title, status or binding given. An expired record is not
         found: nothing here writes one back. The write re-checks the token and
         ``left`` it was authorised on, as another call may land in between."""
-        record = await self._authorised(key, token)
+        record = await self.authorise(key, token)
         if record.left:
             raise MemberForbidden("the member has left")
         bound = change.member_id
@@ -477,7 +480,7 @@ class Members:
     async def leave(self, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
         nothing. The token stays good for this alone, and only while it is current."""
-        record = await self._authorised(key, token)
+        record = await self.authorise(key, token)
         if record.left:
             return
         # Where a presence ends: #16's wake and ``lapse:`` timer hang here

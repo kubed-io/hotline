@@ -14,16 +14,26 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import (
+    InvalidRequest,
+    MemberForbidden,
+    MemberNotFound,
     Registration,
     SendRequest,
+    TaskNotAcceptingInput,
+    TaskNotFound,
     TaskState,
+    TaskTerminal,
     UnknownAgent,
 )
 from kubed.hotline.hub import Hub, Mail, Members
+from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import never_picked_up
+from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.fakes import FakeDocket, Scripted, wire
+from tests.mock_backends import OpenAIMock
+from tests.served import config, serving
 
 pytestmark = pytest.mark.unit
 
@@ -597,3 +607,462 @@ def _query(agent: str):
     from kubed.hotline.domain import TaskQuery
 
     return TaskQuery(agent=agent)
+
+
+# --- Taking, acknowledging, replying (MAIL-3, MBR-4, MBR-5) ---
+
+STRANGER = "mbr_" + "0" * 32
+
+
+async def enrol(service: Members, name: str = "x", namespace: str = "ops"):
+    """A member's key and token."""
+    joined = await service.register(Registration(namespace=namespace, name=name))
+    return joined.member_key, joined.member_token
+
+
+async def mailed(hub: Hub, text: str = "hi", to: str = "ops/x"):
+    return await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+
+
+async def test_a_take_gives_the_message_and_starts_the_task(
+    hub: Hub, docket, mail, records, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub, "hello")
+    taken = await mail.take(key, token)
+    [one] = taken
+    assert one["task_id"] == record.task_id
+    assert one["context_id"] == record.context_id
+    assert one["from"] == "alice"
+    assert one["text"] == "hello"
+    assert isinstance(one["id"], str)
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.WORKING
+    assert f"expire:{record.task_id}" in docket.cancelled
+
+
+async def test_a_second_take_gives_nothing(hub: Hub, mail, service) -> None:
+    key, token = await enrol(service)
+    await mailed(hub)
+    assert len(await mail.take(key, token)) == 1
+    assert await mail.take(key, token) == []
+
+
+async def test_an_unacked_message_comes_again_after_the_idle_time(
+    hub: Hub, mail, records, service, monkeypatch
+) -> None:
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    [first] = await mail.take(key, token)
+    [again] = await mail.take(key, token)
+    assert again["id"] == first["id"]
+    assert again["task_id"] == record.task_id
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.WORKING
+
+
+async def test_a_message_is_not_retaken_before_the_idle_time(
+    hub: Hub, mail, service
+) -> None:
+    key, token = await enrol(service)
+    await mailed(hub)
+    assert len(await mail.take(key, token)) == 1
+    assert mail_module.RETAKE_IDLE > 0
+    assert await mail.take(key, token) == []
+
+
+async def test_an_acked_message_does_not_come_back(
+    hub: Hub, mail, inbox, service, monkeypatch
+) -> None:
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    key, token = await enrol(service)
+    await mailed(hub)
+    [one] = await mail.take(key, token)
+    assert await mail.ack(key, token, [one["id"]]) == 1
+    assert await mail.take(key, token) == []
+    assert await inbox.size(key) == 0
+
+
+async def test_a_take_acks_and_skips_a_message_whose_task_is_terminal(
+    hub: Hub, mail, inbox, records, service
+) -> None:
+    key, token = await enrol(service)
+    done = await mailed(hub, "one")
+    await records.update(
+        done.task_id,
+        lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
+    )
+    assert await mail.take(key, token) == []
+    assert await inbox.size(key) == 0
+    stored = await records.get(done.task_id)
+    assert stored is not None and stored.state == TaskState.CANCELLED
+
+
+async def test_a_take_skips_the_terminal_and_gives_the_rest(
+    hub: Hub, mail, inbox, records, service
+) -> None:
+    key, token = await enrol(service)
+    dead = await mailed(hub, "dead")
+    await records.update(
+        dead.task_id,
+        lambda old: old.model_copy(update={"state": TaskState.FAILED}),
+    )
+    other = await hub.send("bob", SendRequest(to="ops/x", message="alive"), wait=0)
+    taken = await mail.take(key, token)
+    assert [t["task_id"] for t in taken] == [other.task_id]
+    assert await inbox.size(key) == 1
+
+
+async def test_a_take_skips_a_message_whose_task_is_gone(
+    hub: Hub, mail, inbox, records, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    await records._store.delete(f"task:{record.task_id}")
+    assert await mail.take(key, token) == []
+    assert await inbox.size(key) == 0
+
+
+async def test_a_take_waits_no_longer_than_max_wait(
+    app_short, service_short, mail_short
+) -> None:
+    key, token = await enrol(service_short)
+    async with asyncio.timeout(ENDS):
+        taken = await mail_short.take(key, token, wait=3600)
+    assert taken == []
+
+
+@pytest.fixture
+def app_short(state):
+    return state(members={"undelivered_ttl": TTL}, default_wait=0.05, max_wait=0.2)
+
+
+@pytest.fixture
+async def service_short(app_short) -> Members:
+    return await app_short.resolve(Members)
+
+
+@pytest.fixture
+async def mail_short(app_short) -> Mail:
+    return await app_short.resolve(Mail)
+
+
+async def test_a_take_honours_count(hub: Hub, mail, service) -> None:
+    key, token = await enrol(service)
+    for n in range(3):
+        await hub.send("c" + str(n), SendRequest(to="ops/x", message=str(n)), wait=0)
+    assert len(await mail.take(key, token, count=2)) == 2
+    assert len(await mail.take(key, token, count=2)) == 1
+
+
+async def test_a_take_with_a_bad_count_is_invalid(mail, service) -> None:
+    key, token = await enrol(service)
+    for bad in (0, -1):
+        with pytest.raises(InvalidRequest):
+            await mail.take(key, token, count=bad)
+
+
+# --- Authorisation ---
+
+
+async def test_a_take_with_a_wrong_token_is_forbidden(
+    hub: Hub, mail, inbox, service
+) -> None:
+    key, _ = await enrol(service)
+    await mailed(hub)
+    for token in ("wrong", None):
+        with pytest.raises(MemberForbidden):
+            await mail.take(key, token)
+        with pytest.raises(MemberForbidden):
+            await mail.ack(key, token, [])
+        with pytest.raises(MemberForbidden):
+            await mail.reply(key, token, "tsk_x", "hi")
+    assert await inbox.size(key) == 1
+
+
+async def test_an_unknown_key_is_not_found_and_makes_no_box(mail, inbox, store) -> None:
+    for key in (STRANGER, "nonsense"):
+        with pytest.raises(MemberNotFound):
+            await mail.take(key, "t")
+        with pytest.raises(MemberNotFound):
+            await mail.ack(key, "t", [])
+        with pytest.raises(MemberNotFound):
+            await mail.reply(key, "t", "tsk_x", "hi")
+    assert await inbox.size(STRANGER) == 0
+    assert [k async for k in store.keys("inbox:")] == []
+
+
+async def test_an_open_key_nobody_joined_yet_cannot_be_taken(hub: Hub, mail) -> None:
+    record = await hub.send("alice", SendRequest(to="open/ghost", message="hi"), wait=0)
+    assert record.box is not None
+    with pytest.raises(MemberNotFound):
+        await mail.take(record.box, "t")
+
+
+# --- Acknowledging ---
+
+
+async def test_ack_counts_what_it_removed(hub: Hub, mail, inbox, service) -> None:
+    key, token = await enrol(service)
+    await mailed(hub)
+    [one] = await mail.take(key, token)
+    assert await mail.ack(key, token, [one["id"]]) == 1
+    assert await mail.ack(key, token, [one["id"]]) == 0
+    assert await mail.ack(key, token, []) == 0
+
+
+async def test_ack_of_a_malformed_id_is_invalid(mail, service) -> None:
+    key, token = await enrol(service)
+    with pytest.raises(InvalidRequest) as seen:
+        await mail.ack(key, token, ["not an id"])
+    assert "not an id" not in str(seen.value)
+
+
+async def test_ack_touches_only_the_members_own_box(
+    hub: Hub, mail, inbox, service
+) -> None:
+    key, token = await enrol(service)
+    other, other_token = await enrol(service, "y")
+    await mailed(hub, to="ops/y")
+    [one] = await mail.take(other, other_token)
+    assert await mail.ack(key, token, [one["id"]]) == 0
+    assert await inbox.size(other) == 1
+
+
+# --- Replying ---
+
+
+async def test_the_boxs_member_completes_the_task_with_its_reply(
+    hub: Hub, mail, docket, records, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    await mail.take(key, token)
+    await mail.reply(key, token, record.task_id, "done it")
+    seen = await hub.wait("alice", record.task_id, timeout=ENDS)
+    assert seen.state == TaskState.COMPLETED
+    [*_, last] = seen.messages
+    assert last.role == "agent"
+    assert last.parts[0].text == "done it"
+    assert seen.pending_inputs == []
+    assert seen.runner_key is None
+
+
+async def test_a_reply_shows_in_the_senders_mcp_and_a2a_views(
+    app, hub: Hub, docket, mail, service
+) -> None:
+    key, token = await enrol(service)
+    sent = await app.server.call_tool(
+        "send_message", {"to": "ops/x", "message": "q", "wait_seconds": 0.05}
+    )
+    task_id = sent.structured_content["task_id"]
+    [one] = await mail.take(key, token)
+    assert one["task_id"] == task_id
+    await mail.reply(key, token, task_id, "the answer")
+    result = await app.server.call_tool("get_task", {"task_id": task_id})
+    assert result.structured_content["state"] == "completed"
+    assert "the answer" in str(result.structured_content)
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
+        message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "q2"}]}
+        a2a = await rpc(
+            http,
+            "SendMessage",
+            {"message": message, "configuration": {"returnImmediately": True}},
+            path="/agents/ops/x/a2a",
+        )
+        a2a_id = a2a.json()["result"]["task"]["id"]
+        [two] = await mail.take(key, token)
+        await mail.reply(key, token, two["task_id"], "a2a answer")
+        got = await rpc(http, "GetTask", {"id": a2a_id}, path="/agents/ops/x/a2a")
+    task = got.json()["result"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert "a2a answer" in str(task)
+
+
+async def test_another_member_replies_to_nothing_of_the_others(
+    hub: Hub, mail, records, service
+) -> None:
+    await enrol(service)
+    other, other_token = await enrol(service, "y")
+    record = await mailed(hub)
+    with pytest.raises(TaskNotFound) as seen:
+        await mail.reply(other, other_token, record.task_id, "mine")
+    assert record.task_id not in str(seen.value)
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+
+
+async def test_a_reply_to_no_mail_task_is_not_found(
+    hub: Hub, mail, docket, scripted: Scripted, service
+) -> None:
+    from tests.fakes import completed
+
+    wire(docket, hub)
+    scripted.results = [completed("hi")]
+    key, token = await enrol(service)
+    backend = await hub.send("alice", SendRequest(to="assistant", message="x"), wait=5)
+    with pytest.raises(TaskNotFound):
+        await mail.reply(key, token, backend.task_id, "hi")
+    with pytest.raises(TaskNotFound):
+        await mail.reply(key, token, "tsk_nothing", "hi")
+    with pytest.raises(TaskNotFound):
+        await mail.reply(key, token, "../x", "hi")
+
+
+async def test_a_reply_to_a_terminal_task_is_refused(
+    hub: Hub, mail, docket, records, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    await mail.reply(key, token, record.task_id, "once")
+    with pytest.raises(TaskTerminal):
+        await mail.reply(key, token, record.task_id, "twice")
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    assert [m.parts[0].text for m in stored.messages if m.role == "agent"] == ["once"]
+
+
+async def test_a_reply_to_a_never_taken_task_completes_it(
+    hub: Hub, mail, docket, inbox, records, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    await mail.reply(key, token, record.task_id, "straight away")
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert f"expire:{record.task_id}" in docket.cancelled
+
+
+async def test_a_blank_reply_is_invalid(hub: Hub, mail, records, service) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    for text in ("", "  \n"):
+        with pytest.raises(InvalidRequest):
+            await mail.reply(key, token, record.task_id, text)
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+
+
+async def test_a_reply_wakes_a_waiting_sender(hub: Hub, mail, service) -> None:
+    key, token = await enrol(service)
+    waiter = asyncio.ensure_future(
+        hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=ENDS)
+    )
+    [one] = await _taken(mail, key, token)
+    await mail.reply(key, token, one["task_id"], "ok")
+    async with asyncio.timeout(ENDS):
+        record = await waiter
+    assert record.state == TaskState.COMPLETED
+
+
+async def _taken(mail: Mail, key: str, token: str) -> list[dict]:
+    async with asyncio.timeout(ENDS):
+        while not (taken := await mail.take(key, token)):
+            await asyncio.sleep(0.001)
+    return taken
+
+
+# --- A follow-up to a mail task ---
+
+
+async def test_a_follow_up_to_a_mail_task_is_refused_then_terminal(
+    hub: Hub, mail, service
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    follow = SendRequest(to="ops/x", message="more", task_id=record.task_id)
+    with pytest.raises(TaskNotAcceptingInput) as seen:
+        await hub.send("alice", follow, wait=0)
+    assert not isinstance(seen.value, TaskTerminal)
+    await mail.reply(key, token, record.task_id, "done")
+    with pytest.raises(TaskTerminal):
+        await hub.send("alice", follow, wait=0)
+
+
+# --- Races ---
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_a_take_a_reply_and_an_expiry_end_in_one_terminal_state(
+    hub: Hub, docket, mail, inbox, records, service, racy, round_
+) -> None:
+    wire(docket, hub, mail)
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    results = await asyncio.gather(
+        mail.take(key, token),
+        mail.reply(key, token, record.task_id, "r"),
+        docket.fire(f"expire:{record.task_id}"),
+        return_exceptions=True,
+    )
+    stored = await records.get(record.task_id)
+    assert stored is not None
+    reply = results[1]
+    if stored.state == TaskState.COMPLETED:
+        assert reply is None
+        assert stored.status_message is None
+    else:
+        assert stored.state == TaskState.FAILED
+        assert stored.status_message == never_picked_up("ops/x")
+        assert isinstance(reply, TaskTerminal)
+        assert not any(m.role == "agent" for m in stored.messages)
+    assert not isinstance(results[0], BaseException)
+    assert results[2] is None
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_replies_race_to_one_completion(
+    hub: Hub, mail, records, service, racy, round_
+) -> None:
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    results = await asyncio.gather(
+        mail.reply(key, token, record.task_id, "a"),
+        mail.reply(key, token, record.task_id, "b"),
+        return_exceptions=True,
+    )
+    assert sorted(type(r).__name__ for r in results) == ["NoneType", "TaskTerminal"]
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert len([m for m in stored.messages if m.role == "agent"]) == 1
+
+
+# --- End to end ---
+
+
+async def test_an_a2a_sender_waits_for_the_members_reply(engine) -> None:
+    app = create_app(
+        config(
+            engine,
+        )
+        | {"members": {"undelivered_ttl": TTL}}
+    )
+    service = await app.resolve(Members)
+    mail = await app.resolve(Mail)
+    key, token = await enrol(service)
+    async with serving(app, OpenAIMock()) as served:
+        sent = asyncio.ensure_future(
+            rpc(
+                served.http,
+                "SendMessage",
+                {
+                    "message": {
+                        "messageId": "m1",
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "ping"}],
+                    }
+                },
+                path="/agents/ops/x/a2a",
+            )
+        )
+        [one] = await _taken(mail, key, token)
+        assert one["text"] == "ping"
+        await mail.ack(key, token, [one["id"]])
+        await mail.reply(key, token, one["task_id"], "pong")
+        async with asyncio.timeout(ENDS):
+            answer = await sent
+    task = answer.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert "pong" in str(task)
