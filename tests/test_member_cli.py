@@ -703,3 +703,28 @@ def test_take_ack_and_reply_in_direct_mode_over_redis(capsys) -> None:
     assert run(["reply", first, "done"], mine_) == 0
     assert run(["reply", second, "done too"], mine_) == 0
     assert run(["ack", rows[0]["id"]], mine_) == 0
+
+
+NO_TASK = "no such task in this member's mail"
+ENDED = "the task has already ended"
+
+
+def test_reply_refusals_name_the_task_not_the_member(
+    setup: Setup, docket, capsys
+) -> None:
+    got = join(setup, capsys, name="box-i")
+    env = setup.env(**mine(got))
+    task_id = send(setup, docket, "selenium-flow/box-i", "q")
+    assert setup.cli(["reply", "tsk_" + "0" * 32, "x"], env) == 1
+    assert capsys.readouterr().err == f"hotline member: {NO_TASK}\n"
+    assert setup.cli(["reply", task_id, "done"], env) == 0
+    assert setup.cli(["reply", task_id, "again"], env) == 1
+    assert capsys.readouterr().err == f"hotline member: {ENDED}\n"
+
+
+def test_take_and_ack_404_still_name_the_member(setup: Setup, capsys) -> None:
+    got = join(setup, capsys, name="box-j")
+    gone = setup.env(**mine(got) | {"HOTLINE_MEMBER_KEY": "mbr_nope"})
+    for argv in (["take"], ["ack", "0-0"], ["reply", "tsk_x", "y"]):
+        assert setup.cli(argv, gone) == 1
+        assert "no such member" in capsys.readouterr().err

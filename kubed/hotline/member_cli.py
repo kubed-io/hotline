@@ -38,6 +38,7 @@ from .domain import (
     TaskNotFound,
     TaskTerminal,
 )
+from .hub.mail import NO_SUCH_TASK
 from .workspace import workspace_namespace
 
 TIMEOUT = 10.0
@@ -53,6 +54,10 @@ REFUSED: dict[int, str] = {
     409: "the name is held by a configured agent, or the member id is bound elsewhere",
     503: "Hotline's store is busy; try again.",
 }
+# A reply's own refusals: its 404 may be the member's or the task's, and its 409 is
+# always the task's.
+NO_TASK = "no such task in this member's mail"
+TASK_ENDED = "the task has already ended"
 NO_TRANSPORT = (
     "no way to reach Hotline: set HOTLINE_URL to its address, or set "
     "STORE_ENGINE=redis (with REDIS_HOST) to act on its store directly"
@@ -165,6 +170,15 @@ MembersOf = Callable[[], Awaitable[Any]]
 MailOf = Callable[[], Awaitable[Any]]
 
 
+def _says_no_task(reply: httpx2.Response) -> bool:
+    """Both 404s of a reply carry ``not_found``; the task's is told by its fixed
+    detail, which quotes nothing."""
+    try:
+        return bool(reply.json().get("detail") == NO_SUCH_TASK)
+    except (ValueError, AttributeError):
+        return False
+
+
 class HttpTransport:
     """The member routes over HTTP. Its methods are ``async`` to match the direct
     transport; the client is synchronous."""
@@ -178,7 +192,15 @@ class HttpTransport:
     def close(self) -> None:
         self._client.close()
 
-    def _call(self, method: str, path: str, token: str | None = None, **kw: Any) -> Any:
+    def _call(
+        self,
+        method: str,
+        path: str,
+        token: str | None = None,
+        *,
+        reply_verb: bool = False,
+        **kw: Any,
+    ) -> Any:
         headers = {MEMBER_TOKEN: token} if token else {}
         try:
             reply = self._client.request(method, path, headers=headers, **kw)
@@ -186,6 +208,10 @@ class HttpTransport:
             raise Refused(BAD_HEADER) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
+        if reply_verb and reply.status_code == 409:
+            raise Refused(TASK_ENDED)
+        if reply_verb and reply.status_code == 404 and _says_no_task(reply):
+            raise Refused(NO_TASK)
         if reply.status_code in REFUSED:
             raise Refused(REFUSED[reply.status_code])
         if reply.status_code not in (200, 204):
@@ -247,6 +273,7 @@ class HttpTransport:
             f"/members/{quote(key, safe='')}/reply",
             token,
             json={"task_id": task_id, "text": text},
+            reply_verb=True,
         )
 
 
@@ -255,8 +282,6 @@ _STATUS: tuple[tuple[type[Exception], int], ...] = (
     (MemberNotFound, 404),
     (MemberForbidden, 403),
     (NameTaken, 409),
-    (TaskTerminal, 409),
-    (TaskNotFound, 404),
     (InvalidRequest, 400),
     (ValidationError, 400),
     (StoreConflict, 503),
@@ -309,6 +334,10 @@ class DirectTransport:
         try:
             return await act(await (self._mail() if mail else self._members()))
         except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as e:
+            if isinstance(e, TaskNotFound):
+                raise Refused(NO_TASK) from None
+            if isinstance(e, TaskTerminal):
+                raise Refused(TASK_ENDED) from None
             for kind, status in _STATUS:
                 if isinstance(e, kind):
                     raise Refused(REFUSED[status]) from None
