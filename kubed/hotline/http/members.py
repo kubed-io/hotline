@@ -22,6 +22,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ..domain import (
+    Acked,
+    AckRequest,
     Heartbeat,
     HotlineError,
     InvalidRequest,
@@ -30,8 +32,13 @@ from ..domain import (
     MemberNotFound,
     NameTaken,
     Registration,
+    ReplyRequest,
+    Taken,
+    TakeRequest,
+    TaskNotFound,
+    TaskTerminal,
 )
-from ..hub import Members
+from ..hub import Mail, Members
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -54,6 +61,8 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (MemberNotFound, 404, "not_found"),
     (MemberForbidden, 403, "forbidden"),
     (NameTaken, 409, "conflict"),
+    (TaskTerminal, 409, "conflict"),
+    (TaskNotFound, 404, "not_found"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
     (StoreConflict, 503, "unavailable"),
@@ -79,7 +88,13 @@ def _detail(refused: Exception) -> str:
     return str(refused)
 
 
-_FIELDS = set(Registration.model_fields) | set(Heartbeat.model_fields)
+_FIELDS = (
+    set(Registration.model_fields)
+    | set(Heartbeat.model_fields)
+    | set(TakeRequest.model_fields)
+    | set(AckRequest.model_fields)
+    | set(ReplyRequest.model_fields)
+)
 
 
 @dataclass
@@ -119,6 +134,13 @@ async def _read(request: Request, model: type[M], empty_ok: bool) -> M:
 
 def _token(request: Request) -> str | None:
     return request.headers.get(MEMBER_TOKEN.name) or None
+
+
+def _sealed(response: Response | None) -> Response:
+    """``response`` marked ``no-store``: mail and its refusals are never cached."""
+    assert response is not None
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def register(mcp: QuickMCP) -> None:
@@ -201,3 +223,87 @@ def register(mcp: QuickMCP) -> None:
             out.response = Response(status_code=204)
         assert out.response is not None
         return out.response
+
+    mail_errors = {
+        400: "The body isn't valid for this call.",
+        403: "The token is missing, wrong or superseded, or the member left.",
+        404: "No such member, or its record expired.",
+        503: "Hotline's store is busy; try again.",
+    }
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/inbox/take",
+        body=TakeRequest,
+        responses={
+            200: ("The messages taken.", Taken),
+            204: ("There is no mail.", None),
+        },
+        parameters=[MEMBER_TOKEN],
+        errors=mail_errors,
+        tags=["members"],
+    )
+    async def take(request: Request) -> Response:
+        """Takes up to `count` messages from the member's box, waiting up to `wait`
+        seconds when it is empty.
+
+        The body may be empty. Mail taken and not acknowledged within 30 seconds is
+        handed over again by a later take. Taking starts each message's task.
+        """
+        with refusals() as out:
+            ask = await _read(request, TakeRequest, empty_ok=True)
+            mail = await mcp.resolve(Mail)
+            key = request.path_params["member_key"]
+            got = await mail.take(key, _token(request), count=ask.count, wait=ask.wait)
+            if got:
+                out.response = JSONResponse(
+                    Taken(messages=got).model_dump(mode="json", by_alias=True)
+                )
+            else:
+                out.response = Response(status_code=204)
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/inbox/ack",
+        body=AckRequest,
+        response=Acked,
+        parameters=[MEMBER_TOKEN],
+        errors=mail_errors,
+        tags=["members"],
+    )
+    async def ack(request: Request) -> Response:
+        """Acknowledges messages a take returned, removing them from the member's box.
+
+        An id already acknowledged is not counted.
+        """
+        with refusals() as out:
+            ask = await _read(request, AckRequest, empty_ok=False)
+            mail = await mcp.resolve(Mail)
+            key = request.path_params["member_key"]
+            count = await mail.ack(key, _token(request), ask.ids)
+            out.response = JSONResponse(Acked(acked=count).model_dump())
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/reply",
+        body=ReplyRequest,
+        responses={204: ("The task is completed with the reply.", None)},
+        parameters=[MEMBER_TOKEN],
+        errors={
+            **mail_errors,
+            404: "No such member, or no such task for it.",
+            409: "The task has ended.",
+        },
+        tags=["members"],
+    )
+    async def reply(request: Request) -> Response:
+        """Completes one of the member's mail tasks with `text`, taken or not."""
+        with refusals() as out:
+            ask = await _read(request, ReplyRequest, empty_ok=False)
+            mail = await mcp.resolve(Mail)
+            key = request.path_params["member_key"]
+            await mail.reply(key, _token(request), ask.task_id, ask.text)
+            out.response = Response(status_code=204)
+        return _sealed(out.response)

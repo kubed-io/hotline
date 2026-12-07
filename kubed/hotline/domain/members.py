@@ -12,7 +12,16 @@ import re
 import secrets
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 MemberStatus = Literal["online", "busy"]
 
@@ -190,6 +199,75 @@ class Heartbeat(BaseModel):
 
     _member_id = field_validator("member_id")(staticmethod(_check_member_id))
     _title = field_validator("title")(staticmethod(_check_title))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
+
+
+class TakeRequest(BaseModel):
+    """What an inbox take asks (MBR-3): up to ``count`` messages, waiting up to
+    ``wait`` seconds when there is none. Types are strict, so ``"2"`` and ``true``
+    are refused rather than coerced."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    count: StrictInt = Field(10, description="At most this many messages; 1 or more.")
+    wait: StrictInt | StrictFloat = Field(
+        0, description="Seconds to wait when the box is empty; capped by the hub."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
+
+
+class MailMessage(BaseModel):
+    """One message a take hands over."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str = Field(description="The message id, for an ack.")
+    from_: str | None = Field(None, alias="from", description="The sender's address.")
+    task_id: str
+    context_id: str | None = None
+    text: str
+
+
+class Taken(BaseModel):
+    """What a take answers when there is mail."""
+
+    messages: list[MailMessage]
+
+
+class AckRequest(BaseModel):
+    """The message ids to acknowledge, as a take returned them."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    ids: list[StrictStr] = Field(max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
+
+
+class Acked(BaseModel):
+    """How many messages an ack removed."""
+
+    acked: int
+
+
+class ReplyRequest(BaseModel):
+    """A member's answer to a mail task."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    task_id: StrictStr
+    text: StrictStr
 
     @model_validator(mode="before")
     @classmethod

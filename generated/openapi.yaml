@@ -473,6 +473,169 @@ paths:
           content:
             application/json:
               schema: *id001
+  /members/{member_key}/inbox/ack:
+    post:
+      operationId: ack
+      summary: Acknowledges messages a take returned, removing them from the member's box.
+      description: An id already acknowledged is not counted.
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AckRequest'
+      responses:
+        '200':
+          description: Acknowledges messages a take returned, removing them from the member's box.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Acked'
+        '400':
+          description: The body isn't valid for this call.
+          content:
+            application/json:
+              schema: *id001
+        '403':
+          description: The token is missing, wrong or superseded, or the member left.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, or its record expired.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/inbox/take:
+    post:
+      operationId: take
+      summary: Takes up to `count` messages from the member's box, waiting up to `wait`
+      description: 'seconds when it is empty.
+
+
+        The body may be empty. Mail taken and not acknowledged within 30 seconds is
+
+        handed over again by a later take. Taking starts each message''s task.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TakeRequest'
+      responses:
+        '200':
+          description: The messages taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Taken'
+        '204':
+          description: There is no mail.
+        '400':
+          description: The body isn't valid for this call.
+          content:
+            application/json:
+              schema: *id001
+        '403':
+          description: The token is missing, wrong or superseded, or the member left.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, or its record expired.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/reply:
+    post:
+      operationId: reply
+      summary: Completes one of the member's mail tasks with `text`, taken or not.
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplyRequest'
+      responses:
+        '204':
+          description: The task is completed with the reply.
+        '400':
+          description: The body isn't valid for this call.
+          content:
+            application/json:
+              schema: *id001
+        '403':
+          description: The token is missing, wrong or superseded, or the member left.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, or no such task for it.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The task has ended.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -536,6 +699,30 @@ paths:
 security: []
 components:
   schemas:
+    AckRequest:
+      additionalProperties: false
+      description: The message ids to acknowledge, as a take returned them.
+      properties:
+        ids:
+          items:
+            type: string
+          maxItems: 1000
+          title: Ids
+          type: array
+      required:
+      - ids
+      title: AckRequest
+      type: object
+    Acked:
+      description: How many messages an ack removed.
+      properties:
+        acked:
+          title: Acked
+          type: integer
+      required:
+      - acked
+      title: Acked
+      type: object
     AgentCard:
       properties:
         name:
@@ -972,6 +1159,38 @@ components:
           default: null
       title: JsonRpcResponse
       type: object
+    MailMessage:
+      description: One message a take hands over.
+      properties:
+        id:
+          description: The message id, for an ack.
+          title: Id
+          type: string
+        from:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: The sender's address.
+          title: From
+        task_id:
+          title: Task Id
+          type: string
+        context_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Context Id
+        text:
+          title: Text
+          type: string
+      required:
+      - id
+      - task_id
+      - text
+      title: MailMessage
+      type: object
     Readiness:
       description: 'Whether a component can serve now: ``ok``, ``degraded`` or ``failed``.'
       properties:
@@ -1073,6 +1292,21 @@ components:
       - namespace
       title: Registration
       type: object
+    ReplyRequest:
+      additionalProperties: false
+      description: A member's answer to a mail task.
+      properties:
+        task_id:
+          title: Task Id
+          type: string
+        text:
+          title: Text
+          type: string
+      required:
+      - task_id
+      - text
+      title: ReplyRequest
+      type: object
     Started:
       description: Whether every component has started.
       properties:
@@ -1099,6 +1333,40 @@ components:
       - engine
       - prefix
       title: StoreHealth
+      type: object
+    TakeRequest:
+      additionalProperties: false
+      description: 'What an inbox take asks (MBR-3): up to ``count`` messages, waiting up to
+
+        ``wait`` seconds when there is none. Types are strict, so ``"2"`` and ``true``
+
+        are refused rather than coerced.'
+      properties:
+        count:
+          default: 10
+          description: At most this many messages; 1 or more.
+          title: Count
+          type: integer
+        wait:
+          anyOf:
+          - type: integer
+          - type: number
+          default: 0
+          description: Seconds to wait when the box is empty; capped by the hub.
+          title: Wait
+      title: TakeRequest
+      type: object
+    Taken:
+      description: What a take answers when there is mail.
+      properties:
+        messages:
+          items:
+            $ref: '#/components/schemas/MailMessage'
+          title: Messages
+          type: array
+      required:
+      - messages
+      title: Taken
       type: object
     TelemetryHealth:
       description: The signals that are on.
