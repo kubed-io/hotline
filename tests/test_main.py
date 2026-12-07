@@ -115,3 +115,11 @@ def test_serve_is_the_default_command(capsys) -> None:
     assert cli(["--port", "nine"], {}) == 2
     assert capsys.readouterr().err == named
     assert "server.port (arg --port)" in named
+
+
+def test_help_lists_the_member_command(capsys) -> None:
+    assert cli(["--help"], {}) == 0
+    assert any(
+        line.lstrip().startswith("member")
+        for line in capsys.readouterr().out.splitlines()
+    )

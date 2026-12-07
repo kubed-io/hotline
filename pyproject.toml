@@ -77,7 +77,9 @@ Issues = "https://github.com/kubed-io/hotline/issues"
 Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 
 [project.scripts]
-# The object is the entry point, as kubed-mcp's Cli will be (its CLI-2).
+# The object is the entry point, as kubed-mcp's Cli will be (its CLI-2). ``hotline
+# member`` is dispatched in main.cli, because a kubed-mcp command cannot take its own
+# arguments (0.10.2).
 hotline = "kubed.hotline.main:cli"
 
 # The backends: one class per kind of remote agent, each a kubed.hotline.backends

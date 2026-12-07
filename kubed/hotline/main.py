@@ -8,10 +8,12 @@ kubed-mcp's, and so are the probes: its health built-in serves them.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+import sys
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from kubed.mcp import Cli, Component, LoadedConfig, load_config
+from kubed.mcp import Cli, Command, Component, LoadedConfig, load_config
 
 from .components import (
     A2AComponent,
@@ -63,4 +65,43 @@ def create_app(config: Mapping[str, Any] | None = None) -> QuickMCP:
     return build(load_config(components=components(), config=config or {}))
 
 
-cli = Cli(SERVER_NAME, build=build, components=components())
+def _member_help(_invocation: object) -> int:
+    from .member_cli import USAGE
+
+    print(USAGE)
+    return 0
+
+
+server = Cli(
+    SERVER_NAME,
+    build=build,
+    components=components(),
+    # For ``hotline --help`` alone: ``cli`` sends ``member`` to ``member_cli`` before
+    # the Cli sees it.
+    commands={
+        "member": Command(
+            _member_help, "compose", "join, heartbeat and leave as a member"
+        )
+    },
+)
+
+
+def cli(
+    argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None
+) -> int:
+    """The console script: ``hotline member ...`` goes to ``member_cli``, anything
+    else to kubed-mcp's ``Cli`` unchanged.
+
+    TEMPORARY. A kubed-mcp command cannot take its own arguments or subcommands, so
+    ``member`` is dispatched here. This function exists only until
+    kubed-io/quick-mcp#170 ("A Cli command can take its own arguments and
+    subcommands") ships; then ``member`` becomes a real command and this dispatcher is
+    deleted, ``server`` becoming ``cli``.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ if environ is None else environ
+    if args[:1] == ["member"]:
+        from .member_cli import run
+
+        return run(args[1:], env)
+    return server(argv, environ)
