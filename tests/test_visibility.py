@@ -509,3 +509,67 @@ def test_the_token_is_not_in_a_callers_repr() -> None:
     request = _request(headers={TOKEN_HEADER: "s3cret", KEY_HEADER: "mbr_1"})
     assert "s3cret" not in repr(caller_of(request))
     assert member_of(request) == ("mbr_1", "s3cret")
+
+
+async def send_hi(sender: Client) -> None:
+    await sender.call_tool(
+        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
+    )
+
+
+async def test_check_inbox_answer_validates_against_its_listed_schema(mcp) -> None:
+    import jsonschema
+
+    async with over_http(mcp) as sender:
+        member = await joined_member(mcp)
+        await send_hi(sender)
+        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+        async with over_http(mcp, headers) as client:
+            tool = next(t for t in await client.list_tools() if t.name == "check_inbox")
+            result = await client.call_tool("check_inbox", {})
+    schema = tool.output_schema
+    assert "from" in json.dumps(schema) and "from_" not in json.dumps(schema)
+    jsonschema.validate(result.structured_content, schema)
+
+
+async def test_a_failure_building_the_answer_leaves_the_mail_for_retake(
+    mcp, monkeypatch
+) -> None:
+    from kubed.hotline.hub import mail as mail_module
+    from kubed.hotline.mcp import tools as tools_module
+
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    real = tools_module.Taken
+    calls = []
+
+    def once(**kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real(**kwargs)
+
+    async with over_http(mcp) as sender:
+        member = await joined_member(mcp)
+        await send_hi(sender)
+        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+        async with over_http(mcp, headers) as client:
+            monkeypatch.setattr(tools_module, "Taken", once)
+            with pytest.raises(ToolError):
+                await client.call_tool("check_inbox", {})
+            monkeypatch.setattr(tools_module, "Taken", real)
+            again = await client.call_tool("check_inbox", {})
+    assert [m["text"] for m in again.structured_content["messages"]] == ["hi"]
+
+
+async def test_check_inbox_is_callable_by_name_in_the_agents_mode(mcp) -> None:
+    async with over_http(mcp) as sender:
+        member = await joined_member(mcp)
+        await send_hi(sender)
+        headers = {
+            KEY_HEADER: member.member_key,
+            TOKEN_HEADER: member.member_token,
+            "Hotline-Tools": "agents",
+        }
+        async with over_http(mcp, headers) as client:
+            result = await client.call_tool("check_inbox", {})
+    assert [m["text"] for m in result.structured_content["messages"]] == ["hi"]

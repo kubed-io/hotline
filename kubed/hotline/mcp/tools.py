@@ -23,7 +23,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import anyio
 from kubed.mcp import Context, Inject, ToolError, ToolResult
@@ -441,10 +441,11 @@ async def check_inbox(
         raise ToolError(NEEDS_MEMBER)
     with refusals():
         got = await mail.take(key, token, count=count, wait=wait_seconds)
+        # By alias, as the take route answers: a message's sender is `from`. Built
+        # before the ack, so a failure here leaves the mail for a retake.
+        taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
         if got:
             await mail.ack(key, token, [message["id"] for message in got])
-    # By alias, as the take route answers: a message's sender is `from`.
-    taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
     return ToolResult(structured_content=taken)  # type: ignore[return-value]
 
 
@@ -467,4 +468,11 @@ def register(mcp: QuickMCP) -> None:
             if tool is send_message
             else None
         )
-        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task)
+        extra: dict[str, Any] = {}
+        if tool is check_inbox:
+            # FastMCP derives a schema by field name (`from_`); the answer carries
+            # the alias, as the take route's does.
+            extra["output_schema"] = Taken.model_json_schema(
+                by_alias=True, mode="serialization"
+            )
+        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task, **extra)
