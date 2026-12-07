@@ -71,16 +71,18 @@ hotline check --config-file examples/config.yaml
 
 The example's `a2a.public_url` is `https://hotline.example.com`, the URL every Agent Card advertises. Run locally, override it with `A2A_PUBLIC_URL` or `--a2a-public-url`, as below, or an A2A client follows the card there.
 
-Run it with Docker, the config mounted:
+Run it with Docker, the config mounted. The image runs as UID 65534, so the mounted file must be readable by that user: `chmod 644 examples/config.yaml`, or mount its directory read-only with permissions that let that user enter it (`chmod 755`) and read the file.
 
 ```sh
-docker run --rm -p 8000:8000 \
+docker run --rm -p 127.0.0.1:8000:8000 \
   -v "$PWD/examples/config.yaml:/etc/hotline/config.yaml:ro" \
   -e CONFIG_FILE=/etc/hotline/config.yaml \
   -e A2A_PUBLIC_URL=http://127.0.0.1:8000 \
   -e ASSISTANT_TOKEN -e OPENAI_API_KEY -e RESEARCHER_KEY \
   kubed/hotline:latest
 ```
+
+The port is published on `127.0.0.1` only. To expose Hotline, put it behind a proxy and behind auth, as the [deployment notes](#deployment-notes) say.
 
 Or install from source. A plain `hotline` serves stdio; the example config serves http:
 
