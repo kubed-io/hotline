@@ -196,6 +196,69 @@ async def test_a_stream_is_the_task_then_updates(app, hub, docket, scripted) -> 
     assert scripted.sent == ["hello"]
 
 
+async def test_a_stream_honours_history_length(app, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [asking("call-1"), completed("ok"), completed("ok")]
+    async with asyncio.timeout(ENDS), client_of(app) as client:
+        first = await rpc(client, "SendMessage", message())
+        task_id = first.json()["result"]["task"]["id"]
+        answer = {
+            "message": {
+                "messageId": "m2",
+                "role": "ROLE_USER",
+                "taskId": task_id,
+                "parts": [
+                    {
+                        "data": {"decision": "approve", "inputId": "call-1"},
+                        "mediaType": "application/json",
+                    }
+                ],
+            }
+        }
+
+        # Held, so the first frame is the task as the answer queued it.
+        scripted.gate = asyncio.Event()
+        async with opened(
+            client,
+            "SendStreamingMessage",
+            {**answer, "configuration": {"historyLength": 1}},
+        ) as (_, lines):
+            [head] = events([await anext(lines)])
+            scripted.gate.set()
+            async for _line in lines:
+                pass
+        assert [m["role"] for m in head["result"]["task"]["history"]] == ["ROLE_USER"]
+        await asyncio.gather(*docket.tasks.values())
+
+        # A fresh input-required task, for the 0.
+        scripted.results = [asking("call-2"), completed("ok")]
+        again = await rpc(client, "SendMessage", message())
+        task_id = again.json()["result"]["task"]["id"]
+        answer["message"]["taskId"] = task_id
+        answer["message"]["parts"][0]["data"]["inputId"] = "call-2"
+        none = await rpc(
+            client,
+            "SendStreamingMessage",
+            {**answer, "configuration": {"historyLength": 0}},
+        )
+        [head, *_] = events(none)
+        assert "history" not in head["result"]["task"]
+        await asyncio.gather(*docket.tasks.values())
+
+        added = len(docket.added)
+        refused = await rpc(
+            client,
+            "SendStreamingMessage",
+            {**message(), "configuration": {"historyLength": -1}},
+        )
+    assert refused.headers["content-type"].startswith("application/json")
+    assert refused.json()["error"] == {
+        "code": -32602,
+        "message": "historyLength must be 0 or more.",
+    }
+    assert len(docket.added) == added
+
+
 async def test_a_stream_closes_on_input_required(app, hub, docket, scripted) -> None:
     """Review Focus 4: an approval ends the stream; the client answers it with a new
     message."""

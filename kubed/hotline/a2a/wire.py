@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 PROTOCOL_VERSION = "1.0"
@@ -141,6 +141,7 @@ class ListTasksRequest(Wire):
     page_size: int | None = None
     page_token: str | None = None
     history_length: int | None = None
+    status_timestamp_after: AwareDatetime | None = None
     include_artifacts: bool | None = None
 
 

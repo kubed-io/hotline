@@ -6,6 +6,7 @@ import asyncio
 import base64
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +361,34 @@ async def test_list_filters_by_context_and_state(records) -> None:
     )
     assert ids(page) == [m["done"].task_id]
     assert page.total == 1
+
+
+async def test_list_filters_on_updated_after_before_paging(records) -> None:
+    first, second, third = (task(created_at=at(n), updated_at=at(n)) for n in (1, 2, 3))
+    for t in (first, second, third):
+        await records.create(t)
+    # The first is updated last, so its updated_at is the newest.
+    await records.update(first.task_id, lambda old: old.model_copy(update={}))
+    bound = datetime.fromisoformat(second.updated_at)
+
+    query = TaskQuery(agent="assistant", updated_after=bound)
+    page = await records.list("alice", query)
+    # >= keeps the second, the one at the bound, and is newest-created first.
+    assert ids(page) == [third.task_id, second.task_id, first.task_id]
+    assert page.total == 3
+
+    seen: list[str] = []
+    token = ""
+    while True:
+        part = await records.list(
+            "alice", query.model_copy(update={"page_size": 1, "page_token": token})
+        )
+        assert part.total == 3
+        seen += ids(part)
+        token = part.next_page_token
+        if not token:
+            break
+    assert seen == ids(page)
 
 
 async def test_list_takes_a_bare_or_a_qualified_agent(records) -> None:

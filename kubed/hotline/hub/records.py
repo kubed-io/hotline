@@ -9,6 +9,7 @@ import binascii
 import json
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime
 from time import monotonic
 from typing import Any
 
@@ -262,6 +263,10 @@ class TaskRecords:
             and record.agent == agent
             and (query.context_id is None or record.context_id == query.context_id)
             and (query.state is None or record.state == query.state)
+            and (
+                query.updated_after is None
+                or datetime.fromisoformat(record.updated_at) >= query.updated_after
+            )
         ]
         matches.sort(key=lambda r: (r.created_at, r.task_id), reverse=True)
         size = max(1, min(query.page_size, CALLER_INDEX_MAX))

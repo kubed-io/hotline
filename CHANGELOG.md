@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `card://{namespace}/{name}` resource: an agent's Agent Card over MCP.
 - `GET /agents` lists every agent's card, and filters by `namespace` and `status`.
 - The OpenAPI document names its server, description and MIT license, and the config's JSON Schema has an `$id`.
+- `SendStreamingMessage` honours `configuration.historyLength`, and `ListTasks` filters by `statusTimestampAfter`.
 
 ### Changed
 
