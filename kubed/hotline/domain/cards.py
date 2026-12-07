@@ -44,6 +44,11 @@ class AgentCard(BaseModel):
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
+    labels: dict[str, str] = Field(
+        default_factory=dict,
+        description="A member's labels, shown and never a credential; none for a "
+        "configured agent.",
+    )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Display only: never a credential or an internal URL.",

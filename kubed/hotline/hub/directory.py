@@ -1,19 +1,21 @@
 """The directory: every agent a caller can reach, as cards (DOM-1 to DOM-3).
 
-Today that is the configured agents. Epic 2 adds live peers, which is why reading it
-is async and why nothing else builds a card.
+The configured agents, then the members (MBR-1). Reading it is async, and nothing else
+builds a card.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from typing import Literal
 
 from ..backends import AgentEntry, BackendRegistry
 from ..config import address, display
 from ..domain import (
     EVERY,
+    AgentCapabilities,
     AgentCard,
     AgentOffline,
     AgentSkill,
@@ -24,6 +26,7 @@ from ..domain import (
     SelectionItem,
     UnknownAgent,
 )
+from .members import Member, Members
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +40,38 @@ MAX_TOOL = 64
 
 
 class Directory:
-    def __init__(self, backends: BackendRegistry) -> None:
+    def __init__(self, backends: BackendRegistry, members: Members) -> None:
         self._backends = backends
+        self._members = members
+
+    def member_card(self, member: Member) -> AgentCard:
+        """A member's card (MBR-1): its labels shown, and a ``mail`` skill, as mail is
+        all a member takes."""
+        record = member.record
+        if not member.online or record.left:
+            status: AgentStatus = "offline"
+        else:
+            status = record.status
+        title = record.title or record.name
+        return AgentCard(
+            namespace=record.namespace,
+            name=record.name,
+            title=title,
+            description=f"A member of {record.namespace}, reached by mail.",
+            kind="member",
+            status=status,
+            skills=[
+                AgentSkill(
+                    id="mail",
+                    name="Mail",
+                    description="Takes mail left for it.",
+                )
+            ],
+            capabilities=AgentCapabilities(
+                streaming=False, multi_turn=False, approvals=False
+            ),
+            labels=dict(record.labels),
+        )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
         """One configured agent's card (DOM-1 to DOM-3). Builds no backend."""
@@ -137,7 +170,8 @@ class Directory:
         (MCP-9, MCP-24). The one place that writes its text."""
         shown = display(*address(agent))
         online = [
-            display(card.namespace, card.name) for card in await self.cards(scope=scope)
+            display(card.namespace, card.name)
+            for card in await self.cards(scope=scope, members=False)
         ]
         listed = ", ".join(online) or "none"
         if scope.items is None:
@@ -155,19 +189,28 @@ class Directory:
         kind: str | None = None,
         scope: Selection = EVERY,
         namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        members: bool = True,
     ) -> list[AgentCard]:
-        """The cards that match, in config order; only the selected ones for a
-        ``scope``, and only ``namespace``'s when it is given."""
+        """The cards that match: the configured agents in config order, then the
+        members newest first. A ``scope`` with items selects configured agents only,
+        and so does ``members=False``. Only ``namespace``'s are kept when it is
+        given, and only those with every one of ``labels`` (a configured agent has
+        none)."""
         if scope.items is None:
-            cards = map(self._card, self._backends.agents)
+            cards = list(map(self._card, self._backends.agents))
         else:
-            cards = (chosen.card for chosen in await self.select(scope))
+            cards = [chosen.card for chosen in await self.select(scope)]
+        if members and scope.items is None and kind in (None, "member"):
+            cards += [self.member_card(m) for m in await self._members.roster()]
+        wanted = labels or {}
         return [
             card
             for card in cards
             if status in ("all", card.status)
             and kind in (None, card.kind)
             and namespace in (None, card.namespace)
+            and wanted.items() <= card.labels.items()
         ]
 
     async def card(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:
@@ -179,9 +222,16 @@ class Directory:
                 address.
         """
         namespace, name = address(agent)
-        for card in await self.cards(status="all", scope=scope):
+        for card in await self.cards(status="all", scope=scope, members=False):
             if (card.namespace, card.name) == (namespace, name):
                 return card
+        if scope.items is None:
+            found = await self._members.find(namespace, name)
+            if found is not None and (found.record.namespace, found.record.name) == (
+                namespace,
+                name,
+            ):
+                return self.member_card(found)
         raise await self.unknown(agent, scope)
 
     async def require(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:

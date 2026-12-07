@@ -90,10 +90,12 @@ paths:
   /agents:
     get:
       operationId: agents
-      summary: Every agent's card, filtered by namespace and status.
+      summary: Every agent's card, filtered by namespace, status and label.
       description: 'Whatever its status, unless `status` says otherwise: what `list_agents`
 
-        returns.'
+        returns. Members follow the configured agents; `label` keeps the members with
+
+        every pair.'
       tags:
       - agents
       parameters:
@@ -114,9 +116,15 @@ paths:
           - offline
           - all
           type: string
+      - name: label
+        in: query
+        required: false
+        description: KEY=VALUE, repeatable; every pair must match.
+        schema:
+          type: string
       responses:
         '200':
-          description: Every agent's card, filtered by namespace and status.
+          description: Every agent's card, filtered by namespace, status and label.
           content:
             application/json:
               schema:
@@ -503,6 +511,12 @@ components:
           type: array
         capabilities:
           $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentCapabilities'
+        labels:
+          additionalProperties:
+            type: string
+          description: 'A member''s labels: shown, never a credential. None for a configured agent.'
+          title: Labels
+          type: object
       required:
       - namespace
       - name
@@ -512,6 +526,7 @@ components:
       - status
       - skills
       - capabilities
+      - labels
       title: AgentView
       type: object
     ComponentFailed:

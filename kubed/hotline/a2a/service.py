@@ -238,7 +238,7 @@ class A2A:
         agent whatever its status, or None (A2A-6)."""
         if self.settings.default_agent is not None:
             return canonical(self.settings.default_agent)
-        cards = await self._hub.directory.cards(status="all")
+        cards = await self._hub.directory.cards(status="all", members=False)
         if len(cards) != 1:
             return None
         return canonical(f"{cards[0].namespace}/{cards[0].name}")

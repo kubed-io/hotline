@@ -25,7 +25,7 @@ from kubed.hotline.domain import (
     TaskState,
     UnknownAgent,
 )
-from kubed.hotline.hub import Directory
+from kubed.hotline.hub import Directory, Members
 from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -124,13 +124,14 @@ async def test_configured_skills_replace_the_default() -> None:
 
 async def test_streaming_is_offered_whatever_the_kind_does() -> None:
     with BACKENDS.add("plain", PlainBackend):
+        members = await create_app({}).resolve(Members)
         registry = BackendRegistry(
             [PlainConfig(name="p", kind="plain", url="http://x.example.com")],
             [AgentEntry(name="a", description="A.", backend="p")],
             discover(),
             build=never,
         )
-        card = await Directory(registry).card("a")
+        card = await Directory(registry, members).card("a")
     assert card.capabilities.streaming is True
     assert card.capabilities.approvals is False
     assert card.metadata == {}
