@@ -46,6 +46,14 @@ async def until(condition: Callable[[], Any], *, timeout: float = 2.0) -> None:
             await asyncio.sleep(0.001)
 
 
+async def closed(self: Any, *args: Any, **kwargs: Any) -> None:
+    """``Bus.wait_for`` on a closed bus: None at once (kubed-mcp 0.10). Installed with
+    ``monkeypatch.setattr(Bus, "wait_for", closed)``. It yields to the loop once,
+    which a closed bus needn't: on the memory engine a loop that spins on it would
+    otherwise never let a test's ``asyncio.timeout`` fire."""
+    await asyncio.sleep(0)
+
+
 class FakeDocket:
     """Stands for ``Docket``: records what is added and cancelled.
 

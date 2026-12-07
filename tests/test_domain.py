@@ -7,8 +7,12 @@ from datetime import datetime
 
 import pytest
 
+from kubed.hotline.a2a.errors import WORDS
 from kubed.hotline.domain import (
     AgentCard,
+    Given,
+    InvalidRequest,
+    TaskNotFound,
     TextPart,
     agent_message,
     new_id,
@@ -64,3 +68,29 @@ def test_utc_now_has_one_width(monkeypatch: pytest.MonkeyPatch) -> None:
     assert utc_now() == "2026-01-02T03:04:05.000000Z"
     monkeypatch.undo()
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", utc_now())
+
+
+def test_a_worded_error_renders_each_doors_words() -> None:
+    e = InvalidRequest.worded(
+        "{send} needs {task_id}; {context}.", context=Given("context_id", "c1")
+    )
+    assert str(e) == "send_message needs task_id; context_id='c1'."
+    assert (
+        e.text_for(WORDS) == "SendMessage needs message.taskId; message.contextId 'c1'."
+    )
+    assert isinstance(e, InvalidRequest)
+
+
+def test_a_plain_error_is_the_same_on_every_door() -> None:
+    assert TaskNotFound("Task '{x}' not found.").text_for(WORDS) == (
+        "Task '{x}' not found."
+    )
+
+
+@pytest.mark.parametrize("value", ["{send}", "{0}", "}{"])
+def test_a_value_is_never_a_placeholder(value: str) -> None:
+    e = InvalidRequest.worded(
+        "{who}; {ctx}.", who=value, ctx=Given("context_id", value)
+    )
+    assert str(e) == f"{value}; context_id='{value}'."
+    assert e.text_for(WORDS) == f"{value}; message.contextId '{value}'."

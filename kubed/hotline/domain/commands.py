@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from .states import TaskState
 
@@ -38,5 +38,6 @@ class TaskQuery(BaseModel):
     agent: str
     context_id: str | None = None
     state: TaskState | None = None
+    updated_after: AwareDatetime | None = None
     page_size: int = 50
     page_token: str = ""

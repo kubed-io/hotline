@@ -7,9 +7,86 @@ A2A surface looks the type up in ``a2a.errors.CODES``.
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
+from typing import Self
+
+
+@dataclass(frozen=True)
+class Words:
+    """How a door names what a refusal mentions."""
+
+    send: str  # the send operation
+    task_id: str
+    context_id: str
+    input_id: str
+    decision: str
+    list_agents: str
+    page_token: str
+    given: str  # an argument with its value: "{name}" and "{value}"
+
+
+@dataclass(frozen=True)
+class Given:
+    """A value shown with its argument's name: ``arg`` is a ``Words`` field."""
+
+    arg: str
+    value: str
+
+
+MCP_WORDS = Words(
+    send="send_message",
+    task_id="task_id",
+    context_id="context_id",
+    input_id="input_id",
+    decision="decision",
+    list_agents="list_agents",
+    page_token="page_token",
+    given="{name}='{value}'",
+)
+
+
+class WatchStopped(Exception):
+    """The bus closed under a wait on a task, as the server stops, and no change will
+    wake it again. Not a ``HotlineError``: it refuses nothing, and each caller of a
+    wait decides what it means. Only ``TaskRecords.wait`` raises it."""
+
 
 class HotlineError(Exception):
-    """A request the hub refuses. Its text is written for the caller."""
+    """A request the hub refuses. Its text is written for the caller.
+
+    ``HotlineError(text)`` is a plain text, the same on every door. ``worded`` builds
+    one from a template that names arguments and tools in ``Words``' placeholders:
+    ``str()`` renders it in MCP's words, and ``text_for`` in a door's own."""
+
+    _template: str | None = None
+    _values: dict[str, str | Given] = {}  # noqa: RUF012 - never mutated
+
+    @classmethod
+    def worded(cls, template: str, /, **values: str | Given) -> Self:
+        """An error whose text is ``template``, with ``values`` substituted as they
+        are, never parsed: a client's ``{0}`` reads as it is."""
+        error = cls(_render(template, values, MCP_WORDS))
+        error._template = template
+        error._values = values
+        return error
+
+    def text_for(self, words: Words) -> str:
+        """The text in ``words``: a plain text unchanged."""
+        if self._template is None:
+            return str(self)
+        return _render(self._template, self._values, words)
+
+
+def _render(template: str, values: dict[str, str | Given], words: Words) -> str:
+    shown = {
+        name: (
+            words.given.format(name=getattr(words, v.arg), value=v.value)
+            if isinstance(v, Given)
+            else v
+        )
+        for name, v in values.items()
+    }
+    return template.format_map({**asdict(words), **shown})
 
 
 class InvalidRequest(HotlineError):
@@ -43,6 +120,10 @@ class ContextBusy(HotlineError):
 
 class TaskNotAcceptingInput(HotlineError):
     """The task is terminal or working, so it takes no message and no decision."""
+
+
+class TaskTerminal(TaskNotAcceptingInput):
+    """The task is terminal: it will never take input again."""
 
 
 class DecisionRequired(HotlineError):

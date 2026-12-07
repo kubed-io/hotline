@@ -9,6 +9,8 @@ import binascii
 import json
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime
+from time import monotonic
 from typing import Any
 
 from kubed.mcp.bus import Bus
@@ -24,8 +26,12 @@ from ..domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    WatchStopped,
     utc_now,
 )
+
+# The refusal of a page token, in Words' placeholders.
+NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 
 # How many entries an index keeps (STA-1).
 CALLER_INDEX_MAX = 500
@@ -80,7 +86,7 @@ def _after(token: str) -> tuple[str, str]:
         or len(key) != 2
         or not all(isinstance(part, str) for part in key)
     ):
-        raise InvalidRequest("page_token is not one this server issued")
+        raise InvalidRequest.worded(NOT_OUR_TOKEN)
     return key[0], key[1]
 
 
@@ -92,6 +98,11 @@ def changed_topic(task_id: str) -> str:
 def cancel_topic(task_id: str) -> str:
     """The bus topic that asks the replica running a task's turn to stop (STA-13)."""
     return f"cancel:task:{task_id}"
+
+
+def _woken(record: TaskRecord, after: int) -> bool:
+    """A wait past ``after`` ends on ``record``: it changed since, or it settled."""
+    return record.version > after or record.state in SETTLED
 
 
 class TaskRecords:
@@ -194,21 +205,33 @@ class TaskRecords:
         self, task_id: str, *, after: int, timeout: float
     ) -> TaskRecord | None:
         """The record once its ``version`` is past ``after`` or it is terminal or
-        ``input_required``; the record as it is after ``timeout`` seconds (STA-5)."""
+        ``input_required``; the record as it is after ``timeout`` seconds (STA-5).
+
+        Raises:
+            WatchStopped: the bus closed under the wait (the server stopping): it
+                answered in under half of ``timeout`` with the record unchanged, which
+                a live bus never does. A ``timeout`` of 0 never raises.
+        """
         record = await self.get(task_id)
-        if record is None or record.version > after or record.state in SETTLED:
+        if record is None or _woken(record, after):
             return record
 
         async def check() -> TaskRecord | None:
             record = await self.get(task_id)
-            if record is None:
-                return None
-            if record.version > after or record.state in SETTLED:
-                return record
-            return None
+            return record if record is not None and _woken(record, after) else None
 
+        started = monotonic()
         woken = await self._bus.wait_for(changed_topic(task_id), check, timeout=timeout)
-        return woken if woken is not None else await self.get(task_id)
+        if woken is not None:
+            return woken
+        record = await self.get(task_id)
+        if (
+            record is not None
+            and not _woken(record, after)
+            and monotonic() - started < timeout / 2
+        ):
+            raise WatchStopped(task_id)
+        return record
 
     async def progress(self, task_id: str, text: str) -> None:
         """Sets a working task's ``status_message`` from a backend that streams."""
@@ -240,6 +263,10 @@ class TaskRecords:
             and record.agent == agent
             and (query.context_id is None or record.context_id == query.context_id)
             and (query.state is None or record.state == query.state)
+            and (
+                query.updated_after is None
+                or datetime.fromisoformat(record.updated_at) >= query.updated_after
+            )
         ]
         matches.sort(key=lambda r: (r.created_at, r.task_id), reverse=True)
         size = max(1, min(query.page_size, CALLER_INDEX_MAX))

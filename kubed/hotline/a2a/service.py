@@ -8,6 +8,7 @@ answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import NamedTuple
@@ -24,17 +25,27 @@ from ..domain import (
     SendRequest,
     TaskQuery,
     TaskRecord,
+    WatchStopped,
 )
 from ..hub import Hub
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
-from .errors import UNSUPPORTED_OPERATION, A2AError, invalid_params, refusals
+from .errors import (
+    INTERNAL_ERROR,
+    POLL_STOPPED,
+    UNSUPPORTED_OPERATION,
+    A2AError,
+    invalid_params,
+    refusals,
+)
 from .mapping import artifact_of, card_of, state_of, task_of, task_status_of
 
 # ListTasks' pageSize: its default, and the most it may be (A2A-13).
 PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
+
+log = logging.getLogger(__name__)
 
 # SendMessage's refusals of the message it reads (A2A-9).
 NOT_A_USER = "message.role must be ROLE_USER."
@@ -112,26 +123,42 @@ def _shown(record: TaskRecord) -> tuple:
 
 
 async def frames(
-    hub: Hub, caller: Caller, agent: str, record: TaskRecord
+    hub: Hub,
+    caller: Caller,
+    agent: str,
+    record: TaskRecord,
+    *,
+    history_length: int | None = None,
 ) -> AsyncIterator[wire.StreamResponse | None]:
     """The task as ``record`` holds it, then each change to it, read from its record:
-    a new artifact, then a new status. Ends after a terminal or ``input_required``
-    status. A None is a keep-alive: nothing changed for ``KEEPALIVE`` seconds.
+    a new artifact, then a new status. ``history_length`` trims the first ``task``
+    frame's history as ``task_of`` does; an update carries none. Ends after a terminal
+    or ``input_required`` status. A None is a keep-alive: nothing changed for
+    ``KEEPALIVE`` seconds.
 
     Nothing here writes: a client that stops reading ends only its stream.
 
     Raises:
         TaskNotFound: the task expired, or is no longer this caller's.
+        A2AError: the bus closed under the wait (the server stopping), so no change
+            would reach the stream again: ``POLL_STOPPED`` names the task to poll.
     """
-    yield wire.StreamResponse(task=task_of(record))
+    yield wire.StreamResponse(task=task_of(record, history_length=history_length))
     while record.state not in SETTLED:
-        woken = await hub.wait(
-            caller.agent,
-            record.task_id,
-            after=record.version,
-            timeout=KEEPALIVE,
-            agent=agent,
-        )
+        try:
+            woken = await hub.wait(
+                caller.agent,
+                record.task_id,
+                after=record.version,
+                timeout=KEEPALIVE,
+                agent=agent,
+            )
+        except WatchStopped:
+            log.warning(
+                "task %s: the bus closed under a stream; ending it", record.task_id
+            )
+            text = POLL_STOPPED.format(task_id=record.task_id)
+            raise A2AError(INTERNAL_ERROR, text) from None
         if woken.version == record.version:
             yield None
             continue
@@ -259,10 +286,15 @@ class A2A:
         A failure once the hub accepted the send names the task to poll with
         GetTask, as ``send_message``'s does.
 
+        ``configuration.historyLength`` trims the first ``task`` frame's history, as
+        ``send_message``'s; the updates carry none.
+
         Raises:
-            InvalidRequest: as ``request_of``.
+            InvalidRequest: as ``request_of``, or a negative ``historyLength``.
             A2AError: the hub's refusal or failure, as ``refusals`` maps it.
         """
+        configuration = params.configuration or wire.SendMessageConfiguration()
+        history_length = _history(configuration.history_length)
         request = request_of(agent, params)
         taken: str | None = None
 
@@ -274,7 +306,10 @@ class A2A:
             record = await self._hub.send(
                 caller.agent, request, wait=0, accepted=accepted
             )
-            async with aclosing(frames(self._hub, caller, agent, record)) as stream:
+            first = frames(
+                self._hub, caller, agent, record, history_length=history_length
+            )
+            async with aclosing(first) as stream:
                 async for frame in stream:
                     yield frame
 
@@ -318,6 +353,7 @@ class A2A:
                 # As in A2A's protobuf, an empty string is unset.
                 context_id=params.context_id or None,
                 state=state,
+                updated_after=params.status_timestamp_after,
                 page_size=size,
                 page_token=params.page_token or "",
             ),

@@ -21,7 +21,9 @@ from ..domain import (
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
+    TaskTerminal,
     UnknownAgent,
+    Words,
 )
 
 log = logging.getLogger(__name__)
@@ -49,6 +51,20 @@ POLL_DOWN = "Hotline's store can't be reached; poll GetTask with id '{task_id}'.
 POLL_FAILED = (
     "Hotline couldn't finish the call ({type}); poll GetTask with id '{task_id}'."
 )
+# A stream whose wake-ups stopped: the bus closed as the server stops (A2A-10).
+POLL_STOPPED = "Hotline stopped watching the task; poll GetTask with id '{task_id}'."
+
+# A2A's names for what a hub refusal mentions (``HotlineError.worded``).
+WORDS = Words(
+    send="SendMessage",
+    task_id="message.taskId",
+    context_id="message.contextId",
+    input_id="inputId",
+    decision="a decision data part",
+    list_agents="GET /agents",
+    page_token="pageToken",
+    given="{name} '{value}'",
+)
 
 # The first match by isinstance wins, so a subclass goes before its base.
 CODES: tuple[tuple[type[HotlineError], int], ...] = (
@@ -58,6 +74,7 @@ CODES: tuple[tuple[type[HotlineError], int], ...] = (
     (AgentOffline, INVALID_PARAMS),
     (ContextNotFound, INVALID_PARAMS),
     (ContextBusy, INVALID_PARAMS),
+    (TaskTerminal, UNSUPPORTED_OPERATION),
     (TaskNotAcceptingInput, INVALID_PARAMS),
     (DecisionRequired, INVALID_PARAMS),
     (InvalidRequest, INVALID_PARAMS),
@@ -92,12 +109,12 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     """A hub refusal, as the JSON-RPC error the caller reads: ``mcp/tools.py``'s
     ``refusals`` for A2A.
 
-    A ``HotlineError`` keeps its text, under its code in ``CODES``. A
-    ``StoreConflict`` that outlasted the store's retries is a fixed text: the
-    conflict's own names a key, so neither the error nor the log quotes it. Any other
-    failure, a store or a queue that can't be reached included, is a fixed text that
-    names at most its type: its own may name a host. Its traceback is logged,
-    redacted.
+    A ``HotlineError`` keeps its text, worded in A2A's terms (``WORDS``), under its
+    code in ``CODES``. A ``StoreConflict`` that outlasted the store's retries is a
+    fixed text: the conflict's own names a key, so neither the error nor the log
+    quotes it. Any other failure, a store or a queue that can't be reached included,
+    is a fixed text that names at most its type: its own may name a host. Its
+    traceback is logged, redacted.
 
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll with GetTask; without one, it reads "try
@@ -106,7 +123,7 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     try:
         yield
     except HotlineError as refused:
-        raise A2AError(code_of(refused), str(refused)) from None
+        raise A2AError(code_of(refused), refused.text_for(WORDS)) from None
     except A2AError:
         raise
     except StoreConflict:

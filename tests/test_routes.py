@@ -47,6 +47,9 @@ KUBED_MCP_PATHS = {
     "/openapi.yaml",
     "/config.schema.json",
 }
+# The keys of a path item that are operations; the rest (parameters, summary,
+# servers) are not.
+HTTP_METHODS = ("get", "put", "post", "delete", "patch", "options", "head", "trace")
 PYPROJECT = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
@@ -96,16 +99,38 @@ async def test_the_document_names_its_server_license_and_summary(http) -> None:
     assert doc["info"]["description"] == project["description"]
 
 
+def missing_4xx(paths: dict[str, dict]) -> list[str]:
+    """``"<METHOD> <path>"`` for each operation with no 4xx response."""
+    return [
+        f"{method.upper()} {path}"
+        for path, item in paths.items()
+        for method, op in item.items()
+        if method in HTTP_METHODS
+        and not any(c.startswith("4") for c in op["responses"])
+    ]
+
+
 async def test_every_hotline_operation_documents_a_4xx(http) -> None:
     """redocly.yaml turns ``operation-4xx-response`` off for kubed-mcp's own routes;
     this holds it for Hotline's."""
     paths = (await http.get("/openapi.json")).json()["paths"]
     ours = {p: item for p, item in paths.items() if p not in KUBED_MCP_PATHS}
     assert ours
-    for path, item in ours.items():
-        for method, op in item.items():
-            codes = op["responses"]
-            assert any(c.startswith("4") for c in codes), f"{method} {path}"
+    assert missing_4xx(ours) == []
+
+
+def test_missing_4xx_reads_only_operations() -> None:
+    """A path's ``parameters``, ``summary`` and ``servers`` are not operations."""
+    paths = {
+        "/a": {
+            "parameters": [{"name": "x", "in": "query"}],
+            "summary": "s",
+            "servers": [],
+            "get": {"responses": {"200": {}}},
+            "post": {"responses": {"404": {}}},
+        }
+    }
+    assert missing_4xx(paths) == ["GET /a"]
 
 
 async def test_a2a_off_serves_no_a2a_route() -> None:

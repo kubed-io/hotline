@@ -33,6 +33,7 @@ from a2a.types import (
     StreamResponse,
     Task,
     TaskState,
+    UnsupportedOperationError,
 )
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Value
@@ -245,6 +246,18 @@ async def test_the_sdk_reads_push_config_as_not_supported(http) -> None:
     async with asyncio.timeout(ENDS):
         with pytest.raises(PushNotificationNotSupportedError):
             await client.get_task_push_notification_config(request)
+
+
+async def test_the_sdk_reads_a_finished_task_as_unsupported(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed("hi")]
+    client = await client_of(http)
+    async with asyncio.timeout(ENDS):
+        done = task_in(await send(client, user()))
+        with pytest.raises(UnsupportedOperationError):
+            await send(client, user(task_id=done.id))
 
 
 async def test_the_sdk_answers_an_approval(http, hub, docket, scripted) -> None:

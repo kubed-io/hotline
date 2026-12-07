@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx2
@@ -474,6 +475,49 @@ async def test_list_tasks(http, hub, docket, scripted) -> None:
     )
 
 
+async def test_list_tasks_filters_by_status_timestamp_after(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed("one"), completed("two"), completed("three")]
+    first = await sent(hub)
+    second = await sent(hub)
+    third = await sent(hub)
+    middle = dumped(second)["status"]["timestamp"]
+
+    page = result_of(await rpc(http, "ListTasks", {"statusTimestampAfter": middle}))
+    assert [t["id"] for t in page["tasks"]] == [third.task_id, second.task_id]
+    assert page["totalSize"] == 2
+    assert first.task_id not in [t["id"] for t in page["tasks"]]
+
+
+async def test_list_tasks_reads_a_timestamp_with_an_offset_and_refuses_one_without(
+    http, hub, docket, scripted
+) -> None:
+    """Review Focus 4: an offset names the same instant as its Z form."""
+    wire(docket, hub)
+    scripted.results = [completed("one"), completed("two")]
+    await sent(hub)
+    second = await sent(hub)
+    zulu = dumped(second)["status"]["timestamp"]
+    instant = datetime.fromisoformat(zulu)
+    offset = instant.astimezone(timezone(timedelta(hours=2))).isoformat()
+    assert offset.endswith("+02:00")
+
+    by_z = result_of(await rpc(http, "ListTasks", {"statusTimestampAfter": zulu}))
+    by_offset = result_of(
+        await rpc(http, "ListTasks", {"statusTimestampAfter": offset})
+    )
+    assert [t["id"] for t in by_offset["tasks"]] == [t["id"] for t in by_z["tasks"]]
+    assert by_offset["totalSize"] == by_z["totalSize"] == 1
+
+    code, text = error_of(
+        await rpc(http, "ListTasks", {"statusTimestampAfter": "2026-12-07T00:00:00"})
+    )
+    assert code == -32602
+    assert "statusTimestampAfter" in text
+
+
 @pytest.mark.parametrize(
     ("params", "text"),
     [
@@ -508,8 +552,8 @@ async def test_list_tasks_with_an_empty_context_id_has_no_filter(http, hub) -> N
 
 
 async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:
-    code, _ = error_of(await rpc(http, "ListTasks", {"pageToken": "bm90IG91cnM="}))
-    assert code == -32602
+    answer = await rpc(http, "ListTasks", {"pageToken": "bm90IG91cnM="})
+    assert error_of(answer) == (-32602, "pageToken is not one this server issued")
 
 
 # --- CancelTask (A2A-14) ---

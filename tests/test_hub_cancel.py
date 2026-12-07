@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -19,10 +20,12 @@ from kubed.hotline.domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    TaskTerminal,
 )
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
+from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import completed, new_task, pending, until
+from tests.fakes import completed, new_task, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
@@ -877,3 +880,325 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
     assert stored.runner_key is None
     assert scripted.answered == []
     assert scripted.sent == ["hello"], "only the first turn was sent"
+    assert stored.pending_inputs == []
+    assert TaskView.of(stored).pending_inputs == []
+
+
+# A path B hang-up (#42).
+
+
+def hung_up(
+    monkeypatch: pytest.MonkeyPatch,
+    hub: Hub,
+    at: str = "start",
+    *,
+    first: Callable[[str, int], Awaitable[Any]] | None = None,
+) -> asyncio.Event:
+    """Where a path B send's caller hangs up: in ``hub.start``, or with
+    ``at="create"`` in the first ``create`` or ``update`` of the hub's records, right
+    after its real write. There the send sets the event this returns, then awaits
+    until it is cancelled. In ``start``, ``first(task_id, turn)`` runs before."""
+    reached = asyncio.Event()
+
+    async def hang() -> None:
+        reached.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    if at == "start":
+
+        async def start(task_id: str, turn: int) -> str:
+            if first is not None:
+                await first(task_id, turn)
+            await hang()
+            raise AssertionError("unreachable")
+
+        monkeypatch.setattr(hub, "start", start)
+        return reached
+    assert at == "create"
+    records = hub._records
+    for name in ("create", "update"):
+        real = getattr(records, name)
+
+        async def call(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            stored = await _real(*args, **kwargs)
+            if not reached.is_set():
+                await hang()
+            return stored
+
+        monkeypatch.setattr(records, name, call)
+    return reached
+
+
+def path_b_send(hub: Hub, **request: Any) -> asyncio.Future[TaskRecord]:
+    """alice's plain send, as A2A and MCP without tasks make it (path B)."""
+    return asyncio.ensure_future(
+        hub.send("alice", SendRequest(to="assistant", **request), wait=0)
+    )
+
+
+async def hang_up(send: asyncio.Future[Any], reached: asyncio.Event) -> None:
+    """The caller hangs up once the send is ``reached``: it ends cancelled."""
+    await asyncio.wait_for(reached.wait(), ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+
+
+async def asking_task(hub: Hub, scripted: Any) -> TaskRecord:
+    """alice's task, waiting on input ``in_1``."""
+    scripted.results = [
+        TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
+    ]
+    record = await new_task(hub, "hi")
+    asked = await hub.run_turn(record.task_id, 1, runner=turn_key(record.task_id, 1))
+    assert asked.state == TaskState.INPUT_REQUIRED
+    return asked
+
+
+async def assert_free(hub: Hub, context_id: str, task_id: str) -> None:
+    """A new message on the conversation is accepted at once, never ContextBusy."""
+    follow = await hub.accept(
+        "alice", SendRequest(to="assistant", message="again", context_id=context_id)
+    )
+    assert follow.record.task_id != task_id
+
+
+async def test_a_new_task_hung_up_before_its_queue_is_cancelled(
+    hub, records, scripted, docket, monkeypatch, racy
+) -> None:
+    """A cancel before the turn is queued would leave the task submitted, holding
+    its conversation: it ends cancelled, and nothing is queued or sent."""
+    reached = hung_up(monkeypatch, hub)
+    await hang_up(path_b_send(hub, message="hi"), reached)
+    stored = await only(hub)
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+    assert scripted.sent == []
+    assert docket.added == []
+    await assert_free(hub, stored.context_id, stored.task_id)
+
+
+@pytest.mark.parametrize("kind", ["new", "answer"])
+async def test_a_task_hung_up_inside_its_create_is_cancelled(
+    hub, records, scripted, docket, monkeypatch, racy, kind: str
+) -> None:
+    """The cancel lands inside ``accept``'s own write (``_open``'s create, or
+    ``_answer``'s take), once it is stored: the send still knows its task and its
+    message, and ends it."""
+    if kind == "answer":
+        asked = await asking_task(hub, scripted)
+        request: dict[str, Any] = {"task_id": asked.task_id, "decision": "approve"}
+    else:
+        request = {"message": "hi"}
+    reached = hung_up(monkeypatch, hub, "create")
+    await hang_up(path_b_send(hub, **request), reached)
+    stored = await only(hub)
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.runner_key is None
+    assert scripted.sent == ([] if kind == "new" else ["hi"])
+    assert scripted.answered == []
+    assert docket.added == []
+    await assert_free(hub, stored.context_id, stored.task_id)
+
+
+async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
+    hub, records, scripted, docket, monkeypatch, racy
+) -> None:
+    """Review Focus 3: the answer was taken, then its caller hung up before the
+    turn was queued. The task ends cancelled, the same answer again finds it
+    finished, and the conversation takes a new message."""
+    asked = await asking_task(hub, scripted)
+    reached = hung_up(monkeypatch, hub)
+    await hang_up(path_b_send(hub, task_id=asked.task_id, decision="approve"), reached)
+    stored = await records.get(asked.task_id)
+    assert stored is not None
+    assert stored.state == TaskState.CANCELLED
+    assert stored.status_message == "cancelled by the caller"
+    assert stored.pending_inputs == []
+    assert TaskView.of(stored).pending_inputs == []
+    assert stored.runner_key is None
+    assert scripted.answered == []
+    with pytest.raises(TaskTerminal):
+        await hub.accept(
+            "alice",
+            SendRequest(to="assistant", task_id=asked.task_id, decision="approve"),
+        )
+    await assert_free(hub, stored.context_id, stored.task_id)
+
+
+async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
+    hub, records, scripted, docket, monkeypatch, racy
+) -> None:
+    """Review Focus 2: a worker claimed the turn before the caller hung up. The
+    hang-up's cleanup writes nothing, and the turn runs to completion."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    real_start = hub.start
+    ids: list[str] = []
+
+    async def claimed(task_id: str, turn: int) -> None:
+        ids.append(task_id)
+        await real_start(task_id, turn)
+
+        async def runs() -> bool:
+            record = await records.get(task_id)
+            return record is not None and record.runner_key == turn_key(task_id, 1)
+
+        await until(runs, timeout=ENDS)
+
+    reached = hung_up(monkeypatch, hub, first=claimed)
+    await hang_up(path_b_send(hub, message="hi"), reached)
+    [task_id] = ids
+    key = turn_key(task_id, 1)
+    stored = await records.get(task_id)
+    assert stored is not None
+    assert (stored.state, stored.runner_key) == (TaskState.WORKING, key)
+    scripted.gate.set()
+    await asyncio.wait_for(docket.tasks[key], ENDS)
+    done = await records.get(task_id)
+    assert done is not None
+    assert done.state == TaskState.COMPLETED
+    assert done.runner_key is None
+    assert scripted.sent == ["hi"]
+
+
+async def test_a_queued_turn_after_a_hang_up_sends_nothing(
+    hub, records, scripted, docket, monkeypatch, racy
+) -> None:
+    """The enqueue landed, then the caller hung up: the task ends cancelled, and the
+    queued turn's claim finds it so and sends nothing."""
+    scripted.results = [completed()]
+    real_start = hub.start
+
+    async def queued(task_id: str, turn: int) -> None:
+        await real_start(task_id, turn)
+
+    reached = hung_up(monkeypatch, hub, first=queued)
+    await hang_up(path_b_send(hub, message="hi"), reached)
+    stored = await only(hub)
+    assert stored.state == TaskState.CANCELLED
+    key = turn_key(stored.task_id, 1)
+    assert [k for k, _ in docket.added] == [key]
+    after = await hub.run_turn(stored.task_id, 1, runner=key)
+    assert after.state == TaskState.CANCELLED
+    assert after.runner_key is None
+    assert scripted.sent == []
+
+
+async def test_a_hang_up_while_stopping_fails_with_sta_14s_reason(
+    hub, records, scripted, monkeypatch, racy
+) -> None:
+    """The drain hangs up a send before its turn is queued: the server stopped, not
+    the caller."""
+    reached = hung_up(monkeypatch, hub)
+    send = path_b_send(hub, message="hi")
+    await asyncio.wait_for(reached.wait(), ENDS)
+    await hub.stop()
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    stored = await only(hub)
+    assert (stored.state, stored.status_message) == (
+        TaskState.FAILED,
+        "the server stopped; send again",
+    )
+    assert stored.runner_key is None
+    assert scripted.sent == []
+
+
+async def test_a_failing_hang_up_cleanup_never_replaces_the_cancellation(
+    hub, records, scripted, monkeypatch, caplog, racy
+) -> None:
+    """The cleanup is best effort: its failure is logged, redacted, and the send
+    still ends cancelled."""
+    reached = hung_up(monkeypatch, hub)
+    send = path_b_send(hub, message="hi")
+    await asyncio.wait_for(reached.wait(), ENDS)
+
+    async def down(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("redis://user:hunter2@store.example.com is down")
+
+    monkeypatch.setattr(records, "update", down)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(send, ENDS)
+    assert "RuntimeError" in caplog.text
+    assert "hunter2" not in caplog.text
+
+
+# An ended task keeps no pending inputs (the owner's ruling, 12-07).
+
+
+async def answering(hub: Hub, scripted: Any, runner_of: Any) -> tuple[TaskRecord, str]:
+    """alice's task asked ``in_1``, and its answer taken: working, the answer's turn
+    not yet run. Returns the task and the runner key for the answer's turn."""
+    asked = await asking_task(hub, scripted)
+    scripted.gate = asyncio.Event()
+    request_id = "tsk_" + "a" * 32
+    taken = await hub.accept(
+        "alice",
+        SendRequest(to="assistant", task_id=asked.task_id, decision="approve"),
+        task_id=request_id,
+    )
+    assert taken.record.state == TaskState.WORKING
+    assert [p.input_id for p in taken.record.pending_inputs] == ["in_1"]
+    return taken.record, runner_of(request_id)
+
+
+async def ended_without_inputs(records: TaskRecords, task_id: str, state: Any) -> None:
+    """The stored task is in ``state``, and MCP's view lists no pending inputs."""
+    stored = await records.get(task_id)
+    assert stored is not None
+    assert stored.state == state
+    assert stored.pending_inputs == []
+    view = TaskView.of(stored)
+    assert view.state == state
+    assert view.pending_inputs == []
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_a_cancelled_task_keeps_no_pending_inputs(
+    hub, records, scripted, answered: bool
+) -> None:
+    """``Hub.cancel`` of a task waiting on input, or one whose answer was taken (and
+    so still holds the input it answers for the backend)."""
+    if answered:
+        record, _ = await answering(hub, scripted, path_a)
+    else:
+        record = await asking_task(hub, scripted)
+    assert [p.input_id for p in record.pending_inputs] == ["in_1"]
+    await hub.cancel("alice", record.task_id)
+    await ended_without_inputs(records, record.task_id, TaskState.CANCELLED)
+
+
+async def test_an_answer_turn_cancelled_after_its_claim_keeps_no_pending_inputs(
+    hub, records, scripted
+) -> None:
+    """MCP-17: the claimed answer's turn is cancelled while its backend works."""
+    record, runner = await answering(hub, scripted, path_a)
+    turn = asyncio.ensure_future(hub.run_turn(record.task_id, 2, runner=runner))
+    await until(lambda: scripted.answered)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    await ended_without_inputs(records, record.task_id, TaskState.CANCELLED)
+
+
+async def test_an_answer_turn_running_at_stop_keeps_no_pending_inputs(
+    hub, records, scripted
+) -> None:
+    """STA-14: the answer's turn is running when the server stops."""
+    record, runner = await answering(hub, scripted, path_a)
+    turn = asyncio.ensure_future(hub.run_turn(record.task_id, 2, runner=runner))
+    await until(lambda: scripted.answered)
+    await hub.stop()
+    await ended_without_inputs(records, record.task_id, TaskState.FAILED)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    await ended_without_inputs(records, record.task_id, TaskState.FAILED)

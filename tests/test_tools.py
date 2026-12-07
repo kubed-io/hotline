@@ -18,6 +18,7 @@ import pytest
 from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import ToolError
+from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.backends import TurnResult
@@ -35,7 +36,7 @@ from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import Scripted, completed, pending, until, wire
+from tests.fakes import Scripted, closed, completed, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
@@ -634,6 +635,51 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
     assert enqueued == []
 
 
+async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
+    served, scripted, monkeypatch, caplog
+) -> None:
+    """The bus closed under path A's wait on another runner's turn (the server
+    stopping): the call returns the task to poll, never spinning on the wait."""
+    app, enqueued = served
+    hub = await app.resolve(Hub)
+    records = await app.resolve(TaskRecords)
+    accepted = await hub.accept(
+        ANONYMOUS, SendRequest(to="assistant", message="hi"), task_id="tsk_" + "b" * 32
+    )
+    task_id = accepted.record.task_id
+    await records.update(
+        task_id,
+        lambda old: old.model_copy(
+            update={"state": TaskState.WORKING, "turn": 1, "runner_key": "elsewhere"}
+        ),
+    )
+
+    from kubed.hotline.mcp import tools
+
+    monkeypatch.setattr(tools, "carried_task", lambda: task_id)
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.mcp.tools"):
+        async with Client(app.server) as client:
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "hi"}
+            )
+            out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+    assert (out["task_id"], out["state"], out["status_message"]) == (
+        task_id,
+        "working",
+        STILL_WORKING.format(task_id=task_id),
+    )
+    warned = [
+        r
+        for r in caplog.records
+        if r.name == "kubed.hotline.mcp.tools" and r.levelno == logging.WARNING
+    ]
+    assert len(warned) == 1, [r.getMessage() for r in warned]
+    assert task_id in warned[0].getMessage()
+    assert scripted.sent == []
+    assert enqueued == []
+
+
 async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
     """MCP-16: over HTTP the worker's caller is the one the carry snapshotted, and the
     task is created under the carried id."""
@@ -674,6 +720,23 @@ async def test_get_task_reads_a_task(mcp_hub) -> None:
     result = await app.server.call_tool(
         "get_task", {"task_id": accepted.record.task_id}
     )
+    out = result.structured_content
+    assert (out["task_id"], out["state"]) == (accepted.record.task_id, "submitted")
+
+
+async def test_get_task_on_a_closed_bus_returns_the_task_as_it_read_it(
+    mcp_hub, monkeypatch
+) -> None:
+    """The bus closed under get_task's wait: the task as it read it, as a wait that
+    ran out returns, never a tool error."""
+    app, hub = mcp_hub
+    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    async with asyncio.timeout(ENDS):
+        result = await app.server.call_tool(
+            "get_task", {"task_id": accepted.record.task_id, "wait_seconds": ENDS}
+        )
     out = result.structured_content
     assert (out["task_id"], out["state"]) == (accepted.record.task_id, "submitted")
 

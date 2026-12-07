@@ -15,12 +15,13 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.a2a import errors
 from kubed.hotline.backends import TurnResult
-from kubed.hotline.domain import TaskQuery, TaskState
+from kubed.hotline.domain import SendRequest, TaskQuery, TaskState
 from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import completed, pending, wire
+from tests.test_hub_cancel import hang_up, held, hung_up
 
 pytestmark = pytest.mark.unit
 
@@ -200,6 +201,33 @@ async def test_a_send_stops_at_input_required(http, hub, docket, scripted) -> No
     assert [d["inputId"] for d in data] == ["call-1"]
 
 
+async def test_an_answer_without_a_decision_names_the_decision_part(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [asking("call-1")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    params = message({"text": "yes"}, taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32602,
+        f"Task '{first['id']}' is waiting on input call-1: "
+        "answer it with a decision data part.",
+    )
+
+
+async def test_a_decision_for_an_input_not_pending_names_input_id(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [asking("a", "b")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    params = message(decision(decision="approve"), taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32602,
+        f"Task '{first['id']}' has pending inputs a, b: pass inputId, one of them.",
+    )
+
+
 @pytest.mark.parametrize(
     ("given", "answered"),
     [
@@ -254,6 +282,56 @@ async def test_a_decision_part_answers(
 # --- Conversations ---
 
 
+async def test_a_message_to_a_finished_task_is_32004(
+    http, hub, docket, scripted, records
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed("hi")]
+    done = task_in(await rpc(http, "SendMessage", message()))
+    added = len(docket.added)
+    params = message(taskId=done["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32004,
+        f"Task '{done['id']}' is completed and takes no input. "
+        f"Send with message.contextId '{done['contextId']}' to start a new turn.",
+    )
+    await held(records, done["id"], "mcp:x")
+    code, _ = error_of(await rpc(http, "SendMessage", params))
+    assert code == -32602
+    assert len(docket.added) == added
+
+
+async def test_a_hung_up_answer_reads_as_finished(
+    http, hub, docket, scripted, records, monkeypatch, racy
+) -> None:
+    """Review Focus 3: a client answered, then hung up before the turn was queued.
+    Its task ended cancelled, so the same answer again is -32004 in A2A's words, and
+    the conversation takes a new message at once."""
+    wire(docket, hub)
+    scripted.results = [asking("in_1"), completed("again")]
+    first = task_in(await rpc(http, "SendMessage", message()))
+    assert first["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    with monkeypatch.context() as patch:
+        reached = hung_up(patch, hub)
+        answer = SendRequest(to="assistant", task_id=first["id"], decision="approve")
+        send = asyncio.ensure_future(hub.send("a2a", answer, wait=0))
+        await hang_up(send, reached)
+    stored = await records.get(first["id"])
+    assert stored is not None and stored.state == TaskState.CANCELLED
+    params = message(decision(decision="approve"), taskId=first["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32004,
+        f"Task '{first['id']}' is cancelled and takes no input. "
+        f"Send with message.contextId '{first['contextId']}' to start a new turn.",
+    )
+    follow = message({"text": "again"}, contextId=first["contextId"])
+    task = task_in(await rpc(http, "SendMessage", follow))
+    assert task["id"] != first["id"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert scripted.answered == []
+    assert scripted.sent == ["hello", "again"]
+
+
 async def test_context_id_continues_and_an_unknown_context_is_32602(
     http, hub, docket, scripted
 ) -> None:
@@ -270,7 +348,7 @@ async def test_context_id_continues_and_an_unknown_context_is_32602(
     assert error_of(await rpc(http, "SendMessage", unknown)) == (
         -32602,
         "Context 'ctx_missing' not found for agent 'assistant'; "
-        "omit context_id to start a new conversation.",
+        "omit message.contextId to start a new conversation.",
     )
     assert scripted.sent == ["hello", "again"]
 
@@ -322,15 +400,15 @@ async def test_an_empty_context_or_task_id_is_unset(
             ONE_DECISION,
             id="two-decisions",
         ),
-        # The hub's own texts (MCP-9), which name MCP's arguments.
+        # The hub's own texts (MCP-9), in A2A's words.
         pytest.param(
             {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": []}},
-            "send_message needs a message, or a decision with task_id.",
+            "SendMessage needs a message, or a decision with message.taskId.",
             id="no-parts",
         ),
         pytest.param(
             message(decision(decision="approve", inputId="call-1")),
-            "decision requires task_id for an input_required approval task.",
+            "a decision data part requires message.taskId for an input_required approval task.",
             id="a-decision-without-a-task-id",
         ),
     ],

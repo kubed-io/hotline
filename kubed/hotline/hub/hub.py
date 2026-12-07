@@ -48,6 +48,7 @@ from ..domain import (
     ContextRecord,
     DataPart,
     DecisionRequired,
+    Given,
     InvalidRequest,
     Message,
     Part,
@@ -60,7 +61,9 @@ from ..domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    TaskTerminal,
     TextPart,
+    WatchStopped,
     new_id,
     utc_now,
 )
@@ -128,19 +131,39 @@ def _age(timestamp: str) -> float:
     return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
 
+NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
+DECISION_NEEDS_TASK = (
+    "{decision} requires {task_id} for an input_required approval task."
+)
+NO_INPUT = (
+    "Task '{task}' is {state} and takes no input. "
+    "Send with {context} to start a new turn."
+)
+NOT_ONE_PENDING = (
+    "Task '{task}' has pending inputs {pending}: pass {input_id}, one of them."
+)
+ANSWER_WITH_DECISION = (
+    "Task '{task}' is waiting on input {pending}: answer it with {decision}."
+)
+NO_CONTEXT = (
+    "Context '{context}' not found for agent '{agent}'; "
+    "omit {context_id} to start a new conversation."
+)
+
+
 def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
-    return TaskNotAcceptingInput(
-        f"Task '{record.task_id}' is {record.state} and takes no input. "
-        f"Send with context_id='{record.context_id}' to start a new turn."
+    refusal = TaskTerminal if record.state in TERMINAL_STATES else TaskNotAcceptingInput
+    return refusal.worded(
+        NO_INPUT,
+        task=record.task_id,
+        state=f"{record.state}",
+        context=Given("context_id", record.context_id),
     )
 
 
 def _not_pending(record: TaskRecord) -> InvalidRequest:
     pending = ", ".join(p.input_id for p in record.pending_inputs)
-    return InvalidRequest(
-        f"Task '{record.task_id}' has pending inputs {pending}: "
-        "pass input_id, one of them."
-    )
+    return InvalidRequest.worded(NOT_ONE_PENDING, task=record.task_id, pending=pending)
 
 
 def _secrets_of(line: Line) -> list[str]:
@@ -173,6 +196,21 @@ def _released(record: TaskRecord, runner: str) -> TaskRecord | None:
     if record.state in TERMINAL_STATES and record.runner_key == runner:
         return record.model_copy(update={"runner_key": None})
     return None
+
+
+def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
+    """The task's turn never ran, and the request whose user message is
+    ``message_id`` may end it: it is submitted or working, unclaimed or under
+    ``runner``, its latest user message is ``message_id`` (a turn another request
+    started is never ended), and that message's turn isn't marked sent (a sent turn's
+    outcome is unknown: it stays STA-11's, or the caller's cancel)."""
+    users = [m.message_id for m in old.messages if m.role == "user"]
+    return (
+        old.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        and old.runner_key in (None, runner)
+        and users[-1:] == [message_id]
+        and old.backend_state.get("sent_turn") != turn_of(old, message_id)
+    )
 
 
 def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
@@ -256,13 +294,9 @@ class Hub:
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
-            raise InvalidRequest(
-                "send_message needs a message, or a decision with task_id."
-            )
+            raise InvalidRequest.worded(NO_MESSAGE)
         if request.decision is not None and request.task_id is None:
-            raise InvalidRequest(
-                "decision requires task_id for an input_required approval task."
-            )
+            raise InvalidRequest.worded(DECISION_NEEDS_TASK)
         message_id = message_id_for(task_id)
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
@@ -283,9 +317,8 @@ class Hub:
             raise _no_input(record)
         pending = [p.input_id for p in record.pending_inputs]
         if request.decision is None:
-            raise DecisionRequired(
-                f"Task '{task_id}' is waiting on input {', '.join(pending)}: "
-                "answer it with decision."
+            raise DecisionRequired.worded(
+                ANSWER_WITH_DECISION, task=task_id, pending=", ".join(pending)
             )
         input_id = request.input_id
         if input_id is None and len(pending) == 1:
@@ -407,10 +440,7 @@ class Hub:
             else None
         )
         if ctx is None:
-            raise ContextNotFound(
-                f"Context '{context_id}' not found for agent '{shown}'; "
-                "omit context_id to start a new conversation."
-            )
+            raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
         busy = await self._busy(ctx, own=own)
         if busy is not None:
             raise _context_busy(context_id, *busy)
@@ -519,6 +549,7 @@ class Hub:
                 update={
                     "state": TaskState.FAILED,
                     "status_message": INTERRUPTED,
+                    "pending_inputs": [],
                     "runner_key": None,
                 }
             )
@@ -748,10 +779,19 @@ class Hub:
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
-        server stops, else cancelled by its caller (STA-13)."""
+        server stops, else cancelled by its caller (STA-13). Either way it keeps no
+        pending inputs."""
         if self._stopping:
-            return {"state": TaskState.FAILED, "status_message": SERVER_STOPPED}
-        return {"state": TaskState.CANCELLED, "status_message": CANCELLED_BY_CALLER}
+            return {
+                "state": TaskState.FAILED,
+                "status_message": SERVER_STOPPED,
+                "pending_inputs": [],
+            }
+        return {
+            "state": TaskState.CANCELLED,
+            "status_message": CANCELLED_BY_CALLER,
+            "pending_inputs": [],
+        }
 
     async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
         """A cancelled turn's cleanup: the task ended with its reason (``_ended``)
@@ -817,53 +857,109 @@ class Hub:
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
-        it is, never as an error (MCP-13).
+        it is, never as an error (MCP-13), and so is one whose wait the bus's closing
+        stopped (the server stopping), with a warning.
 
         ``accepted`` is called with the accepted task before its turn is queued.
 
         A turn that can't be queued would never run, and its task would hold the
         conversation until it expired: the task is failed, best effort, and the
-        queue's error raised.
+        queue's error raised. A caller that hangs up before the turn is queued, inside
+        ``accept`` included, leaves it the same way: the task is ended, shielded, as
+        ``_ended`` says (cancelled by the caller, or failed while the server stops),
+        and the cancellation goes on. A turn a worker has claimed runs on, and one
+        queued anyway finds its task ended and sends nothing. Once the turn is queued,
+        a hang-up ends only the wait (A2A-10).
         """
-        a = await self.accept(caller, request, scope=scope)
-        if accepted is not None:
-            accepted(a.record)
-        task_id = a.record.task_id
+        # Minted first, as path A's carried id: a cancel inside ``accept`` still
+        # knows its task, and its own message.
+        request_id = new_id("tsk")
+        task_id = request.task_id or request_id
+        message_id = message_id_for(request_id)
         try:
-            await self.start(task_id, a.turn)
-        except Exception:
-            await self._unqueued(task_id)
+            a = await self.accept(caller, request, task_id=request_id, scope=scope)
+            if accepted is not None:
+                accepted(a.record)
+            try:
+                await self.start(task_id, a.turn)
+            except Exception:
+                await self._unqueued(task_id, message_id)
+                raise
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._end_unrun(
+                    task_id,
+                    message_id,
+                    self._ended(),
+                    "a hung-up send's task wasn't ended",
+                )
             raise
         deadline = monotonic() + self.clamp_wait(wait)
         record = a.record
         while True:
             # Every write wakes a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.
-            woken = await self._records.wait(
-                task_id,
-                after=record.version,
-                timeout=max(deadline - monotonic(), 0),
-            )
+            try:
+                woken = await self._records.wait(
+                    task_id,
+                    after=record.version,
+                    timeout=max(deadline - monotonic(), 0),
+                )
+            except WatchStopped:
+                # The server is stopping: the task as it is, as when the wait runs
+                # out (MCP-13), never a spin until it does.
+                log.warning(
+                    "task %s: the bus closed under a send; returning the task as it is",
+                    task_id,
+                )
+                return record
             record = self._found(task_id, woken)
             if record.state in SETTLED or monotonic() >= deadline:
                 return record
 
-    async def _unqueued(self, task_id: str) -> None:
-        """Fails a task whose turn couldn't be queued, while no runner has it and it
-        isn't terminal. A failure here is logged, redacted, and never raised: the
-        queue's error is the one the caller gets."""
+    async def _unqueued(self, task_id: str, message_id: str) -> None:
+        """Fails a task whose turn couldn't be queued (``_end_unrun``): the queue's
+        error is the one the caller gets."""
+        await self._end_unrun(
+            task_id,
+            message_id,
+            {"state": TaskState.FAILED, "status_message": NOT_QUEUED},
+            "it wasn't failed unqueued",
+        )
 
-        def fail(old: TaskRecord) -> TaskRecord | None:
-            if old.state in TERMINAL_STATES or old.runner_key is not None:
+    async def _end_unrun(
+        self,
+        task_id: str,
+        message_id: str,
+        ending: dict[str, object],
+        what: str,
+    ) -> TaskRecord | None:
+        """Writes ``ending`` on a path B task whose turn never ran, while ``_unsent``
+        holds with no runner: a turn a worker claimed is left to it, and a task
+        another request moved on, or that ended, is left as it is. An answer's take
+        kept the inputs it answered pending, for the backend: an ended task has none.
+
+        A failure is logged, redacted, and never raised: the caller's own error, or
+        its cancellation, is the one that goes on. Returns the task as written, or
+        None when nothing was (an id no key can hold included, for which the store
+        isn't asked)."""
+        if not is_key_safe(task_id):
+            return None
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _unsent(old, message_id, None)
+            if not wrote:
                 return None
-            return old.model_copy(
-                update={"state": TaskState.FAILED, "status_message": NOT_QUEUED}
-            )
+            return old.model_copy(update={**ending, "pending_inputs": []})
 
         try:
-            await self._records.update(task_id, fail)
-        except Exception as exc:  # noqa: BLE001 - the queue's error is raised instead
-            _log_failure(logging.WARNING, task_id, "it wasn't failed unqueued", exc)
+            stored = await self._records.update(task_id, end)
+        except Exception as exc:  # noqa: BLE001 - the caller's error is raised instead
+            _log_failure(logging.WARNING, task_id, what, exc)
+            return None
+        return stored if wrote else None
 
     async def get(
         self, caller: str, task_id: str, *, agent: str | None = None
@@ -902,6 +998,8 @@ class Hub:
 
         Raises:
             TaskNotFound: as ``get``, or it expired while waited on.
+            WatchStopped: the bus closed under the wait (``TaskRecords.wait``): each
+                caller decides what it means.
         """
         record = await self.get(caller, task_id, agent=agent)
         woken = await self._records.wait(
@@ -940,6 +1038,7 @@ class Hub:
                 update={
                     "state": TaskState.CANCELLED,
                     "status_message": CANCELLED_BY_CALLER,
+                    "pending_inputs": [],
                 }
             )
 
@@ -970,13 +1069,7 @@ class Hub:
 
         def end(old: TaskRecord) -> TaskRecord | None:
             nonlocal wrote
-            users = [m.message_id for m in old.messages if m.role == "user"]
-            wrote = (
-                old.state in (TaskState.SUBMITTED, TaskState.WORKING)
-                and old.runner_key in (None, runner)
-                and users[-1:] == [message_id]
-                and old.backend_state.get("sent_turn") != turn_of(old, message_id)
-            )
+            wrote = _unsent(old, message_id, runner)
             if not wrote:
                 return None
             return old.model_copy(update={**self._ended(), "runner_key": None})
@@ -1038,6 +1131,7 @@ class Hub:
                     update={
                         "state": TaskState.FAILED,
                         "status_message": SERVER_STOPPED,
+                        "pending_inputs": [],
                         "runner_key": None,
                     }
                 )
