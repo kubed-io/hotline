@@ -129,6 +129,16 @@ class Registration(BaseModel):
     _member_id = field_validator("member_id")(staticmethod(_check_member_id))
     _title = field_validator("title")(staticmethod(_check_title))
 
+    @field_validator("labels", mode="before")
+    @classmethod
+    def _label_types(cls, value: Any) -> Any:
+        """Pydantic's own text for a non-string names the client's key."""
+        if isinstance(value, dict) and not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+        ):
+            raise ValueError("a label key and its value are strings")
+        return value
+
     @field_validator("labels")
     @classmethod
     def _labels(cls, value: dict[str, str]) -> dict[str, str]:

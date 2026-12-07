@@ -12,7 +12,7 @@ Two rules keep a name to one key under a race, whatever the store:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from kubed.mcp.store import StoreConflict
@@ -38,11 +38,16 @@ from ..domain import (
 from ..domain.members import NAME_MAX
 from .member_records import MemberRecords
 
-# A name or an id can be lost to a racer more than once before the holder's record
-# is the one to update; each pass sees the winner, so this is never reached.
+# Each pass of a join or a registration sees what the last one lost to, so the passes
+# end; only a store that keeps answering StoreConflict (many writers of one record)
+# can use them all, and then the caller gets that StoreConflict.
 ATTEMPTS = 8
 
 SLICES = 8  # a member key is 32 hex digits: eight slices of four
+
+BOUND = (
+    "This session is bound to a joined member; it heartbeats with that member's token."
+)
 
 
 @dataclass(frozen=True)
@@ -74,9 +79,18 @@ class Members:
 
     async def register(self, reg: Registration) -> Joined:
         """A join without a ``member_id``, a session registering itself with one."""
-        if reg.member_id is None:
-            return await self._join(reg)
-        return await self._register_session(reg)
+        token = new_token()
+        once = self._join_once if reg.member_id is None else self._register_once
+        conflict: StoreConflict | None = None
+        for _ in range(ATTEMPTS):
+            try:
+                got = await once(reg, token, hash_token(token))
+            except StoreConflict as lost:
+                conflict = lost
+                continue
+            if got is not None:
+                return got
+        raise conflict or StoreConflict("the directory is busy; try again")
 
     def _configured(self, namespace: str, name: str) -> bool:
         return any(
@@ -87,31 +101,35 @@ class Members:
         """Where a presence starts: #16's wake and ``lapse:`` timer hang here
         (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
         await self._records.set_presence(record.member_key, ttl)
+        await self._records.index(record.member_key)
         await self._records.refresh(record)
 
-    async def _join(self, reg: Registration) -> Joined:
-        namespace, name = reg.namespace, reg.name
-        assert name is not None  # a join's name is required by Registration
-        if self._configured(namespace, name):
-            raise NameTaken("that name belongs to a configured agent")
-        token = new_token()
-        token_hash = hash_token(token)
-        conflict: StoreConflict | None = None
-        for _ in range(ATTEMPTS):
-            try:
-                got = await self._join_once(reg, token, token_hash)
-            except StoreConflict as lost:
-                conflict = lost  # many joiners of one name: the next pass sees fewer
-                continue
-            if got is not None:
-                return got
-        raise conflict or NameTaken("that name is busy; try again")
+    async def _update_if(
+        self,
+        key: str,
+        allowed: Callable[[MemberRecord], bool],
+        change: Callable[[MemberRecord], MemberRecord],
+    ) -> tuple[MemberRecord | None, bool]:
+        """A compare-and-set that changes the record only while ``allowed`` holds of
+        what is stored, as the write sees it. ``(record, applied)``: no record when it
+        is gone, else the new one, or the stored one when ``allowed`` was false."""
+        applied: list[bool] = []
+
+        def run(old: MemberRecord) -> MemberRecord | None:
+            applied.clear()
+            applied.append(allowed(old))
+            return change(old) if applied[0] else None
+
+        record = await self._records.update(key, run)
+        return record, bool(applied and applied[0])
 
     async def _join_once(
         self, reg: Registration, token: str, token_hash: str
     ) -> Joined | None:
         namespace, name = reg.namespace, reg.name
-        assert name is not None
+        assert name is not None  # a join's name is required by Registration
+        if self._configured(namespace, name):
+            raise NameTaken("that name belongs to a configured agent")
 
         def replace(old: MemberRecord) -> MemberRecord:
             # The holder's key stays (mail waiting for it stays reachable, MAIL-6);
@@ -132,10 +150,15 @@ class Members:
         holder_key = await self._records.key_of(namespace, name)
         holder = None if holder_key is None else await self._records.get(holder_key)
         if holder is not None:
-            # A live holder: no candidate is made, so nothing is left behind.
-            updated = await self._records.update(holder.member_key, replace)
-            if updated is None:
-                return None  # it expired under us
+            # A live holder: no candidate is made, so nothing is left behind. It is
+            # only taken over while it still has the name this pass read.
+            updated, applied = await self._update_if(
+                holder.member_key,
+                lambda old: old.namespace == namespace and old.name == name,
+                replace,
+            )
+            if updated is None or not applied:
+                return None  # it expired or was renamed under us: look again
             if holder.member_id is not None:
                 await self._records.release_member_id(
                     holder.member_id, holder.member_key
@@ -158,11 +181,16 @@ class Members:
             updated_at=now,
         )
         await self._records.write(candidate)  # before the claim
-        if await self._records.claim_name(namespace, name, key) == key:
+        try:
+            won = await self._records.claim_name(namespace, name, key) == key
+        except Exception:
+            await self._records.discard(key, token_hash)
+            raise
+        if won:
             await self._begin(candidate, self._settings.join_ttl)
             return _joined_of(candidate, token)
         # Lost the race: the winner's record is live (it was written first).
-        await self._records.discard(key)
+        await self._records.discard(key, token_hash)
         return None
 
     def _derived(self, reg: Registration, key: str) -> Iterator[str]:
@@ -179,30 +207,32 @@ class Members:
             base = f"{base[: NAME_MAX - 5].rstrip('-')}-{part}"
             yield base
 
-    async def _register_session(self, reg: Registration) -> Joined:
+    async def _register_once(
+        self, reg: Registration, token: str, token_hash: str
+    ) -> Joined | None:
         member_id = reg.member_id
         assert member_id is not None and reg.harness is not None
         namespace = reg.namespace
-        token = new_token()
-        token_hash = hash_token(token)
-        conflict: StoreConflict | None = None
-        for _ in range(ATTEMPTS):
-            held = await self._records.key_of_member_id(member_id)
-            old = None if held is None else await self._records.get(held)
-            fresh = old is None
-            key = new_id("mbr") if old is None else old.member_key
-            if reg.alias is not None:
-                names: Iterator[str] = iter([reg.alias])
-            elif old is not None and old.namespace == namespace:
-                names = _chain([old.name], self._derived(reg, key))
-            else:
-                names = self._derived(reg, key)
-            names = iter(names)
-            if fresh:
-                now = utc_now()
-                first = next(names)
-                names = _chain([first], names)
-                candidate = MemberRecord(
+        if reg.alias is not None and self._configured(namespace, reg.alias):
+            raise NameTaken("that name belongs to a configured agent")
+        held = await self._records.key_of_member_id(member_id)
+        old = None if held is None else await self._records.get(held)
+        if old is not None and old.joined:
+            # A joined member keeps its name and its token (MBR-1, MBR-16).
+            raise NameTaken(BOUND)
+        key = new_id("mbr") if old is None else old.member_key
+        if reg.alias is not None:
+            names: Iterator[str] = iter([reg.alias])
+        elif old is not None and old.namespace == namespace:
+            names = _chain([old.name], self._derived(reg, key))
+        else:
+            names = self._derived(reg, key)
+        if old is None:
+            first = next(names)
+            names = _chain([first], names)
+            now = utc_now()
+            await self._records.write(  # before any claim
+                MemberRecord(
                     member_key=key,
                     namespace=namespace,
                     name=first,  # tentative: set for good once the claim is won
@@ -215,62 +245,70 @@ class Members:
                     created_at=now,
                     updated_at=now,
                 )
-                await self._records.write(candidate)  # before any claim
-                if await self._records.claim_member_id(member_id, key) != key:
-                    # Another registration of this session won: join its record.
-                    await self._records.discard(key)
-                    continue
-            won = None
-            for name in names:
-                if self._configured(namespace, name):
-                    if reg.alias is not None:
-                        await self._abandon(fresh, key, member_id)
-                        raise NameTaken("that name belongs to a configured agent")
-                    continue
-                if await self._records.claim_name(namespace, name, key) == key:
-                    won = name
-                    break
-                if reg.alias is not None:
-                    await self._abandon(fresh, key, member_id)
-                    raise NameTaken("that name is taken")
-            if won is None:
-                await self._abandon(fresh, key, member_id)
-                raise NameTaken("no free name; give an alias")
-            previous = None if old is None else (old.namespace, old.name)
+            )
+        try:
+            if (
+                old is None
+                and await self._records.claim_member_id(member_id, key) != key
+            ):
+                # Another registration of this session won: join its record.
+                await self._records.discard(key, token_hash)
+                return None
+            won = await self._claim_a_name(reg, key, names)
+        except Exception:
+            if old is None:
+                await self._abandon(key, token_hash, member_id)
+            raise
 
-            def replace(rec: MemberRecord, won: str = won) -> MemberRecord:
-                return rec.model_copy(
-                    update={
-                        "name": won,
-                        "namespace": namespace,
-                        "harness": reg.harness,
-                        "joined": False,
-                        "left": False,
-                        "title": reg.title,
-                        "status": reg.status,
-                        "labels": reg.labels,
-                        "token_hash": token_hash,
-                    }
-                )
+        def replace(rec: MemberRecord) -> MemberRecord:
+            return rec.model_copy(
+                update={
+                    "name": won,
+                    "namespace": namespace,
+                    "harness": reg.harness,
+                    "joined": False,
+                    "left": False,
+                    "title": reg.title,
+                    "status": reg.status,
+                    "labels": reg.labels,
+                    "token_hash": token_hash,
+                }
+            )
 
-            try:
-                updated = await self._records.update(key, replace)
-            except StoreConflict as lost:
-                conflict = lost
-                continue
-            if updated is None:
-                continue  # the record expired under us
-            if previous is not None and previous != (namespace, won):
-                await self._records.release_name(*previous, key)
-            await self._begin(updated, self._settings.ttl)
-            return _joined_of(updated, token)
-        raise conflict or NameTaken("that session is busy; try again")
+        updated, applied = await self._update_if(
+            key, lambda rec: rec.member_id == member_id and not rec.joined, replace
+        )
+        if updated is None or not applied:
+            # The record expired, or a join took it: look again. A name claimed for a
+            # record that doesn't carry it is let go, or it would stay held.
+            if updated is not None and (updated.namespace, updated.name) != (
+                namespace,
+                won,
+            ):
+                await self._records.release_name(namespace, won, key)
+            return None
+        if old is not None and (old.namespace, old.name) != (namespace, won):
+            await self._records.release_name(old.namespace, old.name, key)
+        await self._begin(updated, self._settings.ttl)
+        return _joined_of(updated, token)
 
-    async def _abandon(self, fresh: bool, key: str, member_id: str) -> None:
-        """A registration that gets no name leaves nothing a retry can't use."""
-        if fresh:
+    async def _claim_a_name(
+        self, reg: Registration, key: str, names: Iterator[str]
+    ) -> str:
+        for name in names:
+            if self._configured(reg.namespace, name):
+                continue  # a derived name; an alias was refused before any write
+            if await self._records.claim_name(reg.namespace, name, key) == key:
+                return name
+            if reg.alias is not None:
+                raise NameTaken("that name is taken")
+        raise NameTaken("no free name; give an alias")
+
+    async def _abandon(self, key: str, token_hash: str, member_id: str) -> None:
+        """A registration that got no name leaves nothing behind. A record another
+        registration adopted meanwhile (its hash is no longer ours) is theirs."""
+        if await self._records.discard(key, token_hash):
             await self._records.release_member_id(member_id, key)
-            await self._records.discard(key)
 
     # -- heartbeat, bind, leave ---------------------------------------------
 
@@ -285,7 +323,8 @@ class Members:
     async def heartbeat(self, key: str, token: str | None, change: Heartbeat) -> None:
         """Refreshes the presence (it revives a lapsed one while the record lives),
         and changes the title, status or binding given. An expired record is not
-        found: nothing here writes one back."""
+        found: nothing here writes one back. The write re-checks the token and
+        ``left`` it was authorised on, as another call may land in between."""
         record = await self._authorised(key, token)
         if record.left:
             raise MemberForbidden("the member has left")
@@ -298,7 +337,7 @@ class Members:
             elif await self._records.claim_member_id(bound, key) != key:
                 raise NameTaken("that member_id is bound to another member")
 
-        def apply(old: MemberRecord) -> MemberRecord | None:
+        def apply(old: MemberRecord) -> MemberRecord:
             fields: dict[str, object] = {}
             if change.title is not None:
                 fields["title"] = change.title
@@ -308,30 +347,46 @@ class Members:
                 fields["member_id"] = bound
             return old.model_copy(update=fields)
 
-        updated = await self._records.update(key, apply)
-        if updated is None:
-            if bound is not None:
+        updated, applied = await self._update_if(
+            key,
+            lambda old: old.token_hash == record.token_hash and not old.left,
+            apply,
+        )
+        if updated is None or not applied:
+            if bound is not None and bound != record.member_id:
                 await self._records.release_member_id(bound, key)
-            raise MemberNotFound("no such member")
+            if updated is None:
+                raise MemberNotFound("no such member")
+            raise MemberForbidden("the member token is superseded, or it has left")
         if bound is not None and record.member_id not in (None, bound):
             await self._records.release_member_id(record.member_id, key)
         await self._records.set_presence(key, self._settings.ttl)
+        # A leave may have landed since the write: it must not stay present.
+        now = await self._records.get(key)
+        if now is None or now.left:
+            await self._records.drop_presence(key)
+            return
         await self._records.refresh(updated)
 
     async def leave(self, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
-        nothing. The token stays good for this alone."""
+        nothing. The token stays good for this alone, and only while it is current."""
         record = await self._authorised(key, token)
         if record.left:
             return
         # Where a presence ends: #16's wake and ``lapse:`` timer hang here
         # (MAIL-7, MAIL-16).
-        updated = await self._records.update(
-            key, lambda old: old.model_copy(update={"left": True})
+        updated, applied = await self._update_if(
+            key,
+            lambda old: old.token_hash == record.token_hash,
+            lambda old: old.model_copy(update={"left": True}),
         )
+        if updated is None:
+            return
+        if not applied:
+            raise MemberForbidden("the member token is superseded")
         await self._records.drop_presence(key)
-        if updated is not None:
-            await self._records.refresh(updated)
+        await self._records.refresh(updated)
 
     # -- read ---------------------------------------------------------------
 
