@@ -16,6 +16,7 @@ import importlib.metadata
 import inspect
 import json
 import os
+import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
@@ -1403,6 +1404,19 @@ def test_configuration_lists_no_row_for_a_lists_items(written: Path) -> None:
     agents = [row for row in rows if row.startswith("| `agents` ")]
     assert len(agents) == 1
     assert "list of `AgentEntry`" in agents[0]
+    # Any other row for a list's items (`agents.name`, `agents[].name`, `agents.*.name`).
     assert not [
-        r for r in rows if r.startswith(("| `agents.name`", "| `backends.url`"))
+        r
+        for r in rows
+        if re.match(r"^\| `(agents|backends)[^`]", r)
+        and not r.startswith("| `agents` ")
+        and not r.startswith("| `backends` ")
     ]
+
+
+def test_endpoints_lists_no_operation_parameters(written: Path) -> None:
+    """The gap: kubed-mcp renders no operation's ``parameters``, so no ``A2A-Version``.
+
+    When this fails, kubed-mcp renders them: delete the Endpoints note and this pin.
+    """
+    assert "A2A-Version" not in (written / "Endpoints.md").read_text()

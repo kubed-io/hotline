@@ -45,8 +45,9 @@ is the overview.
 3. **Python 3.11 floor:** PRs test on 3.11 and 3.14; `main` and releases sweep 3.11–3.14.
    Avoid 3.12+ syntax.
 4. **Wiki stays in sync:** Whenever tools, configuration or HTTP routes change, run
-   `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Configuration` and `Endpoints` pages. Hand-written prose for generated pages goes in
-   `wiki/notes/<Page>.notes.md` (never `wiki/notes/<Page>.md`, which shadows the page).
+   `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Configuration` and `Endpoints`
+   pages. Hand-written prose for generated pages goes in `wiki/notes/<Page>.notes.md` (never
+   `wiki/notes/<Page>.md`, which shadows the page).
 5. **Changelog discipline:** Only edit `[Unreleased]` in `CHANGELOG.md` (short, user-facing
    lines). Never edit released sections or bump versions by hand. Internal-only PRs use the
    `no changelog` label.
