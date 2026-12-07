@@ -1019,9 +1019,11 @@ class Hub:
 
         Each task still working under the runner here is failed, and its backend
         told, best effort; nothing is raised. Queued turns stay on Docket. The drain
-        then cancels the running turns, whose cleanup finds their tasks terminal. A
-        turn claimed after this loop (claims are never refused) is failed the same
-        way by its cleanup, which reads ``_stopping``.
+        then waits for the running turns, never cancelling them (Docket's worker
+        gathers its active work): each ends when its backend answers, and finds its
+        task terminal, so its result is never applied. A turn claimed after this loop
+        (claims are never refused) and then cancelled is failed the same way by its
+        cleanup, which reads ``_stopping``.
         """
         self._stopping = True
         for task_id, runner in list(self._running.items()):

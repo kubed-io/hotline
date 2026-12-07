@@ -102,7 +102,6 @@ packages = [
   # The hotline skill's directory is data with no __init__.py; it is listed so
   # setuptools ships it without a warning.
   "kubed.hotline.plugin.skills.hotline",
-  "kubed.hotline.upstream",
 ]
 
 [tool.setuptools.package-data]
@@ -119,6 +118,12 @@ testpaths = ["tests"]
 # The repo root, so a test imports the shared fakes as ``tests.fakes`` under a bare
 # ``pytest`` too, not only ``python -m pytest``.
 pythonpath = ["."]
+# a2a-sdk (a test dependency) warns once, when imported, that its legacy tracing is
+# deprecated. Hotline never uses that tracing; only the full run hid the warning, by
+# test_a2a_conformance's importorskip importing a2a first.
+filterwarnings = [
+  "ignore:Legacy A2A tracing is deprecated:DeprecationWarning",
+]
 markers = [
   "unit: mark a test as a unit test",
   "integration: mark a test as an integration test",

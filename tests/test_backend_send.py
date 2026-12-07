@@ -6,16 +6,6 @@ from typing import Any
 
 import httpx2
 import pytest
-from mock_backends import (
-    FakeTask,
-    N8nMock,
-    OpenAIMock,
-    bearer,
-    client_for,
-    n8n_agent,
-    openai_agent,
-    text,
-)
 from pydantic import SecretStr
 
 from kubed.hotline.backends import AgentAuth
@@ -25,6 +15,16 @@ from kubed.hotline.backends.openai_responses import (
     request_body,
 )
 from kubed.hotline.domain import TaskState
+from tests.mock_backends import (
+    FakeTask,
+    N8nMock,
+    OpenAIMock,
+    bearer,
+    client_for,
+    n8n_agent,
+    openai_agent,
+    text,
+)
 
 pytestmark = pytest.mark.unit
 

@@ -15,6 +15,7 @@ from kubed.mcp.store import Store
 from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.fakes import FakeDocket, Scripted
+from tests.served import fast_polls  # noqa: F401 - a fixture every module takes by name
 
 BACKENDS: list[dict[str, Any]] = [
     {

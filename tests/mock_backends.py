@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,11 +20,11 @@ from starlette.responses import (
     StreamingResponse,
 )
 from starlette.routing import Route
-from streaming_asgi import StreamingASGITransport
 
 from kubed.hotline.backends import AgentAuth, TurnResult
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
 from kubed.hotline.domain import PendingInput, TextPart
+from tests.streaming_asgi import StreamingASGITransport
 
 
 @dataclass
@@ -245,6 +247,14 @@ class OpenAIMock(_Mock):
         self.require_auth = require_auth
         self.stuck = stuck
         self.arrived = anyio.Event()
+        # An input of "gated" waits on ``gate`` and is counted in ``waiting`` while it
+        # does: a test holds a turn running until it sets ``gate``. An anyio Event
+        # can't be reset, so once ``gate`` is set every later "gated" input passes
+        # straight through.
+        self.gate = anyio.Event()
+        self.waiting = 0
+        self.released = False
+        self._held: set[anyio.CancelScope] = set()
         self.closed = False
         self.cancelled: list[str] = []
         self._chain: dict[str, int] = {}
@@ -266,12 +276,38 @@ class OpenAIMock(_Mock):
             return _error(401, "invalid_api_key")
         return None
 
+    @contextmanager
+    def _holding(self) -> Iterator[anyio.CancelScope]:
+        """A handler held until the client goes away or ``release()`` lets it go."""
+        scope = anyio.CancelScope()
+        if self.released:
+            scope.cancel()
+        self._held.add(scope)
+        try:
+            with scope:
+                yield scope
+        finally:
+            self._held.discard(scope)
+
+    def release(self) -> None:
+        """Lets every held handler go, at a test's end, so the server's teardown
+        isn't left waiting on a turn: sets ``gate``, ends a ``hang`` or a slow
+        cancel (each then answers as it would have), and answers a ``stuck`` poll
+        ``completed``. It records no cancel and never sets ``closed``: those stay
+        what the client did."""
+        self.released = True
+        self.gate.set()
+        for scope in list(self._held):
+            scope.cancel()
+
     async def _hang(self) -> None:
         self.arrived.set()
-        try:
-            await anyio.sleep_forever()
-        finally:
-            self.closed = True
+        with self._holding() as held:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                if not held.cancel_called:
+                    self.closed = True
 
     async def _responses(self, request: Request) -> Response:
         body = await self._seen(request)
@@ -296,6 +332,13 @@ class OpenAIMock(_Mock):
             return _error(404, "conversation_not_found")
         response_id = self._next_id()
         self._chain[response_id] = self._chain.get(previous, 0) + 1
+        if given == "gated":
+            self.waiting += 1
+            try:
+                with self._holding():
+                    await self.gate.wait()
+            finally:
+                self.waiting -= 1
         if body.get("stream") is True:
             return StreamingResponse(
                 self._stream(response_id, given), media_type="text/event-stream"
@@ -387,7 +430,7 @@ class OpenAIMock(_Mock):
         if response_id not in self._polls:
             return _error(404, "response_not_found")
         self._polls[response_id] += 1
-        if self.stuck or self._polls[response_id] == 1:
+        if (self.stuck and not self.released) or self._polls[response_id] == 1:
             return JSONResponse(_response(response_id, [], "in_progress"))
         return JSONResponse(_response(response_id, [_message("done")]))
 
@@ -400,5 +443,6 @@ class OpenAIMock(_Mock):
         if response_id == "resp_405":
             return PlainTextResponse("Method Not Allowed", 405)
         if response_id == "resp_slow":
-            await anyio.sleep_forever()
+            with self._holding():
+                await anyio.sleep_forever()
         return JSONResponse(_response(response_id, [], "cancelled"))

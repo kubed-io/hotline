@@ -207,3 +207,23 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
     (wheel,) = tmp_path.glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
         assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in archive.namelist()
+
+
+def test_the_stand_in_package_is_gone() -> None:
+    """No Python source is left; a git-ignored ``__pycache__`` may be."""
+    assert not list((REPO / "kubed" / "hotline" / "upstream").rglob("*.py"))
+
+
+def test_ci_lints_the_openapi_document() -> None:
+    """HTTP-3: a dropped lint step, a gate that ignores it, or a trigger that
+    skips a change to the document or its rules goes red here."""
+    spec = yaml.safe_load(TEST_WORKFLOW.read_text(encoding="utf-8"))
+    jobs = spec["jobs"]
+    lint = "@redocly/cli@2 lint --config redocly.yaml generated/openapi.yaml"
+    runs = [step.get("run", "") for step in jobs["openapi"]["steps"]]
+    assert any(lint in run for run in runs), "no openapi step runs the lint"
+    assert "openapi" in jobs["results"]["needs"], "Test results does not need openapi"
+    triggers = spec.get("on", spec.get(True))
+    paths = set(triggers["push"]["paths"])
+    for watched in ("redocly.yaml", "generated/**"):
+        assert watched in paths, f"the push trigger does not watch {watched}"

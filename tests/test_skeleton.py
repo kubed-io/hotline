@@ -180,6 +180,13 @@ async def test_health_reports_what_each_component_reports(http) -> None:
     assert "store" in body["components"], "kubed-mcp's own report"
 
 
+async def test_health_reports_the_store_engine(http) -> None:
+    """With no ``store`` section the engine is memory, and ``/health`` says so: what
+    an operator checks for a replica wrongly run on it (STA-15, HTTP-1)."""
+    body = (await http.get("/health")).json()
+    assert body["components"]["store"] == {"engine": "memory", "prefix": "hotline"}
+
+
 async def test_health_keys_each_agent_by_its_address() -> None:
     """Two agents named alike in two namespaces are two reports (MAIL-2)."""
     import httpx2
@@ -235,7 +242,6 @@ def test_every_blank_names_its_rows_and_its_issue() -> None:
     unnamed = [
         f"{path.relative_to(PACKAGE)}:{number}"
         for path in PACKAGE.rglob("*.py")
-        if "upstream" not in path.parts
         for number, line in enumerate(path.read_text().splitlines(), 1)
         if (found := blank.search(line)) and not named.search(found.group(1))
     ]

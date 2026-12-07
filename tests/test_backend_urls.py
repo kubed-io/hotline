@@ -7,11 +7,11 @@ from typing import Any
 
 import httpx2
 import pytest
-from mock_backends import FakeTask, n8n_agent, openai_agent
 
 from kubed.hotline.backends import openai_responses
 from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.domain import PendingInput, TaskState
+from tests.mock_backends import FakeTask, n8n_agent, openai_agent
 
 pytestmark = pytest.mark.unit
 
