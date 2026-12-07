@@ -30,6 +30,7 @@ from .errors import (
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
+    TaskTerminal,
     UnknownAgent,
     Words,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "TaskQuery",
     "TaskRecord",
     "TaskState",
+    "TaskTerminal",
     "TextPart",
     "UnknownAgent",
     "Words",

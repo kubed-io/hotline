@@ -116,6 +116,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
 - **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
 - **A hub text that names an argument or a tool is a template:** `HotlineError.worded(template, **values)` with `Words`' placeholders, never an f-string. `str()` is MCP's words, and each door renders its own (`a2a.errors.WORDS`). A client's id is a value, never part of the template.
+- **A message to a terminal task is `TaskTerminal`** (-32004 on A2A). A `submitted` or `working` task stays `TaskNotAcceptingInput` (-32602).
 - **A2A reads only the caller's agent:** `caller.agent_of(request, default=A2A_ANONYMOUS)`. No other Hotline header is read or refused on A2A, which routes by its URL.
 - **A client's task or context id is checked with `records.is_key_safe` before the store is asked.** One no key can hold is not found, never a store `ValueError`.
 - **On the A2A wire an empty string is unset**, as protobuf's default is: `contextId`, `taskId`, a decision's `message`.

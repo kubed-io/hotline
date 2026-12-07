@@ -61,6 +61,7 @@ from ..domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    TaskTerminal,
     TextPart,
     new_id,
     utc_now,
@@ -150,7 +151,8 @@ NO_CONTEXT = (
 
 
 def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
-    return TaskNotAcceptingInput.worded(
+    refusal = TaskTerminal if record.state in TERMINAL_STATES else TaskNotAcceptingInput
+    return refusal.worded(
         NO_INPUT,
         task=record.task_id,
         state=f"{record.state}",

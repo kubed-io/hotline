@@ -116,6 +116,10 @@ class TaskNotAcceptingInput(HotlineError):
     """The task is terminal or working, so it takes no message and no decision."""
 
 
+class TaskTerminal(TaskNotAcceptingInput):
+    """The task is terminal: it will never take input again."""
+
+
 class DecisionRequired(HotlineError):
     """The task waits on a pending input, so it takes only a decision."""
 

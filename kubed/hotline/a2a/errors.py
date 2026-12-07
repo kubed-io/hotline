@@ -21,6 +21,7 @@ from ..domain import (
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
+    TaskTerminal,
     UnknownAgent,
     Words,
 )
@@ -71,6 +72,7 @@ CODES: tuple[tuple[type[HotlineError], int], ...] = (
     (AgentOffline, INVALID_PARAMS),
     (ContextNotFound, INVALID_PARAMS),
     (ContextBusy, INVALID_PARAMS),
+    (TaskTerminal, UNSUPPORTED_OPERATION),
     (TaskNotAcceptingInput, INVALID_PARAMS),
     (DecisionRequired, INVALID_PARAMS),
     (InvalidRequest, INVALID_PARAMS),

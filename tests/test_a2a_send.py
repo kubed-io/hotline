@@ -21,6 +21,7 @@ from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import completed, pending, wire
+from tests.test_hub_cancel import held
 
 pytestmark = pytest.mark.unit
 
@@ -279,6 +280,25 @@ async def test_a_decision_part_answers(
 
 
 # --- Conversations ---
+
+
+async def test_a_message_to_a_finished_task_is_32004(
+    http, hub, docket, scripted, records
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed("hi")]
+    done = task_in(await rpc(http, "SendMessage", message()))
+    added = len(docket.added)
+    params = message(taskId=done["id"])
+    assert error_of(await rpc(http, "SendMessage", params)) == (
+        -32004,
+        f"Task '{done['id']}' is completed and takes no input. "
+        f"Send with message.contextId '{done['contextId']}' to start a new turn.",
+    )
+    await held(records, done["id"], "mcp:x")
+    code, _ = error_of(await rpc(http, "SendMessage", params))
+    assert code == -32602
+    assert len(docket.added) == added
 
 
 async def test_context_id_continues_and_an_unknown_context_is_32602(

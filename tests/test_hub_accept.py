@@ -14,6 +14,7 @@ import pytest
 from kubed.mcp.store import StoreConflict
 
 from kubed.hotline.domain import (
+    TERMINAL_STATES,
     AgentOffline,
     ContextBusy,
     ContextNotFound,
@@ -30,6 +31,7 @@ from kubed.hotline.domain import (
     TaskQuery,
     TaskRecord,
     TaskState,
+    TaskTerminal,
     TextPart,
     UnknownAgent,
     new_id,
@@ -253,6 +255,33 @@ async def test_a_terminal_or_working_task_takes_no_input(
         f"Task 'tsk_x' is {now.value} and takes no input. "
         "Send with context_id='ctx_1' to start a new turn."
     )
+
+
+@pytest.mark.parametrize("now", sorted(TERMINAL_STATES, key=str))
+async def test_a_message_to_a_finished_task_is_task_terminal(
+    hub, records, now: TaskState
+) -> None:
+    await records.create(task(state=now))
+    with pytest.raises(TaskTerminal) as refused:
+        await hub.accept(
+            "alice",
+            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+        )
+    assert isinstance(refused.value, TaskNotAcceptingInput)
+    assert str(refused.value) == (
+        f"Task 'tsk_x' is {now.value} and takes no input. "
+        "Send with context_id='ctx_1' to start a new turn."
+    )
+
+
+async def test_a_message_to_a_working_task_is_not_terminal(hub, records) -> None:
+    await records.create(task(state=TaskState.WORKING))
+    with pytest.raises(TaskNotAcceptingInput) as refused:
+        await hub.accept(
+            "alice",
+            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+        )
+    assert not isinstance(refused.value, TaskTerminal)
 
 
 async def test_input_required_needs_a_decision(hub, records) -> None:
