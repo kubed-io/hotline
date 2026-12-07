@@ -36,8 +36,9 @@ path:
 
 ## The wiki is generated
 
-`scripts/generate_wiki.py` renders reference pages in-process from the live server
-(`Tools.md` from `create_app()`), so the wiki never drifts from what actually ships:
+`scripts/generate_wiki.py` is a thin wrapper over `kubed.mcp.docs`. It renders the `Tools`,
+`Configuration` and `Endpoints` pages from the live server, with one `--check` for all three,
+so the wiki never drifts from what actually ships:
 
 ```bash
 python scripts/generate_wiki.py            # write the pages

@@ -136,7 +136,7 @@ In Kubernetes, beside a Service named `redis`, set `enableServiceLinks: false`, 
 
 | Looking for… | Go here |
 |---|---|
-| Full manual & generated tool reference | [Hotline Wiki](https://github.com/kubed-io/hotline/wiki) · [Tools](https://github.com/kubed-io/hotline/wiki/Tools) |
+| Full manual & generated tool reference | [Hotline Wiki](https://github.com/kubed-io/hotline/wiki) · [Tools](https://github.com/kubed-io/hotline/wiki/Tools) · [Configuration](https://github.com/kubed-io/hotline/wiki/Configuration) · [Endpoints](https://github.com/kubed-io/hotline/wiki/Endpoints) |
 | System design, backends & protocol mapping | [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) |
 | Local setup, tests, CI gates & changelog rules | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Architectural invariants & agent notes | [AGENTS.md](AGENTS.md) |
