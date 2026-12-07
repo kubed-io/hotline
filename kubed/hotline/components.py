@@ -142,15 +142,17 @@ class McpComponent(Component):
 
 
 class MembersComponent(Component):
-    """The members' directory (CFG-13): its config section now, its wiring later."""
+    """The members' directory (CFG-13): its config section and its control plane."""
 
     section = MembersSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .http import members
         from .hub import MemberRecords, Members
 
         mcp.singleton(MemberRecords)
         mcp.singleton(Members)
+        members.register(mcp)
 
 
 class TasksComponent(Component):
