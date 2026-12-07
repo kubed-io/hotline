@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from kubed.hotline.domain import (
+    Joined,
     MemberRecord,
     hash_token,
     new_id,
@@ -37,6 +38,14 @@ def member(**overrides: Any) -> MemberRecord:
         "updated_at": now,
     }
     return MemberRecord(**{**fields, **overrides})
+
+
+async def live(members: MemberRecords, count: int) -> list[str]:
+    """Keys that have records: a claim by a key with none can be taken over."""
+    made = [member() for _ in range(count)]
+    for m in made:
+        await members.write(m)
+    return [m.member_key for m in made]
 
 
 async def test_write_get_and_ttl(state) -> None:
@@ -78,9 +87,9 @@ async def test_drop_presence(members) -> None:
 
 
 async def test_claim_name_gives_one_key(members) -> None:
-    k1, k2 = new_id("mbr"), new_id("mbr")
-    assert await members.claim_name("ops", "a", k1, takeover=False) == k1
-    assert await members.claim_name("ops", "a", k2, takeover=False) == k1
+    k1, k2 = await live(members, 2)
+    assert await members.claim_name("ops", "a", k1) == k1
+    assert await members.claim_name("ops", "a", k2) == k1
     assert await members.key_of("ops", "a") == k1
     await members.release_name("ops", "a", k2)
     assert await members.key_of("ops", "a") == k1
@@ -91,11 +100,9 @@ async def test_claim_name_gives_one_key(members) -> None:
 
 @pytest.mark.usefixtures("racy")
 async def test_two_joins_of_one_name_make_one_key(members) -> None:
-    keys = [new_id("mbr") for _ in range(20)]
+    keys = await live(members, 20)
     async with asyncio.timeout(ENDS):
-        got = await asyncio.gather(
-            *(members.claim_name("ops", "a", k, takeover=True) for k in keys)
-        )
+        got = await asyncio.gather(*(members.claim_name("ops", "a", k) for k in keys))
     assert len(set(got)) == 1
     assert got[0] in keys
     assert await members.key_of("ops", "a") == got[0]
@@ -103,7 +110,7 @@ async def test_two_joins_of_one_name_make_one_key(members) -> None:
 
 @pytest.mark.usefixtures("racy")
 async def test_claim_member_id_is_one_holder_too(members) -> None:
-    keys = [new_id("mbr") for _ in range(20)]
+    keys = await live(members, 20)
     async with asyncio.timeout(ENDS):
         got = await asyncio.gather(
             *(members.claim_member_id("claude:s1", k) for k in keys)
@@ -187,3 +194,61 @@ def test_token_helpers() -> None:
 
 def test_no_module_lists_keys() -> None:
     assert "keys(" not in Path(module.__file__).read_text()
+
+
+async def test_a_claim_by_a_new_key_takes_over_a_dead_holder(members) -> None:
+    dead, new = new_id("mbr"), new_id("mbr")
+    assert await members.claim_name("ops", "a", dead) == dead  # no record for it
+    assert await members.claim_name("ops", "a", new) == new
+    assert await members.key_of("ops", "a") == new
+    assert await members.claim_member_id("claude:s", dead) == dead
+    assert await members.claim_member_id("claude:s", new) == new
+
+
+async def test_a_live_holder_keeps_its_claim(members) -> None:
+    live = member()
+    await members.write(live)
+    assert await members.claim_name("ops", "a", live.member_key) == live.member_key
+    assert await members.claim_name("ops", "a", new_id("mbr")) == live.member_key
+
+
+async def test_refresh_keeps_claims_and_the_roster_past_their_ttl(state) -> None:
+    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    members = await app.resolve(MemberRecords)
+    m = member(member_id="claude:s1")
+    await members.write(m)
+    await members.claim_name(m.namespace, m.name, m.member_key)
+    await members.claim_member_id("claude:s1", m.member_key)
+    await members.index(m.member_key)
+    async with asyncio.timeout(ENDS):
+        for _ in range(4):  # 4 x 0.7s: past the 2 s the claims were first written for
+            await asyncio.sleep(0.7)
+            await members.write(m)
+            await members.refresh(m)
+    assert await members.key_of("ops", "a") == m.member_key
+    assert await members.key_of_member_id("claude:s1") == m.member_key
+    assert await members.listing() == [m.member_key]
+
+
+async def test_refresh_never_takes_a_claim_another_key_holds(members) -> None:
+    holder, other = member(member_id="claude:s1"), member()
+    await members.write(holder)
+    await members.claim_name("ops", "a", holder.member_key)
+    await members.claim_member_id("claude:s1", holder.member_key)
+    await members.refresh(other.model_copy(update={"member_id": "claude:s1"}))
+    assert await members.key_of("ops", "a") == holder.member_key
+    assert await members.key_of_member_id("claude:s1") == holder.member_key
+    assert await members.listing() == [other.member_key]  # a roster entry only
+
+
+async def test_refresh_does_not_make_a_claim_that_is_gone(members) -> None:
+    m = member()
+    await members.refresh(m)
+    assert await members.key_of("ops", "a") is None
+
+
+def test_joined_hides_its_token() -> None:
+    joined = Joined(member_key="mbr_1", member_token="mtk_secret", address="ops/a")
+    assert "mtk_" not in repr(joined)
+    assert "mtk_" not in str(joined)
+    assert joined.member_token == "mtk_secret"

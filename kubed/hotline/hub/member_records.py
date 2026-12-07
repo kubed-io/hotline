@@ -90,18 +90,60 @@ class MemberRecords:
         return None if result is None else seen[0]
 
     async def _claim(self, claim: str, key: str) -> str:
+        """Writes the claim for ``key`` and returns the holder's key. The same key
+        again re-writes it, which refreshes its TTL. A holder whose record is gone is
+        replaced, by a compare-and-set that swaps only while the claim still names
+        that dead key (keys are never reused, so it cannot revive)."""
+        ttl = self._record_ttl
         seen: list[str] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
-            if stored is None:
+            if stored is None or stored["key"] == key:
                 seen.append(key)
                 return {"key": key}
             seen.append(stored["key"])
             return Store.KEEP
 
-        await self._store.update(claim, write, create=True, ttl=self._record_ttl)
+        await self._store.update(claim, write, create=True, ttl=ttl)
+        holder = seen[0]
+        if holder == key or await self._store.get(member_key_of(holder)) is not None:
+            return holder
+
+        def take(stored: Any) -> Any:
+            seen.clear()
+            if stored is None or stored["key"] == holder:
+                seen.append(key)
+                return {"key": key}
+            seen.append(stored["key"])
+            return Store.KEEP
+
+        await self._store.update(claim, take, create=True, ttl=ttl)
         return seen[0]
+
+    async def _renew(self, claim: str, key: str) -> None:
+        """Re-writes the claim with a fresh TTL, only while it still holds ``key``."""
+
+        def write(stored: Any) -> Any:
+            return {"key": key} if stored["key"] == key else Store.KEEP
+
+        await self._store.update(claim, write, ttl=self._record_ttl)
+
+    async def refresh(self, record: MemberRecord) -> None:
+        """Gives the record's name claim, its id claim (when it has a ``member_id``)
+        and its roster entry a fresh TTL, so they live as long as the record does.
+        A claim another key holds is never taken. Heartbeat, register and leave call
+        this after they write the record."""
+        key = record.member_key
+        await self._renew(name_key(record.namespace, record.name), key)
+        if record.member_id is not None:
+            await self._renew(member_id_key(record.member_id), key)
+
+        def write(index: Any) -> list[str]:
+            index = index or []
+            return index if key in index else [key, *index][:MEMBER_INDEX_MAX]
+
+        await self._store.update(INDEX, write, create=True, ttl=self._record_ttl)
 
     async def _release(self, claim: str, key: str) -> None:
         def write(stored: Any) -> Any:
@@ -117,13 +159,10 @@ class MemberRecords:
         value = await self._store.get(member_id_key(member_id))
         return None if value is None else value["key"]
 
-    async def claim_name(
-        self, namespace: str, name: str, key: str, *, takeover: bool
-    ) -> str:
-        """Writes the claim when none exists; returns the key that holds it after.
-        Another holder's key is returned either way and nothing is written: with
-        ``takeover`` the caller reuses that key, without it the caller refuses."""
-        del takeover  # the caller decides what the holder's key means
+    async def claim_name(self, namespace: str, name: str, key: str) -> str:
+        """Writes the claim when none exists, or its holder's record is gone; returns
+        the key that holds it after. A live holder's key is returned and nothing is
+        written: the caller reuses it or refuses."""
         return await self._claim(name_key(namespace, name), key)
 
     async def release_name(self, namespace: str, name: str, key: str) -> None:

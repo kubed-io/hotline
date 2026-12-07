@@ -40,7 +40,7 @@ class Joined(BaseModel):
     """What a register or join answers: the key, the token (once) and the address."""
 
     member_key: str
-    member_token: str
+    member_token: str = Field(repr=False)
     address: str
 
 
