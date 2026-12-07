@@ -7,7 +7,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from kubed.mcp.store import Store, StoreConflict
+from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 from pydantic import ValidationError
 
 from kubed.hotline.domain import (
@@ -21,11 +21,17 @@ from kubed.hotline.domain import (
     slug_of,
 )
 from kubed.hotline.hub import MemberRecords, Members
+from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 
 pytestmark = pytest.mark.unit
 
 ENDS = 5.0
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(members_module, "BACKOFF", (0,) * members_module.ATTEMPTS)
 
 
 @pytest.fixture
@@ -689,3 +695,108 @@ async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> No
         (await service.find("ops", "b")).record.member_key,
     ]
     assert dead.member_key not in await records.listing()
+
+
+async def test_a_join_of_the_old_name_inside_a_rename_is_refused_not_taken(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+    seen: dict[str, Any] = {}
+
+    async def joiner() -> None:
+        # The record already says "new"; the claim on "old" is not yet released.
+        try:
+            await service.register(join("old"))
+        except StoreConflict as lost:
+            seen["error"] = lost
+
+    around(members, "release_name", joiner)
+    renamed = await service.register(session(alias="new"))
+    assert isinstance(seen.get("error"), StoreConflict)
+    record = await members.get(renamed.member_key)
+    assert record is not None
+    assert (record.name, record.member_id, record.joined) == (
+        "new",
+        "claude:s1",
+        False,
+    )
+    # the rename finished: "old" is free, and a join of it makes a key of its own
+    assert await members.key_of("ops", "old") is None
+    later = await service.register(join("old"))
+    assert later.member_key != renamed.member_key
+
+
+async def test_a_failed_release_of_the_old_name_is_retried_not_reported(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+    real = members.release_name
+    failures: list[int] = []
+
+    async def flaky(*args: Any, **kw: Any) -> Any:
+        if not failures:
+            failures.append(1)
+            raise StoreConflict("lost")
+        return await real(*args, **kw)
+
+    members.release_name = flaky  # type: ignore[method-assign]
+    renamed = await service.register(session(alias="new"))
+    assert renamed.address == "ops/new"
+    assert await members.key_of("ops", "old") is None
+    later = await service.register(join("old"))
+    assert later.member_key != renamed.member_key
+
+
+async def test_a_rename_that_cannot_release_never_reports_success(
+    service, members
+) -> None:
+    await service.register(session(alias="old"))
+
+    async def broken(*args: Any, **kw: Any) -> Any:
+        raise StoreConflict("lost")
+
+    members.release_name = broken  # type: ignore[method-assign]
+    with pytest.raises(StoreConflict):
+        await service.register(session(alias="new"))
+
+
+async def test_a_register_whose_final_write_fails_leaves_no_record_or_claim(
+    service, members
+) -> None:
+    written = spy_writes(members)
+    real = members.update
+
+    async def down(*args: Any, **kw: Any) -> Any:
+        raise StoreUnavailable("down")
+
+    members.update = down  # type: ignore[method-assign]
+    with pytest.raises(StoreUnavailable):
+        await service.register(session("claude:m2", alias="m2"))
+    members.update = real  # type: ignore[method-assign]
+    assert written
+    await losers_leave_nothing(members, written, "")
+    assert await members.key_of("ops", "m2") is None
+    assert await members.key_of_member_id("claude:m2") is None
+    assert (await service.register(session("claude:m2", alias="m2"))).address == (
+        "ops/m2"
+    )
+
+
+async def test_a_stale_bind_does_not_lock_the_session_out(service, members) -> None:
+    job = await service.register(join())
+    await service.heartbeat(
+        job.member_key, job.member_token, Heartbeat(member_id="claude:x")
+    )
+
+    async def takeover() -> None:
+        await service.register(join())
+
+    # A takeover join lands inside a heartbeat that re-binds the id it already had.
+    around(members, "claim_member_id", takeover)
+    with pytest.raises(MemberForbidden):
+        await service.heartbeat(
+            job.member_key, job.member_token, Heartbeat(member_id="claude:x")
+        )
+    assert await members.key_of_member_id("claude:x") is None
+    got = await service.register(session("claude:x", title="Work"))
+    assert got.address == "ops/work"
