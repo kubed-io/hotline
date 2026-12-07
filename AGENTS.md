@@ -150,6 +150,6 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`Members` refuses a key that isn't `mbr_` plus 32 hex digits** (a `MemberNotFound`, a fixed 404) before any store call. Front doors hold no key rule.
 - **`main.cli` is a dispatcher:** `hotline member …` goes to `member_cli.run`, because a kubed-mcp `Command` cannot take its own arguments (0.10.2). Everything else is the `Cli`. kubed-io/quick-mcp#170 asks upstream for it; when that ships the dispatcher is deleted and `member` becomes a real command.
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(members=False)`.
-- **A send to a member is refused in `Hub._refuse_member`** until #15 serves mail.
+- **A send to a member is mail:** `Hub` arms the `expire:` timer, records the task (with its `box`), calls `Inbox.send`, then replaces the timer with the message id. `Mail` owns the Inbox and the `expire:` timer; no store key starts with `inbox:`. A mail task never runs a turn.
 - **Direct-store mode refuses a memory store:** its members would die with the process. It loads the server's own config (`CONFIG_FILE`, or the same environment), or it doesn't know the configured agents or the member TTLs; `Directory` also hides a member under a configured agent's address, so a stray record never shadows it.
 - **A presence carries the token hash that set it** (MBR-15). `set_presence` and `drop_presence` act only on a presence holding the caller's hash; only a join or a registration (`takeover=True`) writes over another's.
