@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from kubed.mcp import Component
 from pydantic import BaseModel
 
-from .config import A2ASettings, HotlineConfig, HubSettings, display
+from .config import A2ASettings, HotlineConfig, HubSettings, MembersSettings, display
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -139,6 +139,16 @@ class McpComponent(Component):
         mcp.add_middleware(HotlineVisibility(lambda: mcp.resolve(Directory)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
+
+
+class MembersComponent(Component):
+    """The members' directory (CFG-13): its config section now, its wiring later."""
+
+    section = MembersSettings
+
+    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        # Nothing yet: Task 3 registers the Members service here.
+        pass
 
 
 class TasksComponent(Component):

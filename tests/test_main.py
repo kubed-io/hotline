@@ -28,6 +28,7 @@ def test_schema_prints_the_composed_config(capsys) -> None:
         "server",
         "hub",
         "a2a",
+        "members",
         "telemetry",
         "delivery",
         "logging",

@@ -440,6 +440,68 @@
       "title": "LoggingSettings",
       "type": "object"
     },
+    "MembersSettings": {
+      "additionalProperties": false,
+      "description": "How long a member's presence and records live (CFG-13).",
+      "properties": {
+        "ttl": {
+          "arg": "--members-ttl",
+          "default": 300,
+          "description": "Seconds a member's presence lasts after its last heartbeat.",
+          "env": "MEMBERS_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Ttl",
+          "type": "integer"
+        },
+        "join_ttl": {
+          "arg": "--members-join-ttl",
+          "default": 3600,
+          "description": "Seconds a joined member's record is kept after its last write.",
+          "env": "MEMBERS_JOIN_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Join Ttl",
+          "type": "integer"
+        },
+        "undelivered_ttl": {
+          "arg": "--members-undelivered-ttl",
+          "default": 43200,
+          "description": "Seconds a record to an unreachable member is kept; less than hub.task_ttl.",
+          "env": "MEMBERS_UNDELIVERED_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Undelivered Ttl",
+          "type": "integer"
+        },
+        "namespaces": {
+          "arg": "--members-namespaces",
+          "description": "The listed namespaces, as a YAML list or a JSON array.",
+          "env": "MEMBERS_NAMESPACES",
+          "items": {
+            "$ref": "#/$defs/NamespaceEntry"
+          },
+          "title": "Namespaces",
+          "type": "array"
+        }
+      },
+      "title": "MembersSettings",
+      "type": "object"
+    },
+    "NamespaceEntry": {
+      "additionalProperties": false,
+      "description": "One listed namespace of ``members.namespaces``.",
+      "properties": {
+        "name": {
+          "description": "The namespace's name, a slug.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NamespaceEntry",
+      "type": "object"
+    },
     "OpenAIResponsesConfig": {
       "additionalProperties": false,
       "description": "A connection to a Responses endpoint. An agent may set its own ``model`` and\n``body``.",
@@ -812,6 +874,9 @@
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
+    },
+    "members": {
+      "$ref": "#/$defs/MembersSettings"
     }
   },
   "title": "Config",

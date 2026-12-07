@@ -670,6 +670,14 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
+        members:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Members
         TasksComponent:
           anyOf:
           - additionalProperties: true

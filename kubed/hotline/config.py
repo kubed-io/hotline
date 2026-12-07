@@ -18,9 +18,10 @@ from typing import Any
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
+from .backends.base import SLUG
 
 
 def address(value: str) -> tuple[str, str]:
@@ -116,6 +117,62 @@ class A2ASettings(BaseModel):
     )
 
 
+class NamespaceEntry(BaseModel):
+    """One listed namespace of ``members.namespaces``."""
+
+    model_config = STRICT
+
+    name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
+
+
+@config("members")
+class MembersSettings(BaseModel):
+    """How long a member's presence and records live (CFG-13)."""
+
+    # The rest of CFG-13 (bus_ingress, namespaces[].mailbox and .wake, the wake
+    # webhook) lands in #15 and #16, when they read it.
+
+    model_config = STRICT
+
+    ttl: int = Item(
+        300,
+        gt=0,
+        doc="Seconds a member's presence lasts after its last heartbeat.",
+        env="MEMBERS_TTL",
+        arg="--members-ttl",
+    )
+    join_ttl: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a joined member's record is kept after its last write.",
+        env="MEMBERS_JOIN_TTL",
+        arg="--members-join-ttl",
+    )
+    undelivered_ttl: int = Item(
+        43200,
+        gt=0,
+        doc="Seconds a record to an unreachable member is kept; less than "
+        "hub.task_ttl.",
+        env="MEMBERS_UNDELIVERED_TTL",
+        arg="--members-undelivered-ttl",
+    )
+    namespaces: list[NamespaceEntry] = Item(
+        default_factory=list,
+        doc="The listed namespaces, as a YAML list or a JSON array.",
+        env="MEMBERS_NAMESPACES",
+        arg="--members-namespaces",
+    )
+
+    @model_validator(mode="after")
+    def _namespace_names_are_unique(self) -> MembersSettings:
+        seen: set[str] = set()
+        for entry in self.namespaces:
+            if entry.name in seen:
+                raise ValueError(f"two namespaces are named {entry.name}")
+            seen.add(entry.name)
+        return self
+
+
 def _backend_entry() -> Any:
     """What one entry of ``backends`` is: the ``config`` of whichever installed
     backend its ``kind`` names, so each kind's own fields are validated and in the
@@ -184,4 +241,17 @@ class HotlineConfig(BaseModel):
             (agent.namespace, agent.name) for agent in self.agents
         }:
             raise ValueError("a2a.default_agent names no configured agent")
+        return self
+
+    @model_validator(mode="after")
+    def _undelivered_ttl_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-13: both sections are fields only on the composed config."""
+        members = getattr(self, "members", None)
+        hub = getattr(self, "hub", None)
+        if (
+            members is not None
+            and hub is not None
+            and members.undelivered_ttl >= hub.task_ttl
+        ):
+            raise ValueError("members.undelivered_ttl must be less than hub.task_ttl")
         return self

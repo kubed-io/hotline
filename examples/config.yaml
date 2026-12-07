@@ -18,6 +18,13 @@ a2a:
   public_url: https://hotline.example.com
   # default_agent: assistant   # or namespace/name; the sole agent when unset
 
+members:
+  ttl: 300               # seconds a member's presence lasts after its last heartbeat
+  join_ttl: 3600         # seconds a joined member's record is kept
+  undelivered_ttl: 43200 # seconds a record to an unreachable member is kept (< hub.task_ttl)
+  namespaces:
+  - name: ops
+
 # store: {engine: memory}   # or redis, with a redis: section
 
 # Connections. One entry serves every agent that names it; a {key} in a URL is filled

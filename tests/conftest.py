@@ -74,9 +74,15 @@ def engine(request) -> dict[str, Any]:
 
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
-    def build(**hub: Any):
+    def build(members: dict[str, Any] | None = None, **hub: Any):
         return create_app(
-            {**engine, "hub": hub, "backends": BACKENDS, "agents": AGENTS}
+            {
+                **engine,
+                "hub": hub,
+                "members": members or {},
+                "backends": BACKENDS,
+                "agents": AGENTS,
+            }
         )
 
     return build
