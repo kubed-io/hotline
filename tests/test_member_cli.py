@@ -27,6 +27,7 @@ from kubed.hotline.member_cli import run
 
 pytestmark = pytest.mark.unit
 
+ENDS = 10.0
 OFF = "the member's token is not current: its name may have been taken over"
 
 
@@ -40,11 +41,18 @@ class Loop:
         self._thread.start()
 
     def call(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(ENDS)
 
     def close(self) -> None:
+        async def cancel() -> None:
+            others = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in others:
+                task.cancel()
+            await asyncio.gather(*others, return_exceptions=True)
+
+        self.call(cancel())
         self.loop.call_soon_threadsafe(self.loop.stop)
-        self._thread.join()
+        self._thread.join(ENDS)
         self.loop.close()
 
 
@@ -83,7 +91,7 @@ class OnLoop:
         async def call(*args: Any) -> Any:
             return await asyncio.wrap_future(
                 asyncio.run_coroutine_threadsafe(method(*args), self._loop.loop)
-            )
+            )  # bounded by the caller's own run
 
         return call
 
@@ -341,21 +349,27 @@ def test_direct_mode_over_redis(capsys) -> None:
         "REDIS_PORT": os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379",
         "STORE_PREFIX": prefix,
     }
-    assert run(["join", "--namespace", "ns", "--name", "a"], env) == 0
+    argv = ["join", "--namespace", "ns", "--name", "a", "--label", "role=code"]
+    assert run(argv, env) == 0
     got = lines(capsys.readouterr().out)
     mine = env | {
         "HOTLINE_MEMBER_KEY": got["HOTLINE_MEMBER_KEY"],
         "HOTLINE_MEMBER_TOKEN": got["HOTLINE_MEMBER_TOKEN"],
     }
-    assert run(["heartbeat"], mine) == 0
-    assert run(["leave"], mine) == 0
     app = create_app(
         {
             "store": {"engine": "redis", "prefix": prefix},
             "redis": {"host": env["REDIS_HOST"], "port": int(env["REDIS_PORT"])},
         }
     )
-    assert asyncio.run(app.resolve(Members)) is not None
+    members = asyncio.run(app.resolve(Members))
+    found = asyncio.run(members.find("ns", "a"))
+    assert found is not None
+    assert found.record.member_key == got["HOTLINE_MEMBER_KEY"]
+    assert found.record.labels == {"role": "code"}
+    assert found.record.namespace == "ns"
+    assert run(["heartbeat"], mine) == 0
+    assert run(["leave"], mine) == 0
 
 
 def test_the_dispatcher_sends_member_here_and_the_rest_to_the_server(capsys) -> None:
@@ -372,3 +386,69 @@ def test_direct_mode_loads_the_config_from_the_environment(capsys) -> None:
     err = capsys.readouterr().err
     assert err.startswith("hotline member: ") and "Traceback" not in err
     assert "127.0.0.1" not in err
+
+
+def test_a_bad_env_file_fails_before_any_register_call(
+    setup: Setup, tmp_path: Path, capsys
+) -> None:
+    calls: list[str] = []
+
+    class Counting(SyncASGI):
+        def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+            calls.append(request.url.path)
+            return super().handle_request(request)
+
+    def factory(**kw: Any) -> httpx2.Client:
+        return httpx2.Client(transport=Counting(setup.asgi, setup.loop), **kw)
+
+    bad = tmp_path / "missing-dir" / "job.env"
+    argv = ["join", "--namespace", "ns", "--name", "a", "--env-file", str(bad)]
+    env = {"HOTLINE_URL": "http://test"}
+    assert run(argv, env, client_factory=factory) == 1
+    captured = capsys.readouterr()
+    assert "HOTLINE_MEMBER=" not in captured.out
+    assert calls == []
+    assert setup.agent("a") is None
+
+
+def test_an_existing_env_file_ends_up_0600(setup: Setup, tmp_path: Path) -> None:
+    path = tmp_path / "job.env"
+    path.write_text("A=1\n")
+    path.chmod(0o644)
+    argv = ["join", "--namespace", "ns", "--name", "a", "--env-file", str(path)]
+    assert setup.cli(argv, setup.env()) == 0
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "HOTLINE_MEMBER_TOKEN=" in path.read_text()
+
+
+def test_a_symlinked_env_file_is_refused(setup: Setup, tmp_path: Path, capsys) -> None:
+    target = tmp_path / "target.env"
+    target.write_text("A=1\n")
+    target.chmod(0o644)
+    link = tmp_path / "link.env"
+    link.symlink_to(target)
+    dangling = tmp_path / "dangling.env"
+    dangling.symlink_to(tmp_path / "created.env")
+    for path in (link, dangling):
+        argv = ["join", "--namespace", "ns", "--name", "a", "--env-file", str(path)]
+        assert setup.cli(argv, setup.env()) == 1
+        captured = capsys.readouterr()
+        assert "HOTLINE_MEMBER=" not in captured.out
+    assert target.read_text() == "A=1\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert not (tmp_path / "created.env").exists()
+    assert setup.agent("a") is None
+
+
+@pytest.mark.parametrize("url", ["http://u:secret@host:abc", "http://u:secret@[::1"])
+def test_a_malformed_url_is_unreachable_without_a_traceback(url: str, capsys) -> None:
+    assert run(["join", "--namespace", "n", "--name", "a"], {"HOTLINE_URL": url}) == 1
+    err = capsys.readouterr().err
+    assert "unreachable" in err and "Traceback" not in err
+    assert "secret" not in err and "abc" not in err
+
+
+def test_an_abbreviated_flag_does_not_echo_its_value(capsys) -> None:
+    env = {"HOTLINE_URL": "http://test"}
+    assert run(["join", "--na=mtk_SECRETX"], env) == 2
+    assert "mtk_SECRETX" not in capsys.readouterr().err

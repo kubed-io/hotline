@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import os
+import stat
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -74,7 +76,7 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse echoes what it didn't understand, which may be a token typed as a
         # flag's value: say only that it didn't.
-        for echoing in ("unrecognized arguments", "invalid choice"):
+        for echoing in ("unrecognized arguments", "invalid choice", "ambiguous option"):
             if echoing in message:
                 message = echoing
         raise Usage(f"{self.prog}: {message}")
@@ -94,10 +96,11 @@ def _status(text: str) -> str:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog="hotline member", usage=USAGE)
+    parser = _Parser(prog="hotline member", usage=USAGE, allow_abbrev=False)
     commands = parser.add_subparsers(
         dest="command", required=True, parser_class=_Parser
     )
+    commands.add_parser = functools.partial(commands.add_parser, allow_abbrev=False)
     join = commands.add_parser("join", help="make NS/NAME a present member")
     join.add_argument("--namespace")
     join.add_argument("--name", required=True)
@@ -230,9 +233,12 @@ def _transport(
 ) -> Transport:
     url = environ.get("HOTLINE_URL")
     if url:
-        return HttpTransport(
-            url, environ.get("HOTLINE_TOKEN") or None, factory or httpx2.Client
-        )
+        try:
+            return HttpTransport(
+                url, environ.get("HOTLINE_TOKEN") or None, factory or httpx2.Client
+            )
+        except (httpx2.InvalidURL, ValueError):
+            raise Refused(UNREACHABLE) from None
     if members_of is not None or environ.get("STORE_ENGINE") == "redis":
         return DirectTransport(environ, members_of)
     raise Refused(NO_TRANSPORT)
@@ -254,14 +260,34 @@ def _credentials(environ: Mapping[str, str]) -> tuple[str, str]:
     return key, token
 
 
-def _append_env(path: Path, joined: Joined) -> None:
-    """Appends the three lines, creating the file ``0600``."""
+def _open_env(path: Path) -> int:
+    """The env file, open for appending and checked, before anything is joined: never
+    through a link, a regular file of ours, and ``0600`` whatever it was."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise Refused("the env file could not be opened") from None
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+            raise Refused("the env file is not a regular file of yours")
+        if found.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+    except (Refused, OSError) as error:
+        os.close(fd)
+        if isinstance(error, Refused):
+            raise
+        raise Refused("the env file could not be opened") from None
+    return fd
+
+
+def _append_env(fd: int, joined: Joined) -> None:
+    """Appends the three lines through ``fd``, which this closes."""
     text = (
         f"HOTLINE_MEMBER={joined.address}\n{KEY_VAR}={joined.member_key}\n"
         f"{TOKEN_VAR}={joined.member_token}\n"
     )
     try:
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "r+b") as out:
             size = out.seek(0, os.SEEK_END)
             if size:
@@ -289,10 +315,16 @@ async def _execute(
             )
         except ValidationError as error:
             raise _invalid(error) from None
-        joined = await transport.register(reg)
+        fd = _open_env(args.env_file) if args.env_file else None
+        try:
+            joined = await transport.register(reg)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            raise
         print(f"HOTLINE_MEMBER={joined.address}")
-        if args.env_file:
-            _append_env(args.env_file, joined)
+        if fd is not None:
+            _append_env(fd, joined)
         else:
             print(f"{KEY_VAR}={joined.member_key}")
             print(f"{TOKEN_VAR}={joined.member_token}")
