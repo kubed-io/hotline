@@ -549,6 +549,7 @@ class Hub:
                 update={
                     "state": TaskState.FAILED,
                     "status_message": INTERRUPTED,
+                    "pending_inputs": [],
                     "runner_key": None,
                 }
             )
@@ -778,10 +779,19 @@ class Hub:
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
-        server stops, else cancelled by its caller (STA-13)."""
+        server stops, else cancelled by its caller (STA-13). Either way it keeps no
+        pending inputs."""
         if self._stopping:
-            return {"state": TaskState.FAILED, "status_message": SERVER_STOPPED}
-        return {"state": TaskState.CANCELLED, "status_message": CANCELLED_BY_CALLER}
+            return {
+                "state": TaskState.FAILED,
+                "status_message": SERVER_STOPPED,
+                "pending_inputs": [],
+            }
+        return {
+            "state": TaskState.CANCELLED,
+            "status_message": CANCELLED_BY_CALLER,
+            "pending_inputs": [],
+        }
 
     async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
         """A cancelled turn's cleanup: the task ended with its reason (``_ended``)
@@ -1028,6 +1038,7 @@ class Hub:
                 update={
                     "state": TaskState.CANCELLED,
                     "status_message": CANCELLED_BY_CALLER,
+                    "pending_inputs": [],
                 }
             )
 
@@ -1120,6 +1131,7 @@ class Hub:
                     update={
                         "state": TaskState.FAILED,
                         "status_message": SERVER_STOPPED,
+                        "pending_inputs": [],
                         "runner_key": None,
                     }
                 )

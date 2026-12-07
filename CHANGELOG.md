@@ -57,8 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A telemetry address (`TELEMETRY_PROFILES` or an OTLP endpoint) whose credentials end in `%40` instead of `@` is no longer shown in the log.
-- An A2A send whose client hangs up before its turn is queued ends its task as cancelled, so it no longer holds the conversation until it expires.
-- A2A streams and blocking sends no longer spin while the server stops: a stream ends naming the task to poll, and a send returns the task as it is.
+- A send (A2A, or MCP without tasks) whose caller hangs up before its turn is queued ends its task as cancelled, so it no longer holds the conversation until it expires.
+- Streams, sends and MCP's redelivery wait no longer spin while the server stops: a stream ends naming the task to poll, and a send returns the task as it is.
+- A cancelled, failed or stopped task lists no pending inputs.
 
 ## [0.1.0] - 2026-12-02
 

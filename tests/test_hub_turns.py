@@ -227,6 +227,7 @@ async def test_a_redelivered_answer_after_its_send_fails_without_resending(
     assert done.status_message == "interrupted by a restart; send again"
     assert done.runner_key is None
     assert scripted.answered == [("call-1", True, None)], "never answered twice"
+    assert done.pending_inputs == [], "STA-11's failure keeps no pending inputs"
 
 
 async def test_a_cancel_during_the_redelivery_guard_releases_the_claim(

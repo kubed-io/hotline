@@ -23,6 +23,7 @@ from kubed.hotline.domain import (
     TaskTerminal,
 )
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns, turn_key
+from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import completed, new_task, pending, until, wire
 
@@ -879,6 +880,8 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
     assert stored.runner_key is None
     assert scripted.answered == []
     assert scripted.sent == ["hello"], "only the first turn was sent"
+    assert stored.pending_inputs == []
+    assert TaskView.of(stored).pending_inputs == []
 
 
 # A path B hang-up (#42).
@@ -1015,6 +1018,7 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
     assert stored.pending_inputs == []
+    assert TaskView.of(stored).pending_inputs == []
     assert stored.runner_key is None
     assert scripted.answered == []
     with pytest.raises(TaskTerminal):
@@ -1125,3 +1129,76 @@ async def test_a_failing_hang_up_cleanup_never_replaces_the_cancellation(
             await asyncio.wait_for(send, ENDS)
     assert "RuntimeError" in caplog.text
     assert "hunter2" not in caplog.text
+
+
+# An ended task keeps no pending inputs (the owner's ruling, 12-07).
+
+
+async def answering(hub: Hub, scripted: Any, runner_of: Any) -> tuple[TaskRecord, str]:
+    """alice's task asked ``in_1``, and its answer taken: working, the answer's turn
+    not yet run. Returns the task and the runner key for the answer's turn."""
+    asked = await asking_task(hub, scripted)
+    scripted.gate = asyncio.Event()
+    request_id = "tsk_" + "a" * 32
+    taken = await hub.accept(
+        "alice",
+        SendRequest(to="assistant", task_id=asked.task_id, decision="approve"),
+        task_id=request_id,
+    )
+    assert taken.record.state == TaskState.WORKING
+    assert [p.input_id for p in taken.record.pending_inputs] == ["in_1"]
+    return taken.record, runner_of(request_id)
+
+
+async def ended_without_inputs(records: TaskRecords, task_id: str, state: Any) -> None:
+    """The stored task is in ``state``, and MCP's view lists no pending inputs."""
+    stored = await records.get(task_id)
+    assert stored is not None
+    assert stored.state == state
+    assert stored.pending_inputs == []
+    view = TaskView.of(stored)
+    assert view.state == state
+    assert view.pending_inputs == []
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_a_cancelled_task_keeps_no_pending_inputs(
+    hub, records, scripted, answered: bool
+) -> None:
+    """``Hub.cancel`` of a task waiting on input, or one whose answer was taken (and
+    so still holds the input it answers for the backend)."""
+    if answered:
+        record, _ = await answering(hub, scripted, path_a)
+    else:
+        record = await asking_task(hub, scripted)
+    assert [p.input_id for p in record.pending_inputs] == ["in_1"]
+    await hub.cancel("alice", record.task_id)
+    await ended_without_inputs(records, record.task_id, TaskState.CANCELLED)
+
+
+async def test_an_answer_turn_cancelled_after_its_claim_keeps_no_pending_inputs(
+    hub, records, scripted
+) -> None:
+    """MCP-17: the claimed answer's turn is cancelled while its backend works."""
+    record, runner = await answering(hub, scripted, path_a)
+    turn = asyncio.ensure_future(hub.run_turn(record.task_id, 2, runner=runner))
+    await until(lambda: scripted.answered)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    await ended_without_inputs(records, record.task_id, TaskState.CANCELLED)
+
+
+async def test_an_answer_turn_running_at_stop_keeps_no_pending_inputs(
+    hub, records, scripted
+) -> None:
+    """STA-14: the answer's turn is running when the server stops."""
+    record, runner = await answering(hub, scripted, path_a)
+    turn = asyncio.ensure_future(hub.run_turn(record.task_id, 2, runner=runner))
+    await until(lambda: scripted.answered)
+    await hub.stop()
+    await ended_without_inputs(records, record.task_id, TaskState.FAILED)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, ENDS)
+    await ended_without_inputs(records, record.task_id, TaskState.FAILED)
