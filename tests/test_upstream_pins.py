@@ -25,8 +25,10 @@ from uuid import uuid4
 import anyio
 import httpx2
 import kubed.mcp
+import kubed.mcp.docs
 import kubed.mcp.tasks
 import pytest
+import yaml
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp_tasks.client import call_tool_task
@@ -1322,3 +1324,83 @@ async def test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs(
             await serving_a
 
     assert ran == [(1, hub_a), (1, hub_b)]
+
+
+# --- What the docs generator needs (#43's Task 1 findings) -------------------------
+
+APP = "kubed.hotline.main:create_app"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _docs(wiki: Path, mode: str) -> int:
+    return kubed.mcp.docs.main([APP, mode, "--wiki", str(wiki)])
+
+
+@pytest.fixture
+def written(tmp_path: Path) -> Path:
+    """A wiki folder with the three generated pages, never the real wiki/."""
+    wiki = tmp_path / "wiki"
+    assert _docs(wiki, "--write") == 0
+    return wiki
+
+
+def test_docs_check_is_1_on_a_stale_page_and_0_on_a_fresh_one(
+    written: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _docs(written, "--check") == 0
+    tools = written / "Tools.md"
+    tools.write_text(tools.read_text() + "stale\n")
+    altered = tools.read_text()
+    capsys.readouterr()
+    assert _docs(written, "--check") == 1
+    assert "Tools.md" in capsys.readouterr().err
+    assert tools.read_text() == altered  # a check writes nothing
+
+
+def test_docs_appends_notes_after_a_rule(written: Path) -> None:
+    (written / "notes").mkdir()
+    (written / "notes" / "Endpoints.notes.md").write_text("Operator note.\n")
+    assert _docs(written, "--write") == 0
+    assert (written / "Endpoints.md").read_text().endswith("\n---\n\nOperator note.\n")
+    assert _docs(written, "--check") == 0
+
+
+def test_the_pages_embed_no_package_version(written: Path) -> None:
+    for page in ("Tools.md", "Configuration.md", "Endpoints.md"):
+        text = (written / page).read_text()
+        assert 'importlib.metadata.version("kubed-hotline")' not in text
+        assert "version: 0.0.0" not in text
+        assert '"0.0.0"' not in text
+
+
+def test_a_server_built_with_no_config_lists_the_a2a_routes(written: Path) -> None:
+    spec = yaml.safe_load((ROOT / "generated" / "openapi.yaml").read_text())
+    expected = {
+        (method.upper(), path)
+        for path, item in spec["paths"].items()
+        for method in item
+        if method in {"get", "put", "post", "delete", "patch", "head", "options"}
+    }
+    text = (written / "Endpoints.md").read_text()
+    headings = {
+        tuple(line.removeprefix("## ").split(" ", 1))
+        for line in text.splitlines()
+        if line.startswith("## ") and line.split(" ")[1].isupper()
+    }
+    assert headings == expected
+    assert "text/event-stream" in text
+
+
+def test_configuration_lists_no_row_for_a_lists_items(written: Path) -> None:
+    """The gap: kubed-mcp lists a list's type, not its items' fields.
+
+    When this fails, kubed-mcp lists them: delete the Configuration note and this pin.
+    """
+    text = (written / "Configuration.md").read_text()
+    rows = [line for line in text.splitlines() if line.startswith("|")]
+    agents = [row for row in rows if row.startswith("| `agents` ")]
+    assert len(agents) == 1
+    assert "list of `AgentEntry`" in agents[0]
+    assert not [
+        r for r in rows if r.startswith(("| `agents.name`", "| `backends.url`"))
+    ]
