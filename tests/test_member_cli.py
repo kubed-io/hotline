@@ -21,7 +21,9 @@ from uuid import uuid4
 import httpx2
 import pytest
 
-from kubed.hotline.hub import Members
+from kubed.hotline import member_cli
+from kubed.hotline.domain import SendRequest
+from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import cli, create_app
 from kubed.hotline.member_cli import run
 
@@ -88,9 +90,11 @@ class OnLoop:
     def __getattr__(self, name: str) -> Callable[..., Any]:
         method = getattr(self._members, name)
 
-        async def call(*args: Any) -> Any:
+        async def call(*args: Any, **kwargs: Any) -> Any:
             return await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(method(*args), self._loop.loop)
+                asyncio.run_coroutine_threadsafe(
+                    method(*args, **kwargs), self._loop.loop
+                )
             )  # bounded by the caller's own run
 
         return call
@@ -118,7 +122,10 @@ class Setup:
         async def members() -> OnLoop:
             return OnLoop(await self.app.resolve(Members), self.loop)
 
-        return run(argv, env, cwd, members_of=members)
+        async def mail() -> OnLoop:
+            return OnLoop(await self.app.resolve(Mail), self.loop)
+
+        return run(argv, env, cwd, members_of=members, mail_of=mail)
 
     def agent(self, name: str) -> dict[str, Any] | None:
         with self.client(base_url="http://test") as web:
@@ -511,3 +518,188 @@ def test_an_abbreviated_flag_does_not_echo_its_value(capsys) -> None:
     env = {"HOTLINE_URL": "http://test"}
     assert run(["join", "--na=mtk_SECRETX"], env) == 2
     assert "mtk_SECRETX" not in capsys.readouterr().err
+
+
+# --- take, ack and reply (MBR-4, MBR-15) -----------------------------------------
+
+
+@pytest.fixture
+def docket() -> Any:
+    from tests.fakes import FakeDocket
+
+    return FakeDocket()
+
+
+def mine(got: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in got.items() if k.startswith("HOTLINE_MEMBER_")}
+
+
+def send(setup: Setup, docket: Any, to: str, text: str) -> str:
+    from kubed.mcp.tasks import Docket
+
+    async def go() -> str:
+        setup.app.override(Docket, docket)
+        hub = await setup.app.resolve(Hub)
+        record = await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+        return record.task_id
+
+    return setup.loop.call(go())
+
+
+def test_take_prints_one_json_line_then_acks(setup: Setup, docket, capsys) -> None:
+    import json
+
+    got = join(setup, capsys, name="box-a")
+    env = setup.env(**mine(got))
+    task_id = send(setup, docket, "selenium-flow/box-a", "hello")
+    send(setup, docket, "selenium-flow/box-a", "again")
+    assert setup.cli(["take"], env) == 0
+    out = capsys.readouterr().out
+    rows = [json.loads(line) for line in out.splitlines()]
+    assert len(rows) == 2
+    assert set(rows[0]) == {"id", "from", "task_id", "context_id", "text"}
+    assert rows[0]["task_id"] == task_id and rows[0]["text"] == "hello"
+    # Acked after printing: a rerun, even past the retake idle, has nothing.
+    assert setup.cli(["take", "--count", "5", "--wait", "0"], env) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_take_with_no_mail_prints_nothing(setup: Setup, capsys) -> None:
+    got = join(setup, capsys, name="box-b")
+    assert setup.cli(["take"], setup.env(**mine(got))) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_take_acks_only_after_printing(capsys) -> None:
+    seen: list[str] = []
+
+    class Spy:
+        async def take(self, key, token, count, wait):
+            return [
+                {
+                    "id": "1-0",
+                    "from": "a",
+                    "task_id": "t",
+                    "context_id": "c",
+                    "text": "x",
+                }
+            ]
+
+        async def ack(self, key, token, ids):
+            seen.append(capsys.readouterr().out)
+
+    args = member_cli._parser().parse_args(["take"])
+    env = {"HOTLINE_MEMBER_KEY": "k", "HOTLINE_MEMBER_TOKEN": "t"}
+    asyncio.run(member_cli._execute(args, env, Path(), Spy()))
+    assert len(seen) == 1 and seen[0].count("\n") == 1
+
+
+def test_ack_removes_what_a_take_returned(setup: Setup, docket, capsys) -> None:
+    got = join(setup, capsys, name="box-d")
+    env = setup.env(**mine(got))
+    send(setup, docket, "selenium-flow/box-d", "one")
+    assert setup.cli(["ack", "0-0"], env) == 0
+    assert setup.cli(["ack", "not an id"], env) == 1
+    assert "invalid" in capsys.readouterr().err
+
+
+def test_reply_completes_the_task(setup: Setup, docket, capsys) -> None:
+    got = join(setup, capsys, name="box-e")
+    env = setup.env(**mine(got))
+    task_id = send(setup, docket, "selenium-flow/box-e", "q")
+    assert setup.cli(["reply", task_id, "the answer"], env) == 0
+    assert capsys.readouterr().out == ""
+    assert setup.cli(["reply", task_id, "again"], env) == 1
+    assert "hotline member: " in capsys.readouterr().err
+
+
+def test_reply_dash_reads_stdin(setup: Setup, docket, capsys, monkeypatch) -> None:
+    import io
+
+    got = join(setup, capsys, name="box-f")
+    env = setup.env(**mine(got))
+    task_id = send(setup, docket, "selenium-flow/box-f", "q")
+    monkeypatch.setattr("sys.stdin", io.StringIO("from stdin\n"))
+    assert setup.cli(["reply", task_id, "-"], env) == 0
+
+    async def text() -> str:
+        from kubed.hotline.hub import Hub
+
+        hub = await setup.app.resolve(Hub)
+        return (await hub.get("alice", task_id)).model_dump_json()
+
+    assert "from stdin" in setup.loop.call(text())
+
+
+def test_take_refusals_are_the_fixed_texts(setup: Setup, capsys) -> None:
+    got = join(setup, capsys, name="box-g")
+    wrong = setup.env(**mine(got) | {"HOTLINE_MEMBER_TOKEN": "mtk_wrong"})
+    assert setup.cli(["take"], wrong) == 1
+    assert capsys.readouterr().err == f"hotline member: {OFF}\n"
+    gone = setup.env(**mine(got) | {"HOTLINE_MEMBER_KEY": "mbr_nope"})
+    assert setup.cli(["take"], gone) == 1
+    assert "no such member" in capsys.readouterr().err
+    assert setup.cli(["take"], setup.env()) == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["take", "--count", "0"],
+        ["take", "--wait", "-1"],
+        ["take", "--count", "x"],
+        ["ack"],
+        ["reply", "t"],
+    ],
+)
+def test_take_ack_reply_usage_errors_exit_2(setup: Setup, argv, capsys) -> None:
+    got = join(setup, capsys, name="box-h")
+    assert setup.cli(argv, setup.env(**mine(got))) == 2
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
+)
+def test_take_ack_and_reply_in_direct_mode_over_redis(capsys) -> None:
+    import json
+
+    from kubed.mcp.tasks import Docket
+
+    from tests.fakes import FakeDocket
+
+    prefix = f"hotline-test-{uuid4().hex}"
+    host = os.environ["HOTLINE_TEST_REDIS_HOST"]
+    port = os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379"
+    env = {
+        "STORE_ENGINE": "redis",
+        "REDIS_HOST": host,
+        "REDIS_PORT": port,
+        "STORE_PREFIX": prefix,
+    }
+    assert run(["join", "--namespace", "ns", "--name", "a"], env) == 0
+    mine_ = env | mine(lines(capsys.readouterr().out))
+    app = create_app(
+        {
+            "store": {"engine": "redis", "prefix": prefix},
+            "redis": {"host": host, "port": int(port)},
+        }
+    )
+    app.override(Docket, FakeDocket())
+
+    async def send_two() -> list[str]:
+        hub = await app.resolve(Hub)
+        return [
+            (await hub.send("alice", SendRequest(to="ns/a", message=t), wait=0)).task_id
+            for t in ("one", "two")
+        ]
+
+    first, second = asyncio.run(send_two())
+    assert run(["take"], mine_) == 0
+    rows = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [r["text"] for r in rows] == ["one", "two"]
+    assert run(["take"], mine_) == 0
+    assert capsys.readouterr().out == ""
+    assert run(["reply", first, "done"], mine_) == 0
+    assert run(["reply", second, "done too"], mine_) == 0
+    assert run(["ack", rows[0]["id"]], mine_) == 0
