@@ -53,22 +53,25 @@ class Directory:
         else:
             status = record.status
         title = record.title or record.name
+        description = (
+            f"A live {record.harness} session." if record.harness else "A live session."
+        )
         return AgentCard(
             namespace=record.namespace,
             name=record.name,
             title=title,
-            description=f"A member of {record.namespace}, reached by mail.",
+            description=description,
             kind="member",
             status=status,
             skills=[
                 AgentSkill(
                     id="mail",
-                    name="Mail",
-                    description="Takes mail left for it.",
+                    name=title,
+                    description=description,
                 )
             ],
             capabilities=AgentCapabilities(
-                streaming=False, multi_turn=False, approvals=False
+                streaming=False, multi_turn=True, approvals=False
             ),
             labels=dict(record.labels),
         )
@@ -242,7 +245,7 @@ class Directory:
             AgentOffline: the agent is disabled or gone.
         """
         card = await self.card(agent, scope=scope)
-        if card.status != "online":
+        if card.status == "offline":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )

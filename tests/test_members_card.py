@@ -93,3 +93,26 @@ async def test_card_uri_resource_serves_the_same(app, client, joined) -> None:
     assert over_mcp["supportedInterfaces"][0]["url"] == "/agents/ops/x/a2a"
     over_http["supportedInterfaces"][0]["url"] = "/agents/ops/x/a2a"
     assert over_mcp == over_http
+
+
+async def test_a_busy_member_is_present(client, service) -> None:
+    await service.register(Registration(namespace="ops", name="x", status="busy"))
+    card = (await client.get(CARD)).json()
+    assert card["capabilities"]["extensions"][0]["params"]["presence"] == "online"
+
+
+async def test_the_card_describes_the_session(client, service) -> None:
+    await service.register(
+        Registration(namespace="ops", name="x", harness="claude", title="Ops X")
+    )
+    await service.register(Registration(namespace="ops", name="y"))
+    with_harness = (await client.get(CARD)).json()
+    bare = (await client.get("/agents/ops/y/.well-known/agent-card.json")).json()
+    assert with_harness["name"] == "Ops X"
+    assert with_harness["description"] == "A live claude session."
+    assert [(s["id"], s["name"], s["description"]) for s in with_harness["skills"]] == [
+        ("mail", "Ops X", "A live claude session.")
+    ]
+    assert bare["name"] == "y"
+    assert bare["description"] == "A live session."
+    assert bare["skills"][0]["name"] == "y"

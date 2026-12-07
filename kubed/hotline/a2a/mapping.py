@@ -35,7 +35,10 @@ def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
         extensions = [
             wire.AgentExtension(
                 uri=MAIL_EXTENSION,
-                params={"labels": dict(card.labels), "presence": card.status},
+                params={
+                    "labels": dict(card.labels),
+                    "presence": "offline" if card.status == "offline" else "online",
+                },
             )
         ]
     return wire.AgentCard(
