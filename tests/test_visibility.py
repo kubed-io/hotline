@@ -84,9 +84,11 @@ def served(app, scripted: Scripted):
 # tools/list (MCP-4).
 
 
-async def test_no_request_lists_three(mcp) -> None:
+async def test_no_request_lists_every_tool(mcp) -> None:
     """The wiki generator lists outside any request: every tool."""
-    assert sorted(t.name for t in await mcp.server.list_tools()) == EVERY
+    assert sorted(t.name for t in await mcp.server.list_tools()) == sorted(
+        [*EVERY, "check_inbox"]
+    )
 
 
 async def test_directory_lists_three(mcp) -> None:
@@ -419,3 +421,91 @@ async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
     assert not [uri for uri in (*resources, *templates) if uri.startswith("agent://")]
     assert "task://{task_id}" in templates
     assert [p.namespace for p in mcp.plugins] == ["hotline"]
+
+
+# check_inbox (MBR-7): the member's headers, never its arguments.
+
+KEY_HEADER = "Hotline-Member-Key"
+TOKEN_HEADER = "Hotline-Member-Token"
+NAMES_BOTH = (
+    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
+)
+
+
+async def joined_member(mcp: QuickMCP) -> Any:
+    from kubed.hotline.domain import Registration
+    from kubed.hotline.hub import Members
+
+    members = await mcp.resolve(Members)
+    return await members.register(Registration(namespace="ops", name="x"))
+
+
+async def test_check_inbox_is_listed_only_with_the_key_header(mcp) -> None:
+    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
+        assert await listed(client) == ["check_inbox", "list_agents", "send_message"]
+    async with over_http(mcp, {TOKEN_HEADER: "tok"}) as client:
+        assert await listed(client) == ["list_agents", "send_message"]
+    async with over_http(mcp) as client:
+        assert await listed(client) == ["list_agents", "send_message"]
+    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "off"}) as client:
+        assert await listed(client) == []
+    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "agents"}) as c:
+        assert "check_inbox" in await listed(c)
+
+
+async def test_the_key_in_the_query_lists_nothing(mcp) -> None:
+    """Only a header carries a member's key: a URL ends up in logs."""
+    async with over_http(mcp) as client:
+        client.transport.url = "http://test/mcp?member_key=mbr_1"
+        assert "check_inbox" not in await listed(client)
+
+
+async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
+    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
+        tools = {t.name: t for t in await client.list_tools()}
+    schema = tools["check_inbox"].input_schema
+    assert sorted(schema["properties"]) == ["count", "wait_seconds"]
+    assert "token" not in json.dumps([t.input_schema for t in tools.values()]).lower()
+
+
+async def test_check_inbox_takes_and_acks_in_one_call(mcp) -> None:
+    async with over_http(mcp) as sender:
+        member = await joined_member(mcp)
+        await sender.call_tool(
+            "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
+        )
+        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+        async with over_http(mcp, headers) as client:
+            first = await client.call_tool("check_inbox", {})
+            second = await client.call_tool("check_inbox", {})
+    [got] = first.structured_content["messages"]
+    assert (got["from"], got["text"]) == (ANONYMOUS, "hi")
+    assert second.structured_content == {"messages": []}
+
+
+async def test_check_inbox_without_the_headers_names_them(mcp) -> None:
+    async with over_http(mcp) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("check_inbox", {})
+    assert str(refused.value) == NAMES_BOTH
+    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
+        with pytest.raises(ToolError) as half:
+            await client.call_tool("check_inbox", {})
+    assert str(half.value) == NAMES_BOTH
+
+
+async def test_check_inbox_with_a_wrong_token_is_the_take_routes_refusal(mcp) -> None:
+    member = await joined_member(mcp)
+    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "badtoken"}
+    async with over_http(mcp, headers) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("check_inbox", {})
+    assert str(refused.value) == "the member token is missing, wrong or superseded"
+
+
+def test_the_token_is_not_in_a_callers_repr() -> None:
+    from kubed.hotline.caller import member_of
+
+    request = _request(headers={TOKEN_HEADER: "s3cret", KEY_HEADER: "mbr_1"})
+    assert "s3cret" not in repr(caller_of(request))
+    assert member_of(request) == ("mbr_1", "s3cret")

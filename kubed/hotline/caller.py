@@ -26,6 +26,10 @@ AGENT = ("hotline-agent", "agent")
 TASKS = ("hotline-tasks", "tasks")
 TOOLS = ("hotline-tools", "tools")
 AGENTS = ("hotline-agents", "agents")
+# A member's own key and token (MBR-7): headers only, never a query parameter, which a
+# URL would carry into a log. ``check_inbox`` is a plain call, so neither is carried.
+MEMBER_KEY = "hotline-member-key"
+MEMBER_TOKEN = "hotline-member-token"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
@@ -122,6 +126,22 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=Selection.parse(agents),
+    )
+
+
+def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
+    """The member key and token the request's headers carry, None for each that is
+    absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
+    only ``check_inbox`` reads it, and hands it straight to ``Mail``."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    if values is None:
+        return None, None
+    headers = values[1]
+    return (
+        _read({}, headers, (MEMBER_KEY, "")),
+        _read({}, headers, (MEMBER_TOKEN, "")),
     )
 
 

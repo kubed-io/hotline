@@ -32,7 +32,7 @@ from kubed.mcp.protocol import (
     types,
 )
 
-from ..caller import Caller, caller_of
+from ..caller import Caller, caller_of, member_of
 from ..config import canonical
 from ..domain import AgentTool, InvalidSelection, Selection
 from .agent_tools import agent_tool
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
 SEND = "send_message"
+INBOX = "check_inbox"
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
 REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 
@@ -190,6 +191,11 @@ class HotlineVisibility(Middleware):
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
         tools = await call_next(context)
+        # check_inbox (MBR-7) is for a connection that carries a member key: no other
+        # has an inbox to check. It is still callable by name, and refuses with the
+        # headers it needs.
+        member = member_of()[0] is not None
+        tools = [tool for tool in tools if member or tool.name != INBOX]
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
@@ -199,6 +205,7 @@ class HotlineVisibility(Middleware):
         listed = [agent_tool(send, s) for s in selected] if send else []
         if not tasks_client:
             listed += [tool for tool in tools if tool.name == "get_task"]
+        listed += [tool for tool in tools if tool.name == INBOX]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:

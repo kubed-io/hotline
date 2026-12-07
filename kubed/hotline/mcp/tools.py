@@ -1,4 +1,4 @@
-"""The three tools. Each is its arguments, a call on the hub, and a view of the
+"""The four tools. Each is its arguments, a call on the hub, and a view of the
 answer: no rule lives here.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
@@ -26,25 +26,26 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 import anyio
-from kubed.mcp import Context, Inject, ToolError
+from kubed.mcp import Context, Inject, ToolError, ToolResult
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of, carried_task
+from ..caller import Caller, caller_of, carried_task, member_of
 from ..config import HubSettings, address, display
 from ..domain import (
     Decision,
     HotlineError,
     SendRequest,
+    Taken,
     TaskRecord,
     TaskState,
     WatchStopped,
     new_id,
 )
-from ..hub import Hub
+from ..hub import Hub, Mail
 from ..hub.hub import MCP_RUNNER, message_id_for
 from ..views import AgentList, AgentView, TaskView
 
@@ -94,7 +95,18 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
         idempotent_hint=True,
         open_world_hint=False,
     ),
+    "check_inbox": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
 }
+
+# MBR-7: the refusal of a call that carries no member headers.
+NEEDS_MEMBER = (
+    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
+)
 
 
 @contextmanager
@@ -405,7 +417,38 @@ async def get_task(
     return TaskView.of(record, via=via)
 
 
-TOOLS = (list_agents, send_message, get_task)
+async def check_inbox(
+    mail: Inject[Mail],
+    count: Annotated[
+        int, Field(ge=1, le=100, description="At most this many messages.")
+    ] = 10,
+    wait_seconds: Annotated[
+        float,
+        Field(
+            ge=0,
+            description="Wait up to this long when the inbox is empty; capped by the "
+            "server.",
+        ),
+    ] = 0,
+) -> Taken:
+    """Take the messages waiting in your inbox, and acknowledge them in the same call:
+    a second call returns only newer mail. Your member key and token come from the
+    connection's headers, never from arguments."""
+    # The member's own headers, read here and handed straight to Mail: the token is in
+    # no argument, no Caller and no log (MBR-7).
+    key, token = member_of()
+    if key is None or token is None:
+        raise ToolError(NEEDS_MEMBER)
+    with refusals():
+        got = await mail.take(key, token, count=count, wait=wait_seconds)
+        if got:
+            await mail.ack(key, token, [message["id"] for message in got])
+    # By alias, as the take route answers: a message's sender is `from`.
+    taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
+    return ToolResult(structured_content=taken)  # type: ignore[return-value]
+
+
+TOOLS = (list_agents, send_message, get_task, check_inbox)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:
@@ -415,7 +458,7 @@ def _hub_settings(mcp: QuickMCP) -> HubSettings:
 
 
 def register(mcp: QuickMCP) -> None:
-    """The three tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
+    """The tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
     tasks client to poll every ``hub.poll_interval`` seconds."""
     poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:

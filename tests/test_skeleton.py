@@ -32,8 +32,13 @@ async def _tools(mcp) -> dict:
     return {tool.name: tool for tool in await mcp.server.list_tools()}
 
 
-async def test_three_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == ["get_task", "list_agents", "send_message"]
+async def test_four_tools_are_served(mcp) -> None:
+    assert sorted(await _tools(mcp)) == [
+        "check_inbox",
+        "get_task",
+        "list_agents",
+        "send_message",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -86,6 +91,7 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
         "list_agents": (True, False, True, False),
         "send_message": (False, False, False, True),
         "get_task": (False, False, True, False),
+        "check_inbox": (False, False, False, False),
     }
 
 
