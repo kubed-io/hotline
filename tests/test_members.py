@@ -11,6 +11,7 @@ from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 from pydantic import ValidationError
 
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     Heartbeat,
     InvalidRequest,
     Joined,
@@ -130,10 +131,10 @@ async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:
 
     store.update = spy  # type: ignore[method-assign]
     got = await service.register(join())
-    assert (presence_key(got.member_key), 50) in seen
+    assert (presence_key(DEFAULT_TENANT, got.member_key), 50) in seen
     seen.clear()
     await service.heartbeat(got.member_key, got.member_token, Heartbeat())
-    assert (presence_key(got.member_key), 5) in seen
+    assert (presence_key(DEFAULT_TENANT, got.member_key), 5) in seen
 
 
 async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
@@ -150,7 +151,7 @@ async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
     assert found is not None
     assert found.record.labels == {"b": "2"}
     assert found.record.member_id is None
-    assert await members.key_of_member_id("claude:s1") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") is None
     with pytest.raises(MemberForbidden):
         await service.heartbeat(first.member_key, first.member_token, Heartbeat())
     await service.heartbeat(second.member_key, second.member_token, Heartbeat())
@@ -247,8 +248,8 @@ async def test_heartbeat_on_an_expired_record_is_not_found(
         await asyncio.sleep(2.3)
     with pytest.raises(MemberNotFound):
         await service.heartbeat(got.member_key, got.member_token, Heartbeat())
-    assert await records.get(got.member_key) is None
-    assert await records.present([got.member_key]) == [False]
+    assert await records.get(DEFAULT_TENANT, got.member_key) is None
+    assert await records.present(DEFAULT_TENANT, [got.member_key]) == [False]
     assert await service.find("ops", "code-1") is None
     with pytest.raises(MemberNotFound):
         await service.heartbeat("mbr_unknown", "mtk_x", Heartbeat())
@@ -274,7 +275,7 @@ async def test_binding(service, members) -> None:
     await service.heartbeat(
         one.member_key, one.member_token, Heartbeat(member_id="claude:s1")
     )
-    assert await members.key_of_member_id("claude:s1") == one.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") == one.member_key
     with pytest.raises(NameTaken):
         await service.heartbeat(
             two.member_key, two.member_token, Heartbeat(member_id="claude:s1")
@@ -282,8 +283,8 @@ async def test_binding(service, members) -> None:
     await service.heartbeat(
         one.member_key, one.member_token, Heartbeat(member_id="claude:s2")
     )
-    assert await members.key_of_member_id("claude:s1") is None
-    assert await members.key_of_member_id("claude:s2") == one.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s2") == one.member_key
     reg = await service.register(session("claude:r"))
     with pytest.raises(InvalidRequest):
         await service.heartbeat(
@@ -300,7 +301,7 @@ async def test_leave(service, members) -> None:
     found = await service.find("ops", "code-1")
     assert found is not None
     assert not found.online and found.record.left is True
-    assert await members.present([got.member_key]) == [False]
+    assert await members.present(DEFAULT_TENANT, [got.member_key]) == [False]
     await service.leave(got.member_key, got.member_token)  # a second leave: a no-op
     with pytest.raises(MemberForbidden):
         await service.heartbeat(got.member_key, got.member_token, Heartbeat())
@@ -344,7 +345,7 @@ async def test_concurrent_joins_of_one_name_make_one_key(service, members) -> No
             works.append(False)
     assert works.count(True) == 1
     assert [m.record.member_key for m in await service.roster()] == [key]
-    assert await members.key_of("ops", "code-1") == key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "code-1") == key
 
 
 @pytest.mark.usefixtures("racy")
@@ -364,7 +365,7 @@ async def test_concurrent_registers_of_one_alias_leave_one_winner(
     assert all(isinstance(g, NameTaken) for g in got if not isinstance(g, Joined))
     roster = await service.roster()
     assert [m.record.member_key for m in roster] == [won[0].member_key]
-    assert await members.key_of("ops", "the-one") == won[0].member_key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "the-one") == won[0].member_key
 
 
 @pytest.mark.usefixtures("racy")
@@ -381,7 +382,7 @@ async def test_a_join_of_a_held_name_leaves_no_orphan(service, members) -> None:
     await service.register(join())
     await service.register(join())
     assert [m.record.member_key for m in await service.roster()] == [first.member_key]
-    assert await members.key_of("ops", "code-1") == first.member_key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "code-1") == first.member_key
 
 
 # -- deterministic interleavings: one call runs to completion inside another's step --
@@ -427,9 +428,9 @@ async def test_a_leave_inside_a_heartbeat_leaves_no_present_left_member(
     around(members, "update", lambda: service.leave(got.member_key, got.member_token))
     with pytest.raises(MemberForbidden):
         await service.heartbeat(got.member_key, got.member_token, Heartbeat())
-    record = await members.get(got.member_key)
+    record = await members.get(DEFAULT_TENANT, got.member_key)
     assert record is not None and record.left
-    assert await members.present([got.member_key]) == [False]
+    assert await members.present(DEFAULT_TENANT, [got.member_key]) == [False]
 
 
 async def test_a_leave_after_a_heartbeats_write_drops_the_presence(
@@ -442,9 +443,9 @@ async def test_a_leave_after_a_heartbeats_write_drops_the_presence(
         lambda: service.leave(got.member_key, got.member_token),
     )
     await service.heartbeat(got.member_key, got.member_token, Heartbeat())
-    record = await members.get(got.member_key)
+    record = await members.get(DEFAULT_TENANT, got.member_key)
     assert record is not None and record.left
-    assert await members.present([got.member_key]) == [False]
+    assert await members.present(DEFAULT_TENANT, [got.member_key]) == [False]
 
 
 async def test_a_stale_leave_cannot_end_a_newer_join(service, members) -> None:
@@ -458,9 +459,9 @@ async def test_a_stale_leave_cannot_end_a_newer_join(service, members) -> None:
     with pytest.raises(MemberForbidden):
         await service.leave(first.member_key, first.member_token)
     new = out["j"]
-    record = await members.get(new.member_key)
+    record = await members.get(DEFAULT_TENANT, new.member_key)
     assert record is not None and not record.left
-    assert await members.present([new.member_key]) == [True]
+    assert await members.present(DEFAULT_TENANT, [new.member_key]) == [True]
     await service.heartbeat(new.member_key, new.member_token, Heartbeat())
 
 
@@ -477,9 +478,9 @@ async def test_a_join_between_a_stale_leaves_write_and_its_presence_drop(
     await service.leave(first.member_key, first.member_token)
     new = out["j"]
     assert new.member_key == first.member_key
-    record = await members.get(new.member_key)
+    record = await members.get(DEFAULT_TENANT, new.member_key)
     assert record is not None and not record.left
-    assert await members.present([new.member_key]) == [True]
+    assert await members.present(DEFAULT_TENANT, [new.member_key]) == [True]
     await service.heartbeat(new.member_key, new.member_token, Heartbeat())
 
 
@@ -500,7 +501,7 @@ async def test_a_join_between_a_stale_heartbeats_write_and_its_presence(
     new = out["j"]
     async with asyncio.timeout(ENDS):
         await asyncio.sleep(1.2)  # past ttl: the join's own 60 s must still hold
-    assert await members.present([new.member_key]) == [True]
+    assert await members.present(DEFAULT_TENANT, [new.member_key]) == [True]
 
 
 async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(
@@ -516,9 +517,9 @@ async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(
         await service.heartbeat(
             first.member_key, first.member_token, Heartbeat(member_id="claude:stale")
         )
-    record = await members.get(first.member_key)
+    record = await members.get(DEFAULT_TENANT, first.member_key)
     assert record is not None and record.member_id is None
-    assert await members.key_of_member_id("claude:stale") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:stale") is None
 
 
 async def test_a_join_of_the_old_name_during_a_rename_keeps_the_old_name(
@@ -534,13 +535,13 @@ async def test_a_join_of_the_old_name_during_a_rename_keeps_the_old_name(
     renamed = await service.register(session(alias="new"))
     joined = out["j"]
     assert joined.address == "ops/old"
-    assert await members.key_of("ops", "old") == joined.member_key
-    record = await members.get(joined.member_key)
+    assert await members.key_of(DEFAULT_TENANT, "ops", "old") == joined.member_key
+    record = await members.get(DEFAULT_TENANT, joined.member_key)
     assert record is not None and record.name == "old" and record.joined
     # the session got the name it asked for, under a key of its own
     assert renamed.address == "ops/new"
     assert renamed.member_key != joined.member_key
-    assert await members.key_of("ops", "new") == renamed.member_key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "new") == renamed.member_key
     assert first.member_key == joined.member_key
     await service.heartbeat(joined.member_key, joined.member_token, Heartbeat())
 
@@ -557,10 +558,10 @@ async def test_a_join_between_a_registers_claim_and_write_wins_cleanly(
     with pytest.raises(NameTaken):
         await service.register(session("claude:e", alias="x"))
     joined = out["j"]
-    record = await members.get(joined.member_key)
+    record = await members.get(DEFAULT_TENANT, joined.member_key)
     assert record is not None and record.joined and record.name == "x"
-    assert await members.key_of("ops", "x") == joined.member_key
-    assert await members.key_of_member_id("claude:e") is None
+    assert await members.key_of(DEFAULT_TENANT, "ops", "x") == joined.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:e") is None
 
 
 async def test_an_abandoned_registration_leaves_an_adopted_record(
@@ -572,12 +573,19 @@ async def test_an_abandoned_registration_leaves_an_adopted_record(
     async def adopter() -> None:
         out["r2"] = await service.register(session("claude:m", alias="free"))
 
-    around(members, "claim_name", adopter, when=lambda ns, name, key: name == "taken")
+    around(
+        members,
+        "claim_name",
+        adopter,
+        when=lambda tenant, ns, name, key: name == "taken",
+    )
     with pytest.raises(NameTaken):
         await service.register(session("claude:m", alias="taken"))
     adopted = out["r2"]
-    assert await members.get(adopted.member_key) is not None
-    assert await members.key_of_member_id("claude:m") == adopted.member_key
+    assert await members.get(DEFAULT_TENANT, adopted.member_key) is not None
+    assert (
+        await members.key_of_member_id(DEFAULT_TENANT, "claude:m") == adopted.member_key
+    )
     await service.heartbeat(adopted.member_key, adopted.member_token, Heartbeat())
 
 
@@ -586,13 +594,16 @@ async def test_a_register_of_a_bound_joined_member_is_refused(service, members) 
     await service.heartbeat(
         job.member_key, job.member_token, Heartbeat(member_id="claude:b")
     )
-    before = await members.get(job.member_key)
+    before = await members.get(DEFAULT_TENANT, job.member_key)
     with pytest.raises(NameTaken) as caught:
         await service.register(session("claude:b", namespace="other", title="Some"))
     assert "heartbeats with that member's token" in str(caught.value)
-    assert await members.get(job.member_key) == before
-    assert await members.key_of("selenium-flow", "code-245") == job.member_key
-    assert await members.key_of("other", "some") is None
+    assert await members.get(DEFAULT_TENANT, job.member_key) == before
+    assert (
+        await members.key_of(DEFAULT_TENANT, "selenium-flow", "code-245")
+        == job.member_key
+    )
+    assert await members.key_of(DEFAULT_TENANT, "other", "some") is None
     await service.heartbeat(job.member_key, job.member_token, Heartbeat())
     await service.leave(job.member_key, job.member_token)
 
@@ -600,7 +611,9 @@ async def test_a_register_of_a_bound_joined_member_is_refused(service, members) 
 async def losers_leave_nothing(members: MemberRecords, written: list[str], winner: str):
     for key in written:
         if key != winner:
-            assert await members.get(key) is None, "a candidate record was left behind"
+            assert await members.get(DEFAULT_TENANT, key) is None, (
+                "a candidate record was left behind"
+            )
 
 
 async def test_a_join_that_loses_its_claim_adopts_the_winner_and_leaves_no_record(
@@ -614,7 +627,7 @@ async def test_a_join_that_loses_its_claim_adopts_the_winner_and_leaves_no_recor
     around(members, "claim_name", rival)  # the rival wins before the first claims
     got = await service.register(join())
     assert len(written) == 2
-    assert await members.key_of("ops", "code-1") == got.member_key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "code-1") == got.member_key
     assert [m.record.member_key for m in await service.roster()] == [got.member_key]
     await losers_leave_nothing(members, written, got.member_key)
 
@@ -646,7 +659,7 @@ async def test_a_session_that_loses_its_id_claim_adopts_the_winner(
 
     around(members, "claim_member_id", rival)
     got = await service.register(session())
-    assert await members.key_of_member_id("claude:s1") == got.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") == got.member_key
     assert len(await service.roster()) == 1
     await losers_leave_nothing(members, written, got.member_key)
 
@@ -674,7 +687,7 @@ async def test_a_register_that_loses_its_alias_leaves_no_record(
         await service.register(session("claude:b", alias="the-one"))
     assert len(written) == 2
     await losers_leave_nothing(members, written, won.member_key)
-    assert await members.key_of_member_id("claude:b") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:b") is None
 
 
 @pytest.mark.parametrize("failing", ["claim_name", "claim_member_id"])
@@ -717,7 +730,7 @@ async def test_an_explicit_configured_alias_is_refused_before_any_write(
             session("claude:q", namespace="default", alias="assistant")
         )
     assert written == []
-    assert await members.key_of_member_id("claude:q") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:q") is None
 
 
 async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
@@ -731,11 +744,11 @@ async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> No
     await service.register(join("b"))
     await service.register(join("a"))
     assert [m.record.name for m in await service.roster()] == ["a", "b"]
-    assert await records.listing() == [
+    assert await records.listing(DEFAULT_TENANT) == [
         a.member_key,
         (await service.find("ops", "b")).record.member_key,
     ]
-    assert dead.member_key not in await records.listing()
+    assert dead.member_key not in await records.listing(DEFAULT_TENANT)
 
 
 async def test_a_join_of_the_old_name_inside_a_rename_is_refused_not_taken(
@@ -754,7 +767,7 @@ async def test_a_join_of_the_old_name_inside_a_rename_is_refused_not_taken(
     around(members, "release_name", joiner)
     renamed = await service.register(session(alias="new"))
     assert isinstance(seen.get("error"), StoreConflict)
-    record = await members.get(renamed.member_key)
+    record = await members.get(DEFAULT_TENANT, renamed.member_key)
     assert record is not None
     assert (record.name, record.member_id, record.joined) == (
         "new",
@@ -762,7 +775,7 @@ async def test_a_join_of_the_old_name_inside_a_rename_is_refused_not_taken(
         False,
     )
     # the rename finished: "old" is free, and a join of it makes a key of its own
-    assert await members.key_of("ops", "old") is None
+    assert await members.key_of(DEFAULT_TENANT, "ops", "old") is None
     later = await service.register(join("old"))
     assert later.member_key != renamed.member_key
 
@@ -783,7 +796,7 @@ async def test_a_failed_release_of_the_old_name_is_retried_not_reported(
     members.release_name = flaky  # type: ignore[method-assign]
     renamed = await service.register(session(alias="new"))
     assert renamed.address == "ops/new"
-    assert await members.key_of("ops", "old") is None
+    assert await members.key_of(DEFAULT_TENANT, "ops", "old") is None
     later = await service.register(join("old"))
     assert later.member_key != renamed.member_key
 
@@ -816,8 +829,8 @@ async def test_a_register_whose_final_write_fails_leaves_no_record_or_claim(
     members.update = real  # type: ignore[method-assign]
     assert written
     await losers_leave_nothing(members, written, "")
-    assert await members.key_of("ops", "m2") is None
-    assert await members.key_of_member_id("claude:m2") is None
+    assert await members.key_of(DEFAULT_TENANT, "ops", "m2") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:m2") is None
     assert (await service.register(session("claude:m2", alias="m2"))).address == (
         "ops/m2"
     )
@@ -838,7 +851,7 @@ async def test_a_stale_bind_does_not_lock_the_session_out(service, members) -> N
         await service.heartbeat(
             job.member_key, job.member_token, Heartbeat(member_id="claude:x")
         )
-    assert await members.key_of_member_id("claude:x") is None
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:x") is None
     got = await service.register(session("claude:x", title="Work"))
     assert got.address == "ops/work"
 
@@ -993,7 +1006,7 @@ def _name_ttls(store: Store) -> list[Any]:
     real = store.update
 
     async def spy(key: str, fn: Any, **kw: Any) -> Any:
-        if key.startswith("name:"):
+        if key.startswith("t:default:name:"):
             seen.append(kw.get("ttl"))
         return await real(key, fn, **kw)
 
@@ -1052,7 +1065,9 @@ async def test_a_crashed_claim_only_join_does_not_block_the_name(
     service: Members, members: MemberRecords
 ) -> None:
     ghost = new_id("mbr")
-    await members.claim_name("ops", "x", ghost)  # claim written, no record
+    await members.claim_name(
+        DEFAULT_TENANT, "ops", "x", ghost
+    )  # claim written, no record
     assert await service.box_for("ops", "x") is None  # registered: no box
     assert (await service.register(join("x"))).member_key == ghost
 

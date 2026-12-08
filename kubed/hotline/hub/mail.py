@@ -21,6 +21,7 @@ from kubed.mcp.tasks import Docket
 
 from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
+    DEFAULT_TENANT,
     InvalidRequest,
     NoScheduler,
     TaskRecord,
@@ -194,7 +195,11 @@ class Mail:
                 }
             )
 
-        await self._records.update(task_id, fail)
+        await self._records.update(
+            DEFAULT_TENANT,  # TENANT-TODO(task 3)
+            task_id,
+            fail,
+        )
 
     # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
 
@@ -250,7 +255,11 @@ class Mail:
             return old.model_copy(update={"state": TaskState.WORKING})
 
         if isinstance(task_id, str) and is_key_safe(task_id):
-            await self._records.update(task_id, start)
+            await self._records.update(
+                DEFAULT_TENANT,  # TENANT-TODO(task 3)
+                task_id,
+                start,
+            )
         body = body if isinstance(body, dict) else {}
         return {
             "id": message_id,

@@ -29,7 +29,7 @@ from kubed.mcp.protocol import (
 )
 
 from kubed.hotline.caller import Caller, caller_of
-from kubed.hotline.domain import InvalidRequest, SendRequest
+from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
@@ -355,6 +355,7 @@ async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> N
     accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(update={"backend_state": {"secret": "s3cr3t"}}),
     )

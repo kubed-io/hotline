@@ -14,6 +14,7 @@ from kubed.mcp.bus import Bus
 from kubed.hotline.backends import BackendRegistry, TurnResult
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     SendRequest,
     TaskNotCancelable,
     TaskNotFound,
@@ -41,6 +42,7 @@ def path_a(task_id: str) -> str:
 async def held(records: TaskRecords, task_id: str, runner: str) -> TaskRecord:
     """The task, set working under ``runner`` as a claim leaves it."""
     record = await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": runner}
@@ -77,7 +79,7 @@ async def test_cancel_a_terminal_task_is_refused(hub, records, scripted) -> None
         TaskNotCancelable, match=rf"^Task '{record.task_id}' is already completed\.$"
     ):
         await hub.cancel("alice", record.task_id)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
 
 
@@ -85,7 +87,7 @@ async def test_cancel_another_callers_task_is_not_found(hub, records) -> None:
     record = await new_task(hub)
     with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
         await hub.cancel("bob", record.task_id)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
 
@@ -98,14 +100,14 @@ async def test_cancel_with_another_agent_is_not_found(hub, records, scripted) ->
     """A2A's per-endpoint scope: another agent's task reads as a missing one, and
     nothing is cancelled."""
     record = await new_task(hub)
-    before = await records.get(record.task_id)
+    before = await records.get(DEFAULT_TENANT, record.task_id)
     with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
         await hub.cancel("alice", record.task_id, agent="ops/a")
     with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
         await hub.get("alice", record.task_id, agent="ops/a")
     with pytest.raises(TaskNotFound, match=rf"^Task '{record.task_id}' not found\.$"):
         await hub.wait("alice", record.task_id, timeout=0, agent="ops/a")
-    assert await records.get(record.task_id) == before
+    assert await records.get(DEFAULT_TENANT, record.task_id) == before
     assert scripted.cancelled == []
 
     assert await hub.get("alice", record.task_id, agent="assistant") == before
@@ -147,7 +149,7 @@ async def test_cancel_reaches_a_docket_runner(hub, records, scripted, docket) ->
     assert cancelled.runner_key == key, "the runner clears its own key"
     assert docket.cancelled == [key]
     assert scripted.cancelled == [], "the runner's cleanup tells the backend"
-    assert await records.get(record.task_id) == cancelled
+    assert await records.get(DEFAULT_TENANT, record.task_id) == cancelled
 
 
 async def test_cancel_with_no_runner_cancels_the_backend(
@@ -197,7 +199,7 @@ async def test_a_path_a_runner_nobody_hears_gets_the_backend_cancelled(
     cancelled = await hub.cancel("alice", record.task_id)
     assert cancelled.state == TaskState.CANCELLED
     assert scripted.cancelled == [record.task_id]
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
@@ -218,7 +220,7 @@ async def test_a_redelivered_turn_of_a_cancelled_task_clears_its_key(
     assert after.status_message == "cancelled by the caller"
     assert after.runner_key is None
     assert scripted.sent == []
-    assert await records.get(record.task_id) == after
+    assert await records.get(DEFAULT_TENANT, record.task_id) == after
 
 
 # Cancel from any replica (Branch 2).
@@ -238,7 +240,7 @@ async def test_a_second_hub_cancels_a_path_a_turn(hub, hub2, records, scripted) 
     assert done.status_message == "cancelled by the caller"
     assert done.runner_key is None
     assert scripted.cancelled == [record.task_id]
-    assert await records.get(record.task_id) == done
+    assert await records.get(DEFAULT_TENANT, record.task_id) == done
     assert hub._running == {}
 
 
@@ -253,8 +255,8 @@ async def test_a_cancel_published_before_the_send_is_heard(
     real = records.update
     fired: list[bool] = []
 
-    async def update(task_id: str, change: Any) -> TaskRecord | None:
-        stored = await real(task_id, change)
+    async def update(tenant: str, task_id: str, change: Any) -> TaskRecord | None:
+        stored = await real(tenant, task_id, change)
         if not fired and stored is not None and "sent_turn" in stored.backend_state:
             fired.append(True)
             await hub2.cancel("alice", task_id)
@@ -282,7 +284,7 @@ async def test_cancelling_a_path_a_execution_still_re_raises(
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
     assert stored.runner_key is None
@@ -310,12 +312,12 @@ async def test_a_cancelled_execution_says_why_after_a_progress_report(
         hub.run_turn(record.task_id, 1, runner=path_a(record.task_id))
     )
     await asyncio.wait_for(reported.wait(), ENDS)
-    progressed = await records.get(record.task_id)
+    progressed = await records.get(DEFAULT_TENANT, record.task_id)
     assert progressed is not None and progressed.status_message == "a partial message"
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
@@ -354,11 +356,11 @@ async def test_a_path_a_turn_that_finds_its_task_gone_is_not_found(
     real = records.update
     calls: list[int] = []
 
-    async def update(task_id: str, change: Any) -> TaskRecord | None:
+    async def update(tenant: str, task_id: str, change: Any) -> TaskRecord | None:
         calls.append(1)
         if len(calls) == 2:  # the mark, after the claim
             return None
-        return await real(task_id, change)
+        return await real(tenant, task_id, change)
 
     monkeypatch.setattr(records, "update", update)
     with pytest.raises(TaskNotFound):
@@ -378,7 +380,12 @@ async def test_another_runners_cancel_is_not_this_turns(hub, scripted, bus_of) -
         hub.run_turn(record.task_id, 1, runner=path_a(record.task_id))
     )
     await until(lambda: scripted.sent)
-    assert await bus_of.publish(cancel_topic(record.task_id), "mcp:tsk_other") == 1
+    assert (
+        await bus_of.publish(
+            cancel_topic(DEFAULT_TENANT, record.task_id), "mcp:tsk_other"
+        )
+        == 1
+    )
     await asyncio.sleep(0.05)
     assert not turn.done()
     scripted.gate.set()
@@ -404,7 +411,7 @@ async def test_stop_fails_the_turns_running_here(
     turn = asyncio.ensure_future(hub.run_turn(record.task_id, 1, runner=runner))
     await until(lambda: scripted.sent)
     await hub.stop()
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "the server stopped; send again"
@@ -427,11 +434,11 @@ async def test_the_drain_after_stop_leaves_the_task_failed(
     turn = asyncio.ensure_future(hub.run_turn(record.task_id, 1, runner=runner))
     await until(lambda: scripted.sent)
     await hub.stop()
-    stopped = await records.get(record.task_id)
+    stopped = await records.get(DEFAULT_TENANT, record.task_id)
     turn.cancel()  # the drain
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "the server stopped; send again"
@@ -448,11 +455,12 @@ async def test_stop_leaves_a_task_it_no_longer_holds(hub, records, scripted) -> 
     )
     await until(lambda: scripted.sent)
     await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
     )
     await hub.stop()
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.CANCELLED
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -479,7 +487,7 @@ async def test_a_turn_claimed_after_stop_fails_when_drained(
     turn.cancel()  # the drain
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "the server stopped; send again"
@@ -504,7 +512,7 @@ async def test_stop_logs_and_never_raises(
     with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
         await hub.stop()
     assert "RuntimeError: the backend is down" in caplog.text
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.FAILED
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -532,8 +540,8 @@ def after_the_claim(
     real = records.update
     fired: list[bool] = []
 
-    async def update(task_id: str, change: Any) -> TaskRecord | None:
-        stored = await real(task_id, change)
+    async def update(tenant: str, task_id: str, change: Any) -> TaskRecord | None:
+        stored = await real(tenant, task_id, change)
         if (
             not fired
             and stored is not None
@@ -563,7 +571,7 @@ async def test_a_task_cancelled_before_its_send_releases_the_runner(
     assert scripted.sent == []
     assert done.state == TaskState.CANCELLED
     assert done.runner_key is None
-    assert await records.get(record.task_id) == done
+    assert await records.get(DEFAULT_TENANT, record.task_id) == done
 
 
 async def test_a_redelivered_turn_cancelled_before_it_fails_releases_the_runner(
@@ -573,6 +581,7 @@ async def test_a_redelivered_turn_cancelled_before_it_fails_releases_the_runner(
     record = await new_task(hub)
     key = turn_key(record.task_id, 1)
     await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(
             update={
@@ -654,8 +663,8 @@ async def test_a_cursor_the_backend_answered_survives_a_cancel(
             await hub.run_turn(record.task_id, 1, runner=turn_key(record.task_id, 1))
         await watcher
         assert scope.cancelled_caught
-        done = await records.get(record.task_id)
-    ctx = await records.context("alice", "assistant", record.context_id)
+        done = await records.get(DEFAULT_TENANT, record.task_id)
+    ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", record.context_id)
     assert ctx is not None and ctx.backend_cursor == "r2"
     assert done is not None
     assert done.state == TaskState.CANCELLED
@@ -771,7 +780,7 @@ async def test_abandon_leaves_a_turn_another_request_started(hub, records) -> No
     await held(records, record.task_id, "mcp:tsk_y")
     assert await hub.abandon(record.task_id, "mcp:tsk_x", message_id=first) is None
     assert await hub.abandon("tsk_missing", "mcp:tsk_x", message_id=first) is None
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert (stored.state, stored.runner_key) == (TaskState.WORKING, "mcp:tsk_y")
     ended = await hub.abandon(record.task_id, "mcp:tsk_y", message_id=first)
@@ -788,6 +797,7 @@ async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
     record = await new_task(hub)
     first = record.messages[0].message_id
     sent = await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(
             update={
@@ -799,7 +809,7 @@ async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
         ),
     )
     assert await hub.abandon(record.task_id, "mcp:tsk_y", message_id=first) is None
-    assert await records.get(record.task_id) == sent
+    assert await records.get(DEFAULT_TENANT, record.task_id) == sent
 
 
 async def test_a_failing_abandon_never_replaces_the_cancellation(
@@ -874,7 +884,7 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
     send.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(send, ENDS)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
@@ -1014,7 +1024,7 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
     asked = await asking_task(hub, scripted)
     reached = hung_up(monkeypatch, hub)
     await hang_up(path_b_send(hub, task_id=asked.task_id, decision="approve"), reached)
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
@@ -1046,7 +1056,7 @@ async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
         await real_start(task_id, turn)
 
         async def runs() -> bool:
-            record = await records.get(task_id)
+            record = await records.get(DEFAULT_TENANT, task_id)
             return record is not None and record.runner_key == turn_key(task_id, 1)
 
         await until(runs, timeout=ENDS)
@@ -1055,12 +1065,12 @@ async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
     await hang_up(path_b_send(hub, message="hi"), reached)
     [task_id] = ids
     key = turn_key(task_id, 1)
-    stored = await records.get(task_id)
+    stored = await records.get(DEFAULT_TENANT, task_id)
     assert stored is not None
     assert (stored.state, stored.runner_key) == (TaskState.WORKING, key)
     scripted.gate.set()
     await asyncio.wait_for(docket.tasks[key], ENDS)
-    done = await records.get(task_id)
+    done = await records.get(DEFAULT_TENANT, task_id)
     assert done is not None
     assert done.state == TaskState.COMPLETED
     assert done.runner_key is None
@@ -1153,7 +1163,7 @@ async def answering(hub: Hub, scripted: Any, runner_of: Any) -> tuple[TaskRecord
 
 async def ended_without_inputs(records: TaskRecords, task_id: str, state: Any) -> None:
     """The stored task is in ``state``, and MCP's view lists no pending inputs."""
-    stored = await records.get(task_id)
+    stored = await records.get(DEFAULT_TENANT, task_id)
     assert stored is not None
     assert stored.state == state
     assert stored.pending_inputs == []

@@ -15,6 +15,7 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     InvalidRequest,
     MemberForbidden,
     MemberNotFound,
@@ -106,7 +107,7 @@ async def test_a_send_to_an_online_member_is_mail(
     assert docket.added[0][1] == (record.task_id, key)
     assert docket.replaced == []
     assert not any(k.startswith("turn:") for k, _ in docket.added)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
 
@@ -342,7 +343,7 @@ async def test_firing_expiry_fails_a_submitted_task_and_keeps_the_message(
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     await docket.fire(f"expire:{record.task_id}")
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "no answer from ops/x"
@@ -357,7 +358,7 @@ async def test_the_expiry_names_a_default_namespace_member_bare(
     await join(service, "x", "default")
     record = await hub.send("alice", SendRequest(to="x", message="hi"), wait=0)
     await docket.fire(f"expire:{record.task_id}")
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.status_message == "no answer from x"
 
 
@@ -370,9 +371,11 @@ async def test_firing_expiry_on_a_working_task_fails_it_and_keeps_the_message(
     key, token = await enrol(service)
     record = await mailed(hub)
     [taken] = await mail.take(key, token)
-    assert (await records.get(record.task_id)).state == TaskState.WORKING
+    assert (
+        await records.get(DEFAULT_TENANT, record.task_id)
+    ).state == TaskState.WORKING
     await docket.fire(f"expire:{record.task_id}")
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.FAILED
     assert stored.status_message == "no answer from ops/x"
     assert await inbox.size(key) == 1
@@ -390,7 +393,7 @@ async def test_an_expired_task_leaves_its_message_to_be_taken_later(
     [taken] = await mail.take(key, token)
     assert taken["task_id"] == record.task_id
     assert taken["text"] == "still here"
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.FAILED
 
 
@@ -402,11 +405,12 @@ async def test_firing_expiry_on_a_finished_task_changes_nothing(
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
     )
     await docket.fire(f"expire:{record.task_id}")
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.CANCELLED
     assert stored.status_message is None
     assert await inbox.size(key) == 1
@@ -434,9 +438,9 @@ async def test_firing_expiry_with_no_task_record_does_nothing(
     wire(docket, hub, mail)
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    await records._store.delete(f"task:{record.task_id}")
+    await records._store.delete(f"t:default:task:{record.task_id}")
     await docket.fire(f"expire:{record.task_id}")
-    assert await records.get(record.task_id) is None
+    assert await records.get(DEFAULT_TENANT, record.task_id) is None
     assert await inbox.size(key) == 1
 
 
@@ -507,7 +511,7 @@ async def test_a_crash_after_the_record_still_ends_by_the_expiry(
     assert armed == f"expire:{record.task_id}"
     assert args == (record.task_id, key)
     await docket.fire(armed)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "no answer from ops/x"
 
@@ -530,7 +534,7 @@ async def test_a_crash_after_the_send_still_ends_by_the_expiry(
     assert record.state == TaskState.SUBMITTED
     assert await inbox.size(key) == 1
     await docket.fire(f"expire:{record.task_id}")
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored.state == TaskState.FAILED
     assert stored.status_message == "no answer from ops/x"
     # The expiry never removes a message: it stays for a take.
@@ -725,7 +729,7 @@ async def test_a_take_gives_the_message_and_starts_the_task(
     assert one["from"] == "alice"
     assert one["text"] == "hello"
     assert isinstance(one["id"], str)
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.WORKING
     assert f"expire:{record.task_id}" in docket.timers  # taking isn't answering
     assert docket.cancelled == []
@@ -748,7 +752,7 @@ async def test_an_unacked_message_comes_again_after_the_idle_time(
     [again] = await mail.take(key, token)
     assert again["id"] == first["id"]
     assert again["task_id"] == record.task_id
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.WORKING
 
 
@@ -781,6 +785,7 @@ async def test_a_take_delivers_a_message_whose_task_is_terminal(
     key, token = await enrol(service)
     done = await mailed(hub, "one")
     await records.update(
+        DEFAULT_TENANT,
         done.task_id,
         lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
     )
@@ -788,7 +793,7 @@ async def test_a_take_delivers_a_message_whose_task_is_terminal(
     assert one["task_id"] == done.task_id
     assert one["text"] == "one"
     assert await inbox.size(key) == 1  # delivered, not acked
-    stored = await records.get(done.task_id)
+    stored = await records.get(DEFAULT_TENANT, done.task_id)
     assert stored is not None and stored.state == TaskState.CANCELLED
 
 
@@ -798,14 +803,15 @@ async def test_a_take_delivers_the_terminal_and_the_rest(
     key, token = await enrol(service)
     dead = await mailed(hub, "dead")
     await records.update(
+        DEFAULT_TENANT,
         dead.task_id,
         lambda old: old.model_copy(update={"state": TaskState.FAILED}),
     )
     other = await hub.send("bob", SendRequest(to="ops/x", message="alive"), wait=0)
     taken = await mail.take(key, token)
     assert sorted(t["task_id"] for t in taken) == sorted([dead.task_id, other.task_id])
-    assert (await records.get(other.task_id)).state == TaskState.WORKING
-    assert (await records.get(dead.task_id)).state == TaskState.FAILED
+    assert (await records.get(DEFAULT_TENANT, other.task_id)).state == TaskState.WORKING
+    assert (await records.get(DEFAULT_TENANT, dead.task_id)).state == TaskState.FAILED
     assert await inbox.size(key) == 2
 
 
@@ -814,7 +820,7 @@ async def test_a_take_delivers_a_message_whose_task_is_gone(
 ) -> None:
     key, token = await enrol(service)
     record = await mailed(hub)
-    await records._store.delete(f"task:{record.task_id}")
+    await records._store.delete(f"t:default:task:{record.task_id}")
     [one] = await mail.take(key, token)
     assert one["task_id"] == record.task_id
     assert await inbox.size(key) == 1
@@ -909,12 +915,12 @@ async def test_a_failure_mid_batch_loses_nothing(
     real = records.update
     calls = 0
 
-    async def failing(task_id: str, change: Any) -> Any:
+    async def failing(tenant: str, task_id: str, change: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RuntimeError("store down")
-        return await real(task_id, change)
+        return await real(tenant, task_id, change)
 
     monkeypatch.setattr(records, "update", failing)
     with pytest.raises(RuntimeError):
@@ -923,7 +929,7 @@ async def test_a_failure_mid_batch_loses_nothing(
     again = await mail.take(key, token)
     assert sorted(m["task_id"] for m in again) == sorted(r.task_id for r in sent)
     for r in sent:
-        stored = await records.get(r.task_id)
+        stored = await records.get(DEFAULT_TENANT, r.task_id)
         assert stored is not None and stored.state == TaskState.WORKING
     assert await inbox.size(key) == 3
 
@@ -1043,7 +1049,7 @@ async def test_a_take_and_an_expiry_end_in_one_state(
         docket.fire(f"expire:{record.task_id}"),
         return_exceptions=True,
     )
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     # Either order leaves a failed task: the take's move to working loses a race
     # to the expiry, or the expiry then fails the working task.
@@ -1068,7 +1074,7 @@ async def test_a_member_that_has_left_cannot_take_or_ack(
     with pytest.raises(MemberForbidden):
         await mail.ack(key, token, [])
     assert await inbox.size(key) == 1
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
 
@@ -1137,9 +1143,9 @@ async def test_an_answer_completes_the_open_task_and_posts_nothing(
     assert said(answer) == ["done"]
     assert answer.pending_inputs == []
     assert f"expire:{asked.task_id}" in docket.cancelled
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
-    assert await records.pair("alice", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
     # Nothing was posted for it, and no task was made for the answer.
     assert [m["task_id"] for m in await waiting(inbox, key)] == [asked.task_id]
     assert await inbox.size(other) == 0
@@ -1166,7 +1172,7 @@ async def test_an_answer_from_the_wrong_member_does_nothing(
     asked = await mailed(hub, "q")
     with pytest.raises(UnknownAgent):
         await hub.send("ops/y", SendRequest(to="alice", message="mine"), wait=0)
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
     assert said(stored) == []
     assert docket.cancelled == []
@@ -1181,10 +1187,10 @@ async def test_an_answer_to_a_backend_task_does_nothing(
     scripted.results = [completed("hi")]
     backend = await hub.send("alice", SendRequest(to="assistant", message="x"), wait=5)
     # Even a pair that names it is no mail: it is left as it is.
-    await records.claim_pair("alice", "ops/x", backend.task_id)
+    await records.claim_pair(DEFAULT_TENANT, "alice", "ops/x", backend.task_id)
     with pytest.raises(UnknownAgent):
         await hub.send("ops/x", SendRequest(to="alice", message="mine"), wait=0)
-    stored = await records.get(backend.task_id)
+    stored = await records.get(DEFAULT_TENANT, backend.task_id)
     assert stored is not None and stored.version == backend.version
 
 
@@ -1236,12 +1242,12 @@ async def test_a_new_send_supersedes_the_open_one_and_keeps_its_message(
     old = await mailed(hub, "first")
     new = await mailed(hub, "second")
     assert new.task_id != old.task_id and new.state == TaskState.SUBMITTED
-    ended = await records.get(old.task_id)
+    ended = await records.get(DEFAULT_TENANT, old.task_id)
     assert ended is not None
     assert ended.state == TaskState.CANCELLED
     assert ended.status_message == "superseded by a newer message"
     assert f"expire:{old.task_id}" in docket.cancelled
-    assert await records.pair("alice", "ops/x") == new.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == new.task_id
     assert [m["text"] for m in await waiting(inbox, key)] == ["first", "second"]
 
 
@@ -1256,7 +1262,7 @@ async def test_a_supersede_settles_the_context_for_the_new_send(
         wait=0,
     )
     assert new.context_id == old.context_id
-    ended = await records.get(old.task_id)
+    ended = await records.get(DEFAULT_TENANT, old.task_id)
     assert ended is not None and ended.state == TaskState.CANCELLED
 
 
@@ -1269,7 +1275,7 @@ async def test_a_send_that_answers_never_also_supersedes(
     theirs = await hub.send("ops/y", SendRequest(to="ops/x", message="q2"), wait=0)
     assert theirs.task_id == mine.task_id
     assert theirs.state == TaskState.COMPLETED
-    assert await records.pair("ops/y", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "ops/y", "ops/x") is None
 
 
 async def test_a_redelivered_send_does_not_supersede_itself(
@@ -1280,16 +1286,16 @@ async def test_a_redelivered_send_does_not_supersede_itself(
     first = await hub.accept("alice", request, task_id="tsk_aa")
     again = await hub.accept("alice", request, task_id="tsk_aa")
     assert again.record.task_id == first.record.task_id
-    stored = await records.get("tsk_aa")
+    stored = await records.get(DEFAULT_TENANT, "tsk_aa")
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
 
 async def test_a_cancel_clears_the_pair(hub: Hub, records, service) -> None:
     await enrol(service)
     asked = await mailed(hub)
-    assert await records.pair("alice", "ops/x") == asked.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == asked.task_id
     await hub.cancel("alice", asked.task_id)
-    assert await records.pair("alice", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
 
 
 async def test_an_expiry_clears_the_pair(
@@ -1299,7 +1305,7 @@ async def test_an_expiry_clears_the_pair(
     await enrol(service)
     asked = await mailed(hub)
     await docket.fire(f"expire:{asked.task_id}")
-    assert await records.pair("alice", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
 
 
 # --- Answers shown to the sender ---
@@ -1340,7 +1346,7 @@ async def test_an_answer_wakes_a_waiting_sender(hub: Hub, records, service) -> N
         hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=ENDS)
     )
     async with asyncio.timeout(ENDS):
-        while not await records.pair("alice", "ops/x"):
+        while not await records.pair(DEFAULT_TENANT, "alice", "ops/x"):
             await asyncio.sleep(0.001)
     await hub.send("ops/x", SendRequest(to="alice", message="ok"), wait=0)
     async with asyncio.timeout(ENDS):
@@ -1397,7 +1403,7 @@ async def test_two_answers_race_to_one_completion(
         hub.send("ops/x", SendRequest(to="alice", message="b"), wait=0),
         return_exceptions=True,
     )
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
     assert len(said(stored)) == 1
     # The loser found nothing open: alice is no agent, so it is unknown.
@@ -1417,7 +1423,7 @@ async def test_a_take_an_answer_and_an_expiry_end_in_one_state(
         docket.fire(f"expire:{asked.task_id}"),
         return_exceptions=True,
     )
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None
     assert stored.state in (TaskState.COMPLETED, TaskState.FAILED)
     if stored.state == TaskState.COMPLETED:
@@ -1428,7 +1434,7 @@ async def test_a_take_an_answer_and_an_expiry_end_in_one_state(
         assert isinstance(results[1], UnknownAgent)
     assert not isinstance(results[0], BaseException)
     assert results[2] is None
-    assert await records.pair("alice", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
 
 
 @pytest.mark.parametrize("round_", range(6))
@@ -1442,7 +1448,7 @@ async def test_an_answer_and_a_supersede_end_in_one_state(
         mailed(hub, "second"),
         return_exceptions=True,
     )
-    stored = await records.get(old.task_id)
+    stored = await records.get(DEFAULT_TENANT, old.task_id)
     assert stored is not None
     assert stored.state in (TaskState.COMPLETED, TaskState.CANCELLED)
     if stored.state == TaskState.COMPLETED:
@@ -1462,13 +1468,13 @@ async def test_two_racing_sends_leave_one_open_task(
 ) -> None:
     key, _ = await enrol(service)
     first, second = await asyncio.gather(mailed(hub, "one"), mailed(hub, "two"))
-    stored = [await records.get(t.task_id) for t in (first, second)]
+    stored = [await records.get(DEFAULT_TENANT, t.task_id) for t in (first, second)]
     states = sorted(t.state for t in stored if t is not None)
     assert states == [TaskState.CANCELLED, TaskState.SUBMITTED]
     [open_] = [t for t in stored if t.state == TaskState.SUBMITTED]
     [gone] = [t for t in stored if t.state == TaskState.CANCELLED]
     assert gone.status_message == "superseded by a newer message"
-    assert await records.pair("alice", "ops/x") == open_.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == open_.task_id
     assert sorted(m["text"] for m in await waiting(inbox, key)) == ["one", "two"]
 
 
@@ -1485,9 +1491,9 @@ async def test_a_send_refused_for_its_context_keeps_the_open_task(
             SendRequest(to="ops/x", message="two", context_id="ctx_nobody"),
             wait=0,
         )
-    stored = await records.get(old.task_id)
+    stored = await records.get(DEFAULT_TENANT, old.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
-    assert await records.pair("alice", "ops/x") == old.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == old.task_id
     assert f"expire:{old.task_id}" not in docket.cancelled
 
 
@@ -1500,9 +1506,9 @@ async def test_a_redelivered_older_send_supersedes_nothing(
     newer = await mailed(hub, "two")
     again = await hub.accept("alice", request, task_id="tsk_old")
     assert again.record.task_id == older.record.task_id
-    stored = await records.get(newer.task_id)
+    stored = await records.get(DEFAULT_TENANT, newer.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
-    assert await records.pair("alice", "ops/x") == newer.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == newer.task_id
 
 
 async def test_a_failure_ending_the_displaced_task_does_not_fail_the_new_one(
@@ -1524,16 +1530,16 @@ async def test_a_failure_ending_the_displaced_task_does_not_fail_the_new_one(
     # Make the early supersede see nothing, so the displaced one is found late.
     real_pair = records.pair
 
-    async def blind(caller, agent):
+    async def blind(tenant, caller, agent):
         return None
 
     monkeypatch.setattr(records, "pair", blind)
     new = await mailed(hub, "second")
     monkeypatch.setattr(records, "pair", real_pair)
-    stored = await records.get(new.task_id)
+    stored = await records.get(DEFAULT_TENANT, new.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
     assert stored.status_message is None
-    still = await records.get(old.task_id)
+    still = await records.get(DEFAULT_TENANT, old.task_id)
     assert still is not None and still.state == TaskState.SUBMITTED
     assert [m["text"] for m in await waiting(inbox, key)] == ["first", "second"]
 
@@ -1548,8 +1554,8 @@ async def test_a_redelivered_answer_returns_the_same_completed_task(
     again = await hub.accept("ops/x", request, task_id="tsk_ans")
     assert first.record.task_id == again.record.task_id == asked.task_id
     assert again.record.state == TaskState.COMPLETED
-    assert await records.get("tsk_ans") is None
-    stored = await records.get(asked.task_id)
+    assert await records.get(DEFAULT_TENANT, "tsk_ans") is None
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and said(stored) == ["done"]
 
 
@@ -1570,10 +1576,10 @@ async def test_a_failed_arm_keeps_the_open_task(
     monkeypatch.setattr(docket, "add", broken)
     with pytest.raises(ConnectionError):
         await mailed(hub, "second")
-    stored = await records.get(old.task_id)
+    stored = await records.get(DEFAULT_TENANT, old.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
     assert stored.status_message is None
-    assert await records.pair("alice", "ops/x") == old.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == old.task_id
     assert f"expire:{old.task_id}" not in docket.cancelled
     assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
     assert len((await hub.list_tasks("alice", _query("ops/x"))).tasks) == 1
@@ -1588,7 +1594,7 @@ async def test_a_failed_post_ends_the_displaced_task_too(
     old = await mailed(hub, "first")
     real_pair = records.pair
 
-    async def blind(caller, agent):
+    async def blind(tenant, caller, agent):
         return None  # the early supersede sees nothing: the claim displaces ``old``
 
     async def broken(self: Inbox, *args: Any, **kwargs: Any):
@@ -1599,10 +1605,10 @@ async def test_a_failed_post_ends_the_displaced_task_too(
     with pytest.raises(ConnectionError):
         await mailed(hub, "second")
     monkeypatch.setattr(records, "pair", real_pair)
-    ended = await records.get(old.task_id)
+    ended = await records.get(DEFAULT_TENANT, old.task_id)
     assert ended is not None and ended.state == TaskState.CANCELLED
     assert ended.status_message == "superseded by a newer message"
-    assert await records.pair("alice", "ops/x") is None
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
 
 
 async def test_a_failed_remember_does_not_fail_the_answer(
@@ -1612,13 +1618,13 @@ async def test_a_failed_remember_does_not_fail_the_answer(
     await enrol(service)
     asked = await mailed(hub, "q")
 
-    async def broken(message_id: str, task_id: str) -> None:
+    async def broken(tenant: str, message_id: str, task_id: str) -> None:
         raise ConnectionError("down")
 
     monkeypatch.setattr(records, "remember_answer", broken)
     answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
     assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED
-    stored = await records.get(asked.task_id)
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
     assert any("remember" in r.getMessage() for r in caplog.records)
 
@@ -1640,12 +1646,12 @@ async def test_the_pair_and_answer_keys_expire(app, hub: Hub, service) -> None:
 
     await enrol(service)
     asked = await mailed(hub, "q")
-    pair = await seconds_left(app, pair_key("alice", "ops/x"))
+    pair = await seconds_left(app, pair_key(DEFAULT_TENANT, "alice", "ops/x"))
     assert 0 < pair <= ANSWER + 60
     answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
     assert answer.task_id == asked.task_id
     message_id = next(m.message_id for m in answer.messages if m.role == "agent")
-    kept = await seconds_left(app, answer_key(message_id))
+    kept = await seconds_left(app, answer_key(DEFAULT_TENANT, message_id))
     ttl = hub.settings.task_ttl
     assert 0 < kept <= ttl
     assert kept > ttl - 30, "close to hub.task_ttl, not a constant"
@@ -1663,7 +1669,7 @@ async def test_an_answer_is_remembered_past_dockets_redelivery_timeout(
     request = SendRequest(to="alice", message="done")
     first = await hub.accept("ops/x", request, task_id="tsk_late")
     assert first.record.task_id == asked.task_id
-    assert await seconds_left(app, answer_key("msg_late")) > 301
+    assert await seconds_left(app, answer_key(DEFAULT_TENANT, "msg_late")) > 301
 
 
 @pytest.fixture
@@ -1710,9 +1716,9 @@ async def test_a_follow_up_without_a_docket_keeps_the_open_task(
     monkeypatch.setattr(hub._mail._timers, "_docket", gone)
     with pytest.raises(NoScheduler):
         await mailed(hub, "second")
-    stored = await records.get(old.task_id)
+    stored = await records.get(DEFAULT_TENANT, old.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
-    assert await records.pair("alice", "ops/x") == old.task_id
+    assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == old.task_id
     assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
 
 

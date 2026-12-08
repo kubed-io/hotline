@@ -8,6 +8,7 @@ import pytest
 
 from kubed.hotline.a2a.service import A2A
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     AgentOffline,
     Heartbeat,
     Joined,
@@ -78,6 +79,7 @@ async def stray(app, name: str = "assistant") -> str:
     key = new_id("mbr")
     now = utc_now()
     record = MemberRecord(
+        tenant=DEFAULT_TENANT,
         member_key=key,
         namespace="default",
         name=name,
@@ -87,9 +89,11 @@ async def stray(app, name: str = "assistant") -> str:
         updated_at=now,
     )
     await records.write(record)
-    await records.claim_name("default", name, key)
-    await records.set_presence(key, record.token_hash, 60, takeover=True)
-    await records.index(key)
+    await records.claim_name(DEFAULT_TENANT, "default", name, key)
+    await records.set_presence(
+        DEFAULT_TENANT, key, record.token_hash, 60, takeover=True
+    )
+    await records.index(DEFAULT_TENANT, key)
     return key
 
 
@@ -204,7 +208,7 @@ async def test_card_and_require_find_a_member_without_listing(
     card = await directory.require("ops/x")
     assert card.kind == "member"
     prefixes = [
-        (call, (key[0] if isinstance(key, list) else key).split(":")[0])
+        (call, (key[0] if isinstance(key, list) else key).split(":")[2])
         for call, key in asked
     ]
     assert prefixes == [("get", "name"), ("get", "member"), ("get_many", "presence")]
@@ -269,9 +273,13 @@ async def test_a_send_to_a_member_is_mail_not_a_refusal(app, hub: Hub, service) 
     assert accepted.mail
     assert accepted.record.box == joined.member_key
     records = await app.resolve(TaskRecords)
-    tasks = (await records.list("alice", TaskQuery(agent="ops/x"))).tasks
+    tasks = (
+        await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="ops/x"))
+    ).tasks
     assert [t.task_id for t in tasks] == [accepted.record.task_id]
-    assert (await records.list("alice", TaskQuery(agent="assistant"))).tasks == []
+    assert (
+        await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
+    ).tasks == []
 
 
 async def test_list_agents_over_mcp_shows_a_member(app, service) -> None:

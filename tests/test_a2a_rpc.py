@@ -16,6 +16,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.hotline.a2a import errors, mapping
 from kubed.hotline.a2a.service import UNSUPPORTED
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     Artifact,
     DataPart,
     SendRequest,
@@ -370,7 +371,7 @@ async def test_get_task(http, hub, docket, scripted, records) -> None:
     scripted.results = [completed("hello")]
     record = await sent(hub)
     assert record.state == TaskState.COMPLETED
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
 
     whole = result_of(await rpc(http, "GetTask", {"id": record.task_id}))
     assert whole == dumped(stored)
@@ -393,11 +394,11 @@ async def test_another_callers_or_agents_task_is_not_found(
     bobs = await accepted(hub, caller="bob")
     ops = await accepted(hub, to="ops/a")
     for record in (bobs, ops):
-        before = await records.get(record.task_id)
+        before = await records.get(DEFAULT_TENANT, record.task_id)
         for method in ("GetTask", "CancelTask"):
             answer = await rpc(http, method, {"id": record.task_id})
             assert error_of(answer) == (-32001, f"Task '{record.task_id}' not found.")
-        assert await records.get(record.task_id) == before
+        assert await records.get(DEFAULT_TENANT, record.task_id) == before
     assert scripted.cancelled == []
 
     at_ops = await rpc(http, "GetTask", {"id": ops.task_id}, path="/agents/ops/a/a2a")
@@ -563,6 +564,7 @@ async def test_cancel_task(http, hub, docket, records) -> None:
     record = await accepted(hub)
     key = turn_key(record.task_id, 1)
     await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": key}
@@ -596,7 +598,7 @@ async def test_cancel_task(http, hub, docket, records) -> None:
 async def test_store_errors_are_fixed_texts(
     http, monkeypatch, caplog, raised: Exception, text: str | None
 ) -> None:
-    async def get(self: TaskRecords, task_id: str) -> TaskRecord | None:
+    async def get(self: TaskRecords, tenant: str, task_id: str) -> TaskRecord | None:
         raise raised
 
     monkeypatch.setattr(TaskRecords, "get", get)
@@ -685,6 +687,7 @@ async def test_an_rpc_to_an_unknown_agent_is_404(http, path: str) -> None:
 
 async def test_a_disabled_agent_still_serves_reads(http, records) -> None:
     record = TaskRecord(
+        tenant=DEFAULT_TENANT,
         task_id="tsk_reviewed",
         context_id="ctx_1",
         agent="default/reviewer",
@@ -697,4 +700,6 @@ async def test_a_disabled_agent_still_serves_reads(http, records) -> None:
     answer = await rpc(
         http, "GetTask", {"id": "tsk_reviewed"}, path="/agents/reviewer/a2a"
     )
-    assert result_of(answer) == dumped(await records.get("tsk_reviewed"))
+    assert result_of(answer) == dumped(
+        await records.get(DEFAULT_TENANT, "tsk_reviewed")
+    )

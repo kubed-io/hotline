@@ -9,6 +9,7 @@ import pytest
 from kubed.hotline.a2a import mapping, wire
 from kubed.hotline.domain import (
     A2A_STATE,
+    DEFAULT_TENANT,
     Artifact,
     DataPart,
     Message,
@@ -28,6 +29,7 @@ IDS = {"contextId": "ctx_1", "taskId": "tsk_1"}
 def record_of(**fields: Any) -> TaskRecord:
     return TaskRecord(
         **{
+            "tenant": DEFAULT_TENANT,
             "task_id": "tsk_1",
             "context_id": "ctx_1",
             "agent": "default/assistant",

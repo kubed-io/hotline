@@ -23,6 +23,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     DataPart,
     Message,
     SendRequest,
@@ -47,6 +48,7 @@ ENDS = 5.0
 def record(**overrides: Any) -> TaskRecord:
     now = utc_now()
     fields: dict[str, Any] = {
+        "tenant": DEFAULT_TENANT,
         "task_id": "tsk_1",
         "context_id": "ctx_1",
         "agent": "default/assistant",
@@ -275,7 +277,7 @@ async def test_a_store_error_after_the_start_names_the_task_to_poll(
     names the task to poll, never "send again", which would start a second one."""
     app, _ = mcp_hub
 
-    async def wait(task_id: str, *, after: int, timeout: float) -> Any:
+    async def wait(tenant: str, task_id: str, *, after: int, timeout: float) -> Any:
         raise error
 
     monkeypatch.setattr(records, "wait", wait)
@@ -297,7 +299,7 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
     from kubed.hotline.caller import Caller
     from kubed.hotline.mcp.tools import deliver
 
-    async def update(task_id: str, change: Any) -> Any:
+    async def update(tenant: str, task_id: str, change: Any) -> Any:
         raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
 
     monkeypatch.setattr(records, "update", update)
@@ -325,7 +327,7 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
     app, hub = mcp_hub
     accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
 
-    async def get(task_id: str) -> Any:
+    async def get(tenant: str, task_id: str) -> Any:
         raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
 
     monkeypatch.setattr(records, "get", get)
@@ -567,12 +569,12 @@ async def test_tasks_cancel_cancels_a_path_a_turn(served, scripted) -> None:
         await task.cancel()
 
         async def cancelled() -> bool:
-            now = await records.get(stored.task_id)
+            now = await records.get(DEFAULT_TENANT, stored.task_id)
             return now is not None and now.state == TaskState.CANCELLED
 
         await until(cancelled, timeout=ENDS)
         await until(lambda: scripted.cancelled, timeout=ENDS)
-        after = await records.get(stored.task_id)
+        after = await records.get(DEFAULT_TENANT, stored.task_id)
     assert after is not None
     assert after.runner_key is None
     assert after.status_message == "cancelled by the caller", "#35 3: it says why"
@@ -593,6 +595,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
     )
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": "elsewhere"}
@@ -625,7 +628,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
         await asyncio.wait_for(waiting.wait(), ENDS)
-        await records.update(task_id, finish)
+        await records.update(DEFAULT_TENANT, task_id, finish)
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     assert waiting.is_set(), "it waited on the other runner"
     assert (out["task_id"], out["state"], out["message"]) == (
@@ -650,6 +653,7 @@ async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
     )
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": "elsewhere"}
@@ -877,6 +881,7 @@ async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> Non
     accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
     task_id = accepted.record.task_id
     working = await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 1}),
     )
@@ -885,6 +890,7 @@ async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> Non
     async def write_later() -> None:
         await asyncio.sleep(0.1)
         await records.update(
+            DEFAULT_TENANT,
             task_id,
             lambda old: old.model_copy(update={"status_message": "halfway"}),
         )
@@ -1040,7 +1046,9 @@ async def test_send_message_outside_the_selection_is_unknown(
         "Hotline-Agents selection: assistant. Call list_agents to inspect."
     )
     assert scripted.sent == []
-    assert (await records.list(ANONYMOUS, TaskQuery(agent="assistant"))).tasks == []
+    assert (
+        await records.list(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent="assistant"))
+    ).tasks == []
 
 
 async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:

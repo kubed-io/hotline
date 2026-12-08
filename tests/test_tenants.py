@@ -49,3 +49,18 @@ def test_tenant_key_is_the_only_formatter() -> None:
     for bad in ["", "a:b", "A", "a" * 65]:
         with pytest.raises(ValueError):
             tenant_key(bad, "task:x")
+
+
+def test_only_tenant_key_formats_a_tenant_segment() -> None:
+    from pathlib import Path
+
+    import kubed.hotline.domain.tenant as tenant_module
+
+    root = Path(tenant_module.__file__).parents[2]
+    own = Path(tenant_module.__file__).resolve()
+    hits = [
+        str(p)
+        for p in root.rglob("*.py")
+        if p.resolve() != own and "t:{" in p.read_text()
+    ]
+    assert hits == []

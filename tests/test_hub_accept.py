@@ -14,6 +14,7 @@ import pytest
 from kubed.mcp.store import StoreConflict
 
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     TERMINAL_STATES,
     AgentOffline,
     ContextBusy,
@@ -56,6 +57,7 @@ def user(text: str, message_id: str | None = None) -> Message:
 def task(**overrides: Any) -> TaskRecord:
     now = utc_now()
     fields: dict[str, Any] = {
+        "tenant": DEFAULT_TENANT,
         "task_id": "tsk_x",
         "context_id": "ctx_1",
         "agent": "default/assistant",
@@ -130,8 +132,8 @@ async def test_a_new_task_is_submitted_with_its_message(hub, records) -> None:
     [message] = record.messages
     assert message.role == "user"
     assert message.parts == [TextPart(text="hello")]
-    assert await records.get(record.task_id) == record
-    ctx = await records.context("alice", "assistant", record.context_id)
+    assert await records.get(DEFAULT_TENANT, record.task_id) == record
+    ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", record.context_id)
     assert ctx is not None and ctx.latest_task_id == record.task_id
 
 
@@ -148,6 +150,7 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -160,7 +163,7 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
     )
     assert accepted.record.context_id == "ctx_1"
     assert accepted.record.backend_state == {"cursor": "resp_1"}
-    ctx = await records.context("alice", "assistant", "ctx_1")
+    ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert ctx is not None
     assert (ctx.latest_task_id, ctx.backend_cursor) == (
         accepted.record.task_id,
@@ -371,6 +374,7 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
 async def test_a_busy_context_is_refused(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -411,7 +415,7 @@ async def test_an_answer_makes_the_task_working_with_its_decision(hub, records) 
         DataPart(data={"input_id": "call-1", "decision": "approve"}),
         TextPart(text="go ahead"),
     ]
-    assert await records.get("tsk_x") == record
+    assert await records.get(DEFAULT_TENANT, "tsk_x") == record
 
 
 async def test_an_answer_without_a_message_carries_only_the_decision(
@@ -441,11 +445,13 @@ async def test_an_answer_that_finds_the_task_moved_on_is_refused(
     )
     real = records.update
 
-    async def cancelled_first(task_id, change):
+    async def cancelled_first(tenant, task_id, change):
         await real(
-            task_id, lambda old: old.model_copy(update={"state": TaskState.CANCELLED})
+            tenant,
+            task_id,
+            lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
         )
-        return await real(task_id, change)
+        return await real(tenant, task_id, change)
 
     monkeypatch.setattr(records, "update", cancelled_first)
     with pytest.raises(TaskNotAcceptingInput, match="is cancelled and takes no input"):
@@ -468,7 +474,9 @@ async def test_a_redelivered_new_task_returns_the_record_unchanged(
     assert second == first
     assert (second.turn, second.record.version) == (1, first.record.version)
     page = await records.list(
-        "alice", TaskQuery(agent="assistant", context_id=first.record.context_id)
+        DEFAULT_TENANT,
+        "alice",
+        TaskQuery(agent="assistant", context_id=first.record.context_id),
     )
     assert [t.task_id for t in page.tasks] == [tid]
 
@@ -511,7 +519,7 @@ async def test_accept_retries_a_store_conflict_on_create(
     monkeypatch.setattr(records, "create", flaky)
     accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
     assert len(calls) == 2
-    assert await records.get(accepted.record.task_id) == accepted.record
+    assert await records.get(DEFAULT_TENANT, accepted.record.task_id) == accepted.record
 
 
 # One turn per context (Dr K, 22:13).
@@ -522,6 +530,7 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -543,9 +552,11 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
     [loser] = lost
     assert isinstance(loser, ContextBusy), loser
     assert f"task '{winner.record.task_id}'" in str(loser)
-    ctx = await records.context("alice", "assistant", "ctx_1")
+    ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert ctx is not None and ctx.latest_task_id == winner.record.task_id
-    page = await records.list("alice", TaskQuery(agent="assistant", context_id="ctx_1"))
+    page = await records.list(
+        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
+    )
     assert sorted(t.task_id for t in page.tasks) == sorted(
         ["tsk_old", winner.record.task_id]
     )
@@ -553,6 +564,7 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
 
 async def test_a_claim_without_its_task_is_busy_within_the_grace(hub, records) -> None:
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -570,6 +582,7 @@ async def test_a_claim_without_its_task_is_busy_within_the_grace(hub, records) -
 
 async def test_a_claim_without_its_task_is_free_after_the_grace(hub, records) -> None:
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -579,7 +592,7 @@ async def test_a_claim_without_its_task_is_free_after_the_grace(hub, records) ->
         "alice", SendRequest(to="assistant", message="hi", context_id="ctx_1")
     )
     assert accepted.turn == 1
-    ctx = await records.context("alice", "assistant", "ctx_1")
+    ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert ctx is not None and ctx.latest_task_id == accepted.record.task_id
 
 
@@ -588,6 +601,7 @@ async def test_a_redelivery_whose_create_died_after_its_claim_is_accepted(
 ) -> None:
     tid = carried()
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -599,7 +613,7 @@ async def test_a_redelivery_whose_create_died_after_its_claim_is_accepted(
         task_id=tid,
     )
     assert (accepted.record.task_id, accepted.turn) == (tid, 1)
-    assert await records.get(tid) == accepted.record
+    assert await records.get(DEFAULT_TENANT, tid) == accepted.record
 
 
 # Reading a caller's tasks (MCP-18, STA-5, A2A-13).
@@ -639,7 +653,7 @@ async def test_wait_returns_on_a_change(hub, records) -> None:
     waiter = asyncio.create_task(hub.wait("alice", "tsk_x", timeout=5))
     try:
         await asyncio.sleep(0.2)
-        await records.progress("tsk_x", "half")
+        await records.progress(DEFAULT_TENANT, "tsk_x", "half")
         got = await waiter
     finally:
         waiter.cancel()
@@ -649,7 +663,7 @@ async def test_wait_returns_on_a_change(hub, records) -> None:
 
 async def test_wait_after_a_version_it_has_seen_returns_at_once(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
-    await records.progress("tsk_x", "half")
+    await records.progress(DEFAULT_TENANT, "tsk_x", "half")
     start = time.monotonic()
     got = await hub.wait("alice", "tsk_x", after=0, timeout=5)
     assert got.version == 1
@@ -661,7 +675,7 @@ async def test_list_tasks_is_the_records_list(hub, records) -> None:
     await records.create(task(task_id="tsk_b", caller="bob"))
     query = TaskQuery(agent="assistant")
     page = await hub.list_tasks("alice", query)
-    assert page == await records.list("alice", query)
+    assert page == await records.list(DEFAULT_TENANT, "alice", query)
     assert [t.task_id for t in page.tasks] == ["tsk_a"]
 
 
@@ -684,7 +698,7 @@ async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
     newer = task(task_id="tsk_newer", context_id=c, state=TaskState.WORKING)
     await records.create(newer)
     claimed = await records.claim_context(
-        "alice", "assistant", c, task_id="tsk_newer", expected=tid
+        DEFAULT_TENANT, "alice", "assistant", c, task_id="tsk_newer", expected=tid
     )
     assert claimed
     again = await hub.accept(
@@ -701,6 +715,7 @@ async def test_a_lost_claim_whose_recheck_passes_is_busy(
     nothing in the way, and the refusal names the context's latest as submitted."""
     await records.create(task(task_id="tsk_old", state=TaskState.COMPLETED))
     await records.put_context(
+        DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
@@ -724,7 +739,9 @@ async def test_a_lost_claim_whose_recheck_passes_is_busy(
         "Context 'ctx_1' is busy with task 'tsk_old' (submitted); "
         "poll or answer it first."
     )
-    page = await records.list("alice", TaskQuery(agent="assistant", context_id="ctx_1"))
+    page = await records.list(
+        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
+    )
     assert [t.task_id for t in page.tasks] == ["tsk_old"], "the loser left no task"
 
 
@@ -738,12 +755,13 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     )
     real = records.update
 
-    async def replaced_first(task_id, change):
+    async def replaced_first(tenant, task_id, change):
         await real(
+            tenant,
             task_id,
             lambda old: old.model_copy(update={"pending_inputs": pending("call-2")}),
         )
-        return await real(task_id, change)
+        return await real(tenant, task_id, change)
 
     monkeypatch.setattr(records, "update", replaced_first)
     with pytest.raises(InvalidRequest) as refused:
@@ -754,7 +772,7 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     assert str(refused.value) == (
         "Task 'tsk_x' has pending inputs call-2: pass input_id, one of them."
     )
-    got = await records.get("tsk_x")
+    got = await records.get(DEFAULT_TENANT, "tsk_x")
     assert got is not None
     assert got.state == TaskState.INPUT_REQUIRED
     assert len(got.messages) == 1, "the answer was not appended"

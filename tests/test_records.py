@@ -14,6 +14,7 @@ import pytest
 from kubed.mcp.bus import Bus
 
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     ContextRecord,
     InvalidRequest,
     TaskQuery,
@@ -41,6 +42,7 @@ ENDS = 5.0
 def task(**overrides: Any) -> TaskRecord:
     now = utc_now()
     fields: dict[str, Any] = {
+        "tenant": DEFAULT_TENANT,
         "task_id": new_id("tsk"),
         "context_id": "ctx_1",
         "agent": "default/assistant",
@@ -59,8 +61,8 @@ def context(task_id: str = "tsk_1") -> ContextRecord:
 async def test_create_then_get_round_trips(records) -> None:
     t = task()
     await records.create(t)
-    assert await records.get(t.task_id) == t
-    assert await records.get("tsk_missing") is None
+    assert await records.get(DEFAULT_TENANT, t.task_id) == t
+    assert await records.get(DEFAULT_TENANT, "tsk_missing") is None
 
 
 async def test_create_returns_the_record_already_there(records) -> None:
@@ -81,35 +83,35 @@ async def test_racing_creates_keep_one_record(records, store) -> None:
     assert ra in (a, b)
     loser = "bob" if ra.caller == "alice" else "alice"
     winner = ra
-    assert await store.get(caller_index_key(winner.caller)) == [
+    assert await store.get(caller_index_key(DEFAULT_TENANT, winner.caller)) == [
         [winner.task_id, winner.created_at]
     ]
-    assert await store.get(caller_index_key(loser)) is None
+    assert await store.get(caller_index_key(DEFAULT_TENANT, loser)) is None
 
 
 async def test_update_raises_version_and_updated_at(records) -> None:
     t = task()
     await records.create(t)
     out = await records.update(
-        t.task_id, lambda old: old.model_copy(update={"turn": 1})
+        DEFAULT_TENANT, t.task_id, lambda old: old.model_copy(update={"turn": 1})
     )
     assert out is not None
     assert (out.version, out.turn) == (1, 1)
     assert out.updated_at > t.updated_at
-    assert await records.get(t.task_id) == out
+    assert await records.get(DEFAULT_TENANT, t.task_id) == out
 
 
 async def test_update_returning_none_writes_nothing(records) -> None:
     t = task()
     await records.create(t)
-    out = await records.update(t.task_id, lambda old: None)
+    out = await records.update(DEFAULT_TENANT, t.task_id, lambda old: None)
     assert out == t and out.version == 0
-    got = await records.get(t.task_id)
+    got = await records.get(DEFAULT_TENANT, t.task_id)
     assert got is not None and got.version == 0
 
 
 async def test_update_of_a_missing_task_is_none(records) -> None:
-    assert await records.update("tsk_missing", lambda old: old) is None
+    assert await records.update(DEFAULT_TENANT, "tsk_missing", lambda old: old) is None
 
 
 @pytest.mark.usefixtures("racy")
@@ -119,12 +121,14 @@ async def test_racing_writers_lose_no_version(records) -> None:
     await asyncio.gather(
         *(
             records.update(
-                t.task_id, lambda old: old.model_copy(update={"turn": old.turn + 1})
+                DEFAULT_TENANT,
+                t.task_id,
+                lambda old: old.model_copy(update={"turn": old.turn + 1}),
             )
             for _ in range(8)
         )
     )
-    got = await records.get(t.task_id)
+    got = await records.get(DEFAULT_TENANT, t.task_id)
     assert got is not None
     assert (got.version, got.turn) == (8, 8)
 
@@ -134,12 +138,12 @@ async def test_progress_sets_the_message_only_while_working(records) -> None:
     done = task(state=TaskState.COMPLETED)
     await records.create(w)
     await records.create(done)
-    await records.progress(w.task_id, "half")
-    await records.progress(done.task_id, "half")
-    got = await records.get(w.task_id)
+    await records.progress(DEFAULT_TENANT, w.task_id, "half")
+    await records.progress(DEFAULT_TENANT, done.task_id, "half")
+    got = await records.get(DEFAULT_TENANT, w.task_id)
     assert got is not None
     assert (got.status_message, got.version) == ("half", 1)
-    assert await records.get(done.task_id) == done
+    assert await records.get(DEFAULT_TENANT, done.task_id) == done
 
 
 async def test_records_expire(state) -> None:
@@ -150,11 +154,11 @@ async def test_records_expire(state) -> None:
     ).resolve(TaskRecords)
     t = task()
     await records.create(t)
-    await records.put_context("alice", "assistant", "ctx_1", context())
-    assert await records.get(t.task_id) == t
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", context())
+    assert await records.get(DEFAULT_TENANT, t.task_id) == t
     await asyncio.sleep(3)
-    assert await records.get(t.task_id) is None
-    assert await records.context("alice", "assistant", "ctx_1") is None
+    assert await records.get(DEFAULT_TENANT, t.task_id) is None
+    assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") is None
 
 
 async def test_the_indexes_expire_with_their_records(state) -> None:
@@ -169,15 +173,15 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
     store = await app.resolve(Store)
     t = task()
     keys = [
-        caller_index_key("alice"),
-        context_index_key("alice", "default/assistant", "ctx_1"),
+        caller_index_key(DEFAULT_TENANT, "alice"),
+        context_index_key(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1"),
     ]
     await records.create(t)
-    assert await store.get(task_key(t.task_id)) is not None
+    assert await store.get(task_key(DEFAULT_TENANT, t.task_id)) is not None
     for key in keys:
         assert await store.get(key) is not None, key
     await asyncio.sleep(3)
-    assert await store.get(task_key(t.task_id)) is None
+    assert await store.get(task_key(DEFAULT_TENANT, t.task_id)) is None
     for key in keys:
         assert await store.get(key) is None, key
 
@@ -187,7 +191,7 @@ async def test_the_caller_index_is_capped(records, store, monkeypatch) -> None:
     made = [task() for _ in range(5)]
     for t in made:
         await records.create(t)
-    index = await store.get(caller_index_key("alice"))
+    index = await store.get(caller_index_key(DEFAULT_TENANT, "alice"))
     assert [e[0] for e in index] == [t.task_id for t in reversed(made[2:])]
 
 
@@ -196,18 +200,18 @@ async def test_the_context_index_is_capped(records, store, monkeypatch) -> None:
     made = [task() for _ in range(5)]
     for t in made:
         await records.create(t)
-    key = context_index_key("alice", "default/assistant", "ctx_1")
+    key = context_index_key(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1")
     assert await store.get(key) == [t.task_id for t in reversed(made[3:])]
 
 
 async def test_an_expired_task_is_pruned_on_the_next_create(records, store) -> None:
     a, b = task(), task()
     await records.create(a)
-    await store.delete(task_key(a.task_id))
+    await store.delete(task_key(DEFAULT_TENANT, a.task_id))
     await records.create(b)
-    index = await store.get(caller_index_key("alice"))
+    index = await store.get(caller_index_key(DEFAULT_TENANT, "alice"))
     assert [e[0] for e in index] == [b.task_id]
-    key = context_index_key("alice", "default/assistant", "ctx_1")
+    key = context_index_key(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1")
     assert await store.get(key) == [b.task_id]
 
 
@@ -215,9 +219,9 @@ async def test_an_expired_task_is_pruned_on_the_next_create(records, store) -> N
 async def test_concurrent_creates_lose_no_index_entry(records, store) -> None:
     made = [task() for _ in range(8)]
     await asyncio.gather(*(records.create(t) for t in made))
-    index = await store.get(caller_index_key("alice"))
+    index = await store.get(caller_index_key(DEFAULT_TENANT, "alice"))
     assert sorted(e[0] for e in index) == sorted(t.task_id for t in made)
-    key = context_index_key("alice", "default/assistant", "ctx_1")
+    key = context_index_key(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1")
     assert sorted(await store.get(key)) == sorted(t.task_id for t in made)
 
 
@@ -225,38 +229,41 @@ async def test_a_found_record_is_indexed_again_under_its_own_caller(
     records, store
 ) -> None:
     t = task()
-    await store.put(task_key(t.task_id), t.model_dump(mode="json"))
+    await store.put(task_key(DEFAULT_TENANT, t.task_id), t.model_dump(mode="json"))
     assert await records.create(task(task_id=t.task_id, caller="bob")) == t
-    index = await store.get(caller_index_key("alice"))
+    index = await store.get(caller_index_key(DEFAULT_TENANT, "alice"))
     assert [e[0] for e in index] == [t.task_id]
-    assert await store.get(caller_index_key("bob")) is None
+    assert await store.get(caller_index_key(DEFAULT_TENANT, "bob")) is None
 
 
 async def test_contexts_are_per_caller(records) -> None:
     rec = context()
-    await records.put_context("alice", "assistant", "ctx_1", rec)
-    assert await records.context("bob", "assistant", "ctx_1") is None
-    assert await records.context("alice", "assistant", "ctx_1") == rec
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", rec)
+    assert await records.context(DEFAULT_TENANT, "bob", "assistant", "ctx_1") is None
+    assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") == rec
 
 
 async def test_a_bare_name_and_its_default_address_are_one_agent(records) -> None:
     rec = context()
-    await records.put_context("alice", "assistant", "ctx_1", rec)
-    assert await records.context("alice", "default/assistant", "ctx_1") == rec
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", rec)
+    assert (
+        await records.context(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1")
+        == rec
+    )
     t = task(agent="assistant")
     out = await records.create(t)
     assert out.agent == "default/assistant"
-    got = await records.get(t.task_id)
+    got = await records.get(DEFAULT_TENANT, t.task_id)
     assert got is not None and got.agent == "default/assistant"
 
 
 async def test_forget_context_drops_the_record_and_its_index(records, store) -> None:
     await records.create(task())
-    await records.put_context("alice", "assistant", "ctx_1", context())
-    key = context_index_key("alice", "default/assistant", "ctx_1")
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", context())
+    key = context_index_key(DEFAULT_TENANT, "alice", "default/assistant", "ctx_1")
     assert await store.get(key) is not None
-    await records.forget_context("alice", "assistant", "ctx_1")
-    assert await records.context("alice", "assistant", "ctx_1") is None
+    await records.forget_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
+    assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") is None
     assert await store.get(key) is None
 
 
@@ -264,10 +271,14 @@ async def test_a_write_wakes_a_waiter_through_the_bus(records) -> None:
     t = task()
     await records.create(t)
     start = time.monotonic()
-    waiter = asyncio.create_task(records.wait(t.task_id, after=0, timeout=5))
+    waiter = asyncio.create_task(
+        records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=5)
+    )
     try:
         await asyncio.sleep(0.2)
-        await records.update(t.task_id, lambda old: old.model_copy(update={"turn": 1}))
+        await records.update(
+            DEFAULT_TENANT, t.task_id, lambda old: old.model_copy(update={"turn": 1})
+        )
         got = await waiter
     finally:
         waiter.cancel()
@@ -279,7 +290,7 @@ async def test_a_wait_times_out_with_the_record_as_it_is(records) -> None:
     t = task()
     await records.create(t)
     start = time.monotonic()
-    got = await records.wait(t.task_id, after=0, timeout=0.5)
+    got = await records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=0.5)
     assert time.monotonic() - start >= 0.5
     assert got is not None and got.version == 0
 
@@ -287,12 +298,14 @@ async def test_a_wait_times_out_with_the_record_as_it_is(records) -> None:
 async def test_a_waiter_ignores_a_write_it_has_seen(records) -> None:
     t = task(state=TaskState.WORKING)
     await records.create(t)
-    await records.progress(t.task_id, "first")
+    await records.progress(DEFAULT_TENANT, t.task_id, "first")
     start = time.monotonic()
-    waiter = asyncio.create_task(records.wait(t.task_id, after=1, timeout=5))
+    waiter = asyncio.create_task(
+        records.wait(DEFAULT_TENANT, t.task_id, after=1, timeout=5)
+    )
     try:
         await asyncio.sleep(0.2)
-        await records.progress(t.task_id, "second")
+        await records.progress(DEFAULT_TENANT, t.task_id, "second")
         got = await waiter
     finally:
         waiter.cancel()
@@ -316,7 +329,7 @@ async def test_wait_returns_at_once_when_there_is_nothing_to_wait_for(
         await records.create(t)
         task_id, after, expected = t.task_id, 2 if case == "past" else 0, t
     start = time.monotonic()
-    got = await records.wait(task_id, after=after, timeout=5)
+    got = await records.wait(DEFAULT_TENANT, task_id, after=after, timeout=5)
     assert time.monotonic() - start < 0.5
     assert got == expected
 
@@ -346,7 +359,7 @@ def ids(page) -> list[str]:
 
 async def test_list_is_newest_first_and_counts_every_match(records) -> None:
     m = await seeded(records)
-    page = await records.list("alice", TaskQuery(agent="assistant"))
+    page = await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
     assert ids(page) == [m[k].task_id for k in ("done", "a3", "a2", "a1")]
     assert page.total == 4
     assert page.next_page_token == ""
@@ -355,11 +368,13 @@ async def test_list_is_newest_first_and_counts_every_match(records) -> None:
 
 async def test_list_filters_by_context_and_state(records) -> None:
     m = await seeded(records)
-    page = await records.list("alice", TaskQuery(agent="assistant", context_id="ctx_1"))
+    page = await records.list(
+        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
+    )
     assert ids(page) == [m["a3"].task_id, m["a1"].task_id]
     assert page.total == 2
     page = await records.list(
-        "alice", TaskQuery(agent="assistant", state=TaskState.COMPLETED)
+        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", state=TaskState.COMPLETED)
     )
     assert ids(page) == [m["done"].task_id]
     assert page.total == 1
@@ -370,11 +385,13 @@ async def test_list_filters_on_updated_after_before_paging(records) -> None:
     for t in (first, second, third):
         await records.create(t)
     # The first is updated last, so its updated_at is the newest.
-    await records.update(first.task_id, lambda old: old.model_copy(update={}))
+    await records.update(
+        DEFAULT_TENANT, first.task_id, lambda old: old.model_copy(update={})
+    )
     bound = datetime.fromisoformat(second.updated_at)
 
     query = TaskQuery(agent="assistant", updated_after=bound)
-    page = await records.list("alice", query)
+    page = await records.list(DEFAULT_TENANT, "alice", query)
     # >= keeps the second, the one at the bound, and is newest-created first.
     assert ids(page) == [third.task_id, second.task_id, first.task_id]
     assert page.total == 3
@@ -383,7 +400,9 @@ async def test_list_filters_on_updated_after_before_paging(records) -> None:
     token = ""
     while True:
         part = await records.list(
-            "alice", query.model_copy(update={"page_size": 1, "page_token": token})
+            DEFAULT_TENANT,
+            "alice",
+            query.model_copy(update={"page_size": 1, "page_token": token}),
         )
         assert part.total == 3
         seen += ids(part)
@@ -395,10 +414,12 @@ async def test_list_filters_on_updated_after_before_paging(records) -> None:
 
 async def test_list_takes_a_bare_or_a_qualified_agent(records) -> None:
     m = await seeded(records)
-    bare = await records.list("alice", TaskQuery(agent="assistant"))
-    qualified = await records.list("alice", TaskQuery(agent="default/assistant"))
+    bare = await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
+    qualified = await records.list(
+        DEFAULT_TENANT, "alice", TaskQuery(agent="default/assistant")
+    )
     assert bare == qualified
-    ops = await records.list("alice", TaskQuery(agent="ops/assistant"))
+    ops = await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="ops/assistant"))
     assert ids(ops) == [m["ops"].task_id]
 
 
@@ -406,7 +427,7 @@ async def test_list_breaks_a_tie_by_task_id(records) -> None:
     made = [task(created_at=at(1), task_id=f"tsk_{c}") for c in "bca"]
     for t in made:
         await records.create(t)
-    page = await records.list("alice", TaskQuery(agent="assistant"))
+    page = await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
     assert ids(page) == ["tsk_c", "tsk_b", "tsk_a"]
 
 
@@ -425,7 +446,9 @@ async def test_list_pages_by_token(records) -> None:
     token = ""
     while True:
         page = await records.list(
-            "carol", TaskQuery(agent="assistant", page_size=2, page_token=token)
+            DEFAULT_TENANT,
+            "carol",
+            TaskQuery(agent="assistant", page_size=2, page_token=token),
         )
         assert page.total == 5
         sizes.append(len(page.tasks))
@@ -439,10 +462,13 @@ async def test_list_pages_by_token(records) -> None:
 
 async def test_a_page_continues_past_an_expired_task(records, store) -> None:
     expected = await five(records)
-    first = await records.list("carol", TaskQuery(agent="assistant", page_size=2))
+    first = await records.list(
+        DEFAULT_TENANT, "carol", TaskQuery(agent="assistant", page_size=2)
+    )
     assert first.next_page_token != ""
-    await store.delete(task_key(first.tasks[-1].task_id))
+    await store.delete(task_key(DEFAULT_TENANT, first.tasks[-1].task_id))
     second = await records.list(
+        DEFAULT_TENANT,
         "carol",
         TaskQuery(agent="assistant", page_size=2, page_token=first.next_page_token),
     )
@@ -467,23 +493,29 @@ async def test_a_forged_page_token_is_refused(records, token: str) -> None:
     with pytest.raises(
         InvalidRequest, match="page_token is not one this server issued"
     ):
-        await records.list("alice", TaskQuery(agent="assistant", page_token=token))
+        await records.list(
+            DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", page_token=token)
+        )
 
 
 async def test_page_size_is_clamped(records, monkeypatch) -> None:
     await five(records)
-    one = await records.list("carol", TaskQuery(agent="assistant", page_size=0))
+    one = await records.list(
+        DEFAULT_TENANT, "carol", TaskQuery(agent="assistant", page_size=0)
+    )
     assert len(one.tasks) == 1 and one.total == 5
     monkeypatch.setattr(records_module, "CALLER_INDEX_MAX", 3)
-    capped = await records.list("carol", TaskQuery(agent="assistant", page_size=99))
+    capped = await records.list(
+        DEFAULT_TENANT, "carol", TaskQuery(agent="assistant", page_size=99)
+    )
     assert len(capped.tasks) == 3 and capped.total == 5
 
 
 async def test_list_reads_a_missing_index_as_empty(records) -> None:
-    page = await records.list("nobody", TaskQuery(agent="assistant"))
+    page = await records.list(DEFAULT_TENANT, "nobody", TaskQuery(agent="assistant"))
     assert (page.tasks, page.total, page.next_page_token) == ([], 0, "")
     page = await records.list(
-        "nobody", TaskQuery(agent="assistant", context_id="ctx_9")
+        DEFAULT_TENANT, "nobody", TaskQuery(agent="assistant", context_id="ctx_9")
     )
     assert page.total == 0
 
@@ -496,7 +528,7 @@ async def test_list_reads_a_context_no_key_can_hold_as_empty(
     never the store's ValueError."""
     await records.create(task())
     query = TaskQuery(agent="assistant", context_id=context_id)
-    page = await records.list("alice", query)
+    page = await records.list(DEFAULT_TENANT, "alice", query)
     assert (page.tasks, page.total, page.next_page_token) == ([], 0, "")
 
 
@@ -531,7 +563,7 @@ async def test_is_key_safe_is_the_stores_own_rule(store) -> None:
     for c in NEAR_SPACES:
         part = f"a{c}b"
         try:
-            await store.get(task_key(part))
+            await store.get(task_key(DEFAULT_TENANT, part))
         except ValueError:
             taken = False
         else:
@@ -551,10 +583,10 @@ def test_no_module_lists_store_keys() -> None:
 
 async def test_claim_context_creates_a_new_context(records) -> None:
     claimed = await records.claim_context(
-        "alice", "assistant", "ctx_1", task_id="tsk_1", expected=None
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", task_id="tsk_1", expected=None
     )
     assert claimed is True
-    got = await records.context("alice", "assistant", "ctx_1")
+    got = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert got is not None
     assert (got.latest_task_id, got.backend_cursor) == ("tsk_1", None)
 
@@ -563,53 +595,61 @@ async def test_claim_context_moves_only_from_the_expected_task(records) -> None:
     rec = ContextRecord(
         latest_task_id="tsk_1", backend_cursor="resp_1", updated_at=at(1)
     )
-    await records.put_context("alice", "assistant", "ctx_1", rec)
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", rec)
     lost = await records.claim_context(
-        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_0"
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_0"
     )
     assert lost is False
-    assert await records.context("alice", "assistant", "ctx_1") == rec
+    assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") == rec
     won = await records.claim_context(
-        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
     )
     assert won is True
-    got = await records.context("alice", "assistant", "ctx_1")
+    got = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert got is not None
     assert (got.latest_task_id, got.backend_cursor) == ("tsk_2", "resp_1")
     assert got.updated_at > rec.updated_at
 
 
 async def test_claim_context_refuses_a_new_context_that_exists(records) -> None:
-    await records.put_context("alice", "assistant", "ctx_1", context("tsk_1"))
+    await records.put_context(
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", context("tsk_1")
+    )
     lost = await records.claim_context(
-        "alice", "assistant", "ctx_1", task_id="tsk_2", expected=None
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", task_id="tsk_2", expected=None
     )
     assert lost is False
-    got = await records.context("alice", "assistant", "ctx_1")
+    got = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert got is not None and got.latest_task_id == "tsk_1"
 
 
 async def test_claim_context_is_true_for_its_own_task(records) -> None:
     rec = context("tsk_2")
-    await records.put_context("alice", "assistant", "ctx_1", rec)
+    await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", rec)
     again = await records.claim_context(
-        "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", task_id="tsk_2", expected="tsk_1"
     )
     assert again is True
-    assert await records.context("alice", "assistant", "ctx_1") == rec
+    assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") == rec
 
 
 async def test_set_cursor_keeps_the_latest_task(records) -> None:
-    await records.put_context("alice", "assistant", "ctx_1", context("tsk_2"))
-    await records.set_cursor("alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1")
-    got = await records.context("alice", "assistant", "ctx_1")
+    await records.put_context(
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", context("tsk_2")
+    )
+    await records.set_cursor(
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1"
+    )
+    got = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert got is not None
     assert (got.latest_task_id, got.backend_cursor) == ("tsk_2", "resp_9")
 
 
 async def test_set_cursor_creates_a_missing_context(records) -> None:
-    await records.set_cursor("alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1")
-    got = await records.context("alice", "assistant", "ctx_1")
+    await records.set_cursor(
+        DEFAULT_TENANT, "alice", "assistant", "ctx_1", "resp_9", task_id="tsk_1"
+    )
+    got = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert got is not None
     assert (got.latest_task_id, got.backend_cursor) == ("tsk_1", "resp_9")
 
@@ -625,8 +665,8 @@ async def test_wait_on_a_settled_task_reads_it_once(records, monkeypatch) -> Non
         return await real_get(key, *args, **kwargs)
 
     monkeypatch.setattr(records._store, "get", counting_get)
-    assert await records.wait(t.task_id, after=0, timeout=5) == t
-    assert reads.count(task_key(t.task_id)) == 1
+    assert await records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=5) == t
+    assert reads.count(task_key(DEFAULT_TENANT, t.task_id)) == 1
 
 
 async def test_a_wait_on_a_closed_bus_raises_watch_stopped(
@@ -639,8 +679,8 @@ async def test_a_wait_on_a_closed_bus_raises_watch_stopped(
     monkeypatch.setattr(Bus, "wait_for", closed)
     async with asyncio.timeout(ENDS):
         with pytest.raises(WatchStopped):
-            await records.wait(t.task_id, after=0, timeout=ENDS)
-        assert await records.wait(t.task_id, after=0, timeout=0) == t
+            await records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=ENDS)
+        assert await records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=0) == t
 
 
 async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
@@ -669,19 +709,23 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     await records.create(t)
     async with asyncio.timeout(ENDS):
         with pytest.raises(WatchStopped):
-            await records.wait(t.task_id, after=0, timeout=ENDS)
+            await records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=ENDS)
 
 
 async def test_a_page_token_with_stray_characters_is_refused(records) -> None:
     t = task()
     await records.create(t)
     token = records_module._token(t)
-    await records.list("alice", TaskQuery(agent="assistant", page_token=token))
+    await records.list(
+        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", page_token=token)
+    )
     with pytest.raises(
         InvalidRequest, match="page_token is not one this server issued"
     ):
         await records.list(
-            "alice", TaskQuery(agent="assistant", page_token=token + "!")
+            DEFAULT_TENANT,
+            "alice",
+            TaskQuery(agent="assistant", page_token=token + "!"),
         )
 
 
@@ -689,3 +733,196 @@ def test_a_task_record_round_trips_its_box() -> None:
     assert task().box is None
     record = task(box="mbr_abc")
     assert TaskRecord.model_validate_json(record.model_dump_json()).box == "mbr_abc"
+
+
+# --- Tenants (TNT-4, STA-1) ---
+
+
+async def keys_of(store) -> list[str]:
+    return sorted([k async for k in store.keys("")])
+
+
+async def test_a_task_lives_under_its_tenants_key(records, store) -> None:
+    t = task(tenant="work", caller="alice", context_id="ctx_9")
+    await records.create(t)
+    assert await store.get(f"t:work:task:{t.task_id}") is not None
+    assert await store.get("t:work:idx:caller:alice") == [[t.task_id, t.created_at]]
+    assert await store.get("t:work:idx:ctx:alice:default/assistant:ctx_9") == [
+        t.task_id
+    ]
+    assert await records.get("work", t.task_id) == t
+
+
+def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
+    from kubed.hotline.hub import records as r
+
+    assert r.task_key("work", "tsk_1") == "t:work:task:tsk_1"
+    assert r.context_key("work", "alice", "ns/a", "c1") == "t:work:ctx:alice:ns/a:c1"
+    assert r.pair_key("work", "alice", "ns/a") == "t:work:pair:default/alice:ns/a"
+    assert r.answer_key("work", "msg_1") == "t:work:ans:msg_1"
+    assert r.caller_index_key("work", "alice") == "t:work:idx:caller:alice"
+    assert (
+        r.context_index_key("work", "alice", "ns/a", "c1")
+        == "t:work:idx:ctx:alice:ns/a:c1"
+    )
+
+
+async def test_default_has_the_same_layout(records, store) -> None:
+    t = task(tenant="default")
+    await records.create(t)
+    await records.claim_context(
+        "default", "alice", "ns/a", "c1", task_id="tsk_1", expected=None
+    )
+    await records.claim_pair("default", "alice", "ns/a", "tsk_1")
+    await records.remember_answer("default", "msg_1", "tsk_1")
+    keys = await keys_of(store)
+    assert keys
+    assert all(k.startswith("t:default:") for k in keys)
+    assert f"t:default:task:{t.task_id}" in keys
+
+
+async def test_a_task_of_another_tenant_is_missing(records) -> None:
+    t = task(tenant="work")
+    await records.create(t)
+    assert await records.get("work", t.task_id) == t
+    assert await records.get("personal", t.task_id) is None
+    assert await records.update("personal", t.task_id, lambda old: old) is None
+    assert await records.wait("personal", t.task_id, after=0, timeout=0) is None
+    page = await records.list("personal", t.caller, TaskQuery(agent=t.agent))
+    assert page.tasks == [] and page.total == 0
+    assert (await records.list("work", t.caller, TaskQuery(agent=t.agent))).total == 1
+
+
+async def test_contexts_pairs_and_answers_are_per_tenant(records) -> None:
+    claim = records.claim_context
+    assert await claim("work", "a", "ns/x", "c1", task_id="t1", expected=None)
+    assert await records.context("personal", "a", "ns/x", "c1") is None
+    assert await claim("personal", "a", "ns/x", "c1", task_id="t2", expected=None)
+    assert (await records.context("work", "a", "ns/x", "c1")).latest_task_id == "t1"
+    assert (await records.context("personal", "a", "ns/x", "c1")).latest_task_id == "t2"
+    assert await records.claim_pair("work", "a", "ns/x", "t1") is None
+    assert await records.pair("personal", "a", "ns/x") is None
+    assert await records.claim_pair("personal", "a", "ns/x", "t2") is None
+    assert await records.pair("work", "a", "ns/x") == "t1"
+    await records.remember_answer("work", "m1", "t1")
+    assert await records.answered("personal", "m1") is None
+    assert await records.answered("work", "m1") == "t1"
+
+
+async def test_the_caller_index_and_listing_are_per_tenant(records) -> None:
+    mine = [task(tenant="work", caller="alice") for _ in range(3)]
+    other = [task(tenant="personal", caller="alice") for _ in range(2)]
+    bob = task(tenant="work", caller="bob")
+    for t in [*mine, *other, bob]:
+        await records.create(t)
+    query = TaskQuery(agent="default/assistant", page_size=2)
+    work = await records.list("work", "alice", query)
+    personal = await records.list("personal", "alice", query)
+    assert {t.task_id for t in work.tasks} <= {t.task_id for t in mine}
+    assert {t.task_id for t in personal.tasks} == {t.task_id for t in other}
+    assert (work.total, personal.total) == (3, 2)
+    assert work.next_page_token
+    # A token one tenant issued finds nothing of the other's that it didn't issue.
+    again = await records.list(
+        "personal",
+        "alice",
+        query.model_copy(update={"page_token": work.next_page_token}),
+    )
+    assert {t.task_id for t in again.tasks} <= {t.task_id for t in other}
+    assert not {t.task_id for t in again.tasks} & {t.task_id for t in mine}
+    assert (await records.list("work", "bob", query)).total == 1
+
+
+async def test_a_record_whose_tenant_differs_reads_as_missing(
+    records, store, caplog
+) -> None:
+    t = task(tenant="personal")
+    await store.put(f"t:work:task:{t.task_id}", t.model_dump(mode="json"))
+    with caplog.at_level("WARNING"):
+        assert await records.get("work", t.task_id) is None
+        assert await records.update("work", t.task_id, lambda old: old) is None
+    assert caplog.records
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "personal" not in text and t.task_id not in text and "work" not in text
+    assert await store.get(f"t:work:task:{t.task_id}") == t.model_dump(mode="json")
+
+
+async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) -> None:
+    from kubed.hotline.domain import MemberRecord, hash_token
+
+    for tenant in ("work", "personal"):
+        await records.create(task(tenant=tenant))
+        await records.claim_context(
+            tenant, "alice", "ns/a", "c1", task_id="t1", expected=None
+        )
+        await records.claim_pair(tenant, "alice", "ns/a", "t1")
+        await records.remember_answer(tenant, "m1", "t1")
+        now = utc_now()
+        m = MemberRecord(
+            tenant=tenant,
+            member_key=f"mbr_{tenant}",
+            namespace="ops",
+            name="a",
+            member_id="id1",
+            token_hash=hash_token("mtk_x"),
+            created_at=now,
+            updated_at=now,
+        )
+        await members.write(m)
+        await members.claim_name(tenant, "ops", "a", m.member_key)
+        await members.claim_member_id(tenant, "id1", m.member_key)
+        await members.set_presence(tenant, m.member_key, "h", 60)
+        await members.index(tenant, m.member_key)
+    keys = await keys_of(store)
+    assert len(keys) > 10
+    assert all(k.startswith(("t:work:", "t:personal:", "inbox:t:")) for k in keys), keys
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_context_race_in_one_tenant_leaves_the_other_untouched(
+    records,
+) -> None:
+    won = await asyncio.gather(
+        *(
+            records.claim_context(
+                "work", "a", "ns/x", "c1", task_id=f"t{i}", expected=None
+            )
+            for i in range(4)
+        ),
+        records.claim_context(
+            "personal", "a", "ns/x", "c1", task_id="p1", expected=None
+        ),
+    )
+    assert won[-1] is True and sum(won[:-1]) == 1
+    assert (await records.context("personal", "a", "ns/x", "c1")).latest_task_id == "p1"
+
+
+async def test_cancel_and_changed_topics_carry_the_tenant(app, records) -> None:
+    from kubed.hotline.hub import records as r
+
+    assert r.cancel_topic("work", "tsk_1") == "t:work:cancel:task:tsk_1"
+    assert r.topic("work", "wake") == "t:work:wake"
+    assert r.changed_topic("work", "tsk_1") == "changed:t:work:task:tsk_1"
+    bus = await app.resolve(Bus)
+    t = task(tenant="work")
+    await records.create(t)
+    async with (
+        bus.listen(f"changed:t:work:task:{t.task_id}") as mine,
+        bus.listen(f"changed:t:personal:task:{t.task_id}") as theirs,
+    ):
+        await records.update("work", t.task_id, lambda old: old.model_copy())
+        async with asyncio.timeout(ENDS):
+            heard = await mine.__anext__()
+        assert heard["key"] == f"t:work:task:{t.task_id}"
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                await theirs.__anext__()
+
+
+def test_a_task_record_requires_and_round_trips_its_tenant() -> None:
+    with pytest.raises(ValueError):
+        TaskRecord.model_validate(
+            {k: v for k, v in task().model_dump().items() if k != "tenant"}
+        )
+    t = task(tenant="work")
+    assert TaskRecord.model_validate(t.model_dump(mode="json")).tenant == "work"

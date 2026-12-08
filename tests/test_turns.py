@@ -10,6 +10,7 @@ from kubed.mcp.tasks import Docket, TasksComponent
 
 from kubed.hotline.caller import carried
 from kubed.hotline.components import TasksComponent as HotlineTasks
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.hub.records import cancel_topic
 from kubed.hotline.hub.work import WORK, stop_hub
@@ -60,4 +61,4 @@ def test_the_tasks_component_is_wired(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cancel_topic() -> None:
-    assert cancel_topic("tsk_1") == "cancel:task:tsk_1"
+    assert cancel_topic(DEFAULT_TENANT, "tsk_1") == "t:default:cancel:task:tsk_1"

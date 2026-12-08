@@ -15,7 +15,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.a2a import errors
 from kubed.hotline.backends import TurnResult
-from kubed.hotline.domain import SendRequest, TaskQuery, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
 from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
@@ -316,7 +316,7 @@ async def test_a_hung_up_answer_reads_as_finished(
         answer = SendRequest(to="assistant", task_id=first["id"], decision="approve")
         send = asyncio.ensure_future(hub.send("a2a", answer, wait=0))
         await hang_up(send, reached)
-    stored = await records.get(first["id"])
+    stored = await records.get(DEFAULT_TENANT, first["id"])
     assert stored is not None and stored.state == TaskState.CANCELLED
     params = message(decision(decision="approve"), taskId=first["id"])
     assert error_of(await rpc(http, "SendMessage", params)) == (
