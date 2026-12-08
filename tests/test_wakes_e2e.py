@@ -29,6 +29,9 @@ from tests.fakes import until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
+# The real ``stuck:`` timer is 1 s and Docket's poll lags it: a generous bound.
+LATE = 20.0
+
 pytestmark = pytest.mark.unit
 
 TENANT = "Hotline-Tenant"
@@ -150,14 +153,7 @@ async def agents(served: Served, query: str, headers: dict[str, str]) -> dict[st
 
 
 async def test_mail_to_an_open_name_wakes_claims_sticks_and_redrives(engine) -> None:
-    app = build(
-        engine,
-        {
-            "namespaces": [
-                {"name": "open", "mailbox": "open", "wake": {"stuck_after": 1}}
-            ]
-        },
-    )
+    app = build(engine, {"namespaces": [{"name": "open", "mailbox": "open"}]})
     async with (
         serving(app, OpenAIMock()) as served,
         served.mcp(IN_WORK, mode="legacy") as c,
@@ -173,7 +169,12 @@ async def test_mail_to_an_open_name_wakes_claims_sticks_and_redrives(engine) -> 
             await until(lambda: wakes.events, timeout=ENDS)
             [first] = wakes.events
             key = first["member_key"]
-            # Nobody claims it: the real ``stuck:`` timer moves the box.
+            # The waker could not start: its failed claim moves the box.
+            failed = await served.http.post(
+                f"/members/{key}/wake/claim",
+                json={"by": "waker", "failed": True, "note": "x"},
+                headers=IN_WORK,
+            )
             await until(lambda: sticks.events, timeout=ENDS)
             [stuck] = sticks.events
             listed = await agents(served, "wake=stuck", IN_WORK)
@@ -199,6 +200,7 @@ async def test_mail_to_an_open_name_wakes_claims_sticks_and_redrives(engine) -> 
             await sticks.settled()
     assert (first["tenant"], first["agent"], first["attempt"]) == (WORK, "open/late", 1)
     assert (first["task_id"], first["waiting"]) == (task_id, 1)
+    assert failed.status_code == 200, failed.text
     assert (stuck["member_key"], stuck["wake"]["state"]) == (key, "stuck")
     assert stuck["wake"]["attempt"] == 1
     assert listed["late"]["wake"]["member_key"] == key
@@ -290,3 +292,33 @@ async def test_a_webhook_claims_through_the_real_worker(engine) -> None:
     [event] = posted
     assert event["member_key"] == joined["member_key"]
     assert (event["agent"], event["attempt"]) == ("ops/sleeper", 1)
+
+
+async def test_the_real_stuck_timer_moves_an_unclaimed_wake(engine) -> None:
+    app = build(
+        engine,
+        {
+            "namespaces": [
+                {"name": "open", "mailbox": "open", "wake": {"stuck_after": 1}}
+            ]
+        },
+    )
+    async with (
+        serving(app, OpenAIMock()) as served,
+        served.mcp(IN_WORK, mode="legacy") as c,
+        hearing(app, engine, WORK, "wake") as wakes,
+        hearing(app, engine, WORK, "wake.stuck") as sticks,
+    ):
+        async with asyncio.timeout(LATE):
+            await c.call_tool(
+                "send_message",
+                {"to": "open/late", "message": "hello", "wait_seconds": 0},
+            )
+            await until(lambda: sticks.events, timeout=LATE)
+            [stuck] = sticks.events
+            listed = await agents(served, "wake=stuck", IN_WORK)
+            await wakes.settled()
+            await sticks.settled()
+    assert (stuck["wake"]["state"], stuck["wake"]["attempt"]) == ("stuck", 1)
+    assert listed["late"]["wake"]["state"] == "stuck"
+    assert len(wakes.events) == 1 and len(sticks.events) == 1

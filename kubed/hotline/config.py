@@ -21,7 +21,7 @@ from kubed.mcp import config
 from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
-from .backends.base import PLACEHOLDER, SLUG, AgentAuth, _http_url
+from .backends.base import PLACEHOLDER, SLUG, AgentAuth, AgentUrl
 
 
 def address(value: str) -> tuple[str, str]:
@@ -117,11 +117,11 @@ class A2ASettings(BaseModel):
     )
 
 
-def _wake_url(value: str) -> str:
-    """CFG-3's check, and no ``{placeholder}``: a wake has no agent to fill one."""
+def _no_placeholder(value: str) -> str:
+    """No ``{placeholder}``: a wake has no agent to fill one."""
     if PLACEHOLDER.search(value):
         raise ValueError("must not hold a placeholder")
-    return _http_url(value)
+    return value
 
 
 class WakeWebhook(BaseModel):
@@ -129,7 +129,7 @@ class WakeWebhook(BaseModel):
 
     model_config = STRICT
 
-    url: Annotated[str, AfterValidator(_wake_url)] = Field(
+    url: Annotated[AgentUrl, AfterValidator(_no_placeholder)] = Field(
         description="The endpoint a wake is POSTed to: an http or https URL."
     )
     auth: AgentAuth = Field(default_factory=AgentAuth)

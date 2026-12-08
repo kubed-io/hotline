@@ -96,15 +96,16 @@ class WakeTimers:
     async def arm_stuck(
         self, tenant: str, key: str, attempt: int, when: datetime
     ) -> None:
-        """Queues ``work.wake_stuck`` for ``when`` under ``stuck:<key>:<attempt>``. A
-        timer under the key already is kept.
+        """Queues ``work.wake_stuck`` for ``when`` under ``stuck:<key>:<attempt>``, in
+        place of the timer under the key: attempts restart at 1 after a presence, and
+        an earlier absence's timer must not end this one.
 
         Raises:
             NoScheduler: where Docket does not resolve.
         """
         from . import work
 
-        await (await resolved(self._docket)).add(
+        await (await resolved(self._docket)).replace(
             work.wake_stuck, when=when, key=stuck_key(tenant, key, attempt)
         )(tenant, key, attempt)
 
@@ -179,6 +180,8 @@ class Wakes:
             await self._landed(record, record.box)
         except asyncio.CancelledError:
             raise
+        except NoScheduler:
+            log.debug("task %s: no Docket here, so no wake", record.task_id)
         except Exception as exc:  # noqa: BLE001 - the send that caused it went well
             log.warning(
                 "task %s: its wake wasn't sent (%s)", record.task_id, type(exc).__name__
@@ -234,6 +237,10 @@ class Wakes:
                 size: int = size,
             ) -> WakeRecord | None:
                 outcome.clear()
+                if fresh and stored is not None:
+                    # A wake went out since the read, and it has its own ids.
+                    outcome.append("kept")
+                    return None
                 latest = {"task_id": task_id, "message_id": message_id}
                 if stored is None or (
                     stored.state == "stuck" and stored.attempt < settings.max_attempts
@@ -271,6 +278,9 @@ class Wakes:
                     return
                 await self._publish(tenant, key, written, namespace, name)
             return
+        log.warning(
+            "member %s: its wake record kept changing; %d passes lost", key, ATTEMPTS
+        )
 
     async def _present(self, tenant: str, key: str) -> bool:
         (present,) = await self._records.present(tenant, [key])
@@ -410,6 +420,8 @@ class Wakes:
             await self._wake(tenant, key, agent, None, None, fresh=True)
         except asyncio.CancelledError:
             raise
+        except NoScheduler:
+            log.debug("member %s: no Docket here, so no wake", key)
         except Exception as exc:  # noqa: BLE001 - what ended the presence went well
             log.warning("member %s: its wake wasn't sent (%s)", key, type(exc).__name__)
 
@@ -428,13 +440,26 @@ class Wakes:
 
     async def stuck(self, tenant: str, key: str, attempt: int) -> None:
         """The ``stuck:<key>:<attempt>`` timer fired (MAIL-9): a wake still ``pending``
-        on that attempt becomes ``stuck`` and ``wake.stuck`` is published, once; any
-        other wake, or none, is left as it is."""
+        or ``claimed`` on that attempt becomes ``stuck`` and ``wake.stuck`` is
+        published, once; any other wake, or none, is left as it is. A wake that isn't
+        yet ``stuck_after`` old (the timer was an earlier absence's) is armed again
+        for when it is."""
         moved: list[bool] = []
+        early: list[datetime] = []
 
         def mark(old: WakeRecord | None) -> WakeRecord | None:
             moved.clear()
-            if old is None or old.state != "pending" or old.attempt != attempt:
+            early.clear()
+            if old is None or old.state not in ("pending", "claimed"):
+                return None
+            if old.attempt != attempt:
+                return None
+            namespace, _ = address(old.agent)
+            due = datetime.fromisoformat(old.since) + timedelta(
+                seconds=self._settings.wake_for(namespace).stuck_after
+            )
+            if due > datetime.now(UTC):
+                early.append(due)
                 return None
             moved.append(True)
             return old.model_copy(update={"state": "stuck"})
@@ -442,6 +467,8 @@ class Wakes:
         written = await self._records.update_wake(tenant, key, mark)
         if moved and written is not None:
             await self.publish_stuck(tenant, written)
+        elif early:
+            await self._timers.arm_stuck(tenant, key, attempt, early[0])
 
     # -- a waker answers (MAIL-17, MAIL-18) ---------------------------------
 

@@ -18,7 +18,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hub import Hub, MemberRecords, Wakes
 from kubed.hotline.hub.records import topic
 from kubed.hotline.hub.wakes import stuck_key
-from tests.fakes import FakeDocket
+from tests.fakes import FakeDocket, fire_stuck
 
 pytestmark = pytest.mark.unit
 
@@ -194,9 +194,9 @@ async def test_a_claim_naming_another_attempt_is_409(web, hub) -> None:
     assert ok.status_code == 200
 
 
-async def test_a_claim_on_a_stuck_box_is_409(web, hub, docket) -> None:
+async def test_a_claim_on_a_stuck_box_is_409(app, web, hub, docket) -> None:
     key = (await absent(web, hub))["member_key"]
-    await docket.fire(stuck_key(DEFAULT_TENANT, key, 1))
+    await fire_stuck(app, docket, key)
     reply = await claim(web, key, {"by": "r"})
     assert reply.status_code == 409
     assert reply.json() == STUCK
@@ -230,10 +230,10 @@ async def test_a_malformed_key_is_404_without_asking_the_store(web, asked) -> No
 
 
 async def test_a_redrive_sends_attempt_n_plus_one_past_the_cap(
-    web, hub, docket, heard, members: MemberRecords
+    app, web, hub, docket, heard, members: MemberRecords
 ) -> None:
     key = (await absent(web, hub, namespace="capped"))["member_key"]
-    await docket.fire(stuck_key(DEFAULT_TENANT, key, 1))
+    await fire_stuck(app, docket, key)
     assert (await members.wake(DEFAULT_TENANT, key)).state == "stuck"
     before = len(on(heard, "wake"))
     reply = await redrive(web, key)

@@ -1870,8 +1870,8 @@ components:
           title: Attempt
           type: integer
         waiting:
-          description: 'The mail in the box when the wake went out, plus the mail sent since: an ack does
-            not lower it. Not the card''s top-level `waiting`, which is the mail in the box now.'
+          description: 'The most mail the box has held during this wake: an ack does not lower it. Not
+            the card''s top-level `waiting`, which is the mail in the box now.'
           title: Waiting
           type: integer
         by:

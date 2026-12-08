@@ -33,7 +33,7 @@ class WakeRecord(BaseModel):
     since: str = Field(description="When the current attempt went out.")
     attempt: int = Field(ge=1)
     waiting: int = Field(
-        ge=0, description="Mail in the box when the wake went out, plus mail since."
+        ge=0, description="The most mail the box has held during this wake."
     )
     task_id: str | None = Field(None, description="The latest mail's task, if any.")
     message_id: str | None = Field(
@@ -52,9 +52,9 @@ class WakeView(BaseModel):
     since: str
     attempt: int
     waiting: int = Field(
-        description="The mail in the box when the wake went out, plus the mail sent "
-        "since: an ack does not lower it. Not the card's top-level `waiting`, which "
-        "is the mail in the box now."
+        description="The most mail the box has held during this wake: an ack does not "
+        "lower it. Not the card's top-level `waiting`, which is the mail in the box "
+        "now."
     )
     by: str | None = None
     ref: str | None = None

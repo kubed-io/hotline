@@ -24,6 +24,7 @@ from kubed.hotline.domain import (
     Registration,
     SendRequest,
     TaskState,
+    WakeClaim,
     hash_token,
 )
 from kubed.hotline.hub import Hub, MemberRecords, Members, Wakes
@@ -31,7 +32,7 @@ from kubed.hotline.hub.mail import Mail
 from kubed.hotline.hub.member_records import box_name
 from kubed.hotline.hub.records import topic
 from kubed.hotline.hub.wakes import lapse_key, stuck_key
-from tests.fakes import FakeDocket
+from tests.fakes import FakeDocket, fire_stuck
 
 pytestmark = pytest.mark.unit
 
@@ -159,7 +160,7 @@ async def test_mail_to_a_present_member_wakes_nobody(
     await send(hub, "ops/x")
     assert wakes_on(heard) == []
     assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
-    assert not any(":stuck:" in k for k, _ in docket.added)
+    assert not any(":stuck:" in k for k, _ in docket.replaced)
 
 
 @pytest.mark.parametrize("phase", ["pending", "claimed"])
@@ -183,7 +184,7 @@ async def test_more_mail_to_a_pending_or_claimed_box_raises_waiting_and_sends_no
     assert record is not None
     assert (record.state, record.attempt, record.waiting) == (phase, 1, 3)
     assert record.task_id == third.task_id and record.task_id != second.task_id
-    assert [k for k, _ in docket.added if ":stuck:" in k] == [
+    assert [k for k, _ in docket.replaced if ":stuck:" in k] == [
         stuck_key(DEFAULT_TENANT, key, 1)
     ]
 
@@ -193,14 +194,14 @@ async def test_a_send_to_a_configured_agent_publishes_no_wake(
 ) -> None:
     await send(hub, "assistant")
     assert wakes_on(heard) == []
-    assert not any(":stuck:" in k for k, _ in docket.added)
+    assert not any(":stuck:" in k for k, _ in docket.replaced)
 
 
 # --- Stuck ---
 
 
 async def test_the_stuck_timer_marks_a_pending_box_stuck_once(
-    hub, docket, wakes, service, members: MemberRecords, heard
+    app, hub, docket, wakes, service, members: MemberRecords, heard
 ) -> None:
     joined = await join(service)
     await leave(service, joined)
@@ -208,7 +209,7 @@ async def test_the_stuck_timer_marks_a_pending_box_stuck_once(
     await send(hub, "ops/x")
     name = stuck_key(DEFAULT_TENANT, key, 1)
     function, args = docket.timers[name]
-    await docket.fire(name)
+    await fire_stuck(app, docket, key)
     record = await members.wake(DEFAULT_TENANT, key)
     assert record is not None and record.state == "stuck"
     [event] = wakes_on(heard, name="wake.stuck")
@@ -237,13 +238,13 @@ async def test_a_stuck_timer_of_another_attempt_does_nothing(
 
 
 async def test_mail_to_a_stuck_box_redrives_until_max_attempts(
-    hub, docket, wakes, service, members: MemberRecords, heard
+    app, hub, docket, wakes, service, members: MemberRecords, heard
 ) -> None:
     joined = await join(service, namespace="capped")
     await leave(service, joined)
     key = joined.member_key
     await send(hub, "capped/x")
-    await docket.fire(stuck_key(DEFAULT_TENANT, key, 1))
+    await fire_stuck(app, docket, key)
     again = await send(hub, "capped/x", text="again")
     first, second = wakes_on(heard)
     assert (first["attempt"], second["attempt"]) == (1, 2)
@@ -251,7 +252,7 @@ async def test_mail_to_a_stuck_box_redrives_until_max_attempts(
     record = await members.wake(DEFAULT_TENANT, key)
     assert record is not None and (record.state, record.attempt) == ("pending", 2)
     assert stuck_key(DEFAULT_TENANT, key, 2) in docket.whens
-    await docket.fire(stuck_key(DEFAULT_TENANT, key, 2))
+    await fire_stuck(app, docket, key, 2)
     before = (await members.wake(DEFAULT_TENANT, key)).waiting
     await send(hub, "capped/x", text="more")
     assert len(wakes_on(heard)) == 2
@@ -354,7 +355,8 @@ async def test_a_wake_failure_never_fails_the_send(
     monkeypatch.setattr(WakeTimers, "arm_stuck", no_docket)
     task = await send(hub, "ops/x", text="two")
     assert task.state == TaskState.SUBMITTED
-    assert "NoScheduler" in caplog.text
+    # No Docket is no wake and no error: nothing is logged above debug.
+    assert "NoScheduler" not in caplog.text
     assert await members.wake(DEFAULT_TENANT, key) is None
     named = box_name(DEFAULT_TENANT, key)
     assert await inbox.size(named) == 2
@@ -600,3 +602,175 @@ async def test_presence_survives_a_failing_wake(
     if failing == "docket":
         assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
         assert wakes_on(heard) == []
+
+
+# --- Final review: timers and states around the wake ---
+
+
+async def test_a_new_absence_has_a_stuck_timer_of_its_own(
+    app, hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    """Attempts restart at 1 once a presence clears the wake, but the first absence's
+    ``stuck:<key>:1`` is still queued: the new absence's timer replaces it."""
+    joined = await join(service)
+    key = joined.member_key
+    name = stuck_key(DEFAULT_TENANT, key, 1)
+    await leave(service, joined)
+    await send(hub, "ops/x", text="first")
+    assert name in docket.whens
+    docket.whens[name] = datetime.now(UTC) + timedelta(seconds=10)
+    again = await join(service)
+    assert again.member_key == key
+    await send(hub, "ops/x", text="second")
+    await leave(service, again)
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and (record.state, record.attempt) == ("pending", 1)
+    since = datetime.fromisoformat(record.since)
+    assert abs(docket.whens[name] - (since + timedelta(seconds=AFTER))) < timedelta(
+        seconds=5
+    )
+    # The old timer's due time comes, and it ends nothing.
+    assert wakes_on(heard, name="wake.stuck") == []
+
+
+async def test_a_stuck_timer_that_fires_before_its_wake_is_due_rearms(
+    app, hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    name = stuck_key(DEFAULT_TENANT, key, 1)
+    docket.whens[name] = datetime.now(UTC) - timedelta(seconds=1)
+    await wakes.stuck(DEFAULT_TENANT, key, 1)
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and record.state == "pending"
+    assert wakes_on(heard, name="wake.stuck") == []
+    since = datetime.fromisoformat(record.since)
+    assert abs(docket.whens[name] - (since + timedelta(seconds=AFTER))) < timedelta(
+        seconds=5
+    )
+
+
+async def test_the_stuck_timer_marks_a_claimed_box_stuck(
+    app, hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await wakes.claim(DEFAULT_TENANT, key, WakeClaim(by="waker", attempt=1))
+    await fire_stuck(app, docket, key)
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and (record.state, record.by) == ("stuck", "waker")
+    [event] = wakes_on(heard, name="wake.stuck")
+    assert event["wake"]["state"] == "stuck" and event["wake"]["attempt"] == 1
+    assert [e["attempt"] for e in wakes_on(heard)] == [1]
+
+
+async def test_a_presence_ending_while_a_send_wakes_keeps_the_sends_ids(
+    app, hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch
+) -> None:
+    """A leave that read no wake record finds the send's at its write: it sends
+    nothing and leaves the record's task and message ids as the send wrote them."""
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x", text="waiting")
+    real = MemberRecords.wake
+    raced: list[Any] = []
+
+    async def racing(self: MemberRecords, tenant: str, k: str) -> Any:
+        found = await real(self, tenant, k)
+        if not raced:
+            raced.append(None)
+            raced[0] = await send(hub, "ops/x", text="racing")
+        return found
+
+    monkeypatch.setattr(MemberRecords, "wake", racing)
+    await leave(service, joined)
+    monkeypatch.undo()
+    [sent] = raced
+    [event] = wakes_on(heard)
+    assert event["task_id"] == sent.task_id
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None
+    assert (record.task_id, record.message_id) == (
+        sent.task_id,
+        sent.messages[0].message_id,
+    )
+    assert record.waiting == 2
+
+
+async def test_a_redrive_racing_mail_on_a_stuck_box_publishes_distinct_attempts(
+    app, hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x", text="one")
+    await fire_stuck(app, docket, key)
+    real = MemberRecords.wake
+    raced: list[Any] = []
+
+    async def racing(self: MemberRecords, tenant: str, k: str) -> Any:
+        found = await real(self, tenant, k)
+        if not raced:
+            raced.append(True)
+            await send(hub, "ops/x", text="two")  # redrives as attempt 2
+        return found
+
+    monkeypatch.setattr(MemberRecords, "wake", racing)
+    await wakes.redrive(DEFAULT_TENANT, key)
+    monkeypatch.undo()
+    attempts = [e["attempt"] for e in wakes_on(heard)]
+    assert attempts == [1, 2, 3]
+
+
+async def test_no_docket_is_no_wake_and_no_warning_on_a_leave(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch, caplog
+) -> None:
+    from kubed.hotline.hub.wakes import WakeTimers
+
+    async def no_docket(*args: Any, **kwargs: Any) -> None:
+        raise NoScheduler("there is no scheduler here")
+
+    joined = await join(service)
+    await send(hub, "ops/x")
+    monkeypatch.setattr(WakeTimers, "arm_stuck", no_docket)
+    caplog.set_level(logging.WARNING)
+    await leave(service, joined)
+    assert caplog.records == []
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
+
+
+async def test_a_wake_that_runs_out_of_attempts_logs_one_warning(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch, caplog
+) -> None:
+    from kubed.hotline.domain import WakeRecord
+
+    joined = await join(service)
+    key = joined.member_key
+    await leave(service, joined)
+    stale = WakeRecord(
+        tenant=DEFAULT_TENANT,
+        member_key=key,
+        agent="ops/x",
+        state="stuck",
+        since="2026-01-01T00:00:00.000000Z",
+        attempt=1,
+        waiting=1,
+    )
+
+    async def behind(self: MemberRecords, tenant: str, k: str) -> Any:
+        return stale
+
+    monkeypatch.setattr(MemberRecords, "wake", behind)
+    caplog.set_level(logging.WARNING)
+    await send(hub, "ops/x", text="more")
+    monkeypatch.undo()
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    mine = [r for r in caplog.records if key in r.getMessage()]
+    [record] = mine
+    assert record.levelno == logging.WARNING
+    assert "hi" not in record.getMessage().split(key)[1]

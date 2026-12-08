@@ -12,8 +12,7 @@ import pytest
 
 from kubed.hotline.domain import DEFAULT_TENANT, Registration, SendRequest
 from kubed.hotline.hub import Hub, Members, Wakes
-from kubed.hotline.hub.wakes import stuck_key
-from tests.fakes import FakeDocket
+from tests.fakes import FakeDocket, fire_stuck
 
 pytestmark = pytest.mark.unit
 
@@ -87,12 +86,12 @@ async def test_the_plain_listing_holds_no_open_box(app, web, hub) -> None:
 
 
 async def test_a_stuck_open_box_is_listed_and_redriven(
-    web, hub, docket: FakeDocket
+    app, web, hub, docket: FakeDocket
 ) -> None:
     await mail(hub, "open/ghost")
     wake = by_name((await web.get("/agents?wake=pending")).json())["ghost"]["wake"]
     key = wake["member_key"]
-    await docket.fire(stuck_key(DEFAULT_TENANT, key, 1))
+    await fire_stuck(app, docket, key)
     listed = (await web.get("/agents?wake=stuck")).json()
     [card] = [a for a in listed["agents"] if a["name"] == "ghost"]
     assert (card["namespace"], card["kind"], card["status"]) == (
@@ -116,7 +115,7 @@ async def test_agents_filtered_by_wake_lists_only_that_state(
     stuck = await absent(app, hub, "s")
     await mail(hub, "open/o")
     await web.post(f"/members/{claimed}/wake/claim", json={"by": "r"})
-    await docket.fire(stuck_key(DEFAULT_TENANT, stuck, 1))
+    await fire_stuck(app, docket, stuck)
     for state, expected in (
         ("pending", {"p", "o"}),
         ("claimed", {"c"}),
