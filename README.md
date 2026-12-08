@@ -55,7 +55,7 @@ Point an MCP client at `http://127.0.0.1:8000/mcp`, or an A2A client at
 so the mounted file must be readable by it. A full example is in
 [`examples/config.yaml`](examples/config.yaml); every setting has a flag and an env var
 (`hotline --help`). Callers are self-declared, so deploy behind auth:
-[Configuration](https://github.com/kubed-io/hotline/wiki/Configuration).
+[Deployment](https://github.com/kubed-io/hotline/wiki/Deployment).
 
 ---
 
@@ -122,7 +122,7 @@ Decided, not built yet:
 
 ## 📚 Where next
 
-- [The wiki](https://github.com/kubed-io/hotline/wiki): [Clients](https://github.com/kubed-io/hotline/wiki/Clients), [Configuration](https://github.com/kubed-io/hotline/wiki/Configuration), [Endpoints](https://github.com/kubed-io/hotline/wiki/Endpoints), [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture).
+- [The wiki](https://github.com/kubed-io/hotline/wiki): [Clients](https://github.com/kubed-io/hotline/wiki/Clients), [Configuration](https://github.com/kubed-io/hotline/wiki/Configuration), [Deployment](https://github.com/kubed-io/hotline/wiki/Deployment), [Endpoints](https://github.com/kubed-io/hotline/wiki/Endpoints), [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture).
 - Built on [`kubed-mcp`](https://github.com/kubed-io/quick-mcp/wiki): [config](https://github.com/kubed-io/quick-mcp/wiki/config), [gateway](https://github.com/kubed-io/quick-mcp/wiki/gateway), [store](https://github.com/kubed-io/quick-mcp/wiki/store), [queue](https://github.com/kubed-io/quick-mcp/wiki/queue).
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md)
 
