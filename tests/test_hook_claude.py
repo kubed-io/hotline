@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import io
 import json
+import re
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from kubed.hotline import hooks
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hooks import claude
+from kubed.hotline.hooks.state import StateFile
+from kubed.hotline.hub import Mail, Members
+from tests.member_seams import Loop, OnLoop, Setup
 
 NOT_UNDERSTOOD = "hotline hook: the hook input was not understood\n"
 
@@ -72,8 +79,9 @@ def test_a_failure_is_quiet_and_exits_0(tmp_path, monkeypatch, capsys) -> None:
     def boom(*_a, **_k):
         raise RuntimeError("do not print me")
 
-    monkeypatch.setattr(hooks, "_handle", boom)
-    code, out = _run(["claude", "Stop"], json.dumps({"session_id": "S"}), tmp_path)
+    monkeypatch.setattr(claude, "handle", boom)
+    stdin = json.dumps({"session_id": "S"})
+    code, out = _run(["claude", "Stop"], stdin, tmp_path, members_of=lambda: None)
     assert (code, out) == (0, "")
     assert capsys.readouterr().err == "hotline hook: failed (RuntimeError)\n"
 
@@ -133,3 +141,226 @@ def test_mail_text_is_the_fixed_copy() -> None:
         "\n\nfrom a/b (task t1):\none"
         "\n\nfrom c/d (task t2):\ntwo"
     )
+
+
+# --- SessionStart: bind a joined member or register the session (Task 4) ---
+
+T0 = 1_000_000.0
+
+
+@pytest.fixture
+def loop() -> Iterator[Loop]:
+    one = Loop()
+    yield one
+    one.close()
+
+
+@pytest.fixture(params=["http", "store"])
+def setup(request: pytest.FixtureRequest, app: Any, loop: Loop) -> Setup:
+    return Setup(app, request.param, loop)
+
+
+class Hook:
+    """One session's hooks over ``setup``: its state root, clock and request log."""
+
+    def __init__(self, setup: Setup, root: Path, env: dict[str, str]) -> None:
+        self.setup, self.root, self.env, self.now = setup, root, env, T0
+        self.requests: list[tuple[str, str]] = []
+
+    def _log(self, request: Any) -> None:
+        self.requests.append((request.method, request.url.path))
+
+    def run(self, event: str, session_id: str = "S", **fields: Any) -> tuple[int, str]:
+        out = io.StringIO()
+        seams: dict[str, Any]
+        if self.setup.mode == "http":
+            seams = {
+                "client_factory": lambda **kw: self.setup.client(
+                    event_hooks={"request": [self._log]}, **kw
+                )
+            }
+        else:
+
+            async def members() -> OnLoop:
+                return OnLoop(await self.setup.app.resolve(Members), self.setup.loop)
+
+            async def mail() -> OnLoop:
+                return OnLoop(await self.setup.app.resolve(Mail), self.setup.loop)
+
+            seams = {"members_of": members, "mail_of": mail}
+        payload = json.dumps({"session_id": session_id, **fields})
+        code = hooks.run(
+            ["claude", event],
+            self.env,
+            stdin=io.StringIO(payload),
+            stdout=out,
+            state_root=self.root,
+            now=lambda: self.now,
+            **seams,
+        )
+        return code, out.getvalue()
+
+    def state(self, session_id: str = "S") -> Any:
+        return StateFile(self.root, "claude").load(session_id)
+
+    def registers(self) -> int:
+        return sum(1 for _, path in self.requests if path == "/members/register")
+
+
+@pytest.fixture
+def hook(setup: Setup, tmp_path: Path) -> Hook:
+    return Hook(setup, tmp_path / "state", setup.env(HOTLINE_NAMESPACE="cluster"))
+
+
+def specific(out: str) -> dict[str, Any]:
+    return json.loads(out)["hookSpecificOutput"]
+
+
+def joined_env(setup: Setup, capsys: Any, name: str = "code-245") -> dict[str, str]:
+    argv = ["join", "--namespace", "selenium-flow", "--name", name]
+    assert setup.cli(argv, setup.env()) == 0
+    got = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    return setup.env(**got)
+
+
+def roster(setup: Setup, tenant: str = DEFAULT_TENANT) -> list[Any]:
+    async def read() -> list[Any]:
+        members = await setup.app.resolve(Members)
+        return [m.record for m in await members.roster(tenant)]
+
+    return setup.loop.call(read())
+
+
+def test_session_start_binds_a_joined_member(setup: Setup, tmp_path, capsys) -> None:
+    env = joined_env(setup, capsys)
+    token = env["HOTLINE_MEMBER_TOKEN"]
+    one = Hook(setup, tmp_path / "state", env)
+    code, out = one.run("SessionStart", source="startup")
+    assert code == 0
+    got = specific(out)
+    assert got["additionalContext"].startswith(
+        "You are selenium-flow/code-245 on Hotline."
+    )
+    assert got["sessionTitle"] == "code-245"
+    record = setup.record("selenium-flow", "code-245")
+    assert (record.member_id, record.name) == ("claude:S", "code-245")
+    saved = one.state()
+    assert saved.member_token is None and saved.joined
+    assert token not in (tmp_path / "state" / "claude" / "S.json").read_text()
+    # A session that names itself keeps its own title: no sessionTitle.
+    other = joined_env(setup, capsys, name="code-246")
+    two = Hook(setup, tmp_path / "other", other)
+    code, out = two.run("SessionStart", "S2", session_title="other")
+    assert code == 0
+    assert "sessionTitle" not in specific(out)
+    assert setup.record("selenium-flow", "code-246").name == "code-246"
+
+
+def test_session_start_registers_a_session_by_its_name(
+    hook: Hook, setup: Setup
+) -> None:
+    code, out = hook.run("SessionStart", source="startup", session_title="cluster-15")
+    assert code == 0
+    got = specific(out)
+    assert got["additionalContext"].startswith("You are cluster/cluster-15 on Hotline.")
+    assert "sessionTitle" not in got
+    record = setup.record("cluster", "cluster-15")
+    assert (record.member_id, record.harness) == ("claude:S", "claude")
+    saved = hook.state()
+    assert saved.member_key == record.member_key and saved.member_token
+    assert not saved.joined
+
+
+def test_a_session_with_no_title_gets_mbr1s_name(hook: Hook, setup: Setup) -> None:
+    assert hook.run("SessionStart", source="startup")[0] == 0
+    (member,) = roster(setup)
+    assert re.fullmatch(r"claude-cluster-[0-9a-f]{4}", member.name)
+
+
+def test_a_second_session_with_the_same_title_gets_a_suffix(
+    hook: Hook, setup: Setup
+) -> None:
+    for sid in ("S1", "S2"):
+        assert hook.run("SessionStart", sid, session_title="cluster-15")[0] == 0
+    names = sorted(m.name for m in roster(setup))
+    assert names[0] == "cluster-15"
+    assert re.fullmatch(r"cluster-15-[0-9a-f]{4}", names[1])
+
+
+def test_resume_keeps_the_member_and_its_name(hook: Hook, setup: Setup) -> None:
+    hook.run("SessionStart", source="startup", session_title="cluster-15")
+    key = hook.state().member_key
+    hook.requests.clear()
+    code, _ = hook.run("SessionStart", source="resume", session_title="cluster-15")
+    assert code == 0
+    assert hook.state().member_key == key
+    assert [m.name for m in roster(setup)] == ["cluster-15"]
+    if setup.mode == "http":
+        assert hook.registers() == 0
+        assert [p for _, p in hook.requests] == [f"/members/{key}/heartbeat"]
+
+
+def test_the_tenant_is_hotline_tenant(hook: Hook, setup: Setup, capsys) -> None:
+    hook.env["HOTLINE_TENANT"] = "work"
+    assert hook.run("SessionStart", session_title="cluster-15")[0] == 0
+    assert [m.name for m in roster(setup, "work")] == ["cluster-15"]
+    assert roster(setup) == []
+    capsys.readouterr()
+    hook.env["HOTLINE_TENANT"] = "Bad Tenant"
+    code, out = hook.run("SessionStart", "S2", session_title="cluster-16")
+    err = capsys.readouterr().err
+    assert (code, out) == (0, "")
+    assert "HOTLINE_TENANT" in err and "Bad" not in err
+    assert [m.name for m in roster(setup, "work")] == ["cluster-15"]
+    assert roster(setup) == []
+
+
+def test_a_joined_member_without_its_key_is_not_registered(
+    hook: Hook, setup: Setup, capsys
+) -> None:
+    hook.env["HOTLINE_MEMBER"] = "selenium-flow/code-245"
+    code, out = hook.run("SessionStart")
+    assert (code, out) == (0, "")
+    assert capsys.readouterr().err == (
+        "hotline hook: HOTLINE_MEMBER is set without HOTLINE_MEMBER_KEY and "
+        "HOTLINE_MEMBER_TOKEN\n"
+    )
+    assert roster(setup) == []
+
+
+def test_a_taken_over_member_is_told_once(setup: Setup, tmp_path, capsys) -> None:
+    env = joined_env(setup, capsys)
+    one = Hook(setup, tmp_path / "state", env)
+    assert one.run("SessionStart")[0] == 0
+    joined_env(setup, capsys)  # the same name again: a new token
+    one.now += 61
+    code, out = one.run("UserPromptSubmit")
+    assert code == 0
+    assert specific(out)["additionalContext"] == claude.LOST.format(
+        address="selenium-flow/code-245"
+    )
+    assert one.state().lost
+    one.requests.clear()
+    one.now += 61
+    assert one.run("UserPromptSubmit") == (0, "")
+    assert one.run("PostToolBatch") == (0, "")
+    assert one.requests == []
+
+
+def test_a_superseded_registration_registers_again(
+    hook: Hook, setup: Setup, tmp_path: Path
+) -> None:
+    hook.run("SessionStart", session_title="cluster-15")
+    first = hook.state()
+    second = Hook(setup, tmp_path / "second", hook.env)
+    assert second.run("SessionStart", session_title="cluster-15")[0] == 0
+    assert second.state().member_key == first.member_key  # the same member
+    hook.now += 61
+    code, out = hook.run("UserPromptSubmit", session_title="cluster-15")
+    assert code == 0
+    assert "now" not in out  # no MOVED
+    again = hook.state()
+    assert again.address == first.address
+    assert again.member_key == first.member_key
+    assert again.member_token != first.member_token
+    assert [m.name for m in roster(setup)] == ["cluster-15"]

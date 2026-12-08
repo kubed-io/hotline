@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from .state import SESSION_ID
+
+if TYPE_CHECKING:
+    from .session import MemberSession, Outcome
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop", "SessionEnd")
 
@@ -71,3 +75,32 @@ def mail_text(address: str, messages: list[dict[str, Any]]) -> str:
         MAIL_ITEM.format(sender=m["from"], task_id=m["task_id"], text=m["text"])
         for m in messages
     )
+
+
+async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outcome:
+    """What one event does and prints. ``Stop`` and ``SessionEnd`` are still blank
+    here (mail and leaving come in the tasks after this one)."""
+    from .session import Outcome
+
+    if event not in ("SessionStart", "UserPromptSubmit", "PostToolBatch"):
+        return Outcome(None)
+    cwd = Path(hook.cwd) if hook.cwd else Path.cwd()
+    title = hook.session_title or None
+    state = session.state
+    if event == "SessionStart" or not state.member_key:
+        notices = await session.attach(cwd, title)
+    else:
+        notices = await session.beat(title, cwd)
+    if event == "SessionStart" and not notices and state.address and not state.lost:
+        notices = [YOU_ARE.format(address=state.address)]
+    # A joined member's job named it: a session with no title of its own takes it.
+    named = (
+        session.name
+        if event == "SessionStart"
+        and session.joined
+        and not title
+        and state.address
+        and not state.lost
+        else None
+    )
+    return Outcome(render(event, "\n\n".join(notices) or None, named))
