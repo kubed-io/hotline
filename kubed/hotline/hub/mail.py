@@ -128,6 +128,13 @@ class Mail:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
         return await self._members.box_for(tenant, namespace, name)
 
+    async def waiting(self, tenant: str, namespace: str, name: str) -> int:
+        """The mail in the box at the address now: ``Inbox.size``, taken or not and
+        not yet acknowledged (A2A-19). Reads only: an open name nobody holds gets no
+        key here, and counts 0."""
+        key = await self._members.key_of(tenant, namespace, name)
+        return 0 if key is None else await self._inbox.size(box_name(tenant, key))
+
     def _due(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
 

@@ -25,6 +25,9 @@ from ..domain import (
     Selection,
     SelectionItem,
     UnknownAgent,
+    WakeRecord,
+    WakeState,
+    WakeView,
 )
 from .members import Member, Members
 
@@ -74,11 +77,15 @@ class Directory:
                 streaming=False, multi_turn=True, approvals=False
             ),
             labels=dict(record.labels),
+            wake=None if member.wake is None else WakeView.of(member.wake),
         )
 
-    def open_card(self, namespace: str, name: str) -> AgentCard:
+    def open_card(
+        self, namespace: str, name: str, wake: WakeRecord | None = None
+    ) -> AgentCard:
         """The card of an ``open`` name nobody holds (MAIL-15): a member's, offline
-        and with no labels, as mail to it waits for whoever joins."""
+        and with no labels, as mail to it waits for whoever joins. ``wake`` is the
+        box's, when it has one (MAIL-8)."""
         description = "Nobody has joined this name yet; mail to it waits."
         return AgentCard(
             namespace=namespace,
@@ -91,6 +98,7 @@ class Directory:
             capabilities=AgentCapabilities(
                 streaming=False, multi_turn=True, approvals=False
             ),
+            wake=None if wake is None else WakeView.of(wake),
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
@@ -156,7 +164,10 @@ class Directory:
             where = address(item.exact)
             if where not in known and await self._members.would_box(tenant, *where):
                 opened.setdefault(where, []).append(item)
-        chosen += [(self.open_card(*where), given) for where, given in opened.items()]
+        chosen += [
+            (self.open_card(*where, await self._members.wake_of(tenant, *where)), given)
+            for where, given in opened.items()
+        ]
         return chosen
 
     async def _candidates(
@@ -287,28 +298,40 @@ class Directory:
         namespace: str | None = None,
         labels: Mapping[str, str] | None = None,
         members: bool = True,
+        wake: WakeState | None = None,
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
         members newest first. A ``scope`` with items selects among them (an open
         name too, when an exact item names it); ``members=False`` leaves out the
         roster's members. Only ``namespace``'s are kept when it is
         given, and only those with every one of ``labels`` (a configured agent has
-        none)."""
+        none). With ``wake``, only the cards in that wake state are kept, and with no
+        selection the open boxes nobody holds that have one follow the members
+        (HTTP-2): they are listed only here."""
         cards = await self._candidates(tenant, scope, members=members)
         if members and scope.items is None and kind in (None, "member"):
             # A configured agent holds its address: a member record under it (written
             # by a direct-mode join that did not load the server's config) is hidden.
             held = {(a.namespace, a.name) for a in self._backends.agents_in(tenant)}
+            roster = await self._members.roster(tenant)
             cards += [
                 self.member_card(m)
-                for m in await self._members.roster(tenant)
+                for m in roster
                 if (m.record.namespace, m.record.name) not in held
             ]
+            if wake is not None:
+                known = {m.record.member_key for m in roster}
+                cards += [
+                    self.open_card(*address(w.agent), w)
+                    for w in await self._members.wake_boxes(tenant, known=known)
+                    if address(w.agent) not in held
+                ]
         wanted = labels or {}
         return [
             card
             for card in cards
-            if status in ("all", card.status)
+            if (wake is None or (card.wake is not None and card.wake.state == wake))
+            and status in ("all", card.status)
             and kind in (None, card.kind)
             and namespace in (None, card.namespace)
             and wanted.items() <= card.labels.items()

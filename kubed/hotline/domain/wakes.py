@@ -51,7 +51,11 @@ class WakeView(BaseModel):
     state: WakeState
     since: str
     attempt: int
-    waiting: int = Field(description="Mail waiting in the box since the wake.")
+    waiting: int = Field(
+        description="The mail in the box when the wake went out, plus the mail sent "
+        "since: an ack does not lower it. Not the card's top-level `waiting`, which "
+        "is the mail in the box now."
+    )
     by: str | None = None
     ref: str | None = None
     note: str | None = None

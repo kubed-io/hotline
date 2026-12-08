@@ -27,24 +27,29 @@ _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()
 
 
 def card_of(
-    card: AgentCard, *, base_url: str, version: str, tenant: str
+    card: AgentCard,
+    *,
+    base_url: str,
+    version: str,
+    tenant: str,
+    waiting: int | None = None,
 ) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
     wire. A member's card declares the Mail extension with its labels and presence
-    (A2A-19); a configured agent's declares none. Outside ``default`` every interface
+    (A2A-19), and ``waiting``, the mail in its box now, when given; a configured
+    agent's declares none. The card's ``wake`` is not declared: an offline member's
+    card is a 404, and a presence clears the wake. Outside ``default`` every interface
     declares ``tenant``, so an A2A client sends it by itself (TNT-10)."""
     extensions = None
     if card.kind == "member":
-        extensions = [
-            wire.AgentExtension(
-                uri=MAIL_EXTENSION,
-                params={
-                    "labels": dict(card.labels),
-                    "presence": "offline" if card.status == "offline" else "online",
-                },
-            )
-        ]
+        params: dict[str, object] = {
+            "labels": dict(card.labels),
+            "presence": "offline" if card.status == "offline" else "online",
+        }
+        if waiting is not None:
+            params["waiting"] = waiting
+        extensions = [wire.AgentExtension(uri=MAIL_EXTENSION, params=params)]
     return wire.AgentCard(
         name=card.title,
         description=card.description,
