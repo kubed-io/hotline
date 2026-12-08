@@ -290,6 +290,7 @@ class Hub:
         task_id: str | None = None,
         scope: Selection = EVERY,
         queued: bool = False,
+        bound: bool = False,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -300,6 +301,11 @@ class Hub:
 
         ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
         outside it is unknown, an answer's too.
+
+        ``bound`` says ``caller`` is a member proven by its key and token: only then
+        do its labels count for an agent's ``accepts`` (TNT-13). An agent whose
+        ``accepts`` leave the caller out is refused as if it were not there, before
+        anything else of the request is read; an answer (below) still lands.
 
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
@@ -343,7 +349,9 @@ class Hub:
             and bool(request.message)
         )
         try:
-            card = await self.directory.require(tenant, request.to, scope=scope)
+            card = await self.directory.require(
+                tenant, request.to, scope=scope, caller=caller, bound=bound
+            )
         except UnknownAgent:
             if answers:
                 answered = await self._answered(
@@ -372,7 +380,9 @@ class Hub:
         if card.kind == "member":
             box = await self._mail.box_for(tenant, card.namespace, card.name)
             if box is None:
-                raise await self.directory.unknown(tenant, request.to, scope)
+                raise await self.directory.unknown(
+                    tenant, request.to, scope, caller=caller, bound=bound
+                )
         if box is None:
             opened, _ = await self._open(
                 tenant, caller, agent, shown, request, message_id, task_id
@@ -1168,6 +1178,7 @@ class Hub:
         wait: float | None = None,
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
+        bound: bool = False,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
@@ -1192,7 +1203,13 @@ class Hub:
         message_id = message_id_for(request_id)
         try:
             a = await self.accept(
-                tenant, caller, request, task_id=request_id, scope=scope, queued=True
+                tenant,
+                caller,
+                request,
+                task_id=request_id,
+                scope=scope,
+                queued=True,
+                bound=bound,
             )
             if accepted is not None:
                 accepted(a.record)
