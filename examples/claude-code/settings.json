@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "hotline hook claude SessionStart", "timeout": 10}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "hotline hook claude UserPromptSubmit", "timeout": 10}]}
+    ],
+    "PostToolBatch": [
+      {"hooks": [{"type": "command", "command": "hotline hook claude PostToolBatch", "timeout": 10}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "hotline hook claude Stop", "timeout": 10}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "hotline hook claude SessionEnd", "timeout": 2}]}
+    ]
+  }
+}

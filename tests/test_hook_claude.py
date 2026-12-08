@@ -839,3 +839,37 @@ def test_a_failed_take_after_attach_still_saves_the_registration(
     assert hook.run("PostToolBatch", session_title="cluster-15")[0] == 0
     assert hook.state().member_token == first.member_token
     assert [m.name for m in roster(setup)] == ["cluster-15"]
+
+
+# --- The example settings and MCP config (Task 7) ---
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "claude-code"
+
+
+def test_the_example_settings_hook_every_event() -> None:
+    hooked = json.loads((EXAMPLES / "settings.json").read_text())["hooks"]
+    assert list(hooked) == list(claude.EVENTS)
+    for event, groups in hooked.items():
+        [group] = groups
+        assert "matcher" not in group
+        [one] = group["hooks"]
+        assert one == {
+            "type": "command",
+            "command": f"hotline hook claude {event}",
+            "timeout": 2 if event == "SessionEnd" else 10,
+        }
+
+
+def test_the_example_mcp_config_carries_the_member_headers() -> None:
+    servers = json.loads((EXAMPLES / "mcp.json").read_text())["mcpServers"]
+    assert servers == {
+        "hotline": {
+            "type": "http",
+            "url": "https://hotline.example.com/mcp",
+            "headers": {
+                "Hotline-Member-Key": "${HOTLINE_MEMBER_KEY:-}",
+                "Hotline-Member-Token": "${HOTLINE_MEMBER_TOKEN:-}",
+                "Hotline-Tenant": "${HOTLINE_TENANT:-default}",
+            },
+        }
+    }
