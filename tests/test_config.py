@@ -720,6 +720,33 @@ def test_a_bad_tenants_list_fails_through_the_env_json(tenants: list[str]) -> No
         )
 
 
+# ``accepts`` (TNT-12, CFG-8).
+
+
+def test_accepts_default_to_every_caller() -> None:
+    assert agents(AGENT).agents[0].accepts is None
+
+
+def test_accepts_load_as_written() -> None:
+    text = "*/cluster-*, label:team=party"
+    assert agents({**AGENT, "accepts": text}).agents[0].accepts == text
+    loaded = load(
+        environ={
+            "HOTLINE_BACKENDS": json.dumps([BACKEND]),
+            "HOTLINE_AGENTS": json.dumps([{**AGENT, "accepts": text}]),
+        }
+    )
+    assert loaded.agents[0].accepts == text
+
+
+@pytest.mark.parametrize("bad", ["ok,Bad", "r=ops/a", ""])
+def test_a_bad_accepts_fails_the_load_naming_the_field(bad: str) -> None:
+    with pytest.raises(ValueError, match=r"agents\[0\]\.accepts") as refused:
+        agents({**AGENT, "accepts": bad})
+    for value in ("Bad", "ops/a"):
+        assert value not in str(refused.value)
+
+
 def test_the_schema_lists_tenants_on_agents(capsys) -> None:
     assert cli(["schema"], {}) == 0
     entry = json.loads(capsys.readouterr().out)["$defs"]["AgentEntry"]

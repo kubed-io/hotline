@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 STRICT = ConfigDict(extra="forbid")
 
@@ -53,3 +54,6 @@ class AgentCard(BaseModel):
         default_factory=dict,
         description="Display only: never a credential or an internal URL.",
     )
+    # Who may send to the agent (TNT-12). Never dumped, never in a schema: no door
+    # shows it.
+    accepts: SkipJsonSchema[str | None] = Field(None, exclude=True)

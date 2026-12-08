@@ -111,6 +111,7 @@ class Directory:
             status="online" if entry.enabled else "offline",
             skills=list(skills),
             capabilities=kind.capabilities.model_copy(update={"streaming": True}),
+            accepts=entry.accepts,
             metadata=(
                 {"backend_streaming": resolved.stream} if "stream" in fields else {}
             ),
