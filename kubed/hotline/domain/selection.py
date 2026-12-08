@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from urllib.parse import unquote_to_bytes
 
 from pydantic import BaseModel, ConfigDict
@@ -29,6 +30,11 @@ SHAPE = (
     "joined with ';'."
 )
 ALIASED = "can't give an alias to a glob, a label or a ';' condition."
+NO_ALIAS = "can't give an alias."
+
+# An accept list (TNT-12) is this grammar under another name, without aliases.
+ACCEPTS = "accepts"
+MAX_ACCEPTS = 4096
 
 _ALIAS = re.compile(rf"^(?P<alias>{SLUG_PART})=(?P<rest>.*)$", re.DOTALL)
 _SLUG = re.compile(SLUG_PART)
@@ -142,14 +148,14 @@ class SelectionItem(BaseModel):
             for c in self.conditions
         )
 
-    def named(self) -> str:
-        """The item as a refusal names it: quoted only when that is safe."""
-        if _QUOTABLE.match(self.text):
+    def named(self, *, quoted: bool = True) -> str:
+        """The item as a refusal names it: quoted only when that is safe and wanted."""
+        if quoted and _QUOTABLE.match(self.text):
             return f"item {self.position} '{self.text}'"
         return f"item {self.position}"
 
 
-def _item(position: int, text: str) -> SelectionItem:
+def _item(position: int, text: str, source: str, quoted: bool) -> SelectionItem:
     alias = None
     rest = text
     match = _ALIAS.match(text)
@@ -159,12 +165,13 @@ def _item(position: int, text: str) -> SelectionItem:
     try:
         conditions = tuple(_condition(part.strip()) for part in rest.split(";"))
     except ValueError:
-        raise InvalidSelection(f"Hotline-Agents {shown.named()} {SHAPE}") from None
+        named = shown.named(quoted=quoted)
+        raise InvalidSelection(f"{source} {named} {SHAPE}") from None
     item = SelectionItem(
         position=position, text=text, alias=alias, conditions=conditions
     )
     if alias is not None and item.exact is None:
-        raise InvalidSelection(f"Hotline-Agents {item.named()} {ALIASED}")
+        raise InvalidSelection(f"{source} {item.named(quoted=quoted)} {ALIASED}")
     return item
 
 
@@ -176,16 +183,20 @@ class Selection(BaseModel):
     items: tuple[SelectionItem, ...] | None
 
     @classmethod
-    def parse(cls, value: str | None) -> Selection:
+    def parse(
+        cls, value: str | None, *, source: str = "Hotline-Agents", quoted: bool = True
+    ) -> Selection:
+        """``source`` begins every refusal; ``quoted`` False names an item by position
+        only (a refusal that must not echo the text)."""
         if value is None:
             return EVERY
         items: list[SelectionItem] = []
         for part in value.split(","):
             text = part.strip()
             if text:
-                items.append(_item(len(items) + 1, text))
+                items.append(_item(len(items) + 1, text, source, quoted))
         if not items:
-            raise InvalidSelection("Hotline-Agents names no agent.")
+            raise InvalidSelection(f"{source} names no agent.")
         return cls(items=tuple(items))
 
     def matches(self, namespace: str, name: str, labels: Mapping[str, str]) -> bool:
@@ -196,6 +207,26 @@ class Selection(BaseModel):
 
 
 EVERY = Selection(items=None)
+
+
+@lru_cache(maxsize=1024)
+def _accepts(text: str) -> Selection:
+    if len(text) > MAX_ACCEPTS:
+        raise InvalidSelection(f"{ACCEPTS} is at most {MAX_ACCEPTS} characters.")
+    parsed = Selection.parse(text, source=ACCEPTS, quoted=False)
+    for item in parsed.items or ():
+        if item.alias is not None:
+            raise InvalidSelection(f"{ACCEPTS} {item.named(quoted=False)} {NO_ALIAS}")
+    return parsed
+
+
+def accepts_of(text: str | None) -> Selection:
+    """Who may send to an agent (TNT-12): ``text`` in this grammar, matched against
+    the caller's address and labels; None is every caller. Cached: a card's text is
+    parsed on every check. A refusal names an item by position only, never its text."""
+    if text is None:
+        return EVERY
+    return _accepts(text)
 
 
 class AgentTool(BaseModel):

@@ -1555,6 +1555,13 @@ components:
             type: string
           title: Labels
           type: object
+        accepts:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 'Who may send to this member: a selection of senders (TNT-12).'
+          title: Accepts
       required:
       - namespace
       title: Registration

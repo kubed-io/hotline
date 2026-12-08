@@ -32,7 +32,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from ..caller import A2A_ANONYMOUS, Caller, agent_of, tenant_of
-from ..domain import DEFAULT_TENANT, InvalidRequest, UnknownAgent
+from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
 from ..hub import Directory
 from .errors import (
     INVALID_PARAMS,
@@ -236,6 +236,9 @@ async def serve(
                 frames = handler(agent, caller, params)
                 # The first frame is the task: a refusal before it is plain JSON.
                 answer = await anext(frames)
+    except NotAccepted:
+        # An agent that refuses this caller is an agent that isn't there (A2A-7).
+        return not_found(NO_DEFAULT if default else NO_RPC_AGENT)
     except A2AError as refused:
         return JSONResponse(error(id, refused.code, refused.message))
     if not method.streams:

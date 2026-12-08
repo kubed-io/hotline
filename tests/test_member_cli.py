@@ -22,6 +22,7 @@ import pytest
 
 from kubed.hotline import member_cli
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
+from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import cli, create_app
 from kubed.hotline.member_cli import run
@@ -129,6 +130,14 @@ class Setup:
 
         return run(argv, env, cwd, members_of=members, mail_of=mail, hub_of=hub)
 
+    def record(self, namespace: str, name: str) -> Any:
+        found = self.loop.call(self._find(namespace, name))
+        return None if found is None else found.record
+
+    async def _find(self, namespace: str, name: str) -> Any:
+        members = await self.app.resolve(Members)
+        return await members.find(DEFAULT_TENANT, namespace, name)
+
     def agent(self, name: str) -> dict[str, Any] | None:
         with self.client(base_url="http://test") as web:
             listed = web.get("/agents", params={"status": "all"}).json()["agents"]
@@ -186,6 +195,32 @@ def test_join_prints_the_member_and_the_credentials(setup: Setup, capsys) -> Non
     card = setup.agent("code-245")
     assert card is not None and card["status"] != "offline"
     assert card["labels"] == {"role": "code", "number": "245"}
+
+
+def test_join_sends_accepts(setup: Setup, capsys) -> None:
+    join(
+        setup,
+        capsys,
+        "--accepts",
+        "*/cluster-*",
+        "--accepts",
+        " ",
+        "--accepts",
+        "label:team=party",
+    )
+    held = setup.record("selenium-flow", "code-245")
+    assert held is not None and held.accepts == "*/cluster-*,label:team=party"
+    join(setup, capsys, name="plain")
+    plain = setup.record("selenium-flow", "plain")
+    assert plain is not None and plain.accepts is None
+
+
+def test_a_bad_accepts_is_a_usage_error(setup: Setup, capsys) -> None:
+    argv = ["join", "--namespace", "ns", "--name", "a", "--accepts", "Bad"]
+    assert setup.cli(argv, setup.env()) == 2
+    err = capsys.readouterr().err
+    assert f"accepts: Value error, accepts item 1 {SHAPE}" in err
+    assert setup.record("ns", "a") is None
 
 
 def test_join_with_an_env_file_prints_only_the_member(
