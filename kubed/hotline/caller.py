@@ -11,6 +11,7 @@ import os
 import re
 from collections.abc import Mapping
 from typing import Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import Request
@@ -115,6 +116,14 @@ def _read_all(
     found = headers.get(header) or query.get(param) or []
     kept = [value.strip() for value in found if value.strip()]
     return ",".join(kept) or None
+
+
+def _ascii(text: str | None) -> str | None:
+    """``text`` with each non-ASCII character percent-encoded: the carry holds latin-1
+    only. Only a label value can hold one, and the grammar decodes it back."""
+    if text is None:
+        return None
+    return "".join(c if c.isascii() else quote(c, safe="") for c in text)
 
 
 def on_worker() -> bool:
@@ -314,7 +323,7 @@ def carried(request: Request) -> Mapping[str, str | None]:
     return {
         CARRIED_AGENT: caller_of(request).agent,
         CARRIED_TOOLS: _read(query, headers, TOOLS),
-        CARRIED_AGENTS: _read_all(query, headers, AGENTS),
+        CARRIED_AGENTS: _ascii(_read_all(query, headers, AGENTS)),
         CARRIED_TENANT: caller_of(request).tenant,
         CARRIED_TASK: new_id("tsk"),
     }

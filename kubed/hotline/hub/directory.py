@@ -150,7 +150,7 @@ class Directory:
         known = {(c.namespace, c.name) for c in cards}
         known |= {(m.record.namespace, m.record.name) for m in roster}
         opened: dict[tuple[str, str], list[SelectionItem]] = {}
-        for item in scope.items if members else ():
+        for item in scope.items:
             if item.exact is None:
                 continue
             where = address(item.exact)
@@ -162,8 +162,15 @@ class Directory:
     async def _candidates(
         self, tenant: str, scope: Selection, *, members: bool = True
     ) -> list[AgentCard]:
-        """The cards ``scope`` selects (``_chosen``), without their items."""
-        return [card for card, _ in await self._chosen(tenant, scope, members=members)]
+        """The cards ``scope`` selects (``_chosen``), without their items. Under a
+        selection, an agent ``select`` leaves out of the listing (its renamed tool is
+        over 64 characters) is out here too (MCP-25). A clash is not refused: only
+        ``select`` does that, so ``card://`` stays lenient."""
+        chosen = await self._chosen(tenant, scope, members=members)
+        if scope.items is None:
+            return [card for card, _ in chosen]
+        listed = {i for i, _, _ in self._named(chosen, strict=False)}
+        return [card for i, (card, _) in enumerate(chosen) if i in listed]
 
     async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
         """The agents ``scope`` selects, each as a tool, configured agents first
@@ -179,13 +186,26 @@ class Directory:
                 exact items give two agents one tool name.
         """
         chosen = await self._chosen(tenant, scope)
+        return [
+            AgentTool(tool=tool, card=chosen[i][0])
+            for i, tool, _ in self._named(chosen, strict=True)
+        ]
+
+    @staticmethod
+    def _named(
+        chosen: list[tuple[AgentCard, list[SelectionItem]]], *, strict: bool
+    ) -> list[tuple[int, str, SelectionItem | None]]:
+        """Each listed agent's index in ``chosen``, tool name and giving item. An
+        agent whose renamed tool is over 64 characters is left out. ``strict``
+        refuses the clashes ``select`` documents; otherwise the first alias and
+        first giver stand."""
         aliases: dict[int, SelectionItem] = {}
         for i, (card, given) in enumerate(chosen):
             for item in given:
                 if item.alias is None:
                     continue
                 other = aliases.get(i)
-                if other is not None and other.alias != item.alias:
+                if strict and other is not None and other.alias != item.alias:
                     shown = display(card.namespace, card.name)
                     raise InvalidSelection(
                         f"Hotline-Agents {item.named()} names '{shown}' again as "
@@ -196,40 +216,46 @@ class Directory:
         shared = Counter(
             card.name for i, (card, _) in enumerate(chosen) if i not in aliases
         )
-        # Each tool name, with the item that gives it (None for every agent).
+        # Each tool name, with the item that gives it (None for every agent). An
+        # exact item gives its agent's name whatever else shares it.
         tools: list[tuple[int, str, SelectionItem | None]] = []
         for i, (card, given) in enumerate(chosen):
-            giver = aliases.get(i) or (given[0] if given else None)
+            giver = aliases.get(i) or next(
+                (g for g in given if g.exact), given[0] if given else None
+            )
             if i in aliases:
                 tool = aliases[i].alias or card.name
-            elif shared[card.name] > 1 or (
-                card.name in taken and giver is not None and giver.exact is None
+            elif (shared[card.name] > 1 or card.name in taken) and (
+                giver is None or giver.exact is None
             ):
                 tool = f"{card.namespace}__{card.name}"
                 if len(tool) > MAX_TOOL:
-                    logger.warning(
-                        "agent %s shares its name with another selected agent, and "
-                        "%s is over 64 characters: give it an alias in Hotline-Agents",
-                        display(card.namespace, card.name),
-                        tool,
-                    )
+                    if strict:
+                        logger.warning(
+                            "agent %s shares its name with another selected agent, "
+                            "and %s is over 64 characters: give it an alias in "
+                            "Hotline-Agents",
+                            display(card.namespace, card.name),
+                            tool,
+                        )
                     continue
             else:
                 tool = card.name
             tools.append((i, tool, giver))
-        given_by: dict[str, SelectionItem | None] = {}
-        for _, tool, giver in sorted(
-            tools, key=lambda t: (t[2].position if t[2] else 0, t[0])
-        ):
-            if tool in given_by:
-                first = given_by[tool]
-                if giver is not None and first is not None:
-                    raise InvalidSelection(
-                        f"Hotline-Agents {giver.named()} gives the tool name "
-                        f"'{tool}', which {first.named()} gives too."
-                    )
-            given_by.setdefault(tool, giver)
-        return [AgentTool(tool=tool, card=chosen[i][0]) for i, tool, _ in tools]
+        if strict:
+            given_by: dict[str, SelectionItem | None] = {}
+            for _, tool, giver in sorted(
+                tools, key=lambda t: (t[2].position if t[2] else 0, t[0])
+            ):
+                if tool in given_by:
+                    first = given_by[tool]
+                    if giver is not None and first is not None:
+                        raise InvalidSelection(
+                            f"Hotline-Agents {giver.named()} gives the tool name "
+                            f"'{tool}', which {first.named()} gives too."
+                        )
+                given_by.setdefault(tool, giver)
+        return tools
 
     async def unknown(self, tenant: str, agent: str, scope: Selection) -> UnknownAgent:
         """The refusal for an address outside the directory, or outside ``scope``
@@ -264,8 +290,8 @@ class Directory:
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
         members newest first. A ``scope`` with items selects among them (an open
-        name too, when an exact item names it); ``members=False`` leaves the members
-        out, whatever the scope. Only ``namespace``'s are kept when it is
+        name too, when an exact item names it); ``members=False`` leaves out the
+        roster's members. Only ``namespace``'s are kept when it is
         given, and only those with every one of ``labels`` (a configured agent has
         none)."""
         cards = await self._candidates(tenant, scope, members=members)

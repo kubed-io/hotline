@@ -276,6 +276,46 @@ async def test_shared_names_become_namespace_name() -> None:
     assert await tools(d, "r=x/a, y/a") == [("r", "x/a"), ("a", "y/a")]
 
 
+async def test_a_shared_name_renames_only_the_agents_a_glob_or_label_gives() -> None:
+    d = await directory([agent("reviewer"), agent("reviewer", "ops")])
+    assert await tools(d, "reviewer, ops/*") == [
+        ("reviewer", "default/reviewer"),
+        ("ops__reviewer", "ops/reviewer"),
+    ]
+    assert await tools(d, "ops/*, reviewer") == [
+        ("reviewer", "default/reviewer"),
+        ("ops__reviewer", "ops/reviewer"),
+    ]
+    # Two exact items sharing a name are MCP-25's: refused.
+    with pytest.raises(InvalidSelection):
+        await d.select(DEFAULT_TENANT, Selection.parse("reviewer, ops/reviewer"))
+
+
+async def test_a_member_joining_leaves_an_exact_item_as_it_is() -> None:
+    app = create_app({"backends": [BACKEND], "agents": [agent("reviewer")]})
+    d = await app.resolve(Directory)
+    scope = Selection.parse("reviewer, ops/*")
+    before = [t.tool for t in await d.select(DEFAULT_TENANT, scope)]
+    service = await app.resolve(Members)
+    await service.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="reviewer")
+    )
+    after = [(t.tool, t.card.kind) for t in await d.select(DEFAULT_TENANT, scope)]
+    assert before == ["reviewer"]
+    assert [t for t, _ in after] == ["reviewer", "ops__reviewer"]
+    assert (await d.require(DEFAULT_TENANT, "reviewer", scope=scope)).kind != "member"
+
+
+async def test_an_exact_item_decides_whatever_the_item_order() -> None:
+    d = await directory([agent("assistant"), agent("x", "ops")])
+    # ``ops/x`` is given by a glob and an exact item; the exact one gives its name,
+    # which the alias ``x`` already takes, in either order.
+    for header in ("x=assistant, ops/*, ops/x", "x=assistant, ops/x, ops/*"):
+        with pytest.raises(InvalidSelection) as caught:
+            await d.select(DEFAULT_TENANT, Selection.parse(header))
+        assert "gives the tool name 'x'" in str(caught.value)
+
+
 async def test_a_clash_with_an_alias_is_refused() -> None:
     d = await directory([agent("a", "x"), agent("b")])
     with pytest.raises(InvalidSelection) as caught:
@@ -298,6 +338,18 @@ async def test_a_long_namespace_name_is_left_out_and_logged(caplog) -> None:
             f"agent {ns}/a shares its name with another selected agent, "
             f"and {ns}__a is over 64 characters: give it an alias in Hotline-Agents"
         )
+
+
+async def test_card_and_require_leave_out_an_agent_the_listing_does(caplog) -> None:
+    x, y = "x" * 62, "y" * 62
+    d = await directory([agent("a", x), agent("a", y), agent("b")])
+    scope = Selection.parse("*/*")
+    assert [t.tool for t in await d.select(DEFAULT_TENANT, scope)] == ["b"]
+    assert addresses(await d.cards(DEFAULT_TENANT, scope=scope)) == ["default/b"]
+    for door in (d.card, d.require):
+        with pytest.raises(UnknownAgent):
+            await door(DEFAULT_TENANT, f"{x}/a", scope=scope)
+        assert (await door(DEFAULT_TENANT, "b", scope=scope)).name == "b"
 
 
 async def test_cards_filters_by_namespace() -> None:

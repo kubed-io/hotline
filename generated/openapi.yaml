@@ -135,9 +135,11 @@ paths:
 
         names, members included; `label`, `namespace` and `status` filter them
 
-        further. The query is decoded once, so a comma inside a label value is
+        further. The query is decoded once, so in a URL a literal comma in a label value
 
-        `%252C` in a hand-written URL.'
+        is `%252C` and a literal space `%2520` (`%20` and `+` decode to a raw space,
+
+        which is refused); in the header they are `%2C` and `%20`.'
       tags:
       - agents
       parameters:
@@ -151,7 +153,7 @@ paths:
       - name: agents
         in: query
         required: false
-        description: The selection, where a header can't be sent.
+        description: The selection, where a header can't be sent; repeatable (OR).
         schema:
           type: string
       - name: namespace

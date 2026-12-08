@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from kubed.hotline import config
@@ -117,6 +119,22 @@ def test_no_item_is_refused():
 
 
 @pytest.mark.parametrize(
+    ("glob", "name"),
+    [
+        (f"*/{'*' * 30}z", "reviewer-code-245"),
+        (f"ops/*{'a*' * 30}b", "a" * 63),
+        (f"*{'a*' * 30}b/x", "a" * 63),
+    ],
+)
+def test_a_glob_never_backtracks_exponentially(glob, name):
+    parsed = Selection.parse(glob)
+    namespace = "a" * 63 if glob.startswith("*a") else "ops"
+    started = time.perf_counter()
+    assert parsed.matches(namespace, name, {}) is False
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
     "bad",
     [
         "Bad",
@@ -143,6 +161,13 @@ def test_a_bad_item_is_refused_naming_it(bad):
     with pytest.raises(InvalidSelection) as raised:
         Selection.parse("ok," + bad)
     assert str(raised.value) == f"Hotline-Agents item 2 '{bad}' {SHAPE}"
+
+
+def test_a_name_part_ending_in_a_newline_is_refused():
+    # ``$`` would let it through; the raw item is not quoted, as it is not safe to.
+    with pytest.raises(InvalidSelection) as raised:
+        Selection.parse("ops\n/x")
+    assert str(raised.value) == f"Hotline-Agents item 1 {SHAPE}"
 
 
 def test_an_over_long_label_value_is_refused():

@@ -43,7 +43,7 @@ def slug_of(text: str) -> str:
     return slug[:NAME_MAX].strip("-")
 
 
-def _has_control(text: str) -> bool:
+def has_control(text: str) -> bool:
     return any(ord(c) < 32 or ord(c) == 127 for c in text)
 
 
@@ -60,7 +60,7 @@ def _check_member_id(value: str | None) -> str | None:
         return None
     if len(value) > MAX_MEMBER_ID:
         raise ValueError("member_id is at most 200 characters")
-    if _has_control(value) or any(c.isspace() for c in value):
+    if has_control(value) or any(c.isspace() for c in value):
         raise ValueError("member_id holds no whitespace or control character")
     return value
 
@@ -70,7 +70,7 @@ def _check_title(value: str | None) -> str | None:
         return None
     if len(value) > MAX_TITLE:
         raise ValueError("title is at most 200 characters")
-    if _has_control(value):
+    if has_control(value):
         raise ValueError("title holds no control character")
     return value
 
@@ -161,7 +161,7 @@ class Registration(BaseModel):
                 )
             if len(text) > MAX_LABEL_VALUE:
                 raise ValueError("a label value is at most 256 characters")
-            if _has_control(text):
+            if has_control(text):
                 raise ValueError("a label value holds no control character")
         return value
 

@@ -71,7 +71,7 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     assert names == ["cluster-16", "p", "cluster-15", "get_task"]
 
 
-async def test_the_agents_mode_with_no_selection_lists_members(app) -> None:
+async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
     await join(app, "cluster", "cluster-15")
     async with over_http(app, {MODE: "agents"}, mode="legacy") as client:
         none = [tool.name for tool in await client.list_tools()]
@@ -209,3 +209,38 @@ async def test_a_selection_follows_a_new_name(app) -> None:
     assert before == ["cluster-15", "get_task"]
     # The left member's record lives, so it stays selected (MCP-23).
     assert after == ["cluster-16", "cluster-15", "get_task"]
+
+
+async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
+    headers = {MODE: "agents", AGENTS: "reviewer, ops/*"}
+    async with over_http(app, headers, mode="legacy") as client:
+        before = [tool.name for tool in await client.list_tools()]
+        await join(app, "ops", "reviewer")
+        after = [tool.name for tool in await client.list_tools()]
+        # The exact item still names the configured agent (offline here), never
+        # MCP-24's stale tool.
+        text = await refusal(client, "reviewer", {"message": "hi"})
+    assert before == ["reviewer", "get_task"]
+    assert after == ["reviewer", "ops__reviewer", "get_task"]
+    assert text == "Agent 'reviewer' is currently offline."
+
+
+async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
+    target = await join(app, "ops", "euro", team="\u20ac")
+    await join(app, "ops", "other", team="x")
+    url = "http://test/mcp?agents=label:team=%E2%82%AC"
+    async with over_http(app, {MODE: "agents"}, url=url, mode="legacy") as client:
+        names = [tool.name for tool in await client.list_tools()]
+        listed = await client.call_tool("list_agents", {"status": "all"})
+        sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
+    assert names == ["euro", "get_task"]
+    assert [a["name"] for a in listed.structured_content["agents"]] == ["euro"]
+    assert sent.structured_content["agent"] == "ops/euro"
+    # Path A: the worker rebuilds the selection from the carry.
+    async with over_http(app, {MODE: "agents"}, url=url) as client:
+        task = await call_tool_task(
+            client, "euro", {"message": "yo", "wait_seconds": 0}
+        )
+        result = await asyncio.wait_for(task.result(), ENDS)
+    assert result.structured_content["agent"] == "ops/euro"
+    assert len(await mail_of(app, target)) == 2

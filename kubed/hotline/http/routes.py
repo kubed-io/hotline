@@ -39,7 +39,7 @@ AGENTS = Param(
 AGENTS_QUERY = Param(
     "agents",
     in_="query",
-    description="The selection, where a header can't be sent.",
+    description="The selection, where a header can't be sent; repeatable (OR).",
 )
 STATUS = Param(
     "status",
@@ -79,8 +79,9 @@ def register(mcp: QuickMCP) -> None:
         returns. Members follow the configured agents; `label` keeps the members with
         every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
         names, members included; `label`, `namespace` and `status` filter them
-        further. The query is decoded once, so a comma inside a label value is
-        `%252C` in a hand-written URL.
+        further. The query is decoded once, so in a URL a literal comma in a label value
+        is `%252C` and a literal space `%2520` (`%20` and `+` decode to a raw space,
+        which is refused); in the header they are `%2C` and `%20`.
         """
         try:
             tenant = tenant_of(request)

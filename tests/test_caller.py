@@ -127,6 +127,13 @@ def test_carried_overwrites_and_mints() -> None:
     assert first[CARRIED_TASK] != second[CARRIED_TASK]
 
 
+def test_the_carried_selection_is_ascii_whatever_the_label() -> None:
+    request = _request(query="agents=label:team=%E2%82%AC&agents=x")
+    text = carried(request)[CARRIED_AGENTS]
+    assert text == "label:team=%E2%82%AC,x"
+    assert text.isascii()
+
+
 def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker is simulated by setting ``WORKER`` and the snapshot kubed-mcp's
     ``request_values()`` reads, so the real ``caller_of`` path runs."""

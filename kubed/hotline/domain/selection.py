@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from functools import lru_cache
+from fnmatch import fnmatchcase
 from urllib.parse import unquote_to_bytes
 
 from pydantic import BaseModel, ConfigDict
 
 from .cards import AgentCard
 from .errors import InvalidSelection
-from .members import LABEL_KEY, MAX_LABEL_VALUE, _has_control
+from .members import LABEL_KEY, MAX_LABEL_VALUE, has_control
 
 STRICT = ConfigDict(extra="forbid", frozen=True)
 
@@ -31,9 +31,9 @@ SHAPE = (
 ALIASED = "can't give an alias to a glob, a label or a ';' condition."
 
 _ALIAS = re.compile(rf"^(?P<alias>{SLUG_PART})=(?P<rest>.*)$", re.DOTALL)
-_SLUG = re.compile(rf"^{SLUG_PART}$")
+_SLUG = re.compile(SLUG_PART)
 # A glob part: 1 to 64 of a slug's characters and ``*``, with at least one ``*``.
-_GLOB = re.compile(r"^(?=.*\*)[a-z0-9*-]{1,64}$")
+_GLOB = re.compile(r"(?=.*\*)[a-z0-9*-]{1,64}")
 
 # An item that is safe to quote: no control character, no huge value.
 _QUOTABLE = re.compile(r"^[A-Za-z0-9_./*=:;%-]{1,200}$")
@@ -53,9 +53,9 @@ class NameCondition(BaseModel):
         return "*" not in self.namespace and "*" not in self.name
 
     def matches(self, namespace: str, name: str) -> bool:
-        return _part(self.namespace).fullmatch(namespace) is not None and (
-            _part(self.name).fullmatch(name) is not None
-        )
+        # fnmatch's ``*`` runs without backtracking, so no glob can stall the hub; a
+        # glob holds only ``[a-z0-9*-]``, and a name is a slug, so it is the same match.
+        return fnmatchcase(namespace, self.namespace) and fnmatchcase(name, self.name)
 
 
 class LabelCondition(BaseModel):
@@ -76,11 +76,6 @@ class LabelCondition(BaseModel):
 Condition = NameCondition | LabelCondition
 
 
-@lru_cache(maxsize=256)
-def _part(glob: str) -> re.Pattern[str]:
-    return re.compile("[a-z0-9-]*".join(re.escape(p) for p in glob.split("*")))
-
-
 def _decoded(text: str) -> str:
     """``text`` percent-decoded as UTF-8; a ``%`` without two hex digits, or bytes
     that aren't UTF-8, raise ValueError."""
@@ -95,13 +90,13 @@ def _name(text: str) -> NameCondition:
     if slash and "/" in namespace:
         raise ValueError("more than one slash")
     parts = (namespace if slash else "default", name)
-    if not all(_SLUG.match(p) or _GLOB.match(p) for p in parts):
+    if not all(_SLUG.fullmatch(p) or _GLOB.fullmatch(p) for p in parts):
         raise ValueError("not a name or glob")
     return NameCondition(namespace=parts[0], name=parts[1])
 
 
 def _label(text: str) -> LabelCondition:
-    if any(c.isspace() or _has_control(c) for c in text):
+    if any(c.isspace() or has_control(c) for c in text):
         raise ValueError("a label is written without whitespace; %20 is a space")
     key, equals, value = text.partition("=")
     key = _decoded(key)
@@ -110,7 +105,7 @@ def _label(text: str) -> LabelCondition:
     if not equals:
         return LabelCondition(key=key, value=None)
     value = _decoded(value)
-    if len(value) > MAX_LABEL_VALUE or _has_control(value):
+    if len(value) > MAX_LABEL_VALUE or has_control(value):
         raise ValueError("a bad label value")
     return LabelCondition(key=key, value=value)
 
