@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from kubed.hotline import hooks, member_cli
@@ -168,6 +171,7 @@ class Hook:
     def __init__(self, setup: Setup, root: Path, env: dict[str, str]) -> None:
         self.setup, self.root, self.env, self.now = setup, root, env, T0
         self.requests: list[tuple[str, str]] = []
+        self.timeouts: list[Any] = []
 
     def _log(self, request: Any) -> None:
         self.requests.append((request.method, request.url.path))
@@ -182,11 +186,12 @@ class Hook:
         out = io.StringIO() if out is None else out
         seams: dict[str, Any]
         if self.setup.mode == "http":
-            seams = {
-                "client_factory": lambda **kw: self.setup.client(
-                    event_hooks={"request": [self._log]}, **kw
-                )
-            }
+
+            def factory(**kw: Any) -> Any:
+                self.timeouts.append(kw.get("timeout"))
+                return self.setup.client(event_hooks={"request": [self._log]}, **kw)
+
+            seams = {"client_factory": factory}
         else:
 
             async def members() -> OnLoop:
@@ -541,4 +546,296 @@ def test_a_new_title_is_sent_with_the_next_heartbeat(
     record = setup.record("cluster", "cluster-15")
     assert record.title == "renamed"
     assert member.state().address == ME
+    assert [m.name for m in roster(setup)] == ["cluster-15"]
+
+
+# --- Quiet failure, and SessionEnd (Task 6) ---
+
+UNREACHABLE = "hotline hook: Hotline is unreachable at HOTLINE_URL\n"
+URL = "http://hotline.invalid"
+
+
+class Away:
+    """A Hotline that answers every request one way: unreachable, a status, a body."""
+
+    def __init__(self, status: int | None = None, body: str = "{}") -> None:
+        self.status, self.body = status, body
+        self.paths: list[str] = []
+        self.kwargs: list[dict[str, Any]] = []
+
+    def factory(self, **kw: Any) -> httpx2.Client:
+        self.kwargs.append(kw)
+
+        def answer(request: httpx2.Request) -> httpx2.Response:
+            self.paths.append(request.url.path)
+            if self.status is None:
+                raise httpx2.ConnectTimeout("timed out", request=request)
+            return httpx2.Response(self.status, text=self.body)
+
+        return httpx2.Client(transport=httpx2.MockTransport(answer), **kw)
+
+    def run(
+        self,
+        event: str,
+        root: Path,
+        now: float = T0,
+        session_id: str = "S",
+        **fields: Any,
+    ) -> tuple[int, str]:
+        out = io.StringIO()
+        code = hooks.run(
+            ["claude", event],
+            {"HOTLINE_URL": URL, "HOTLINE_NAMESPACE": "cluster"},
+            stdin=io.StringIO(json.dumps({"session_id": session_id, **fields})),
+            stdout=out,
+            state_root=root,
+            client_factory=self.factory,
+            now=lambda: now,
+        )
+        return code, out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "event", ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"]
+)
+def test_an_unreachable_hotline_is_quiet_and_bounded(event, tmp_path, capsys) -> None:
+    away = Away()
+    assert away.run(event, tmp_path / "state") == (0, "")
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == UNREACHABLE
+    assert URL not in captured.err
+    assert away.kwargs and all(kw["timeout"] == 2.0 for kw in away.kwargs)
+
+
+def test_an_unreachable_hotline_is_not_asked_again_for_a_minute(
+    tmp_path, capsys
+) -> None:
+    away, root = Away(), tmp_path / "state"
+    assert away.run("SessionStart", root)[0] == 0
+    asked = len(away.paths)
+    assert asked
+    capsys.readouterr()
+    assert away.run("PostToolBatch", root, T0 + 30) == (0, "")
+    assert len(away.paths) == asked
+    assert capsys.readouterr().err == ""
+    assert away.run("PostToolBatch", root, T0 + 61) == (0, "")
+    assert len(away.paths) > asked
+
+
+def test_a_hotline_that_comes_back_is_joined_by_the_next_event(
+    setup: Setup, tmp_path
+) -> None:
+    root = tmp_path / "state"
+    assert Away().run("SessionStart", root, session_title="cluster-15")[0] == 0
+    back = Hook(setup, root, setup.env(HOTLINE_NAMESPACE="cluster"))
+    back.now = T0 + 61
+    assert back.run("PostToolBatch")[0] == 0
+    assert [(m.namespace, m.name) for m in roster(setup)] == [("cluster", "cluster-15")]
+    assert back.state().address == ME
+
+
+def test_no_transport_is_silent(tmp_path, capsys) -> None:
+    root = tmp_path / "state"
+    files = StateFile(root, "claude")
+    from kubed.hotline.hooks.state import SessionState
+
+    files.save(SessionState(session_id="S", quiet_until=0, address="a/b"))
+    code = hooks.run(
+        ["claude", "PostToolBatch"],
+        {},
+        stdin=io.StringIO(json.dumps({"session_id": "S"})),
+        stdout=io.StringIO(),
+        state_root=root,
+    )
+    captured = capsys.readouterr()
+    assert (code, captured.out, captured.err) == (0, "", "")
+    assert files.load("S").quiet_until == 0
+
+
+@pytest.mark.parametrize("event", claude.EVENTS)
+@pytest.mark.parametrize(
+    "away",
+    [
+        {"status": None},
+        {"status": 403},
+        {"status": 404},
+        {"status": 409},
+        {"status": 500},
+        {"status": 200, "body": "<html>not json</html>"},
+    ],
+    ids=["unreachable", "403", "404", "409", "500", "not-json"],
+)
+def test_a_hook_never_exits_2(event, away, tmp_path, capsys) -> None:
+    code, out = Away(**away).run(event, tmp_path / "state")
+    assert (code, out) == (0, "")
+    err = capsys.readouterr().err
+    assert err.count("\n") <= 1
+    assert URL not in err and "html" not in err
+
+
+@pytest.mark.parametrize("event", claude.EVENTS)
+def test_an_unexpected_error_names_its_type_only(
+    event, tmp_path, monkeypatch, capsys
+) -> None:
+    def boom(*_a, **_k):
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(claude, "handle", boom)
+    assert Away().run(event, tmp_path / "state") == (0, "")
+    assert capsys.readouterr().err == "hotline hook: failed (RuntimeError)\n"
+
+
+def test_the_token_never_reaches_stdout_or_stderr(
+    member: Hook, setup: Setup, docket, tmp_path, capsys
+) -> None:
+    hook = member
+    seen = [hook.run("SessionStart", session_title="cluster-15")[1]]
+    task_id = mail_to(setup, docket)
+    for event in ("SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"):
+        hook.now += 61
+        seen.append(hook.run(event, session_title="cluster-15")[1])
+    assert f"(task {task_id})" in "".join(seen)
+    token = hook.state().member_token
+    # A taken-over joined member.
+    env = joined_env(setup, capsys)
+    joined = Hook(setup, tmp_path / "joined", env)
+    seen.append(joined.run("SessionStart")[1])
+    joined_env(setup, capsys)
+    joined.now += 61
+    seen.append(joined.run("UserPromptSubmit")[1])
+    seen.append(joined.run("SessionEnd")[1])
+    seen.append(hook.run("SessionEnd")[1])
+    captured = capsys.readouterr()
+    everything = "".join(seen) + captured.out + captured.err
+    for secret in (token, env["HOTLINE_MEMBER_TOKEN"]):
+        assert secret and secret not in everything
+
+
+def test_session_end_leaves_a_self_registered_member(
+    member: Hook, setup: Setup
+) -> None:
+    assert member.state().member_key
+    member.timeouts.clear()
+    assert member.run("SessionEnd") == (0, "")
+    record = setup.record("cluster", "cluster-15")
+    assert record is None or record.left
+    assert [m.name for m in roster(setup) if not m.left] == []
+    assert member.state() is None
+    assert not (member.root / "claude" / "S.json").exists()
+    if setup.mode == "http":
+        assert member.timeouts == [2.0, 1.0]  # the hook's, then the leave's
+
+
+def test_session_end_never_leaves_a_joined_member(
+    setup: Setup, tmp_path, capsys
+) -> None:
+    env = joined_env(setup, capsys)
+    one = Hook(setup, tmp_path / "state", env)
+    assert one.run("SessionStart")[0] == 0
+    one.requests.clear()
+    assert one.run("SessionEnd", reason="clear") == (0, "")
+    record = setup.record("selenium-flow", "code-245")
+    assert record is not None and not record.left
+    assert one.state() is None
+    assert not [p for m, p in one.requests if m == "DELETE"]
+    assert one.run("SessionStart", session_id="S2")[0] == 0
+    assert setup.record("selenium-flow", "code-245").member_id == "claude:S2"
+
+
+def test_session_end_clears_its_state_even_when_hotline_is_down(
+    member: Hook, tmp_path, capsys
+) -> None:
+    capsys.readouterr()
+    away = Away()
+    code, out = away.run("SessionEnd", member.root, member.now + 5)
+    assert (code, out) == (0, "")
+    assert not (member.root / "claude" / "S.json").exists()
+    assert member.state() is None
+
+
+def test_a_slow_store_is_cut_off_at_the_budget(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(hooks, "HOOK_BUDGET", 0.2)
+
+    async def never() -> None:
+        await asyncio.Event().wait()
+
+    started = time.monotonic()
+    code = hooks.run(
+        ["claude", "PostToolBatch"],
+        {},
+        stdin=io.StringIO(json.dumps({"session_id": "S"})),
+        stdout=io.StringIO(),
+        state_root=tmp_path / "state",
+        members_of=never,
+        mail_of=never,
+    )
+    assert code == 0
+    assert time.monotonic() - started < 2
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("title", ["x" * 201, "two\nlines", "!!!", "   "])
+def test_a_title_hotline_refuses_falls_back_to_mbr1s_name(
+    title, hook: Hook, setup: Setup
+) -> None:
+    code, out = hook.run("SessionStart", session_title=title)
+    assert code == 0
+    (only,) = roster(setup)
+    assert re.fullmatch(r"claude-cluster-[0-9a-f]{4}", only.name), only.name
+    assert only.namespace == "cluster"
+    assert specific(out)["additionalContext"].startswith(f"You are cluster/{only.name}")
+
+
+def test_a_refusal_goes_to_stderr_and_never_to_stdout(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    for status in (403, 409):
+        code, out = Away(status).run("SessionStart", tmp_path / f"s{status}")
+        assert (code, out) == (0, "")
+    err = capsys.readouterr()
+    assert err.out == ""
+    assert all(line.startswith("hotline hook: ") for line in err.err.splitlines())
+    out = io.StringIO()
+    code = hooks.run(
+        ["claude", "SessionStart"],
+        {"HOTLINE_URL": URL, "HOTLINE_TENANT": "Not A Slug!"},
+        stdin=io.StringIO(json.dumps({"session_id": "S"})),
+        stdout=out,
+        state_root=tmp_path / "t",
+        client_factory=Away().factory,
+    )
+    err = capsys.readouterr()
+    assert (code, out.getvalue(), err.out) == (0, "", "")
+    assert err.err.startswith("hotline hook: ")
+    assert "Not A Slug" not in err.err
+
+
+@pytest.fixture
+def failing_take(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls: list[int] = []
+
+    def spy(cls: type) -> None:
+        async def take(self: Any, *_a: Any, **_k: Any) -> Any:
+            calls.append(1)
+            raise Refused("the take failed", 500)
+
+        monkeypatch.setattr(cls, "take", take)
+
+    spy(member_cli.HttpTransport)
+    spy(member_cli.DirectTransport)
+    return calls
+
+
+def test_a_failed_take_after_attach_still_saves_the_registration(
+    hook: Hook, setup: Setup, failing_take, monkeypatch
+) -> None:
+    code, _ = hook.run("SessionStart", session_title="cluster-15")
+    assert code == 0 and failing_take
+    first = hook.state()
+    assert first.member_key and first.member_token
+    monkeypatch.undo()
+    hook.now += 5
+    assert hook.run("PostToolBatch", session_title="cluster-15")[0] == 0
+    assert hook.state().member_token == first.member_token
     assert [m.name for m in roster(setup)] == ["cluster-15"]

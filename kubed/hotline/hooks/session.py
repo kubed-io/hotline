@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from ..domain import Heartbeat, Registration
-from ..member_cli import KEY_VAR, TOKEN_VAR, Refused, Transport
+from ..member_cli import KEY_VAR, TOKEN_VAR, HttpTransport, Refused, Transport
 from ..workspace import workspace_namespace
 from .claude import LOST, MOVED, YOU_ARE
 from .state import SessionState, StateFile
@@ -50,8 +52,11 @@ class MemberSession:
         state: SessionState,
         environ: Mapping[str, str],
         now: Callable[[], float],
+        leaver: Callable[[], Transport] | None = None,
     ) -> None:
         self._transport = transport
+        self._leaver = leaver
+        self._ended = False
         self._files = files
         self._environ = environ
         self._now = now
@@ -93,16 +98,21 @@ class MemberSession:
         when a joined member was taken over, ``MOVED`` when a registration changed
         address."""
         state = self.state
+        title = self._clean(title)
         if state.lost:
             return []
         if state.member_key:
             return await self._beat(cwd, title)
-        return await self._first(cwd, title)
+        # Hotline may be away: keep the title for the event that finds it back.
+        if title:
+            state.title = title
+        return await self._first(cwd, title or state.title or None)
 
     async def beat(self, title: str | None, cwd: Path | None = None) -> list[str]:
         """A heartbeat when one is due (``BEAT_EVERY``) or the title changed; the
         notices as ``attach``."""
         state = self.state
+        title = self._clean(title)
         if state.lost or not state.member_key:
             return []
         renamed = bool(title) and title != state.title
@@ -137,15 +147,45 @@ class MemberSession:
             return
         state.owed = [i for i in state.owed if i not in taken]
 
+    def forget(self) -> None:
+        """The session is over: ``save`` removes its state file."""
+        self._ended = True
+
+    async def leave(self) -> None:
+        """End the session: a self-registered member leaves, on a transport of its own
+        bound by ``LEAVE_TIMEOUT``; a joined member never does, its job's ``member
+        leave`` owns it. Either way the state file goes with ``save``. A member
+        already gone or taken over (403, 404) is nothing to report."""
+        state = self.state
+        self.forget()
+        if self.joined or state.joined or not state.member_key:
+            return
+        key, token = self._credentials()
+        transport = self._leaver() if self._leaver else self._transport
+        try:
+            await transport.leave(key, token)
+        except Refused as refusal:
+            if refusal.status not in (403, 404):
+                raise
+        finally:
+            if transport is not self._transport and isinstance(
+                transport, HttpTransport
+            ):
+                transport.close()
+
     def save(self) -> None:
-        self._files.save(self.state)
+        """Write the state; after ``leave``, remove it."""
+        if self._ended:
+            self._files.delete(self.state.session_id)
+        else:
+            self._files.save(self.state)
 
     async def _first(self, cwd: Path, title: str | None) -> list[str]:
         if not self.joined:
             return await self._register(cwd, title)
         address = self._environ[MEMBER_VAR]
         key, token = self._credentials()  # refuses a joined member with none
-        change = Heartbeat(member_id=self.member_id, title=title or None)
+        change = Heartbeat(member_id=self.member_id, title=title)
         try:
             await self._transport.heartbeat(key, token, change)
         except Refused as refusal:
@@ -185,12 +225,12 @@ class MemberSession:
         """Register this session by its name; a ``member_id`` already held keeps its
         key and name and gets a new token. ``moved`` is a registration again, which
         tells the session only when its address changed."""
-        reg = Registration(
-            member_id=self.member_id,
-            harness=HARNESS,
-            namespace=workspace_namespace(cwd, self._environ),
-            title=title or "",
-        )
+        fields: dict[str, Any] = {
+            "member_id": self.member_id,
+            "harness": HARNESS,
+            "namespace": workspace_namespace(cwd, self._environ),
+        }
+        reg = Registration(title=title or "", **fields)
         joined = await self._transport.register(reg)
         state = self.state
         before = state.address
@@ -207,3 +247,14 @@ class MemberSession:
         self.state.beat_at = self._now()
         if title:
             self.state.title = title
+
+    @staticmethod
+    def _clean(title: str | None) -> str | None:
+        """``title``, or None for one Hotline would refuse (too long, a control
+        character): it names nothing, and MBR-1's derivation does, as for a session
+        with no title."""
+        try:
+            Heartbeat(title=title or None)
+        except ValidationError:
+            return None
+        return title or None

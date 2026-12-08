@@ -17,12 +17,20 @@ from ..member_cli import (
     TENANT_VAR,
     HttpTransport,
     Refused,
+    Transport,
     Usage,
     _tenant,
     _transport,
 )
 from .claude import ClaudeInput
-from .session import HOOK_TIMEOUT, MemberSession
+from .session import (
+    HOOK_BUDGET,
+    HOOK_TIMEOUT,
+    LEAVE_TIMEOUT,
+    NO_CREDENTIALS,
+    QUIET_FOR,
+    MemberSession,
+)
 from .state import SessionState, StateFile
 from .state import state_root as default_root
 
@@ -64,7 +72,7 @@ def run(
         if hook.agent_id:
             return 0
         asyncio.run(
-            _pass(
+            _bounded(
                 event,
                 hook,
                 environ,
@@ -76,6 +84,8 @@ def run(
                 now,
             )
         )
+    except TimeoutError:
+        print("hotline hook: Hotline did not answer in time", file=sys.stderr)
     except (Refused, Usage) as refusal:
         # A fixed text, never a value; no transport at all is silent (MBR-19).
         if str(refusal) != NO_TRANSPORT:
@@ -83,6 +93,12 @@ def run(
     except Exception as exc:  # noqa: BLE001 - a hook never breaks its session
         print(f"hotline hook: failed ({type(exc).__name__})", file=sys.stderr)
     return 0
+
+
+async def _bounded(*args: object) -> None:
+    """``_pass`` within ``HOOK_BUDGET``, whatever the store's own calls do."""
+    async with asyncio.timeout(HOOK_BUDGET):
+        await _pass(*args)  # type: ignore[arg-type]
 
 
 async def _pass(
@@ -96,25 +112,50 @@ async def _pass(
     mail_of: Callable[..., object] | None,
     now: Callable[[], float],
 ) -> None:
-    """One pass: load the state, handle the event, write stdout, settle, save."""
+    """One pass: load the state, handle the event, write stdout, settle, save. The
+    state is saved however the pass ends, so what was reached (a registration, the
+    time Hotline was found away) is kept."""
     from . import claude
 
     tenant = _tenant(environ.get(TENANT_VAR), TENANT_VAR)
     transport = _transport(
         environ, client_factory, members_of, mail_of, None, tenant, HOOK_TIMEOUT
     )
-    try:
-        files = StateFile(root or default_root(environ), "claude")
-        state = files.load(hook.session_id) or SessionState(
-            session_id=hook.session_id, tenant=tenant
+
+    def leaver() -> Transport:
+        return _transport(
+            environ, client_factory, members_of, mail_of, None, tenant, LEAVE_TIMEOUT
         )
-        session = MemberSession(transport, files, state, environ, now)
+
+    files = StateFile(root or default_root(environ), "claude")
+    state = files.load(hook.session_id) or SessionState(
+        session_id=hook.session_id, tenant=tenant
+    )
+    session = MemberSession(transport, files, state, environ, now, leaver)
+    failed = True
+    try:
+        if state.quiet_until > now():
+            # Hotline was found away a moment ago: no call until the minute is up.
+            if event == "SessionEnd":
+                session.forget()
+            failed = False
+            return
+        state.quiet_until = 0
         outcome = await claude.handle(event, hook, session)
         if outcome.stdout:
             print(outcome.stdout, file=out, flush=True)
         if outcome.settle:
             await outcome.settle()
-        session.save()
+        failed = False
+    except Refused as refusal:
+        if refusal.status is None and str(refusal) != NO_CREDENTIALS:
+            state.quiet_until = now() + QUIET_FOR
+        raise
     finally:
+        try:
+            session.save()
+        except OSError:
+            if not failed:
+                raise  # a failure already on its way is the one to report
         if isinstance(transport, HttpTransport):
             transport.close()

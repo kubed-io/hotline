@@ -78,12 +78,15 @@ def mail_text(address: str, messages: list[dict[str, Any]]) -> str:
 
 
 async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outcome:
-    """What one event does and prints. ``SessionEnd`` is still blank here (leaving
-    comes in the next task). ``Stop`` under ``stop_hook_active`` does nothing at all:
-    a second block would loop the turn."""
+    """What one event does and prints. ``SessionEnd`` leaves a self-registered
+    member and prints nothing. ``Stop`` under ``stop_hook_active`` does nothing at
+    all: a second block would loop the turn."""
     from .session import Outcome
 
-    if event == "SessionEnd" or (event == "Stop" and hook.stop_hook_active):
+    if event == "SessionEnd":
+        await session.leave()
+        return Outcome(None)
+    if event == "Stop" and hook.stop_hook_active:
         return Outcome(None)
     cwd = Path(hook.cwd) if hook.cwd else Path.cwd()
     title = hook.session_title or None
