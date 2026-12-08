@@ -15,7 +15,14 @@ from pydantic import BaseModel, ConfigDict
 from starlette.requests import Request
 
 from .backends.base import SLUG
-from .domain import EVERY, InvalidRequest, Selection, new_id
+from .domain import (
+    DEFAULT_TENANT,
+    EVERY,
+    InvalidRequest,
+    Selection,
+    new_id,
+    tenant_slug,
+)
 
 ANONYMOUS = "anonymous"
 # The caller of an A2A request that names none (A2A-8).
@@ -26,6 +33,7 @@ AGENT = ("hotline-agent", "agent")
 TASKS = ("hotline-tasks", "tasks")
 TOOLS = ("hotline-tools", "tools")
 AGENTS = ("hotline-agents", "agents")
+TENANT = ("hotline-tenant", "tenant")
 # A member's own key and token (MBR-7): headers only, never a query parameter, which a
 # URL would carry into a log. ``check_inbox`` is a plain call, so neither is carried.
 MEMBER_KEY = "hotline-member-key"
@@ -43,6 +51,8 @@ CARRIED_TASK = "hotline-carried-task"
 # The mode and the selection as the live request gave them: a worker has no query.
 CARRIED_TOOLS = "hotline-carried-tools"
 CARRIED_AGENTS = "hotline-carried-agents"
+# The tenant the live request named, validated: a worker has no header or query.
+CARRIED_TENANT = "hotline-carried-tenant"
 
 
 class Caller(BaseModel):
@@ -55,6 +65,7 @@ class Caller(BaseModel):
     tasks: Literal["auto", "off"] = "auto"
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
+    tenant: str = DEFAULT_TENANT
 
 
 def _read(
@@ -97,6 +108,47 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
         return default
     query, headers = values
     return _agent(_read(query, headers, AGENT), default)
+
+
+def tenant_of(
+    request: Request | None = None, *, params: Mapping[str, object] | None = None
+) -> str:
+    """The request's tenant: ``Hotline-Tenant``, then ``?tenant=``, else ``default``;
+    on a worker the carried one, and ``default`` off HTTP. A bad value is refused
+    naming the header, never quoted.
+
+    ``params`` is an A2A request's own: a ``tenant`` in it must be a string, blank
+    is unset, and one that differs from the header or query is refused.
+    """
+    from kubed.mcp.request import request_values
+
+    named: str | None = None
+    values = request_values(request)
+    if values is not None:
+        query, headers = values
+        if request is None and on_worker():
+            found = _read({}, headers, (CARRIED_TENANT, ""))
+        else:
+            found = _read(query, headers, TENANT)
+        named = tenant_slug(found) if found is not None else None
+    if params is not None and "tenant" in params:
+        given = params["tenant"]
+        if not isinstance(given, str):
+            raise InvalidRequest("tenant must be a string.")
+        if given.strip():
+            try:
+                own = tenant_slug(given.strip())
+            except InvalidRequest:
+                raise InvalidRequest(
+                    "tenant must be a slug: lowercase letters, digits and hyphens, "
+                    "at most 64 characters."
+                ) from None
+            if named is not None and named != own:
+                raise InvalidRequest(
+                    "params.tenant and Hotline-Tenant name different tenants."
+                )
+            named = own
+    return named or DEFAULT_TENANT
 
 
 def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Caller:
@@ -147,6 +199,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=Selection.parse(agents),
+        tenant=tenant_of(request),
     )
 
 
@@ -191,6 +244,7 @@ def carried(request: Request) -> Mapping[str, str | None]:
         CARRIED_AGENT: caller_of(request).agent,
         CARRIED_TOOLS: _read(query, headers, TOOLS),
         CARRIED_AGENTS: _read(query, headers, AGENTS),
+        CARRIED_TENANT: caller_of(request).tenant,
         CARRIED_TASK: new_id("tsk"),
     }
 

@@ -1,0 +1,51 @@
+"""A tenant is a slug, and one function formats its keys (TNT-1, TNT-2, TNT-3)."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, tenant_key, tenant_slug
+from kubed.hotline.domain.members import SLUG
+
+pytestmark = pytest.mark.unit
+
+GOOD = ["work", "a", "acme-2", "0", "a" * 64, "default"]
+BAD = ["", "Work", "a:b", "a b", "-a", "a-", "a" * 65, "a/b", "a\n", "a_b"]
+
+
+@pytest.mark.parametrize("value", GOOD)
+def test_tenant_slug_accepts_slugs(value: str) -> None:
+    assert tenant_slug(value) == value
+
+
+@pytest.mark.parametrize("value", BAD)
+def test_tenant_slug_refuses_the_rest(value: str) -> None:
+    with pytest.raises(InvalidRequest) as refused:
+        tenant_slug(value)
+    text = str(refused.value)
+    assert text == (
+        "Hotline-Tenant must be a slug: lowercase letters, digits and hyphens, "
+        "at most 64 characters."
+    )
+    assert value.strip() == "" or value not in text
+
+
+def test_the_tenant_pattern_is_the_slug_pattern() -> None:
+    for value in GOOD + BAD:
+        valid = re.fullmatch(SLUG, value) is not None
+        try:
+            tenant_slug(value)
+            accepted = True
+        except InvalidRequest:
+            accepted = False
+        assert accepted == valid, value
+
+
+def test_tenant_key_is_the_only_formatter() -> None:
+    assert tenant_key("work", "task:x") == "t:work:task:x"
+    assert tenant_key(DEFAULT_TENANT, "idx:members") == "t:default:idx:members"
+    for bad in ["", "a:b", "A", "a" * 65]:
+        with pytest.raises(ValueError):
+            tenant_key(bad, "task:x")
