@@ -1,6 +1,11 @@
 # Members' Directory and Identity Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built members: join, register, heartbeat, leave, the roster and labels. SHIPPED in
+> PR #49 (kubed-io/hotline#14). Its requirements are MBR-1 to MBR-3, MBR-15 to MBR-22, MAIL-1,
+> MAIL-15 and A2A-19's `labels` and `presence` in the wiki spec. A "peer" in its text is a member,
+> and its `undelivered_ttl` is `members.message_ttl` (see
+> `docs/superpowers/plans/2026-12-08-messages-not-replies.md`). **Do not execute: this plan is
+> history.**
 
 **Goal:** Close #14, Part 1 of Epic 2 (#9). A live session or a runner turn can join Hotline's pool under `<namespace>/<name>`, hold that name with a token, stay present by heartbeat, leave, and be found in `GET /agents`, `list_agents` and its Agent Card by namespace and label.
 

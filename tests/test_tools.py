@@ -981,8 +981,9 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "to": {
-            "description": "The agent's name, from list_agents, or the `from` of a "
-            "message you took with check_inbox.",
+            "description": "The agent's address, <namespace>/<name> from list_agents (a "
+            "bare name means default/<name>), or the `from` of a message you took "
+            "with check_inbox.",
             "type": "string",
         },
         "message": {

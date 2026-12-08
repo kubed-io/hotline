@@ -93,7 +93,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   cached, so the addition is seen only inside the block.
 - **`upstream/` is gone (#8).** A kubed-mcp feature Hotline needs before its release is
   asked for upstream, never stood in for here.
-- **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp 0.10's
+- **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp's
   default); the container serves http.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
 - **A config check is a validator that quotes no value.** It goes on the model that owns the field and raises `ValueError`; kubed-mcp keeps its text as written. A check that reads two sections or two entries goes on the root section, which the composed config subclasses, and stays idempotent: kubed-mcp may validate it twice. An `{env: NAME}` reference reads `os.environ`, so a test sets it with `monkeypatch.setenv`.
@@ -149,9 +149,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A member's token is stored only as its SHA-256** and travels in `Hotline-Member-Token`, never `Authorization`. No text, log or refusal holds it.
 - **Every member compare-and-set re-checks what it authorised:** the token hash, `left`, the name and the `member_id`, retrying on a mismatch. A claimant writes its record before it claims a name or an id, so a claim whose holder has no record can be taken over.
 - **`Members` refuses a key that isn't `mbr_` plus 32 hex digits** (a `MemberNotFound`, a fixed 404) before any store call. Front doors hold no key rule.
-- **`main.cli` is a dispatcher:** `hotline member …` goes to `member_cli.run`, because a kubed-mcp `Command` cannot take its own arguments (0.10.2). Everything else is the `Cli`. kubed-io/quick-mcp#170 asks upstream for it; when that ships the dispatcher is deleted and `member` becomes a real command.
+- **`main.cli` is a dispatcher:** `hotline member …` goes to `member_cli.run`, because a kubed-mcp `Command` cannot take its own arguments. Everything else is the `Cli`. kubed-io/quick-mcp#170 asks upstream for it; when that ships the dispatcher is deleted and `member` becomes a real command.
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(members=False)`.
 - **A send to a member is mail:** `Hub` arms the `expire:` timer at `members.answer_timeout`, records the task (with its `box`), then calls `Inbox.send(ttl=members.message_ttl)`. `Mail` owns the Inbox and the `expire:` timer; no store key starts with `inbox:`. A mail task never runs a turn.
-- **There is no reply; an answer is a send.** A send from `B` to `A` while `A` holds an open mail task to `B` (found by `pair:<A>:<B>`, in `hub/records.py`) completes that task and posts nothing. One open mail task per ordered pair: a new send ends the old one `CANCELED`, its message stays. The task times out at `answer_timeout` and never touches the message; the box lives `message_ttl` in Redis after its latest message (`pair:` lives `answer_timeout` + 60 s, `ans:` lives `hub.task_ttl`). A take delivers every message and doesn't stop the timer.
+- **There is no reply; an answer is a send** (MAIL-3, MAIL-5, MBR-5). The open mail task of a pair is found by `pair:<A>:<B>`, in `hub/records.py`; `pair:` lives `answer_timeout` + 60 s and `ans:` lives `hub.task_ttl`. The timer never touches the message.
 - **Direct-store mode refuses a memory store:** its members would die with the process, and any send that needs Docket (new mail, or a configured backend agent) is `NoScheduler`; an answer works. It loads the server's own config (`CONFIG_FILE`, or the same environment), or it doesn't know the configured agents or the member TTLs; `Directory` also hides a member under a configured agent's address, so a stray record never shadows it.
 - **A presence carries the token hash that set it** (MBR-15). `set_presence` and `drop_presence` act only on a presence holding the caller's hash; only a join or a registration (`takeover=True`) writes over another's.

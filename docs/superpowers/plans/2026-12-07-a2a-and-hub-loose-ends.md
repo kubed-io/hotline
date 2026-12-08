@@ -1,6 +1,9 @@
 # A2A and Hub Loose Ends Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Gave each door its own wording of the hub's refusals, stopped a path B hang-up from
+> stranding a task, and ended waits on a closed bus. SHIPPED in PR #37 (Epic 1, kubed-io/hotline#2,
+> its #42, closing #39). Its requirements are in MCP-22, A2A-1 to A2A-16 and STA-5 in the wiki spec.
+> **Do not execute: this plan is history.**
 
 **Goal:** Close #39's deferred gaps (#42). Each door words the hub's refusals in its own terms. A path B send whose caller hangs up before its turn is queued no longer strands its task. No wait spins on a closed bus: an A2A stream ends naming the task to poll, and a blocking send returns the task as it is. `historyLength` (streaming) and `statusTimestampAfter` (`ListTasks`) are honoured. A message to a finished task is -32004. The route test reads only operations.
 

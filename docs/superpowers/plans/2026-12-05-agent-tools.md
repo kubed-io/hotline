@@ -1,6 +1,10 @@
 # Agent Tools Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built the `Hotline-Agents` selection and one tool per agent in the `agents` mode.
+> SHIPPED in PR #37 (Epic 1, kubed-io/hotline#2, its #33). Its requirements are MCP-23 to MCP-27 in
+> the wiki spec. A `reply` field of the task view is `message` (MCP-11, DOM-10), and a "peer" is a
+> member. The directory mode lists four tools, not three (MBR-7). **Do not execute: this plan is
+> history.**
 
 **Goal:** Scope an MCP session to some agents with `Hotline-Agents`, and show each selected agent as a tool of its own in the `agents` mode, each one `send_message` with `to` bound (#33, MCP-23 to MCP-27).
 
