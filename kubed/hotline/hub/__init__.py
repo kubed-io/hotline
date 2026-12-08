@@ -9,6 +9,7 @@ from .member_records import MemberRecords
 from .members import Member, Members
 from .records import TaskRecords
 from .turns import Turns, turn_key
+from .wakes import Wakes, WakeTimers
 
 __all__ = [
     "Accepted",
@@ -21,5 +22,7 @@ __all__ = [
     "Members",
     "TaskRecords",
     "Turns",
+    "WakeTimers",
+    "Wakes",
     "turn_key",
 ]

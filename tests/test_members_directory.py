@@ -230,7 +230,13 @@ async def test_card_and_require_find_a_member_without_listing(
         (call, (key[0] if isinstance(key, list) else key).split(":")[2])
         for call, key in asked
     ]
-    assert prefixes == [("get", "name"), ("get", "member"), ("get_many", "presence")]
+    # The wake is read with the presence, in one call each, so the card shows it.
+    assert prefixes == [
+        ("get", "name"),
+        ("get", "member"),
+        ("get_many", "presence"),
+        ("get_many", "wake"),
+    ]
 
 
 async def test_require_an_offline_member_takes_mail_and_an_unknown_one_is_unknown(

@@ -156,3 +156,12 @@ class NoScheduler(HotlineError):
     """Docket isn't there: it resolves only while a server serves, so a turn or an
     expiry can't be scheduled. A send that needs one is refused before anything is
     written."""
+
+
+class NoWake(HotlineError):
+    """The box has no wake, or no such box."""
+
+
+class WakeConflict(HotlineError):
+    """The wake can't take that: it is stuck, it has moved on, or the box is present
+    or empty."""

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Mail to an absent member publishes one wake event on the `wake` topic and to a namespace's `wake.webhook`; the box shows `pending`, `claimed` or `stuck`.
+- `POST /members/{member_key}/wake/claim` claims a wake, and `POST /members/{member_key}/wake` redrives one; `GET /agents?wake=stuck` finds stuck boxes.
 - `Hotline-Agent` (or `?agent=`) takes `namespace/name`, so a hook can call as `cluster/cluster-15`; a bare name is `default/<name>`.
 - `send_message` delivers a message to a configured agent and returns its message, or a task to poll with `get_task`; approvals are answered with `decision`.
 - MCP clients that support tasks get `send_message` as an MCP task, with progress every 5 seconds and `tasks/cancel`.

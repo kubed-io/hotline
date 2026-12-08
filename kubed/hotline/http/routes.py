@@ -47,6 +47,15 @@ STATUS = Param(
     schema=Literal["online", "busy", "offline", "all"],
     description="Only agents with this status. Every agent by default.",
 )
+WAKE = Param(
+    "wake",
+    in_="query",
+    schema=Literal["pending", "claimed", "stuck"],
+    description=(
+        "Only the boxes in this wake state. Open names nobody holds are listed only "
+        "with it."
+    ),
+)
 
 
 def register(mcp: QuickMCP) -> None:
@@ -59,6 +68,7 @@ def register(mcp: QuickMCP) -> None:
             AGENTS_QUERY,
             NAMESPACE,
             STATUS,
+            WAKE,
             LABEL,
             TENANT,
             TENANT_QUERY,
@@ -79,9 +89,13 @@ def register(mcp: QuickMCP) -> None:
         returns. Members follow the configured agents; `label` keeps the members with
         every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
         names, members included; `label`, `namespace` and `status` filter them
-        further. The query is decoded once, so in a URL a literal comma in a label value
-        is `%252C` and a literal space `%2520` (`%20` and `+` decode to a raw space,
-        which is refused); in the header they are `%2C` and `%20`.
+        further. Each member carries its `wake` state, or null. `wake` keeps only the
+        boxes in that state, and then also lists the open names nobody holds that
+        have one (offline, no labels): their `wake.member_key` is what a waker
+        claims and redrives with. The query is decoded once, so in a URL a literal
+        comma in a label value is `%252C` and a literal space `%2520` (`%20` and `+`
+        decode to a raw space, which is refused); in the header they are `%2C` and
+        `%20`.
         """
         try:
             tenant = tenant_of(request)
@@ -96,6 +110,15 @@ def register(mcp: QuickMCP) -> None:
                 {
                     "error": "invalid_request",
                     "detail": "status must be online, busy, offline or all.",
+                },
+                status_code=400,
+            )
+        wake = request.query_params.get("wake")
+        if wake is not None and wake not in get_args(WAKE.schema):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "detail": "wake must be pending, claimed or stuck.",
                 },
                 status_code=400,
             )
@@ -124,6 +147,7 @@ def register(mcp: QuickMCP) -> None:
             scope=scope,
             namespace=request.query_params.get("namespace"),
             labels=labels,
+            wake=wake,
         )
         body = AgentList(agents=[AgentView.of(card) for card in cards])
         return JSONResponse(body.model_dump(mode="json"))

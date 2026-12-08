@@ -195,6 +195,17 @@ class AgentAuth(BaseModel):
         return self
 
 
+def auth_headers(auth: AgentAuth) -> dict[str, str]:
+    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. An
+    ``EnvRef`` is resolved at load (CFG-2), so a token that isn't a ``SecretStr`` is no
+    token."""
+    token = auth.token
+    if auth.type == "none" or not isinstance(token, SecretStr):
+        return {}
+    secret = token.get_secret_value()
+    return {auth.header: f"Bearer {secret}" if auth.type == "bearer" else secret}
+
+
 class HttpBackendConfig(BackendConfig):
     """A connection over HTTP: the base most backends' entries subclass."""
 

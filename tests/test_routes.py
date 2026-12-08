@@ -195,7 +195,7 @@ async def test_the_tenant_is_a_parameter_of_the_agents_and_member_routes(http) -
     """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on each."""
     paths = (await http.get("/openapi.json")).json()["paths"]
     members = [p for p in paths if p.startswith("/members/")]
-    assert len(members) == 6
+    assert len(members) == 8
     for path in ["/agents", *members]:
         for method, op in paths[path].items():
             if method not in HTTP_METHODS:

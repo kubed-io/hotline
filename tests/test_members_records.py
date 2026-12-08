@@ -13,6 +13,7 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     Joined,
     MemberRecord,
+    WakeRecord,
     hash_token,
     new_id,
     new_token,
@@ -21,7 +22,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import MemberRecords
 from kubed.hotline.hub import member_records as module
-from kubed.hotline.hub.member_records import member_key_of
+from kubed.hotline.hub.member_records import member_key_of, wake_index_key, wake_key
 
 pytestmark = pytest.mark.unit
 
@@ -426,3 +427,132 @@ def test_a_member_record_requires_and_round_trips_its_tenant() -> None:
         )
     m = member(tenant="work")
     assert MemberRecord.model_validate(m.model_dump(mode="json")).tenant == "work"
+
+
+def wake_of(
+    tenant: str = DEFAULT_TENANT, key: str = "mbr_a", **overrides: Any
+) -> WakeRecord:
+    fields: dict[str, Any] = {
+        "tenant": tenant,
+        "member_key": key,
+        "agent": "ops/a",
+        "state": "pending",
+        "since": utc_now(),
+        "attempt": 1,
+        "waiting": 1,
+    }
+    return WakeRecord(**{**fields, **overrides})
+
+
+def test_wake_keys_carry_the_tenant() -> None:
+    assert wake_key("work", "mbr_1") == "t:work:wake:mbr_1"
+    assert wake_index_key("work") == "t:work:idx:wakes"
+
+
+async def test_a_wake_lives_under_its_tenants_key(members, store) -> None:
+    key = new_id("mbr")
+    got = await members.update_wake("work", key, lambda old: wake_of("work", key))
+    assert got == wake_of("work", key, since=got.since)
+    assert await store.get(f"t:work:wake:{key}") is not None
+    assert await store.get("t:work:idx:wakes") == [key]
+    assert [k async for k in store.keys("") if not k.startswith("t:work:")] == []
+    other = new_id("mbr")
+    await members.update_wake("work", other, lambda old: wake_of("work", other))
+    assert await members.wake_listing("work") == [other, key]
+    assert await members.wake_listing("personal") == []
+
+
+async def test_update_wake_creates_changes_and_keeps(members, store) -> None:
+    key = new_id("mbr")
+    seen: list[WakeRecord | None] = []
+
+    def create(old: WakeRecord | None) -> WakeRecord | None:
+        seen.append(old)
+        return wake_of(key=key)
+
+    made = await members.update_wake(DEFAULT_TENANT, key, create)
+    assert seen == [None] and made is not None and made.waiting == 1
+    bumped = await members.update_wake(
+        DEFAULT_TENANT, key, lambda old: old.model_copy(update={"waiting": 2})
+    )
+    assert bumped is not None and bumped.waiting == 2
+    kept = await members.update_wake(DEFAULT_TENANT, key, lambda old: None)
+    assert kept == bumped
+    assert await members.wake(DEFAULT_TENANT, key) == bumped
+    assert await members.wakes(DEFAULT_TENANT, [key, "mbr_none"]) == [bumped, None]
+    nothing = new_id("mbr")
+    assert await members.update_wake(DEFAULT_TENANT, nothing, lambda old: None) is None
+    assert await members.wake(DEFAULT_TENANT, nothing) is None
+    assert await store.get(wake_key(DEFAULT_TENANT, nothing)) is None
+    assert nothing not in await members.wake_listing(DEFAULT_TENANT)
+
+
+async def test_a_wake_lives_message_ttl_from_its_last_write(state) -> None:
+    from kubed.mcp.store import Store
+
+    app = state(members={"ttl": 5, "join_ttl": 7, "message_ttl": 3})
+    members = await app.resolve(MemberRecords)
+    store = await app.resolve(Store)
+    seen: list[tuple[str, Any]] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        seen.append((key, kw.get("ttl")))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    await members.update_wake(DEFAULT_TENANT, "mbr_a", lambda old: wake_of())
+    assert (wake_key(DEFAULT_TENANT, "mbr_a"), 3) in seen
+    assert (wake_index_key(DEFAULT_TENANT), 3) in seen
+
+
+async def test_a_wake_of_another_tenant_is_missing(members, store, caplog) -> None:
+    key = new_id("mbr")
+    await members.update_wake("work", key, lambda old: wake_of("work", key))
+    assert await members.wake("personal", key) is None
+    assert await members.wakes("personal", [key]) == [None]
+    foreign = wake_of("personal", key)
+    await store.put(f"t:work:wake:{key}", foreign.model_dump(mode="json"))
+    with caplog.at_level("WARNING"):
+        assert await members.wake("work", key) is None
+        assert await members.wakes("work", [key]) == [None]
+        seen: list[Any] = []
+        await members.update_wake("work", key, lambda old: seen.append(old))
+        assert seen == [None]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert caplog.records
+    assert "personal" not in text and "work" not in text and key not in text
+
+
+async def test_clear_wake_deletes_it_and_the_listing_drops_it_on_the_next_write(
+    members, store
+) -> None:
+    first, second = new_id("mbr"), new_id("mbr")
+    await members.update_wake(DEFAULT_TENANT, first, lambda old: wake_of(key=first))
+    await members.clear_wake(DEFAULT_TENANT, first)
+    assert await members.wake(DEFAULT_TENANT, first) is None
+    assert await store.get(wake_key(DEFAULT_TENANT, first)) is None
+    assert await members.wake_listing(DEFAULT_TENANT) == [first]
+    await members.update_wake(DEFAULT_TENANT, second, lambda old: wake_of(key=second))
+    assert await members.wake_listing(DEFAULT_TENANT) == [second]
+    await members.clear_wake(DEFAULT_TENANT, "mbr_never")
+
+
+@pytest.mark.usefixtures("racy")
+async def test_racing_wake_writes_lose_nothing(members) -> None:
+    key = new_id("mbr")
+    await members.update_wake(
+        DEFAULT_TENANT, key, lambda old: wake_of(key=key, waiting=0)
+    )
+
+    def add(old: WakeRecord | None) -> WakeRecord:
+        assert old is not None
+        return old.model_copy(update={"waiting": old.waiting + 1})
+
+    async with asyncio.timeout(ENDS):
+        await asyncio.gather(
+            *(members.update_wake(DEFAULT_TENANT, key, add) for _ in range(10))
+        )
+    got = await members.wake(DEFAULT_TENANT, key)
+    assert got is not None and got.waiting == 10
+    assert await members.wake_listing(DEFAULT_TENANT) == [key]

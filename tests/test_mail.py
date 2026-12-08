@@ -111,7 +111,7 @@ async def test_a_send_to_an_online_member_is_mail(
     ]
     assert [k for k, _ in docket.added] == [expire_key(DEFAULT_TENANT, record.task_id)]
     assert docket.added[0][1] == (DEFAULT_TENANT, record.task_id, key)
-    assert docket.replaced == []
+    assert not any(":expire:" in k for k, _ in docket.replaced)
     assert not any(":turn:" in k for k, _ in docket.added)
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
@@ -510,7 +510,9 @@ async def test_a_failed_post_fails_the_task_with_a_fixed_text(
     assert "example.com" not in (record.status_message or "")
     # The timer stays armed: it finds the task failed and leaves it be.
     assert docket.cancelled == []
-    assert list(docket.timers) == [expire_key(DEFAULT_TENANT, record.task_id)]
+    assert [k for k in docket.timers if ":expire:" in k] == [
+        expire_key(DEFAULT_TENANT, record.task_id)
+    ]
 
 
 async def test_a_failed_arm_makes_no_task_and_no_message(

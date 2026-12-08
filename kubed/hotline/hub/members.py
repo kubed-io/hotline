@@ -31,6 +31,7 @@ from ..domain import (
     MemberRecord,
     NameTaken,
     Registration,
+    WakeRecord,
     hash_token,
     new_id,
     new_token,
@@ -40,6 +41,7 @@ from ..domain import (
 )
 from ..domain.members import NAME_MAX, SLUG
 from .member_records import MemberRecords
+from .wakes import Wakes
 
 # What a left member is told by every call that needs it present (MBR-3).
 LEFT = "the member has left"
@@ -68,6 +70,7 @@ BOUND = (
 class Member:
     record: MemberRecord
     online: bool
+    wake: WakeRecord | None = None
 
 
 def _joined_of(record: MemberRecord, token: str) -> Joined:
@@ -84,10 +87,12 @@ class Members:
         records: MemberRecords,
         settings: MembersSettings,
         backends: BackendRegistry,
+        wakes: Wakes,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
+        self._wakes = wakes
 
     # -- register and join --------------------------------------------------
 
@@ -120,13 +125,14 @@ class Members:
         )
 
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
-        """Where a presence starts: #16's wake and ``lapse:`` timer hang here
+        """Where a presence starts: its wake is cleared and its ``lapse:`` timer set
         (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
         await self._records.set_presence(
             record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
+        await self._wakes.present(record.tenant, record.member_key, ttl)
 
     async def _update_if(
         self,
@@ -525,6 +531,7 @@ class Members:
             await self._records.drop_presence(tenant, key, record.token_hash)
             return
         await self._records.refresh(updated)
+        await self._wakes.present(tenant, key, ttl)
 
     async def leave(self, tenant: str, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
@@ -532,8 +539,6 @@ class Members:
         record = await self.authorise(tenant, key, token)
         if record.left:
             return
-        # Where a presence ends: #16's wake and ``lapse:`` timer hang here
-        # (MAIL-7, MAIL-16).
         updated, applied = await self._update_if(
             tenant,
             key,
@@ -546,6 +551,8 @@ class Members:
             raise MemberForbidden("the member token is superseded")
         await self._records.drop_presence(tenant, key, record.token_hash)
         await self._records.refresh(updated)
+        # Where a presence ends: mail still in the box wakes (MAIL-7, MAIL-16).
+        await self._wakes.absent(tenant, key)
 
     # -- read ---------------------------------------------------------------
 
@@ -557,7 +564,27 @@ class Members:
         if record is None:
             return None
         (online,) = await self._records.present(tenant, [key])
-        return Member(record, online)
+        (wake,) = await self._records.wakes(tenant, [key])
+        return Member(record, online, wake)
+
+    async def key_of(self, tenant: str, namespace: str, name: str) -> str | None:
+        """The key of the box at the address, or None: reads only, it mints none."""
+        return await self._records.key_of(tenant, namespace, name)
+
+    async def wake_of(
+        self, tenant: str, namespace: str, name: str
+    ) -> WakeRecord | None:
+        """The wake of the box at the address, or None; reads only."""
+        key = await self._records.key_of(tenant, namespace, name)
+        return None if key is None else await self._records.wake(tenant, key)
+
+    async def wake_boxes(self, tenant: str, *, known: set[str]) -> list[WakeRecord]:
+        """The wake records of the tenant's boxes in ``idx:wakes``, newest first,
+        except the keys in ``known`` (the members the roster lists): the boxes of
+        names nobody holds (MAIL-8). A dead entry reads as nothing."""
+        keys = [k for k in await self._records.wake_listing(tenant) if k not in known]
+        found = await self._records.wakes(tenant, keys)
+        return [w for w in found if w is not None]
 
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The member key whose box takes mail for ``namespace/name``, or None when
@@ -610,7 +637,8 @@ class Members:
         found = await self._records.get_many(tenant, keys)
         live = [r for r in found if r is not None]
         present = await self._records.present(tenant, [r.member_key for r in live])
-        return [Member(r, p) for r, p in zip(live, present, strict=True)]
+        wakes = await self._records.wakes(tenant, [r.member_key for r in live])
+        return [Member(r, p, w) for r, p, w in zip(live, present, wakes, strict=True)]
 
 
 def _chain(first: list[str], rest: Iterator[str]) -> Iterator[str]:

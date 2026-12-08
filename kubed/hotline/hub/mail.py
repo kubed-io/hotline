@@ -32,6 +32,7 @@ from .member_records import box_name
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
+from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class Mail:
         settings: MembersSettings,
         hub: HubSettings,
         timers: MailTimers,
+        wakes: Wakes,
     ) -> None:
         self._inbox = inbox
         self._records = records
@@ -120,10 +122,18 @@ class Mail:
         self._settings = settings
         self._hub = hub
         self._timers = timers
+        self._wakes = wakes
 
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
         return await self._members.box_for(tenant, namespace, name)
+
+    async def waiting(self, tenant: str, namespace: str, name: str) -> int:
+        """The mail in the box at the address now: ``Inbox.size``, taken or not and
+        not yet acknowledged (A2A-19). Reads only: an open name nobody holds gets no
+        key here, and counts 0."""
+        key = await self._members.key_of(tenant, namespace, name)
+        return 0 if key is None else await self._inbox.size(box_name(tenant, key))
 
     def _due(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
@@ -284,6 +294,8 @@ class Mail:
         """
         await self._active(tenant, key, token)
         try:
-            return await self._inbox.ack(box_name(tenant, key), ids)
+            removed = await self._inbox.ack(box_name(tenant, key), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
+        await self._wakes.emptied(tenant, key)
+        return removed

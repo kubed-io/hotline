@@ -46,7 +46,11 @@ async def test_a_member_card_declares_the_mail_extension(client, joined) -> None
         {
             "uri": MAIL_EXTENSION,
             "required": False,
-            "params": {"labels": {"role": "code"}, "presence": "online"},
+            "params": {
+                "labels": {"role": "code"},
+                "presence": "online",
+                "waiting": 0,
+            },
         }
     ]
     assert card["capabilities"]["streaming"] is False
@@ -66,10 +70,37 @@ async def test_a_configured_agents_card_has_no_extension(client) -> None:
     assert card["capabilities"]["streaming"] is True
 
 
-async def test_waiting_and_wake_are_absent(client, joined) -> None:
-    card = (await client.get(CARD)).json()
-    params = card["capabilities"]["extensions"][0]["params"]
-    assert set(params) == {"labels", "presence"}
+async def test_a_member_card_declares_waiting_and_not_its_wake(
+    app, hub, client, service, joined
+) -> None:
+    """``params.waiting`` is the box's mail now. A2A-19's ``params.wake`` is not built:
+    an offline member's card is a 404 and a presence clears the wake."""
+    from kubed.hotline.domain import SendRequest, WakeRecord
+    from kubed.hotline.hub import MemberRecords
+
+    params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
+    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 0}
+    for text in ("one", "two"):
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message=text), wait=0
+        )
+    records = await app.resolve(MemberRecords)
+    await records.update_wake(
+        DEFAULT_TENANT,
+        joined.member_key,
+        lambda _: WakeRecord(
+            tenant=DEFAULT_TENANT,
+            member_key=joined.member_key,
+            agent="ops/x",
+            state="claimed",
+            since="2026-12-09T00:00:00+00:00",
+            attempt=1,
+            waiting=2,
+            by="r",
+        ),
+    )
+    params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
+    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 2}
 
 
 async def test_the_a2a_sdk_parses_a_member_card(client, joined) -> None:

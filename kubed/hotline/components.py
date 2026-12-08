@@ -106,11 +106,22 @@ class HubComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from kubed.mcp.tasks import Docket
 
-        from .hub import Directory, Hub, Mail, MailTimers, TaskRecords, Turns
+        from .hub import (
+            Directory,
+            Hub,
+            Mail,
+            MailTimers,
+            TaskRecords,
+            Turns,
+            Wakes,
+            WakeTimers,
+        )
 
         mcp.singleton(TaskRecords)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(WakeTimers, lambda: WakeTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(Wakes)
         mcp.singleton(Mail)
         mcp.singleton(Directory)
         mcp.singleton(Hub)

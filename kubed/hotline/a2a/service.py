@@ -28,7 +28,7 @@ from ..domain import (
     TaskRecord,
     WatchStopped,
 )
-from ..hub import Hub
+from ..hub import Hub, Mail
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
@@ -218,8 +218,9 @@ UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 class A2A:
     """Every method takes the agent the URL named and the request's caller."""
 
-    def __init__(self, hub: Hub, settings: A2ASettings) -> None:
+    def __init__(self, hub: Hub, settings: A2ASettings, mail: Mail) -> None:
         self._hub = hub
+        self._mail = mail
         self.settings = settings
 
     async def card(
@@ -239,8 +240,17 @@ class A2A:
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )
+        waiting = (
+            await self._mail.waiting(tenant, card.namespace, card.name)
+            if card.kind == "member"
+            else None
+        )
         return card_of(
-            card, base_url=base_url, version=package_version(), tenant=tenant
+            card,
+            base_url=base_url,
+            version=package_version(),
+            tenant=tenant,
+            waiting=waiting,
         )
 
     async def default_agent(self, tenant: str) -> str | None:
