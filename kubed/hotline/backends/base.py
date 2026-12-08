@@ -55,9 +55,11 @@ from ..domain import (
     AgentCapabilities,
     AgentSkill,
     Artifact,
+    InvalidSelection,
     Message,
     PendingInput,
     TaskState,
+    accepts_of,
 )
 
 # Every config model: an unknown key fails the load, and a rejected value is never
@@ -260,6 +262,12 @@ class AgentEntry(BaseModel):
         "Elsewhere it is unknown. Each is its own agent there, with its own tasks "
         "and contexts.",
     )
+    accepts: str | None = Field(
+        None,
+        description="Who may send to the agent (TNT-12): a selection in "
+        "Hotline-Agents' grammar, matched against the caller's address and labels. "
+        "Every caller in its tenant when unset; an answer always passes.",
+    )
     params: dict[str, str | SecretStr | EnvRef] = Field(
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16). A "
@@ -288,6 +296,16 @@ class AgentEntry(BaseModel):
         if not isinstance(given, Mapping):
             return data  # the field's own check names it
         return {**kept, "settings": {**given, **settings}}
+
+    @field_validator("accepts")
+    @classmethod
+    def _accepts_is_a_selection(cls, accepts: str | None) -> str | None:
+        """Names its item by position only, never its text (TNT-12)."""
+        try:
+            accepts_of(accepts)
+        except InvalidSelection as refused:
+            raise ValueError(str(refused)) from None
+        return accepts
 
     @field_validator("params")
     @classmethod

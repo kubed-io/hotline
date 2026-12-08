@@ -77,6 +77,9 @@ class Caller(BaseModel):
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
     tenant: str
+    # The agent is a member proven by its key and token on this request, not an
+    # address the client wrote: only then do its labels count for an ``accepts``.
+    bound: bool = False
 
     @field_validator("agent")
     @classmethod
@@ -258,6 +261,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
     agent = _agent(agent, default)
+    proven = False
     if request is None:
         # A member's own address, resolved from its key and token by
         # ``HotlineVisibility`` on every MCP call. On a worker it is in the carry,
@@ -268,6 +272,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
             _read({}, headers, (CARRIED_MEMBER, "")) if on_worker() else bound_member()
         )
         agent = found or agent
+        proven = found is not None
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -276,6 +281,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
     return Caller(
         agent=agent,
+        bound=proven,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=selection_of(request),

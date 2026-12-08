@@ -22,12 +22,14 @@ from ..domain import (
     AgentStatus,
     AgentTool,
     InvalidSelection,
+    NotAccepted,
     Selection,
     SelectionItem,
     UnknownAgent,
     WakeRecord,
     WakeState,
     WakeView,
+    accepts_of,
 )
 from .members import Member, Members
 
@@ -78,6 +80,7 @@ class Directory:
             ),
             labels=dict(record.labels),
             wake=None if member.wake is None else WakeView.of(member.wake),
+            accepts=record.accepts,
         )
 
     def open_card(
@@ -119,6 +122,7 @@ class Directory:
             status="online" if entry.enabled else "offline",
             skills=list(skills),
             capabilities=kind.capabilities.model_copy(update={"streaming": True}),
+            accepts=entry.accepts,
             metadata=(
                 {"backend_streaming": resolved.stream} if "stream" in fields else {}
             ),
@@ -268,25 +272,70 @@ class Directory:
                 given_by.setdefault(tool, giver)
         return tools
 
-    async def unknown(self, tenant: str, agent: str, scope: Selection) -> UnknownAgent:
+    async def _labels_of(self, tenant: str, caller: str) -> dict[str, str]:
+        """The labels of the member at ``caller``'s address: none for an address a
+        configured agent holds, a member that has left, or no member (TNT-13)."""
+        namespace, name = address(caller)
+        if any(
+            (a.namespace, a.name) == (namespace, name)
+            for a in self._backends.agents_in(tenant)
+        ):
+            return {}
+        found = await self._members.find(tenant, namespace, name)
+        if found is None or found.record.left:
+            return {}
+        return dict(found.record.labels)
+
+    async def _accepting(
+        self,
+        tenant: str,
+        cards: list[AgentCard],
+        caller: str,
+        *,
+        bound: bool = False,
+    ) -> list[AgentCard]:
+        """The cards whose ``accepts`` take ``caller`` (TNT-13): by its address, and
+        by its labels only when ``bound`` says a key and token proved the member. The
+        labels are read once, and only when a card has an ``accepts``."""
+        namespace, name = address(caller)
+        labels: dict[str, str] | None = None
+        kept = []
+        for card in cards:
+            if card.accepts is None:
+                kept.append(card)
+                continue
+            if labels is None:
+                labels = await self._labels_of(tenant, caller) if bound else {}
+            if accepts_of(card.accepts).matches(namespace, name, labels):
+                kept.append(card)
+        return kept
+
+    async def unknown(
+        self,
+        tenant: str,
+        agent: str,
+        scope: Selection,
+        *,
+        caller: str | None = None,
+        bound: bool = False,
+        error: type[UnknownAgent] = UnknownAgent,
+    ) -> UnknownAgent:
         """The refusal for an address outside the directory, or outside ``scope``
-        (MCP-9, MCP-24). The one place that writes its text."""
+        (MCP-9, MCP-24). The one place that writes its text. For a ``caller``, the
+        agents it lists leave out those whose ``accepts`` refuse it (TNT-13), so a
+        refusal and a ghost list the same agents."""
         shown = display(*address(agent))
         # Under a selection, the selected members are agents too (MCP-24).
-        online = [
-            display(card.namespace, card.name)
-            for card in await self.cards(
-                tenant, scope=scope, members=scope.items is not None
-            )
-        ]
+        cards = await self.cards(tenant, scope=scope, members=scope.items is not None)
+        if caller is not None:
+            cards = await self._accepting(tenant, cards, caller, bound=bound)
+        online = [display(card.namespace, card.name) for card in cards]
         listed = ", ".join(online) or "none"
         if scope.items is None:
             where = "Available agents"
         else:
             where = "Available agents in this session's Hotline-Agents selection"
-        return UnknownAgent.worded(
-            UNKNOWN_AGENT, agent=shown, where=where, listed=listed
-        )
+        return error.worded(UNKNOWN_AGENT, agent=shown, where=where, listed=listed)
 
     async def cards(
         self,
@@ -338,10 +387,17 @@ class Directory:
         ]
 
     async def card(
-        self, tenant: str, agent: str, *, scope: Selection = EVERY
+        self,
+        tenant: str,
+        agent: str,
+        *,
+        scope: Selection = EVERY,
+        caller: str | None = None,
+        bound: bool = False,
     ) -> AgentCard:
         """The card of the agent at the address ``agent``; a bare name is in
-        ``default``.
+        ``default``. ``caller`` only words the refusal (``unknown``): the card is
+        returned whoever asks, so discovery is not narrowed by ``accepts``.
 
         Raises:
             UnknownAgent: nothing in the directory, or in ``scope``, has that
@@ -360,20 +416,37 @@ class Directory:
                 return self.member_card(found)
             if found is None and await self._members.would_box(tenant, namespace, name):
                 return self.open_card(namespace, name)
-        raise await self.unknown(tenant, agent, scope)
+        raise await self.unknown(tenant, agent, scope, caller=caller, bound=bound)
 
     async def require(
-        self, tenant: str, agent: str, *, scope: Selection = EVERY
+        self,
+        tenant: str,
+        agent: str,
+        *,
+        scope: Selection = EVERY,
+        caller: str | None = None,
+        bound: bool = False,
     ) -> AgentCard:
         """``card(agent)``, for an agent that must take a message now (MCP-9). A
         member takes mail whether or not it is online (MAIL-3), so only a configured
         agent can be offline here.
 
+        With a ``caller``, an agent whose ``accepts`` leave it out is refused as
+        ``NotAccepted``, with the text of an agent that is not there (TNT-13). That
+        comes before the offline check, so a disabled agent does not tell.
+
         Raises:
             UnknownAgent: as ``card``; its text lists the agents there are.
+            NotAccepted: the agent's ``accepts`` refuse ``caller``.
             AgentOffline: a configured agent is disabled.
         """
-        card = await self.card(tenant, agent, scope=scope)
+        card = await self.card(tenant, agent, scope=scope, caller=caller, bound=bound)
+        if caller is not None and not await self._accepting(
+            tenant, [card], caller, bound=bound
+        ):
+            raise await self.unknown(
+                tenant, agent, scope, caller=caller, bound=bound, error=NotAccepted
+            )
         if card.status == "offline" and card.kind != "member":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."

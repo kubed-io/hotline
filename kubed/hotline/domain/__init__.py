@@ -31,6 +31,7 @@ from .errors import (
     MemberNotFound,
     NameTaken,
     NoScheduler,
+    NotAccepted,
     NoWake,
     TaskNotAcceptingInput,
     TaskNotCancelable,
@@ -68,6 +69,7 @@ from .selection import (
     NameCondition,
     Selection,
     SelectionItem,
+    accepts_of,
 )
 from .states import (
     A2A_STATE,
@@ -127,6 +129,7 @@ __all__ = [
     "NameTaken",
     "NoScheduler",
     "NoWake",
+    "NotAccepted",
     "Part",
     "PendingInput",
     "Registration",
@@ -154,6 +157,7 @@ __all__ = [
     "WakeView",
     "WatchStopped",
     "Words",
+    "accepts_of",
     "agent_message",
     "hash_token",
     "new_id",

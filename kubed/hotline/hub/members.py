@@ -179,6 +179,7 @@ class Members:
                     "title": reg.title,
                     "status": reg.status,
                     "labels": reg.labels,
+                    "accepts": reg.accepts,
                     "token_hash": token_hash,
                 }
             )
@@ -219,6 +220,7 @@ class Members:
             title=reg.title,
             status=reg.status,
             labels=reg.labels,
+            accepts=reg.accepts,
             token_hash=token_hash,
             created_at=now,
             updated_at=now,
@@ -310,6 +312,7 @@ class Members:
                 title=reg.title,
                 status=reg.status,
                 labels=reg.labels,
+                accepts=reg.accepts,
                 token_hash=token_hash,
                 created_at=now,
                 updated_at=now,
@@ -347,6 +350,7 @@ class Members:
                         "title": reg.title,
                         "status": reg.status,
                         "labels": reg.labels,
+                        "accepts": reg.accepts,
                         "token_hash": token_hash,
                     }
                 )

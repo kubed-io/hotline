@@ -153,6 +153,19 @@
           "description": "The tenants the agent is in (TNT-5); in every tenant when unset. Elsewhere it is unknown. Each is its own agent there, with its own tasks and contexts.",
           "title": "Tenants"
         },
+        "accepts": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "title": "Accepts"
+        },
         "params": {
           "additionalProperties": {
             "anyOf": [

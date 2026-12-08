@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, ClassVar, Literal
 
+import httpx2
 import pytest
 
 from kubed.hotline.backends import (
@@ -207,6 +209,26 @@ async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
     assert [(a["namespace"], a["name"]) for a in listed] == [("default", "assistant")]
     body = (await http.get("/agents")).json()
     assert [a["name"] for a in body["agents"]] == ["assistant", "reviewer"]
+
+
+async def test_a_configured_cards_accepts_are_hidden() -> None:
+    from kubed.hotline.views import AgentView
+
+    app = create_app(
+        {
+            "backends": [BACKEND],
+            "agents": [agent("assistant", accepts="*/cluster-*")],
+        }
+    )
+    d = await app.resolve(Directory)
+    card = await d.card(DEFAULT_TENANT, "assistant")
+    assert card.accepts == "*/cluster-*"
+    assert "accepts" not in card.model_dump()
+    assert "accepts" not in AgentView.of(card).model_dump()
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
+        body = (await http.get("/agents?status=all")).json()
+    assert body["agents"] and "accepts" not in json.dumps(body)
 
 
 # The Hotline-Agents selection (MCP-23 to MCP-25).

@@ -361,6 +361,7 @@ def register(mcp: QuickMCP) -> None:
                 caller,
                 SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
                 wait=0,
+                bound=True,
             )
             out.response = JSONResponse(
                 Sent(task_id=record.task_id, state=record.state.value).model_dump()

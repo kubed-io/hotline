@@ -173,7 +173,13 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
         )
         if found is None:
             if caller.tools == "agents":
-                raise await directory.unknown(caller.tenant, name, caller.agents)
+                raise await directory.unknown(
+                    caller.tenant,
+                    name,
+                    caller.agents,
+                    caller=caller.agent,
+                    bound=caller.bound,
+                )
             return context
     arguments = dict(message.arguments or {})
     if "to" in arguments:

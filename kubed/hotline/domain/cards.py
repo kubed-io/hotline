@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from .wakes import WakeView
 
@@ -58,3 +59,6 @@ class AgentCard(BaseModel):
     wake: WakeView | None = Field(
         None, description="A member's wake state (MAIL-8); null when its box has none."
     )
+    # Who may send to the agent (TNT-12). Never dumped, never in a schema: no door
+    # shows it.
+    accepts: SkipJsonSchema[str | None] = Field(None, exclude=True)

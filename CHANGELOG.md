@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Hotline-Tools: agents` shows each selected agent as a tool of its own, which sends to that agent as `send_message` does.
 - `Hotline-Agents` (or `?agents=`) scopes a session to some agents, with aliases (`reviewer=ns/name`) and whole namespaces (`ns/*`).
 - `Hotline-Agents` takes globs (`*/cluster-*`), `label:KEY[=VALUE]` items and `;` for AND, and selects members as well as configured agents; a repeated header or parameter adds items.
+- An agent's `accepts` (in its config entry, or `hotline member join --accepts`) says which callers may send to it, in the `Hotline-Agents` grammar; anyone else is answered as if it did not exist, and answers always get through.
 - `GET /agents` takes `agents=` (or `Hotline-Agents`).
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.

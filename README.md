@@ -101,8 +101,8 @@ HOTLINE_URL=https://hotline.example.com hotline member join --name reviewer --la
 ```
 
 A session or job joins as `<namespace>/<name>` and shows up in `list_agents`, `GET /agents` and as
-an Agent Card. `take` reads its mail and `ack` clears it. `send` answers: there is no reply, an
-answer is a message. More: [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) and the
+an Agent Card. `--accepts` says who may send to it; anyone else is told it does not exist. `take`
+reads its mail and `ack` clears it. `send` answers: there is no reply, an answer is a message. More: [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) and the
 [Specification](https://github.com/kubed-io/hotline/wiki/Specification).
 
 ---
@@ -115,7 +115,6 @@ Decided, not built yet:
   `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
 - Resources first: `send_message` becomes the one tool, and everything readable is an `a2a://`
   resource (`a2a://agents`, `a2a://tasks/{id}`, `a2a://inbox`).
-- The mesh: accept lists.
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---

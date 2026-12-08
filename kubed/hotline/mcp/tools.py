@@ -212,6 +212,7 @@ async def deliver(
                         request,
                         task_id=request_id,
                         scope=caller.agents,
+                        bound=caller.bound,
                     )
                     accepted(a.record)
                     if not a.mail:
@@ -264,6 +265,7 @@ async def deliver(
                 wait=wait_seconds,
                 accepted=accepted,
                 scope=caller.agents,
+                bound=caller.bound,
             )
     return _answer(record, via)
 

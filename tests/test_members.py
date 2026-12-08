@@ -23,7 +23,7 @@ from kubed.hotline.domain import (
     slug_of,
     token_matches,
 )
-from kubed.hotline.hub import MemberRecords, Members
+from kubed.hotline.hub import Directory, MemberRecords, Members
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 
@@ -117,6 +117,44 @@ async def test_join_holds_a_name_and_returns_credentials(service: Members) -> No
     assert found.record.labels == labels
     assert found.record.joined is True
     assert got.member_token not in found.record.model_dump_json()
+
+
+async def test_a_join_keeps_its_accepts_and_a_rejoin_replaces_them(
+    service: Members, app
+) -> None:
+    directory = await app.resolve(Directory)
+    await service.register(DEFAULT_TENANT, join("x", accepts="*/cluster-*"))
+    found = await service.find(DEFAULT_TENANT, "ops", "x")
+    assert found is not None
+    assert found.record.accepts == "*/cluster-*"
+    assert directory.member_card(found).accepts == "*/cluster-*"
+    await service.register(DEFAULT_TENANT, join("x", accepts="ops/*"))
+    found = await service.find(DEFAULT_TENANT, "ops", "x")
+    assert found is not None and found.record.accepts == "ops/*"
+    await service.register(DEFAULT_TENANT, join("x"))
+    found = await service.find(DEFAULT_TENANT, "ops", "x")
+    assert found is not None and found.record.accepts is None
+    assert directory.member_card(found).accepts is None
+
+
+async def test_a_registration_keeps_its_accepts(service: Members) -> None:
+    got = await service.register(DEFAULT_TENANT, session(accepts="label:team=party"))
+    ns, name = got.address.split("/")
+    found = await service.find(DEFAULT_TENANT, ns, name)
+    assert found is not None and found.record.accepts == "label:team=party"
+    again = await service.register(DEFAULT_TENANT, session())
+    found = await service.find(DEFAULT_TENANT, *again.address.split("/"))
+    assert found is not None and found.record.accepts is None
+
+
+async def test_a_heartbeat_keeps_accepts(service: Members) -> None:
+    got = await service.register(DEFAULT_TENANT, join(accepts="ops/*"))
+    await service.heartbeat(
+        DEFAULT_TENANT, got.member_key, got.member_token, Heartbeat(title="New")
+    )
+    found = await service.find(DEFAULT_TENANT, "ops", "code-1")
+    assert found is not None
+    assert (found.record.title, found.record.accepts) == ("New", "ops/*")
 
 
 async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:

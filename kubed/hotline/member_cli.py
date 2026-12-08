@@ -154,6 +154,7 @@ def _parser() -> argparse.ArgumentParser:
     join.add_argument("--namespace")
     join.add_argument("--name", required=True)
     join.add_argument("--label", action="append", type=_label, default=[])
+    join.add_argument("--accepts", action="append", default=[])
     join.add_argument("--harness")
     join.add_argument("--tenant")
     join.add_argument("--env-file", type=Path)
@@ -419,7 +420,7 @@ class DirectTransport:
             caller = await members.identify(self._tenant, key, token)
             hub = await self._hub()
             request = SendRequest(to=to, message=text, context_id=context_id)
-            record = await hub.send(self._tenant, caller, request, wait=0)
+            record = await hub.send(self._tenant, caller, request, wait=0, bound=True)
             return {"task_id": record.task_id, "state": record.state.value}
 
         return await self._do(act)
@@ -566,6 +567,7 @@ async def _execute(
                 name=args.name,
                 harness=args.harness,
                 labels=dict(args.label),
+                accepts=",".join(a for a in args.accepts if a.strip()) or None,
             )
         except ValidationError as error:
             raise _invalid(error) from None

@@ -102,6 +102,12 @@ class UnknownAgent(HotlineError):
     """No agent of that name is in the directory."""
 
 
+class NotAccepted(UnknownAgent):
+    """The agent's ``accepts`` leaves the caller out. It reads as ``UnknownAgent``,
+    with the text of an agent that is not there (TNT-13); only the code that must
+    tell the two apart tests for it."""
+
+
 class AgentOffline(HotlineError):
     """The agent is disabled, or its session is gone."""
 
