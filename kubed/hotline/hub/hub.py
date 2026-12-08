@@ -78,7 +78,8 @@ log = logging.getLogger(__name__)
 
 # Seconds a context claimed for a task that has no record yet stays busy: its sender
 # is between the claim and the create. A sender that died there blocks it this long,
-# by the clocks of two replicas (``_age``): their skew shortens or lengthens it.
+# by the clocks of two replicas (``_age``): their skew shortens or lengthens it. One
+# cancelled there frees it at once (``_unclaimed``).
 CLAIM_GRACE = 10.0
 
 # How many more times ``accept`` creates a task after a ``StoreConflict``.
@@ -662,21 +663,6 @@ class Hub:
             ctx = await self._free_context(
                 tenant, caller, agent, shown, context_id, own=new
             )
-        claimed = await self._records.claim_context(
-            tenant,
-            caller,
-            agent,
-            context_id,
-            task_id=new,
-            expected=None if ctx is None else ctx.latest_task_id,
-        )
-        if not claimed:
-            # Another sender moved the conversation on since it was read: refuse as
-            # a moment later, or name the claim whose task isn't created yet.
-            again = await self._free_context(
-                tenant, caller, agent, shown, context_id, own=new
-            )
-            raise _context_busy(context_id, again.latest_task_id, TaskState.SUBMITTED)
         now = utc_now()
         record = TaskRecord(
             tenant=tenant,
@@ -703,15 +689,61 @@ class Hub:
             created_at=now,
             updated_at=now,
         )
-        retries = 0
-        while True:
-            try:
-                created = await self._records.create(record)
-                return Accepted(created, 1), created.created_at == now
-            except StoreConflict:
-                retries += 1
-                if retries > CREATE_RETRIES:
-                    raise
+        try:
+            claimed = await self._records.claim_context(
+                tenant,
+                caller,
+                agent,
+                context_id,
+                task_id=new,
+                expected=None if ctx is None else ctx.latest_task_id,
+            )
+            if claimed:
+                retries = 0
+                while True:
+                    try:
+                        created = await self._records.create(record)
+                        return Accepted(created, 1), created.created_at == now
+                    except StoreConflict:
+                        retries += 1
+                        if retries > CREATE_RETRIES:
+                            raise
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._unclaimed(record)
+            raise
+        # Another sender moved the conversation on since it was read: refuse as a
+        # moment later, or name the claim whose task isn't created yet.
+        again = await self._free_context(
+            tenant, caller, agent, shown, context_id, own=new
+        )
+        raise _context_busy(context_id, again.latest_task_id, TaskState.SUBMITTED)
+
+    async def _unclaimed(self, record: TaskRecord) -> None:
+        """A send cancelled between its context claim and its create (#51): the
+        claim names a task nobody will create, which keeps the conversation busy for
+        ``CLAIM_GRACE``. While the claim is still ``record``'s, the task is created
+        ended (``_ended``), as a cancel a moment later leaves it, so the conversation
+        takes the next message at once. A claim never written makes nothing, and a
+        record already there is kept as it is (``create`` writes only an absent
+        key): the send's own cleanup ends it.
+
+        The context itself is never written, so no other sender's claim is undone.
+        A failure is logged, redacted, and never raised: the cancellation goes on,
+        and the claim lapses after ``CLAIM_GRACE``, as a sender that died there."""
+        try:
+            ctx = await self._records.context(
+                record.tenant, record.caller, record.agent, record.context_id
+            )
+            if ctx is not None and ctx.latest_task_id == record.task_id:
+                await self._records.create(record.model_copy(update=self._ended()))
+        except Exception as exc:  # noqa: BLE001 - the cancellation is raised instead
+            _log_failure(
+                logging.WARNING,
+                record.task_id,
+                "its claimed conversation wasn't freed",
+                exc,
+            )
 
     async def _free_context(
         self,

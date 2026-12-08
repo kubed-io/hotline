@@ -8,6 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import anyio
 import pytest
 from kubed.mcp.bus import Bus
 
@@ -1285,6 +1286,193 @@ async def test_a_failing_hang_up_cleanup_never_replaces_the_cancellation(
         send.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(send, ENDS)
+    assert "RuntimeError" in caplog.text
+    assert "hunter2" not in caplog.text
+
+
+# A send cancelled between its context claim and its create (#51).
+
+
+def hung_on_claim(
+    monkeypatch: pytest.MonkeyPatch, records: TaskRecords, *, written: bool = True
+) -> asyncio.Event:
+    """Where a send's caller hangs up inside ``_open``: in its first
+    ``claim_context``, right after the claim is written and before the task is
+    created, or with ``written=False`` before the claim is. There the send sets the
+    event this returns, then awaits until it is cancelled. Later claims are real."""
+    reached = asyncio.Event()
+    real = records.claim_context
+
+    async def claim_context(*args: Any, **kwargs: Any) -> bool:
+        if reached.is_set():
+            return await real(*args, **kwargs)
+        if written:
+            assert await real(*args, **kwargs)
+        reached.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(records, "claim_context", claim_context)
+    return reached
+
+
+def sending(hub: Hub, path: str, **request: Any) -> Callable[[], Awaitable[Any]]:
+    """alice's send on ``path``: ``deliver`` as an MCP task (a), or ``Hub.send`` (b)."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    if path == "a":
+        return lambda: deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Background(),  # type: ignore[arg-type]
+            SendRequest(to="assistant", **request),
+            wait_seconds=None,
+            via="send_message",
+        )
+    return lambda: hub.send(
+        DEFAULT_TENANT, "default/alice", SendRequest(to="assistant", **request), wait=0
+    )
+
+
+async def hang_up_level(send: Callable[[], Awaitable[Any]], reached: asyncio.Event):
+    """The caller hangs up once the send is ``reached``, as anyio cancels: the scope
+    stays cancelled, so every unshielded await of the cleanup is cancelled too. The
+    send must end by its cancellation, never by an error of its own."""
+    ended: list[str] = []
+
+    async def run() -> None:
+        try:
+            await send()
+        except anyio.get_cancelled_exc_class():
+            ended.append("cancelled")
+            raise
+        ended.append("returned")
+
+    with anyio.fail_after(ENDS):
+        async with anyio.create_task_group() as group:
+            group.start_soon(run)
+            await reached.wait()
+            group.cancel_scope.cancel()
+    assert ended == ["cancelled"]
+
+
+async def conversation(hub: Hub, records: TaskRecords) -> TaskRecord:
+    """alice's completed task: its conversation takes a new message."""
+    record = await new_task(hub)
+    done = await records.update(
+        DEFAULT_TENANT,
+        record.task_id,
+        lambda old: old.model_copy(update={"state": TaskState.COMPLETED}),
+    )
+    assert done is not None
+    return done
+
+
+async def on(hub: Hub, context_id: str) -> list[TaskRecord]:
+    """The conversation's tasks, newest first."""
+    page = await hub.list_tasks(
+        DEFAULT_TENANT,
+        "default/alice",
+        TaskQuery(agent="assistant", context_id=context_id),
+    )
+    return page.tasks
+
+
+@pytest.mark.parametrize("path", ["a", "b"])
+async def test_a_send_cancelled_after_its_claim_frees_its_conversation(
+    hub, records, scripted, docket, monkeypatch, racy, path: str
+) -> None:
+    """The claim names a task that was never created: the conversation would be
+    busy for ``CLAIM_GRACE``. The task is created ended, as a cancel a moment later
+    leaves it, and the next message is accepted at once."""
+    first = await conversation(hub, records)
+    c = first.context_id
+    reached = hung_on_claim(monkeypatch, records)
+    await hang_up_level(sending(hub, path, message="hi", context_id=c), reached)
+    await assert_free(hub, c, first.task_id)
+    _, ended, before = await on(hub, c)
+    assert before.task_id == first.task_id
+    assert (ended.state, ended.status_message) == (
+        TaskState.CANCELLED,
+        "cancelled by the caller",
+    )
+    assert ended.runner_key is None
+    assert [m.role for m in ended.messages] == ["user"]
+    assert scripted.sent == []
+    assert docket.added == []
+
+
+@pytest.mark.parametrize("path", ["a", "b"])
+async def test_a_send_cancelled_before_its_claim_creates_nothing(
+    hub, records, scripted, docket, monkeypatch, racy, path: str
+) -> None:
+    """The claim was never written: the conversation is the earlier task's still,
+    and no task is created for the cancelled send."""
+    first = await conversation(hub, records)
+    c = first.context_id
+    reached = hung_on_claim(monkeypatch, records, written=False)
+    await hang_up_level(sending(hub, path, message="hi", context_id=c), reached)
+    assert [t.task_id for t in await on(hub, c)] == [first.task_id]
+    ctx = await records.context(DEFAULT_TENANT, "default/alice", "assistant", c)
+    assert ctx is not None
+    assert ctx.latest_task_id == first.task_id
+    await assert_free(hub, c, first.task_id)
+
+
+@pytest.mark.parametrize("path", ["a", "b"])
+async def test_a_task_made_for_a_cancelled_claim_is_made_ended(
+    hub, records, scripted, monkeypatch, racy, path: str
+) -> None:
+    """The task is created ended, never left to the send's own cleanup: one that
+    fails would leave a submitted task holding the conversation for ``task_ttl``."""
+    first = await conversation(hub, records)
+    c = first.context_id
+    reached = hung_on_claim(monkeypatch, records)
+
+    async def down(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("the store is down")
+
+    monkeypatch.setattr(records, "update", down)
+    await hang_up_level(sending(hub, path, message="hi", context_id=c), reached)
+    monkeypatch.undo()
+    ended, _ = await on(hub, c)
+    assert ended.state == TaskState.CANCELLED
+    await assert_free(hub, c, ended.task_id)
+
+
+async def test_a_send_cancelled_after_its_claim_while_stopping_fails(
+    hub, records, scripted, monkeypatch, racy
+) -> None:
+    """The drain hangs up a send inside its claim: the server stopped, not the
+    caller (STA-14)."""
+    first = await conversation(hub, records)
+    c = first.context_id
+    reached = hung_on_claim(monkeypatch, records)
+    await hub.stop()
+    await hang_up_level(sending(hub, "b", message="hi", context_id=c), reached)
+    ended, _ = await on(hub, c)
+    assert (ended.state, ended.status_message) == (
+        TaskState.FAILED,
+        "the server stopped; send again",
+    )
+
+
+async def test_a_failing_claim_cleanup_never_replaces_the_cancellation(
+    hub, records, scripted, monkeypatch, caplog, racy
+) -> None:
+    """The cleanup is best effort: its failure is logged, redacted, and the send
+    still ends by its cancellation. The claim then lapses after ``CLAIM_GRACE``."""
+    first = await conversation(hub, records)
+    c = first.context_id
+    reached = hung_on_claim(monkeypatch, records)
+
+    async def down(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("redis://user:hunter2@store.example.com is down")
+
+    monkeypatch.setattr(records, "create", down)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        await hang_up_level(sending(hub, "b", message="hi", context_id=c), reached)
     assert "RuntimeError" in caplog.text
     assert "hunter2" not in caplog.text
 
