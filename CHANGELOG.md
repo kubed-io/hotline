@@ -29,9 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails (a config whose `hub.task_ttl` is at or below it does not load), and a box keeps its mail for `members.message_ttl` after its latest message.
-- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool.
-- There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
-- Requires `kubed-mcp` 0.11.
+- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
 - A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
@@ -40,18 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A2A 1.0 for every agent: a JSON-RPC endpoint at `/agents/{namespace}/{name}/a2a` (and `/agents/{name}/a2a`), with SendMessage, streaming, GetTask, ListTasks, CancelTask and SubscribeToTask.
 - An Agent Card per agent at `/agents/{namespace}/{name}/.well-known/agent-card.json`, and the default agent's card at `/.well-known/agent-card.json`, with its endpoint at `/a2a`.
 - The `card://{namespace}/{name}` resource: an agent's Agent Card over MCP.
-- `GET /agents` lists every agent's card, and filters by `namespace` and `status`.
+- `GET /agents` lists every agent's card, and filters by `namespace`, `status` and `label=KEY=VALUE`.
 - The OpenAPI document names its server, description and MIT license, and the config's JSON Schema has an `$id`.
 - `SendStreamingMessage` honours `configuration.historyLength`, and `ListTasks` filters by `statusTimestampAfter`.
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
 - `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
-- Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence; `GET /agents` filters by `label=KEY=VALUE`.
+- Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence.
 - The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
 
 ### Changed
 
-- The task's `reply` field is now `message`, in `send_message` and `get_task` results: Hotline has no replies, only messages.
-- The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.
 - A2A errors name A2A's fields and methods (`message.contextId`, `inputId`, `SendMessage`, `GET /agents`, `pageToken`), never MCP's.

@@ -1,11 +1,12 @@
 # Messages, Not Replies: #15 Amended
 
-> **History.** This amends `2026-12-07-boxes-and-mail.md`, after Dr K's ruling of 2026-12-08: "a message is a message".
+> **History.** This amends `2026-12-07-boxes-and-mail.md`, after the ruling of 2026-12-08: "a message is a message".
 > - Hotline has no "reply": an answer is a `send_message`. This replaces that plan's Decided 9, the `reply` route and verb, and MBR-5's reply wording.
 > - A task and its message have separate lifetimes. That replaces Decided 10's expiry, which removed mail with its task.
 > - It also does that plan's Task 9: the pin moves to kubed-mcp 0.11.
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md. Steps use checkbox (`- [ ]`) syntax.
+> **SHIPPED** in PR #55 (kubed-io/hotline#15). Its requirements are MAIL-3, MAIL-5, MBR-5 and CFG-13 in the wiki spec.
+> **Do not execute: this plan is history.**
 
 **Goal:** Any agent's `send_message` to another is a message. When B sends to A while A holds an open mail task to B, that send closes A's task and is its answer. A new send from A to B supersedes A's open one. A task waits `members.answer_timeout` (1 h) for an answer. A message waits in the inbox `members.message_ttl` (12 h), enforced by Redis.
 
@@ -14,7 +15,7 @@
 - **The pair index.** `TaskRecords` keeps `pair:<caller>:<agent>`, the open mail task for that ordered pair (one at most), written by compare-and-set.
 - **The expiry timer becomes the answer timeout.** It never touches the message.
 
-**Spec:** Dr K's rulings in this conversation, the memory `hotline-messages-not-replies`, and the base plan's rows. Task 8 rewrites MBR-5 and MAIL-5, adds `members.answer_timeout`, and renames `undelivered_ttl` to `message_ttl` in CFG-13.
+**Spec:** MBR-5, MAIL-3 and MAIL-5, and the base plan's rows. Task 8 rewrites MBR-5 and MAIL-5, adds `members.answer_timeout`, and renames `undelivered_ttl` to `message_ttl` in CFG-13.
 
 ## Global Constraints
 
