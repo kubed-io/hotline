@@ -31,7 +31,7 @@ AGENTS = ("hotline-agents", "agents")
 MEMBER_KEY = "hotline-member-key"
 MEMBER_TOKEN = "hotline-member-token"
 # The member address ``HotlineVisibility`` resolved on the live request from the key
-# and token, and wrote for ``send_message`` (and its worker): never the token.
+# and token, and wrote on every MCP call (a worker's snapshot too): never the token.
 CARRIED_MEMBER = "hotline-carried-member"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
@@ -118,6 +118,12 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
         agents = _read({}, headers, (CARRIED_AGENTS, ""))
     agent = _agent(agent, default)
+    if request is None:
+        # A member's own address, resolved from its key and token by
+        # ``HotlineVisibility`` on every MCP call, which also strips whatever the
+        # client sent under this name. Only the current MCP call reads it: a route's
+        # request is the client's, and its header is never trusted.
+        agent = _read({}, headers, (CARRIED_MEMBER, "")) or agent
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -146,18 +152,6 @@ def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
         _read({}, headers, (MEMBER_KEY, "")),
         _read({}, headers, (MEMBER_TOKEN, "")),
     )
-
-
-def carried_member() -> str | None:
-    """The address of the member a ``send_message`` call is from, resolved by
-    ``HotlineVisibility`` from the live request's key and token: on a live request and
-    on a path A worker alike. None for a send without member headers."""
-    from kubed.mcp.request import request_values
-
-    values = request_values()
-    if values is None:
-        return None
-    return _read({}, values[1], (CARRIED_MEMBER, ""))
 
 
 def carried(request: Request) -> Mapping[str, str | None]:

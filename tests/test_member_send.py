@@ -168,13 +168,22 @@ async def test_a_tasked_send_carries_the_address(app, monkeypatch) -> None:
     assert sender.member_token not in repr(worker)
 
 
-async def test_a_tasked_bad_token_makes_no_task(app) -> None:
+async def test_a_tasked_bad_token_is_refused_with_the_fixed_text(app) -> None:
+    """On the wire the refusal is the ``tools/call`` result itself: ``isError`` with
+    the fixed text, in place of a task (the middleware runs before FastMCP creates
+    one). ``call_tool_task`` only says it got no task; the tasks-capable client's own
+    ``call_tool`` shows the text, and no task exists."""
     await join(app, "y")
     sender = await join(app)
     headers = creds(sender)
     headers[TOKEN_HEADER] = "badtoken"
     async with over_http(app, headers) as client:
-        # The refusal comes back as a result, not a task: the client says so.
+        wire = await client.call_tool_mcp(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+        assert wire.is_error is True
+        assert [c.text for c in wire.content] == [WRONG]
+        assert wire.structured_content is None
         with pytest.raises(ToolError, match="did not run as a task"):
             await call_tool_task(
                 client,
@@ -184,13 +193,68 @@ async def test_a_tasked_bad_token_makes_no_task(app) -> None:
     assert await every_caller(app) == []
 
 
-async def test_a_client_cannot_forge_the_carried_member(app) -> None:
+FORGED = {"Hotline-Carried-Member": "ops/x"}
+
+
+async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
+    """Sends from ``headers``' connection and returns the task's caller."""
+    async with over_http(app, headers) as client:
+        args = {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        if tasked:
+            task = await call_tool_task(client, "send_message", args)
+            out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+        else:
+            out = (await client.call_tool("send_message", args)).structured_content
+    hub = await app.resolve(Hub)
+    for who in ("ops/x", "anonymous", "someone-else"):
+        for t in (await hub.list_tasks(who, TaskQuery(agent="ops/y"))).tasks:
+            if t.task_id == out["task_id"]:
+                return t.caller
+    raise AssertionError("no such task")
+
+
+@pytest.mark.parametrize("tasked", [False, True])
+async def test_a_forged_carried_member_is_nobody(app, tasked: bool) -> None:
     await join(app, "y")
-    async with over_http(app, {"Hotline-Carried-Member": "ops/x"}) as client:
-        await client.call_tool(
+    assert await sent_by(app, FORGED, tasked=tasked) == "anonymous"
+    got = await sent_by(app, {**FORGED, "Hotline-Agent": "someone-else"}, tasked=tasked)
+    assert got == "someone-else"
+
+
+async def test_a_forged_carried_member_reads_no_task(app) -> None:
+    await join(app, "y")
+    sender = await join(app)
+    async with over_http(app, creds(sender)) as client:
+        sent = await client.call_tool(
             "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
         )
-    assert await every_caller(app) == ["anonymous"]
+    task_id = sent.structured_content["task_id"]
+    async with over_http(app, FORGED) as client:
+        with pytest.raises(ToolError):
+            await client.call_tool("get_task", {"task_id": task_id})
+        with pytest.raises(Exception):  # noqa: B017 - the resource read
+            await client.read_resource(f"task://{task_id}")
+
+
+# One identity per connection.
+
+
+async def test_a_member_reads_and_cancels_its_own_tasks(app) -> None:
+    await join(app, "y")
+    sender = await join(app)
+    other = await join(app, "z")
+    async with over_http(app, creds(sender, **{"Hotline-Agent": "liar"})) as client:
+        sent = await client.call_tool(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+        task_id = sent.structured_content["task_id"]
+        read = await client.call_tool("get_task", {"task_id": task_id})
+        assert read.structured_content["task_id"] == task_id
+        gone = await client.call_tool("get_task", {"task_id": task_id, "cancel": True})
+        assert gone.structured_content["state"] == "cancelled"
+    async with over_http(app, creds(other)) as client:
+        with pytest.raises(ToolError, match="not found"):
+            await client.call_tool("get_task", {"task_id": task_id})
 
 
 # No token anywhere else.

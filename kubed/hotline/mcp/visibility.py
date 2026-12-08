@@ -175,19 +175,22 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
-def _bind_member(address: str | None) -> None:
-    """Writes the member a send is from into the live request's headers, and takes
-    the member's key and token out of them: the call, and a path A worker's snapshot
-    of it, read the address and never the token. Whatever the client sent as the
-    carried member is overwritten (None deletes it). A request that isn't HTTP has
-    none."""
+def _bind_member(address: str | None, *, strip: bool = True) -> None:
+    """Writes the member a call is from into the live request's headers. Whatever
+    the client sent as the carried member is always removed first, so no client names
+    itself a member: this runs on every MCP call, member headers or not. With
+    ``strip`` the member's key and token go too: the call, and a path A worker's
+    snapshot of it, read the address and never the token. A request that isn't HTTP
+    has none."""
     from fastmcp.server.dependencies import get_http_request
 
     try:
         request = get_http_request()
     except RuntimeError:
         return
-    gone = {CARRIED_MEMBER.encode(), MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
+    gone = {CARRIED_MEMBER.encode()}
+    if strip:
+        gone |= {MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
     headers = request.scope["headers"]
     headers[:] = [(k, v) for k, v in headers if k.lower() not in gone]
     if address is not None:
@@ -213,6 +216,8 @@ class HotlineVisibility(Middleware):
         if ctx is None or ctx.request_context is None:
             # No request, as the wiki generator lists: every tool.
             return await call_next(context)
+        # A listing never refuses a member: it only shapes what is shown.
+        await self._identify(strict=False, strip=False)
         caller = _caller(_mcp_refusals)
         directory = await self._directory()
         # The whole selection is validated before anything runs, in every mode, and
@@ -242,15 +247,27 @@ class HotlineVisibility(Middleware):
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
-        if str(context.message.uri).startswith(TASK_SCHEME):
-            # task:// is the caller's: a bad header is refused with its own text, not
-            # as the caller's dependency failing to resolve.
+        task = str(context.message.uri).startswith(TASK_SCHEME)
+        # task:// is the caller's, so a member there is proven; any other resource
+        # reads no caller, and only has the client's carried member removed.
+        try:
+            await self._identify(strict=task, strip=False, resolve=task)
+        except ToolError as refused:
+            raise MCPError(INVALID_REQUEST, str(refused)) from None
+        if task:
+            # A bad header is refused with its own text, not as the caller's
+            # dependency failing to resolve.
             caller = _caller(_mcp_refusals)
             if caller.agents.items is not None:
                 await _validated(await self._directory(), caller.agents)
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        # The member, once for the call, before any caller is read from it. A tool
+        # that reads no member headers (the inbox takes them itself) only has the
+        # client's carried member removed.
+        own = context.message.name == INBOX
+        await self._identify(strict=True, strip=not own, resolve=not own)
         caller = _caller(refusals)
         directory = await self._directory()
         if caller.agents.items is not None:
@@ -258,8 +275,6 @@ class HotlineVisibility(Middleware):
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.agents)
         context = await _rewrite(context, caller, directory)
-        if context.message.name == SEND and self._members is not None:
-            await self._identify()
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None
@@ -268,16 +283,24 @@ class HotlineVisibility(Middleware):
                 _strip_tasks(request.meta)
         return await call_next(context)
 
-    async def _identify(self) -> None:
-        """A send's member, from its key and token, resolved here on the live request
-        because a path A worker has no request to read them from and the carry is not
-        async. The address is what ``send_message`` reads (``carried_member``); a bad
-        key or token, or a member that left, is refused here, before any task is made,
-        and never falls back to ``Hotline-Agent``. No member headers: no member."""
-        assert self._members is not None
-        key, token = member_of()
+    async def _identify(
+        self, *, strict: bool, strip: bool, resolve: bool = True
+    ) -> None:
+        """The member of this MCP call, from its key and token, resolved here on the
+        live request because a path A worker has no request to read them from and the
+        carry is not async. The address is ``Caller.agent`` on every tool
+        (``caller_of``). ``strict``: a bad key or token, or a member that left, is
+        refused here, before any task is made, and never falls back to
+        ``Hotline-Agent``; otherwise it is simply no member. No member headers: no
+        member. The client's own carried member is removed on every call."""
         address = None
-        if key is not None or token is not None:
-            with refusals():
-                address = await (await self._members()).identify(key, token)
-        _bind_member(address)
+        if resolve and self._members is not None:
+            key, token = member_of()
+            if key is not None or token is not None:
+                try:
+                    with refusals():
+                        address = await (await self._members()).identify(key, token)
+                except ToolError:
+                    if strict:
+                        raise
+        _bind_member(address, strip=strip)

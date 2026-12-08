@@ -33,7 +33,7 @@ from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of, carried_member, carried_task, member_of
+from ..caller import Caller, caller_of, carried_task, member_of
 from ..config import HubSettings, address, display
 from ..domain import (
     Decision,
@@ -376,11 +376,6 @@ async def send_message(
     )
     with refusals():
         caller = caller_of()
-        # A member's own send is from its address, resolved from its key and token
-        # by ``HotlineVisibility`` on the live request: ``Hotline-Agent`` is ignored.
-        member = carried_member()
-        if member is not None:
-            caller = caller.model_copy(update={"agent": member})
         via = await via_of(hub, caller, to)
         return await deliver(
             hub, caller, ctx, request, wait_seconds=wait_seconds, via=via
