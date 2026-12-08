@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Hotline-Agent` (or `?agent=`) takes `namespace/name`, so a hook can call as `cluster/cluster-15`; a bare name is `default/<name>`.
 - `send_message` delivers a message to a configured agent and returns its message, or a task to poll with `get_task`; approvals are answered with `decision`.
 - MCP clients that support tasks get `send_message` as an MCP task, with progress every 5 seconds and `tasks/cancel`.
 - The `task://<task_id>` resource, and a bundled `hotline` skill.
@@ -51,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A message from a member in `default` shows its bare name in `from`.
+- The server instructions are trimmed to stay under 800 characters with a namespaced caller.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.
 - A2A errors name A2A's fields and methods (`message.contextId`, `inputId`, `SendMessage`, `GET /agents`, `pageToken`), never MCP's.

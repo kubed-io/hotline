@@ -1,11 +1,13 @@
 # Hotline-Agent as namespace/name Implementation Plan (#60)
 
-> **History.** Proposed; not built. #60 is the third sub-issue of Epic 6 (#57), from the design
-> talk of 2026-12-08 (`wiki/superpowers/plans/2026-12-08-tenants-and-mesh-design.md`, §3.5): a
+> **History.** Built in #60 (kubed-io/hotline#60), on `issue-60`. #60 is the third sub-issue of
+> Epic 6 (#57), from the design talk of 2026-12-08 (`wiki/superpowers/plans/2026-12-08-tenants-and-mesh-design.md`, §3.5): a
 > self-asserted caller names itself `namespace/name`, so a hook can call as
 > `cluster/cluster-15`. Its requirements are MCP-1's `Hotline-Agent` row, MCP-2 and A2A-8 in the
 > wiki spec (branch `issue-60`, from the family branch `issue-57`). #59 (the selection grammar,
 > MCP-23) and #61 (accept lists) are not built here, nor the hooks of #18 that will send it.
+>
+> **Do not execute: this plan is history.**
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
