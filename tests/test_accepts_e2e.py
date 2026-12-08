@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -19,6 +18,7 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import create_app
 from kubed.hotline.member_cli import run
+from tests.member_seams import Bridge, OnLoop
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
@@ -281,48 +281,6 @@ async def test_only_a_bound_member_lends_its_labels(engine) -> None:
     assert bound["state"] == "submitted"
     assert "Unknown agent 'ops/x'" in asserted
     assert (over_a2a.status_code, over_a2a.json()) == (404, NO_AGENT)
-
-
-class OnLoop:
-    """A hub service as the CLI's own thread sees it: each call hops to ``loop``."""
-
-    def __init__(self, service: Any, loop: asyncio.AbstractEventLoop) -> None:
-        self._service, self._loop = service, loop
-
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        method = getattr(self._service, name)
-
-        async def call(*args: Any, **kwargs: Any) -> Any:
-            return await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(method(*args, **kwargs), self._loop)
-            )
-
-        return call
-
-
-class Bridge(httpx2.BaseTransport):
-    """A synchronous client's way into the served app, from a thread: each request
-    hops to ``loop`` and goes through ``served.http``."""
-
-    def __init__(self, served: Served, loop: asyncio.AbstractEventLoop) -> None:
-        self._served, self._loop = served, loop
-
-    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        content = request.read()
-
-        async def call() -> httpx2.Response:
-            got = await self._served.http.request(
-                request.method,
-                str(request.url),
-                headers=request.headers,
-                content=content,
-            )
-            return httpx2.Response(
-                got.status_code, headers=got.headers, content=got.content
-            )
-
-        future = asyncio.run_coroutine_threadsafe(call(), self._loop)
-        return future.result(ENDS)
 
 
 async def member_send(

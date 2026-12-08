@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `hotline hook claude <event>` puts a member's mail into a Claude Code session's context mid-turn, binding the session to `HOTLINE_MEMBER` or registering it under its name.
+- `examples/claude-code/` holds the hooks' settings and an MCP config that answers as the member.
 - Mail to an absent member publishes one wake event on the `wake` topic and to a namespace's `wake.webhook`; the box shows `pending`, `claimed` or `stuck`.
 - `POST /members/{member_key}/wake/claim` claims a wake, and `POST /members/{member_key}/wake` redrives one; `GET /agents?wake=stuck` finds stuck boxes.
 - `Hotline-Agent` (or `?agent=`) takes `namespace/name`, so a hook can call as `cluster/cluster-15`; a bare name is `default/<name>`.

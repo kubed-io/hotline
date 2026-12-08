@@ -54,6 +54,8 @@ context_id, text}`. There is no reply: answer a message by sending to its `from`
 `send_message(to=<from>, message=...)`. Don't pass `task_id`. A send to an agent that
 holds an open task to you answers that task; a new send to the same agent replaces
 your open one. Anonymous callers share one identity, so they replace each other's.
+In a Claude Code session with Hotline's hooks, mail arrives in the context the same
+shape, and is answered the same way.
 
 ## When it fails
 

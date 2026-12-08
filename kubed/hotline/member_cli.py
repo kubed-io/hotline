@@ -98,7 +98,13 @@ class Usage(Exception):
 
 
 class Refused(Exception):
-    """A refusal or an unreachable Hotline: exit 1 with a fixed text."""
+    """A refusal or an unreachable Hotline: exit 1 with a fixed text. ``status`` is
+    the HTTP status or the direct refusal's mapped one; None when Hotline was
+    unreachable, there was no transport, or its answer was not understood."""
+
+    def __init__(self, text: str, status: int | None = None) -> None:
+        super().__init__(text)
+        self.status = status
 
 
 class _Parser(argparse.ArgumentParser):
@@ -202,11 +208,13 @@ class HttpTransport:
         token: str | None,
         factory: ClientFactory,
         tenant: str | None = None,
+        timeout: float = TIMEOUT,
     ) -> None:
         self._tenant = tenant
+        self._timeout = timeout
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._client = factory(
-            base_url=url, headers=headers, timeout=TIMEOUT, follow_redirects=False
+            base_url=url, headers=headers, timeout=timeout, follow_redirects=False
         )
 
     def close(self) -> None:
@@ -229,7 +237,7 @@ class HttpTransport:
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
         if reply.status_code in REFUSED:
-            raise Refused(self._refusal(reply))
+            raise Refused(self._refusal(reply), reply.status_code)
         if reply.status_code not in (200, 204):
             raise Refused(
                 f"Hotline answered with an unexpected status {reply.status_code}"
@@ -273,7 +281,7 @@ class HttpTransport:
             f"/members/{quote(key, safe='')}/inbox/take",
             token,
             json={"count": count, "wait": wait},
-            timeout=TIMEOUT + wait,  # a long poll outlasts the usual bound
+            timeout=self._timeout + wait,  # a long poll outlasts the usual bound
         )
         if reply.status_code == 204:
             return []
@@ -383,7 +391,7 @@ class DirectTransport:
         except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as e:
             for kind, status in _STATUS:
                 if isinstance(e, kind):
-                    raise Refused(REFUSED[status]) from None
+                    raise Refused(REFUSED[status], status) from None
             for kind, text in _DIRECT_TEXT:
                 if isinstance(e, kind):
                     raise Refused(text) from None
@@ -438,6 +446,7 @@ def _transport(
     mail_of: MailOf | None = None,
     hub_of: MailOf | None = None,
     tenant: str | None = None,
+    timeout: float = TIMEOUT,
 ) -> Transport:
     url = environ.get("HOTLINE_URL")
     if url:
@@ -447,6 +456,7 @@ def _transport(
                 environ.get("HOTLINE_TOKEN") or None,
                 factory or httpx2.Client,
                 tenant,
+                timeout,
             )
         except UnicodeEncodeError:
             raise Refused(BAD_HEADER) from None

@@ -11,9 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
-import threading
-from collections.abc import Callable, Coroutine, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -26,122 +24,11 @@ from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import cli, create_app
 from kubed.hotline.member_cli import run
+from tests.member_seams import Loop, OnLoop, Setup, SyncASGI
 
 pytestmark = pytest.mark.unit
 
-ENDS = 10.0
 OFF = "the member's token is not current: its name may have been taken over"
-
-
-class Loop:
-    """One event loop on a thread of its own. The memory store is one per event loop,
-    so every call a test makes, through HTTP or the store seam, runs on this one."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self._thread.start()
-
-    def call(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(ENDS)
-
-    def close(self) -> None:
-        async def cancel() -> None:
-            others = asyncio.all_tasks() - {asyncio.current_task()}
-            for task in others:
-                task.cancel()
-            await asyncio.gather(*others, return_exceptions=True)
-
-        self.call(cancel())
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self._thread.join(ENDS)
-        self.loop.close()
-
-
-class SyncASGI(httpx2.BaseTransport):
-    """A synchronous client's way into an ASGI app, on ``loop``."""
-
-    def __init__(self, app: Any, loop: Loop) -> None:
-        self._transport = httpx2.ASGITransport(app=app)
-        self._loop = loop
-
-    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        body = request.read()
-
-        async def call() -> httpx2.Response:
-            sent = httpx2.Request(
-                request.method, request.url, headers=request.headers, content=body
-            )
-            got = await self._transport.handle_async_request(sent)
-            return httpx2.Response(
-                got.status_code, headers=got.headers, content=await got.aread()
-            )
-
-        return self._loop.call(call())
-
-
-class OnLoop:
-    """``Members`` as the CLI's own loop sees it: each call hops to ``loop``."""
-
-    def __init__(self, members: Members, loop: Loop) -> None:
-        self._members = members
-        self._loop = loop
-
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        method = getattr(self._members, name)
-
-        async def call(*args: Any, **kwargs: Any) -> Any:
-            return await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(
-                    method(*args, **kwargs), self._loop.loop
-                )
-            )  # bounded by the caller's own run
-
-        return call
-
-
-@dataclass
-class Setup:
-    app: Any
-    mode: str
-    loop: Loop
-
-    def __post_init__(self) -> None:
-        self.asgi = self.app.server.http_app()
-
-    def client(self, **kwargs: Any) -> httpx2.Client:
-        return httpx2.Client(transport=SyncASGI(self.asgi, self.loop), **kwargs)
-
-    def env(self, **extra: str) -> dict[str, str]:
-        return ({"HOTLINE_URL": "http://test"} if self.mode == "http" else {}) | extra
-
-    def cli(self, argv: list[str], env: dict[str, str], cwd: Path | None = None) -> int:
-        if self.mode == "http":
-            return run(argv, env, cwd, client_factory=lambda **kw: self.client(**kw))
-
-        async def members() -> OnLoop:
-            return OnLoop(await self.app.resolve(Members), self.loop)
-
-        async def mail() -> OnLoop:
-            return OnLoop(await self.app.resolve(Mail), self.loop)
-
-        async def hub() -> OnLoop:
-            return OnLoop(await self.app.resolve(Hub), self.loop)
-
-        return run(argv, env, cwd, members_of=members, mail_of=mail, hub_of=hub)
-
-    def record(self, namespace: str, name: str) -> Any:
-        found = self.loop.call(self._find(namespace, name))
-        return None if found is None else found.record
-
-    async def _find(self, namespace: str, name: str) -> Any:
-        members = await self.app.resolve(Members)
-        return await members.find(DEFAULT_TENANT, namespace, name)
-
-    def agent(self, name: str) -> dict[str, Any] | None:
-        with self.client(base_url="http://test") as web:
-            listed = web.get("/agents", params={"status": "all"}).json()["agents"]
-        return next((a for a in listed if a["name"].endswith(name)), None)
 
 
 @pytest.fixture
@@ -1196,3 +1083,72 @@ def test_the_real_direct_transport_acts_in_its_tenant(capsys, own_prefix) -> Non
     assert run(["heartbeat"], mine) == 0
     assert run(["take"], mine) == 0
     assert run(["leave"], mine) == 0
+
+
+def refusal(act: Callable[[], Any]) -> member_cli.Refused:
+    with pytest.raises(member_cli.Refused) as caught:
+        asyncio.run(act())
+    return caught.value
+
+
+def test_a_refusal_carries_its_status() -> None:
+    def status_of(handler: Callable[[httpx2.Request], httpx2.Response]) -> Any:
+        transport = member_cli._transport(
+            {"HOTLINE_URL": "http://test"},
+            lambda **kw: httpx2.Client(transport=httpx2.MockTransport(handler), **kw),
+            None,
+        )
+        return refusal(
+            lambda: transport.heartbeat("mbr_k", "mtk_t", member_cli.Heartbeat())
+        )
+
+    for status, text in member_cli.REFUSED.items():
+        got = status_of(lambda request, s=status: httpx2.Response(s))
+        assert (got.status, str(got)) == (status, text)
+
+    def unreachable(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("down", request=request)
+
+    got = status_of(unreachable)
+    assert (got.status, str(got)) == (None, member_cli.UNREACHABLE)
+    assert member_cli.Refused("x").status is None
+
+
+def test_direct_refusals_carry_their_status(app: Any, loop: Loop, capsys: Any) -> None:
+    setup = Setup(app, "store", loop)
+    got = join(setup, capsys, name="box-s")
+    key, token = got["HOTLINE_MEMBER_KEY"], got["HOTLINE_MEMBER_TOKEN"]
+
+    async def members() -> OnLoop:
+        return OnLoop(await app.resolve(Members), loop)
+
+    transport = member_cli._transport({}, None, members)
+    beat = member_cli.Heartbeat()
+    unknown = refusal(lambda: transport.heartbeat("mbr_nope", token, beat))
+    wrong = refusal(lambda: transport.heartbeat(key, "mtk_wrong", beat))
+    assert (unknown.status, wrong.status) == (404, 403)
+
+
+def test_a_transport_takes_its_own_timeout() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def factory(**kw: Any) -> httpx2.Client:
+        seen.append(kw)
+        return httpx2.Client(
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(204)),
+            **kw,
+        )
+
+    env = {"HOTLINE_URL": "http://test"}
+    member_cli._transport(env, factory, None, timeout=2.0)
+    member_cli._transport(env, factory, None)
+    assert [kw["timeout"] for kw in seen] == [2.0, 10.0]
+
+    transport = member_cli._transport(env, factory, None, timeout=2.0)
+    calls: list[Any] = []
+    real = transport._client.request
+    transport._client.request = lambda *a, **kw: (  # type: ignore[method-assign]
+        calls.append(kw.get("timeout")) or real(*a, **kw)
+    )
+    assert asyncio.run(transport.take("mbr_k", "mtk_t", 1, 5.0)) == []
+    assert calls == [7.0]

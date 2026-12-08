@@ -27,6 +27,7 @@ is the overview.
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
+| `kubed/hotline/hooks/` | `hotline hook claude <event>`: `claude.py` (Claude Code's input, events and output JSON), `session.py` (harness-neutral: bind or register, heartbeat, take, ack, leave), `state.py` (the per-session state file), `__init__.py` (`run`) |
 | `kubed/hotline/workspace.py` | The namespace a session takes when it names none: `HOTLINE_NAMESPACE`, else its git remote's repository |
 | `kubed/hotline/hub/members.py`, `hub/member_records.py` | `Members` (join, register, heartbeat, leave, roster) and the member records and claims it keeps |
 | `kubed/hotline/http/members.py` | The `/members` routes |
@@ -167,3 +168,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`Wakes` is the one writer of a wake.** The compare-and-set that writes `pending` is the one that publishes, so two racing sends publish one wake. The `stuck:` timer is armed before the state it ends, so a crash after the write is still ended by it. Its timer is `replace`d per attempt (attempts restart at 1 after a presence, so an earlier absence's `stuck:<key>:1` must never end the new wake), and `stuck` ends a `claimed` wake as well as a `pending` one: a claim that never joins must not hide the box. A `fresh` call (a presence that ended) never touches a wake record that exists, so it can't erase a send's ids.
 - **A wake never fails what caused it.** `Wakes.landed`, `present`, `absent`, `lapsed` and `emptied` log their own errors by type and never raise (cancellation aside); with no Docket there is no wake, and no error. `present` and `absent` are called only from `Members`, `emptied` only from `Mail.ack`.
 - **A wake's Docket keys are built only by `lapse_key`, `stuck_key` and `hook_key`** (`hub/wakes.py`), under their tenant like every key.
+- **A hook never fails its session.** `hotline hook` exits 0 on every failure and never 2 (2 blocks a `Stop` or a prompt); stdout is empty then, and stderr is one `hotline hook: <fixed text>` line that names an unexpected error's type only. Exit 1 is a bad command line alone.
+- **A hook acks only after its output is written.** It prints and flushes the mail, then acks; an ack that fails is `owed`, so the retake is acked and never shown again.
+- **A subagent's hook does nothing.** An input with `agent_id` exits 0 before any call or state: the session's mail is the main agent's.
+- **`SessionEnd` never leaves a joined member.** Its job's `member leave` owns it; only a self-registered member is left, then the state file is deleted.
+- **A hook imports neither FastMCP nor the hub over HTTP** (`test_a_hook_loads_neither_fastmcp_nor_the_hub`), as it runs on every tool batch.
+- **The state file is the only place a self-registered session's token is kept.** `0600` in a `0700` directory, never through a symlink; a joined member's token stays in the environment.
