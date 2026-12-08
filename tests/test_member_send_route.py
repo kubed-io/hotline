@@ -92,6 +92,33 @@ async def test_an_unknown_context_is_refused_with_a_fixed_text(web) -> None:
     assert SECRET not in reply.text
 
 
+async def test_a_disabled_agent_is_a_409_agent_offline(web) -> None:
+    a = await join(web, "a")
+    reply = await send(web, a, {"to": "reviewer", "text": "hi"})
+    assert reply.status_code == 409
+    assert reply.headers["cache-control"] == NO_STORE
+    assert reply.json() == {"error": "agent_offline", "detail": "the agent is offline"}
+
+
+async def test_a_busy_conversation_is_a_409_context_busy(web, hub: Hub) -> None:
+    """The fake Docket runs no turn, so the configured agent's task stays submitted
+    and the conversation it holds is busy for the next send."""
+    a = await join(web, "a")
+    first = await send(web, a, {"to": "assistant", "text": "one"})
+    assert first.status_code == 200, first.text
+    held = await hub.get("ops/a", first.json()["task_id"])
+    reply = await send(
+        web, a, {"to": "assistant", "text": "two", "context_id": held.context_id}
+    )
+    assert reply.status_code == 409
+    assert reply.headers["cache-control"] == NO_STORE
+    assert reply.json() == {
+        "error": "context_busy",
+        "detail": "the conversation is busy with an earlier task",
+    }
+    assert held.task_id not in reply.text
+
+
 async def test_a_bad_token_is_a_403(web) -> None:
     a, _b = await join(web, "a"), await join(web, "b")
     for headers in ({TOKEN: "mtk_wrong"}, {}):

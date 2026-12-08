@@ -40,8 +40,6 @@ from ..domain import (
     Sent,
     Taken,
     TakeRequest,
-    TaskNotFound,
-    TaskTerminal,
     UnknownAgent,
 )
 from ..hub import Hub, Mail, Members
@@ -75,8 +73,6 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (MemberNotFound, 404, "not_found"),
     (MemberForbidden, 403, "forbidden"),
     (NameTaken, 409, "conflict"),
-    (TaskTerminal, 409, "conflict"),
-    (TaskNotFound, 404, "task_not_found"),
     (UnknownAgent, 404, "unknown_agent"),
     (ContextNotFound, 404, "context_not_found"),
     (ContextBusy, 409, "context_busy"),
