@@ -228,7 +228,7 @@ async def deliver(
                     raise
                 if a.mail:
                     # Mail runs no turn, and a worker is never held for an
-                    # undelivered one: the wait is bounded, as path B's is. A
+                    # unanswered one: the wait is bounded, as path B's is. A
                     # hang-up ends only the wait: the message stays in its box.
                     return _answer(await hub.settle(a.record, wait_seconds), via)
                 # Another runner holds the turn (a redelivery): wait for its end.

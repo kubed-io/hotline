@@ -29,7 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails, and a message waits in the inbox for `members.message_ttl`.
-- `inbox/take`, `inbox/ack` and `reply` routes, `hotline member take|ack|reply`, and a `check_inbox` MCP tool.
+- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool.
+- There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
+- `members.undelivered_ttl` is now `members.message_ttl`, the box's lifetime for a message, apart from `members.answer_timeout`, how long a task waits for an answer.
+- Requires `kubed-mcp` 0.11.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
 - A config file, env vars and flags for `backends`, `agents`, `hub` and `a2a` (see `examples/config.yaml`): a backend is a named connection, and an agent names one and fills its `{key}` placeholders from `params`. Tokens can come from env vars.
