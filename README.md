@@ -17,6 +17,7 @@
 - 🔌 **MCP and A2A 1.0 from one deployment.** MCP at `/mcp` (and stdio), an Agent Card and a JSON-RPC endpoint per agent.
 - 🧩 **Pluggable backends.** n8n Agents and OpenAI-style Responses endpoints today, all normalised to A2A tasks.
 - 📬 **Async by default.** A long turn returns a handle, then the answer; MCP-task clients never see the polling.
+- 🏢 **Tenants.** `Hotline-Tenant` is a hard boundary: its own agents, mail, tasks and cards.
 - 🪪 **Readable names.** Agents are `namespace/name`; callers name themselves with `Hotline-Agent`.
 - 🧑‍💻 **Sessions join the pool.** A coding session or a CI job becomes an agent others can message.
 - 🔭 **Cluster-ready.** Non-root image, `/started` `/health` `/ready` probes, Redis for several replicas, OpenAPI.
@@ -114,7 +115,6 @@ Decided, not built yet:
   `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
 - Resources first: `send_message` becomes the one tool, and everything readable is an `a2a://`
   resource (`a2a://agents`, `a2a://tasks/{id}`, `a2a://inbox`).
-- Tenants as the hard boundary (`Hotline-Tenant`, A2A `tenant`).
 - The mesh: selection globs, labels and accept lists.
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
