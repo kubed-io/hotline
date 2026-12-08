@@ -72,6 +72,7 @@ from .directory import Directory
 from .mail import Mail
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
+from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
@@ -260,6 +261,7 @@ class Hub:
         turns: Turns,
         bus: Bus,
         mail: Mail,
+        wakes: Wakes,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -268,6 +270,7 @@ class Hub:
         self._turns = turns
         self._bus = bus
         self._mail = mail
+        self._wakes = wakes
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -454,6 +457,8 @@ class Hub:
                         "it wasn't ended as superseded",
                         exc,
                     )
+        # The mail is in its box: a wake never fails the send that caused it (MAIL-7).
+        await self._wakes.landed(record)
 
     async def _answered(
         self, tenant: str, caller: str, to: str, text: str, message_id: str

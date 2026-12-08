@@ -1,0 +1,352 @@
+"""The first wake (MAIL-7, MAIL-8, MAIL-9, MAIL-18, MAIL-20, MAIL-21): mail that lands in
+a box nobody is present for sends one wake event, arms ``stuck:`` before the state is
+written, and nothing repeats it until the box is stuck and more mail redrives it.
+
+A send goes in through ``Hub.send``, the one entry both the MCP tool and the member
+route call; ``FakeDocket`` holds the timers and a spy on ``Bus.publish`` hears the wakes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from kubed.mcp.bus import Bus
+from kubed.mcp.queue import Inbox
+
+from kubed.hotline.domain import (
+    DEFAULT_TENANT,
+    NoScheduler,
+    Registration,
+    SendRequest,
+    TaskState,
+)
+from kubed.hotline.hub import Hub, MemberRecords, Members, Wakes
+from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import topic
+from kubed.hotline.hub.wakes import stuck_key
+from tests.fakes import FakeDocket
+
+pytestmark = pytest.mark.unit
+
+ENDS = 5.0
+AFTER = 900  # members.namespaces[].wake.stuck_after, the default
+
+
+@pytest.fixture
+def app(state):
+    return state(
+        members={
+            "namespaces": [
+                {"name": "open", "mailbox": "open"},
+                {"name": "capped", "wake": {"max_attempts": 2}},
+            ]
+        }
+    )
+
+
+@pytest.fixture
+async def wakes(app, docket: FakeDocket) -> Wakes:
+    """The service, and the Docket a fired timer gets it from."""
+    service = await app.resolve(Wakes)
+    docket.provided["wakes"] = service
+    return service
+
+
+@pytest.fixture
+async def service(app) -> Members:
+    return await app.resolve(Members)
+
+
+@pytest.fixture
+async def inbox(app) -> Inbox:
+    return await app.resolve(Inbox)
+
+
+@pytest.fixture
+async def heard(app, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
+    """Every ``Bus.publish`` as ``(topic, message)``, in order; each goes on."""
+    calls: list[tuple[str, Any]] = []
+    real = Bus.publish
+
+    async def spy(self: Bus, name: str, message: Any) -> int:
+        calls.append((name, message))
+        return await real(self, name, message)
+
+    monkeypatch.setattr(Bus, "publish", spy)
+    return calls
+
+
+def wakes_on(heard: list[tuple[str, Any]], tenant: str = DEFAULT_TENANT, name="wake"):
+    return [m for t, m in heard if t == topic(tenant, name)]
+
+
+async def join(
+    service: Members, name: str = "x", namespace: str = "ops", tenant: str = "default"
+) -> Any:
+    return await service.register(
+        tenant, Registration(namespace=namespace, name=name, labels={"team": "a"})
+    )
+
+
+async def leave(service: Members, joined: Any, tenant: str = "default") -> None:
+    await service.leave(tenant, joined.member_key, joined.member_token)
+
+
+async def send(hub: Hub, to: str, tenant: str = DEFAULT_TENANT, text: str = "hi"):
+    return await hub.send(tenant, "alice", SendRequest(to=to, message=text), wait=0)
+
+
+# --- The first wake ---
+
+
+async def test_mail_to_an_absent_member_publishes_one_wake(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    before = datetime.now(UTC)
+    task = await send(hub, "ops/x")
+    assert task.state == TaskState.SUBMITTED
+    key = joined.member_key
+    [event] = wakes_on(heard)
+    assert event == {
+        "tenant": "default",
+        "member_key": key,
+        "agent": "ops/x",
+        "namespace": "ops",
+        "name": "x",
+        "labels": {"team": "a"},
+        "task_id": task.task_id,
+        "message_id": task.messages[0].message_id,
+        "waiting": 1,
+        "attempt": 1,
+    }
+    assert event["message_id"].startswith("msg_")
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None
+    assert (record.state, record.attempt, record.waiting) == ("pending", 1, 1)
+    when = docket.whens[stuck_key(DEFAULT_TENANT, key, 1)]
+    since = datetime.fromisoformat(record.since)
+    assert abs((when - since) - timedelta(seconds=AFTER)) < timedelta(seconds=5)
+    assert before + timedelta(seconds=AFTER) <= when
+
+
+async def test_mail_to_an_open_name_wakes_with_no_labels(
+    hub, docket, wakes, members: MemberRecords, heard
+) -> None:
+    task = await send(hub, "open/ghost")
+    [event] = wakes_on(heard)
+    assert event["agent"] == "open/ghost"
+    assert (event["namespace"], event["name"]) == ("open", "ghost")
+    assert event["labels"] == {}
+    assert event["task_id"] == task.task_id
+    record = await members.wake(DEFAULT_TENANT, event["member_key"])
+    assert record is not None and record.state == "pending"
+    assert stuck_key(DEFAULT_TENANT, event["member_key"], 1) in docket.whens
+
+
+async def test_mail_to_a_present_member_wakes_nobody(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await send(hub, "ops/x")
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
+    assert not any(":stuck:" in k for k, _ in docket.added)
+
+
+@pytest.mark.parametrize("phase", ["pending", "claimed"])
+async def test_more_mail_to_a_pending_or_claimed_box_raises_waiting_and_sends_nothing(
+    hub, docket, wakes, service, members: MemberRecords, heard, phase
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x", text="one")
+    if phase == "claimed":
+        await members.update_wake(
+            DEFAULT_TENANT,
+            key,
+            lambda old: old.model_copy(update={"state": "claimed", "by": "w"}),
+        )
+    second = await send(hub, "ops/x", text="two")
+    third = await send(hub, "ops/x", text="three")
+    assert len(wakes_on(heard)) == 1
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None
+    assert (record.state, record.attempt, record.waiting) == (phase, 1, 3)
+    assert record.task_id == third.task_id and record.task_id != second.task_id
+    assert [k for k, _ in docket.added if ":stuck:" in k] == [
+        stuck_key(DEFAULT_TENANT, key, 1)
+    ]
+
+
+async def test_a_send_to_a_configured_agent_publishes_no_wake(
+    hub, docket, wakes, members: MemberRecords, heard
+) -> None:
+    await send(hub, "assistant")
+    assert wakes_on(heard) == []
+    assert not any(":stuck:" in k for k, _ in docket.added)
+
+
+# --- Stuck ---
+
+
+async def test_the_stuck_timer_marks_a_pending_box_stuck_once(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    name = stuck_key(DEFAULT_TENANT, key, 1)
+    function, args = docket.timers[name]
+    await docket.fire(name)
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and record.state == "stuck"
+    [event] = wakes_on(heard, name="wake.stuck")
+    assert event["member_key"] == key
+    assert (event["agent"], event["namespace"], event["name"]) == ("ops/x", "ops", "x")
+    assert event["labels"] == {"team": "a"}
+    assert event["wake"]["state"] == "stuck"
+    assert event["wake"]["attempt"] == 1
+    docket.timers[name] = (function, args)
+    await docket.fire(name)
+    assert len(wakes_on(heard, name="wake.stuck")) == 1
+
+
+async def test_a_stuck_timer_of_another_attempt_does_nothing(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await wakes.stuck(DEFAULT_TENANT, key, 2)
+    await wakes.stuck(DEFAULT_TENANT, "mbr_" + "0" * 32, 1)
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and record.state == "pending"
+    assert wakes_on(heard, name="wake.stuck") == []
+
+
+async def test_mail_to_a_stuck_box_redrives_until_max_attempts(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service, namespace="capped")
+    await leave(service, joined)
+    key = joined.member_key
+    await send(hub, "capped/x")
+    await docket.fire(stuck_key(DEFAULT_TENANT, key, 1))
+    again = await send(hub, "capped/x", text="again")
+    first, second = wakes_on(heard)
+    assert (first["attempt"], second["attempt"]) == (1, 2)
+    assert second["task_id"] == again.task_id
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and (record.state, record.attempt) == ("pending", 2)
+    assert stuck_key(DEFAULT_TENANT, key, 2) in docket.whens
+    await docket.fire(stuck_key(DEFAULT_TENANT, key, 2))
+    before = (await members.wake(DEFAULT_TENANT, key)).waiting
+    await send(hub, "capped/x", text="more")
+    assert len(wakes_on(heard)) == 2
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None
+    assert (record.state, record.attempt, record.waiting) == ("stuck", 2, before + 1)
+    assert len(wakes_on(heard, name="wake.stuck")) == 2
+
+
+async def test_racing_mail_sends_one_wake(
+    hub, docket, wakes, service, members: MemberRecords, heard, racy
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    async with asyncio.timeout(ENDS):
+        await asyncio.gather(
+            *(send(hub, "ops/x", text=f"m{n}") for n in range(5)),
+        )
+    assert len(wakes_on(heard)) == 1
+    record = await members.wake(DEFAULT_TENANT, joined.member_key)
+    assert record is not None and record.waiting == 5
+
+
+# --- A wake never fails what caused it ---
+
+
+async def test_the_stuck_timer_is_armed_before_the_state(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch, inbox
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+
+    async def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the store is down")
+
+    monkeypatch.setattr(MemberRecords, "update_wake", boom)
+    task = await send(hub, "ops/x")
+    assert task.state == TaskState.SUBMITTED
+    name = stuck_key(DEFAULT_TENANT, key, 1)
+    assert name in docket.whens
+    monkeypatch.undo()
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    await docket.fire(name)
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    assert wakes_on(heard) == [] and wakes_on(heard, name="wake.stuck") == []
+
+
+async def test_a_wake_failure_never_fails_the_send(
+    hub, docket, wakes, service, inbox, members, monkeypatch, caplog
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    key = joined.member_key
+    caplog.set_level(logging.WARNING)
+
+    async def bus_down(self: Bus, name: str, message: Any) -> int:
+        raise ConnectionError("secret-host.example")
+
+    monkeypatch.setattr(Bus, "publish", bus_down)
+    task = await send(hub, "ops/x", text="one")
+    assert task.state == TaskState.SUBMITTED
+    assert "ConnectionError" in caplog.text
+    assert "secret-host" not in caplog.text
+    monkeypatch.undo()
+    await members.clear_wake(DEFAULT_TENANT, key)
+
+    async def no_docket(*args: Any, **kwargs: Any) -> None:
+        raise NoScheduler("there is no scheduler here")
+
+    from kubed.hotline.hub.wakes import WakeTimers
+
+    monkeypatch.setattr(WakeTimers, "arm_stuck", no_docket)
+    task = await send(hub, "ops/x", text="two")
+    assert task.state == TaskState.SUBMITTED
+    assert "NoScheduler" in caplog.text
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    named = box_name(DEFAULT_TENANT, key)
+    assert await inbox.size(named) == 2
+
+
+async def test_a_wake_is_heard_only_on_its_tenants_topic(
+    hub, docket, wakes, service, app, heard
+) -> None:
+    bus = await app.resolve(Bus)
+    joined = await join(service, tenant="work")
+    await service.leave("work", joined.member_key, joined.member_token)
+    async with (
+        bus.listen(topic("work", "wake")) as mine,
+        bus.listen(topic("personal", "wake")) as theirs,
+    ):
+        await send(hub, "ops/x", tenant="work")
+        async with asyncio.timeout(ENDS):
+            event = await mine.__anext__()
+        assert event["tenant"] == "work"
+        assert event["member_key"] == joined.member_key
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                await theirs.__anext__()
+    assert [t for t, _ in heard if t.endswith(":wake")] == ["t:work:wake"]
+    assert stuck_key("work", joined.member_key, 1) in docket.whens

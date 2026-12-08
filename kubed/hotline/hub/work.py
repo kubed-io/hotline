@@ -11,6 +11,7 @@ from kubed.mcp import Inject
 from .hub import Hub
 from .mail import Mail
 from .turns import turn_key
+from .wakes import Wakes
 
 
 async def turn(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> None:
@@ -30,9 +31,16 @@ async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -
     await mail.expire(tenant, task_id, box)
 
 
+async def wake_stuck(
+    tenant: str, member_key: str, attempt: int, wakes: Inject[Wakes]
+) -> None:
+    """A wake's ``stuck:`` timer (MAIL-9, MAIL-16): ``Wakes.stuck``, in its tenant."""
+    await wakes.stuck(tenant, member_key, attempt)
+
+
 async def stop_hub(hub: Inject[Hub]) -> None:
     """Before kubed-mcp drains the worker: the hub's last word (STA-14)."""
     await hub.stop()
 
 
-WORK = (turn, expire_mail)
+WORK = (turn, expire_mail, wake_stuck)
