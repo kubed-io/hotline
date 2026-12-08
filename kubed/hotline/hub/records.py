@@ -42,6 +42,9 @@ CONTEXT_INDEX_MAX = 100
 # for good while the timer, which ends the task and clears it, has room to fire.
 PAIR_MARGIN = 60
 
+# Seconds a redelivered answer finds the task it answered.
+ANSWER_MEMORY = 300
+
 
 # A waiter returns on these whatever the version: the task needs nothing more from
 # the backend until the caller acts.
@@ -89,6 +92,11 @@ def context_key(caller: str, agent: str, context_id: str) -> str:
 def pair_key(caller: str, agent: str) -> str:
     """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
     return f"pair:{canonical(caller)}:{canonical(agent)}"
+
+
+def answer_key(message_id: str) -> str:
+    """The key remembering which task an answering message completed."""
+    return f"ans:{message_id}"
 
 
 def caller_index_key(caller: str) -> str:
@@ -250,6 +258,21 @@ class TaskRecords:
         """The id of the open mail task from ``caller`` to ``agent``, if one is
         named. The task may have ended: the caller checks its state."""
         value = await self._store.get(pair_key(caller, agent))
+        return value if isinstance(value, str) else None
+
+    async def remember_answer(self, message_id: str, task_id: str) -> None:
+        """Notes that the answering message ``message_id`` completed ``task_id``, for
+        ``ANSWER_MEMORY`` seconds, so its redelivery finds the same task."""
+        await self._store.update(
+            answer_key(message_id),
+            lambda _old: task_id,
+            create=True,
+            ttl=ANSWER_MEMORY,
+        )
+
+    async def answered(self, message_id: str) -> str | None:
+        """The task the answering message ``message_id`` completed, if remembered."""
+        value = await self._store.get(answer_key(message_id))
         return value if isinstance(value, str) else None
 
     async def claim_pair(self, caller: str, agent: str, task_id: str) -> str | None:

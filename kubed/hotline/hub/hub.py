@@ -306,6 +306,19 @@ class Hub:
         (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
         turn: a member takes it (``Mail.take``) and answers it by sending a message.
 
+        The order for mail, so a refused send never destroys the open task: a send
+        to a member that holds an open mail task to the same member first checks
+        what ``_open`` would refuse (the conversation, read only, with the task it
+        is about to end not counted as in the way); a new send (no record under
+        ``task_id`` yet) then ends the open one as superseded, so the context claim
+        sees it settled; the new task is created; and ``claim_pair`` makes it the
+        open one, ending any other task it displaced (two racing sends leave one
+        open). A redelivery of a send already recorded supersedes nothing.
+
+        A send that answers an open mail task completes it and returns it; its
+        redelivery (the same ``task_id``) finds the same task within a few minutes
+        (``records.answered``), however the pair has moved on.
+
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
         """
@@ -355,7 +368,14 @@ class Hub:
         new = task_id or new_id("tsk")
         # A new message ends the open one to the same member, before the conversation
         # is claimed (the redelivery of this very task is not an older one).
-        await self._supersede(caller, agent, keep=new)
+        if task_id is None or await self._records.get(task_id) is None:
+            held = await self._records.pair(caller, agent)
+            if request.context_id is not None:
+                # What ``_open`` would refuse, before anything is ended.
+                await self._free_context(
+                    caller, agent, shown, request.context_id, own=new, ignore=held
+                )
+            await self._supersede(caller, agent, keep=new)
         # The expiry first, so every later crash is ended by it (MAIL-5).
         await self._mail.arm(new, box)
         try:
@@ -384,12 +404,11 @@ class Hub:
         """Puts a new mail task's message in its box (``Mail.post``). A failure
         fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
         else would end a task that holds its conversation."""
+        displaced = None
         try:
             displaced = await self._records.claim_pair(
                 record.caller, record.agent, record.task_id
             )
-            if displaced is not None:  # another send to it got in since ``accept``
-                await self._end_superseded(record.caller, record.agent, displaced)
             await self._mail.post(record)
         except Exception:
             await self._end_unrun(
@@ -399,6 +418,16 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
+        if displaced is not None:
+            # Another send to the member got in since ``accept`` read the pair. The
+            # new task is posted whatever becomes of that one: a failure leaves it to
+            # its timer.
+            try:
+                await self._end_superseded(record.caller, record.agent, displaced)
+            except Exception as exc:  # noqa: BLE001 - its timer ends it
+                _log_failure(
+                    logging.WARNING, displaced, "it wasn't ended as superseded", exc
+                )
 
     async def _answered(
         self, caller: str, to: str, text: str, message_id: str
@@ -408,6 +437,11 @@ class Hub:
         wins and the other finds nothing open. Nothing is posted and no task is made.
         Only mail is ever answered: a backend's task is left as it is."""
         sender, asker = canonical(caller), canonical(to)
+        done = await self._records.answered(message_id)
+        if done is not None and is_key_safe(done):
+            again = await self._records.get(done)
+            if again is not None and canonical(again.caller) == asker:
+                return Accepted(again, 1)  # a redelivery of an answer made
         held = await self._records.pair(asker, sender)
         if held is None or not is_key_safe(held):
             return None
@@ -438,6 +472,7 @@ class Hub:
         if record is None or not wrote:
             await self._records.release_pair(asker, sender, held)  # a stale pair
             return None
+        await self._records.remember_answer(message_id, held)
         await self._mail.disarm(held)
         return Accepted(record, 1)
 
@@ -608,7 +643,14 @@ class Hub:
                     raise
 
     async def _free_context(
-        self, caller: str, agent: str, shown: str, context_id: str, *, own: str
+        self,
+        caller: str,
+        agent: str,
+        shown: str,
+        context_id: str,
+        *,
+        own: str,
+        ignore: str | None = None,
     ) -> ContextRecord:
         """The conversation ``context_id``, when a new task ``own`` may join it.
 
@@ -623,22 +665,23 @@ class Hub:
         )
         if ctx is None:
             raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        busy = await self._busy(ctx, own=own)
+        busy = await self._busy(ctx, own=own, ignore=ignore)
         if busy is not None:
             raise _context_busy(context_id, *busy)
         return ctx
 
     async def _busy(
-        self, ctx: ContextRecord, *, own: str
+        self, ctx: ContextRecord, *, own: str, ignore: str | None = None
     ) -> tuple[str, TaskState] | None:
         """The task that keeps the conversation busy, with its state, or None.
 
         That is its latest task while it is submitted, working or waiting on an
         input; or, for a latest task with no record, a claim younger than
         ``CLAIM_GRACE``, whose sender is still creating it. ``own``, the task being
-        accepted, is never in its own way.
+        accepted, is never in its own way, nor is ``ignore``, a task about to be
+        ended.
         """
-        if ctx.latest_task_id == own:
+        if ctx.latest_task_id in (own, ignore):
             return None
         latest = await self._records.get(ctx.latest_task_id)
         if latest is not None:
