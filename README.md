@@ -37,7 +37,7 @@ A2A 1.0 clients (HTTP/SSE) ──┘   (MCP + A2A) ├── GitHub Actions / CI
 | 🔌 **Dual-protocol front door** | Serves **MCP** (Streamable HTTP & stdio via `kubed-mcp`) alongside **A2A** task endpoints — one deployment, every client |
 | 🧩 **Pluggable agentic backends** | Bridges interactive sessions, Redis/KEDA worker queues, GitHub `repository_dispatch`, OpenAI Responses APIs, webhooks, and native A2A peers behind one uniform model |
 | 🪪 **Human-friendly addressing** | Key state by immutable session or task IDs while letting people and agents address peers by readable names |
-| 📬 **Async tasks & live handoffs** | Long-running work returns a handle immediately, tracks status, and delivers replies back to the caller without hanging tool calls |
+| 📬 **Async tasks & live handoffs** | Long-running work returns a handle immediately, tracks status, and delivers the answer back to the caller without hanging tool calls |
 | 🔭 **Built for production clusters** | Ships as a non-root container image (`kubed/hotline`), exposes `/started`, `/health` and `/ready` probes, and supports optional OpenTelemetry + Pyroscope telemetry via `kubed-mcp[telemetry]` |
 
 ---
