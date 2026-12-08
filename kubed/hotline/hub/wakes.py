@@ -9,14 +9,18 @@ publish one wake. A wake never fails what caused it: its own errors are logged b
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
+import anyio
+import httpx2
 from kubed.mcp.bus import Bus
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
+from ..backends.base import auth_headers
 from ..config import MembersSettings, address
 from ..domain import (
     NoScheduler,
@@ -50,6 +54,12 @@ def stuck_key(tenant: str, member_key: str, attempt: int) -> str:
     return tenant_key(tenant, f"stuck:{member_key}:{attempt}")
 
 
+def hook_key(tenant: str, member_key: str, attempt: int) -> str:
+    """The Docket key of a wake attempt's ``hook:`` timer, under its tenant
+    (MAIL-16)."""
+    return tenant_key(tenant, f"hook:{member_key}:{attempt}")
+
+
 def lapse_key(tenant: str, member_key: str) -> str:
     """The Docket key of a member's ``lapse:`` timer, under its tenant (MAIL-16)."""
     return tenant_key(tenant, f"lapse:{member_key}")
@@ -58,6 +68,18 @@ def lapse_key(tenant: str, member_key: str) -> str:
 # Seconds after the presence expires that its ``lapse:`` timer fires, so the store has
 # dropped the presence by then.
 LAPSE_MARGIN = 1
+
+
+def _claim(response: httpx2.Response) -> dict[str, str] | None:
+    """The ``{by, ref?, note?}`` a ``2xx`` answer holds, else None: no body, a body
+    that isn't a JSON object, or one with no text ``by`` is no claim."""
+    try:
+        body = json.loads(response.content)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("by"), str):
+        return None
+    return {k: body[k] for k in ("by", "ref", "note") if k in body}
 
 
 class WakeTimers:
@@ -84,6 +106,21 @@ class WakeTimers:
 
         await (await resolved(self._docket)).add(
             work.wake_stuck, when=when, key=stuck_key(tenant, key, attempt)
+        )(tenant, key, attempt)
+
+    async def queue_hook(self, tenant: str, key: str, attempt: int) -> None:
+        """Queues ``work.wake_webhook`` to run now under ``hook:<key>:<attempt>``, on a
+        worker. A timer under the key already is kept.
+
+        Raises:
+            NoScheduler: where Docket does not resolve.
+        """
+        from . import work
+
+        await (await resolved(self._docket)).add(
+            work.wake_webhook,
+            when=datetime.now(UTC),
+            key=hook_key(tenant, key, attempt),
         )(tenant, key, attempt)
 
     async def replace_lapse(self, tenant: str, key: str, when: datetime) -> None:
@@ -121,12 +158,14 @@ class Wakes:
         bus: Bus,
         settings: MembersSettings,
         timers: WakeTimers,
+        client: httpx2.AsyncClient,
     ) -> None:
         self._records = records
         self._inbox = inbox
         self._bus = bus
         self._settings = settings
         self._timers = timers
+        self._client = client
 
     async def landed(self, record: TaskRecord) -> None:
         """Mail ``record`` has landed in its box (MAIL-7, MAIL-18). A present member
@@ -239,15 +278,10 @@ class Wakes:
         member = await self._records.get(tenant, key)
         return {} if member is None else dict(member.labels)
 
-    async def _publish(
-        self,
-        tenant: str,
-        key: str,
-        wake: WakeRecord,
-        namespace: str,
-        name: str,
-    ) -> None:
-        event = WakeEvent(
+    async def _event(
+        self, tenant: str, key: str, wake: WakeRecord, namespace: str, name: str
+    ) -> WakeEvent:
+        return WakeEvent(
             tenant=tenant,
             member_key=key,
             agent=wake.agent,
@@ -259,7 +293,71 @@ class Wakes:
             waiting=wake.waiting,
             attempt=wake.attempt,
         )
+
+    async def _publish(
+        self,
+        tenant: str,
+        key: str,
+        wake: WakeRecord,
+        namespace: str,
+        name: str,
+    ) -> None:
+        event = await self._event(tenant, key, wake, namespace, name)
         await self._bus.publish(topic(tenant, WAKE), event.model_dump(mode="json"))
+        if self._settings.wake_for(namespace).webhook is not None:
+            await self._timers.queue_hook(tenant, key, wake.attempt)
+
+    async def call_webhook(self, tenant: str, key: str, attempt: int) -> None:
+        """The ``hook:<key>:<attempt>`` timer fired (MAIL-10): a wake still ``pending``
+        on that attempt is POSTed to its namespace's webhook, once, and a ``2xx`` JSON
+        object with a text ``by`` is its claim. Any other answer is logged by type
+        (the status, or the exception's) and the wake stays ``pending``. Nothing here
+        is logged that could hold the URL or a token. Never raises, cancellation
+        aside."""
+        wake = await self._records.wake(tenant, key)
+        if wake is None or wake.state != "pending" or wake.attempt != attempt:
+            return
+        namespace, name = address(wake.agent)
+        webhook = self._settings.wake_for(namespace).webhook
+        if webhook is None:
+            return
+        try:
+            event = await self._event(tenant, key, wake, namespace, name)
+            with anyio.fail_after(webhook.timeout):
+                response = await self._client.post(
+                    webhook.url,
+                    json=event.model_dump(mode="json"),
+                    headers=auth_headers(webhook.auth),
+                    timeout=webhook.timeout,
+                    follow_redirects=False,
+                )
+            if not response.is_success:
+                log.warning(
+                    "wake %s/%s: the %s webhook answered %s; the box stays pending",
+                    key,
+                    attempt,
+                    namespace,
+                    response.status_code,
+                )
+                return
+            answered = _claim(response)
+            if answered is not None:
+                await self.claim(
+                    tenant,
+                    key,
+                    WakeClaim(**answered, attempt=attempt),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a wake's webhook never fails a worker
+            log.warning(
+                "wake %s/%s: the %s webhook wasn't followed (%s); the box stays "
+                "pending",
+                key,
+                attempt,
+                namespace,
+                type(exc).__name__,
+            )
 
     # -- a presence that starts or ends (MAIL-7, MAIL-8, MAIL-21) -----------
 

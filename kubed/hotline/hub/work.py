@@ -38,6 +38,14 @@ async def wake_stuck(
     await wakes.stuck(tenant, member_key, attempt)
 
 
+async def wake_webhook(
+    tenant: str, member_key: str, attempt: int, wakes: Inject[Wakes]
+) -> None:
+    """A wake's ``hook:`` timer (MAIL-10, MAIL-16): ``Wakes.call_webhook``, on a worker
+    so a slow webhook never holds a request."""
+    await wakes.call_webhook(tenant, member_key, attempt)
+
+
 async def lapse(tenant: str, member_key: str, wakes: Inject[Wakes]) -> None:
     """A member's ``lapse:`` timer (MAIL-8, MAIL-16): ``Wakes.lapsed``."""
     await wakes.lapsed(tenant, member_key)
@@ -48,4 +56,4 @@ async def stop_hub(hub: Inject[Hub]) -> None:
     await hub.stop()
 
 
-WORK = (turn, expire_mail, wake_stuck, lapse)
+WORK = (turn, expire_mail, wake_stuck, wake_webhook, lapse)
