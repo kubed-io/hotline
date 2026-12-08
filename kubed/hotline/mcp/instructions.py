@@ -26,8 +26,8 @@ def _directory(caller: Caller, named: bool = True) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Call list_agents to see who you can reach, then "
-        "send_message(to=<name>, message=...): the agent's message comes back in the "
-        "result.\n"
+        "send_message(to=<namespace>/<name>, message=...): the agent's message comes "
+        "back in the result.\n"
         "- context_id: pass the one a message returned to continue that conversation; "
         "omit it to start a new one.\n"
         "- Approvals: a task in input_required waits on you. Answer it with "

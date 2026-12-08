@@ -1,6 +1,10 @@
 # Packaging and End to End Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Proved Epic 1 end to end against the mock Responses endpoint and two replicas on
+> one Redis, and deleted the empty `upstream/` package. SHIPPED in PR #37 (Epic 1,
+> kubed-io/hotline#2). Its requirements are PKG-1 to PKG-11 and STA-1 to STA-15 in the wiki spec. A
+> `reply` field of the task view is `message` (MCP-11, DOM-10), and a "peer" is a member. **Do not
+> execute: this plan is history.**
 
 **Goal:** Prove Epic 1 end to end. The real composition serves MCP and A2A against the mock Responses endpoint, with nothing inside Hotline faked. Two replicas on one Redis read, wake and cancel each other's tasks. The empty `upstream/` package goes, CI's OpenAPI lint gets its guard test, and the README describes what Hotline is now (#8: PKG-8, PKG-9, HTTP-3's CI clause, STA's use cases).
 
