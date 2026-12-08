@@ -78,11 +78,12 @@ def mail_text(address: str, messages: list[dict[str, Any]]) -> str:
 
 
 async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outcome:
-    """What one event does and prints. ``Stop`` and ``SessionEnd`` are still blank
-    here (mail and leaving come in the tasks after this one)."""
+    """What one event does and prints. ``SessionEnd`` is still blank here (leaving
+    comes in the next task). ``Stop`` under ``stop_hook_active`` does nothing at all:
+    a second block would loop the turn."""
     from .session import Outcome
 
-    if event not in ("SessionStart", "UserPromptSubmit", "PostToolBatch"):
+    if event == "SessionEnd" or (event == "Stop" and hook.stop_hook_active):
         return Outcome(None)
     cwd = Path(hook.cwd) if hook.cwd else Path.cwd()
     title = hook.session_title or None
@@ -93,6 +94,10 @@ async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outco
         notices = await session.beat(title, cwd)
     if event == "SessionStart" and not notices and state.address and not state.lost:
         notices = [YOU_ARE.format(address=state.address)]
+    messages = await session.take()
+    shown = [m["id"] for m in messages]
+    if messages:
+        notices.append(mail_text(state.address or "", messages))
     # A joined member's job named it: a session with no title of its own takes it.
     named = (
         session.name
@@ -103,4 +108,11 @@ async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outco
         and not state.lost
         else None
     )
-    return Outcome(render(event, "\n\n".join(notices) or None, named))
+    text = render(event, "\n\n".join(notices) or None, named)
+    if not session.taken:
+        return Outcome(text)
+
+    async def settle() -> None:
+        await session.settle(shown, session.taken)
+
+    return Outcome(text, settle)

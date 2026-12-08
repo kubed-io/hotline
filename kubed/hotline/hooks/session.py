@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..domain import Heartbeat, Registration
 from ..member_cli import KEY_VAR, TOKEN_VAR, Refused, Transport
@@ -55,10 +56,16 @@ class MemberSession:
         self._environ = environ
         self._now = now
         self.state = state
+        self._taken: list[str] = []
 
     @property
     def member_id(self) -> str:
         return f"{HARNESS}:{self.state.session_id}"
+
+    @property
+    def taken(self) -> list[str]:
+        """The ids ``take`` last took: what ``settle`` acks."""
+        return self._taken
 
     @property
     def joined(self) -> bool:
@@ -102,6 +109,33 @@ class MemberSession:
         if not renamed and self._now() - state.beat_at < BEAT_EVERY:
             return []
         return await self._beat(cwd or Path.cwd(), title)
+
+    async def take(self) -> list[dict[str, Any]]:
+        """Up to ``TAKE_COUNT`` messages to show now. Mail already shown whose ack
+        failed (``owed``) is held back: ``settle`` acks it without showing it again.
+        Nothing is acked here, so a write that fails loses nothing (MBR-4)."""
+        state = self.state
+        if state.lost or not state.member_key:
+            return []
+        key, token = self._credentials()
+        taken = await self._transport.take(key, token, TAKE_COUNT, 0)
+        self._taken = [m["id"] for m in taken]
+        return [m for m in taken if m["id"] not in state.owed]
+
+    async def settle(self, shown: list[str], taken: list[str]) -> None:
+        """Ack ``taken``, after the text of ``shown`` is out. A failed ack owes
+        ``shown`` (the retake is acked without being shown again); one that
+        worked clears what was owed."""
+        if not taken:
+            return
+        state = self.state
+        key, token = self._credentials()
+        try:
+            await self._transport.ack(key, token, taken)
+        except Refused:
+            state.owe(shown)
+            return
+        state.owed = [i for i in state.owed if i not in taken]
 
     def save(self) -> None:
         self._files.save(self.state)

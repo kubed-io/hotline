@@ -11,11 +11,13 @@ from typing import Any
 
 import pytest
 
-from kubed.hotline import hooks
-from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline import hooks, member_cli
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hooks import claude
 from kubed.hotline.hooks.state import StateFile
-from kubed.hotline.hub import Mail, Members
+from kubed.hotline.hub import Hub, Mail, Members, TaskRecords
+from kubed.hotline.hub import mail as mail_module
+from kubed.hotline.member_cli import Refused
 from tests.member_seams import Loop, OnLoop, Setup
 
 NOT_UNDERSTOOD = "hotline hook: the hook input was not understood\n"
@@ -170,8 +172,14 @@ class Hook:
     def _log(self, request: Any) -> None:
         self.requests.append((request.method, request.url.path))
 
-    def run(self, event: str, session_id: str = "S", **fields: Any) -> tuple[int, str]:
-        out = io.StringIO()
+    def run(
+        self,
+        event: str,
+        session_id: str = "S",
+        out: Any = None,
+        **fields: Any,
+    ) -> tuple[int, str]:
+        out = io.StringIO() if out is None else out
         seams: dict[str, Any]
         if self.setup.mode == "http":
             seams = {
@@ -198,7 +206,7 @@ class Hook:
             now=lambda: self.now,
             **seams,
         )
-        return code, out.getvalue()
+        return code, out.getvalue() if isinstance(out, io.StringIO) else ""
 
     def state(self, session_id: str = "S") -> Any:
         return StateFile(self.root, "claude").load(session_id)
@@ -297,7 +305,10 @@ def test_resume_keeps_the_member_and_its_name(hook: Hook, setup: Setup) -> None:
     assert [m.name for m in roster(setup)] == ["cluster-15"]
     if setup.mode == "http":
         assert hook.registers() == 0
-        assert [p for _, p in hook.requests] == [f"/members/{key}/heartbeat"]
+        assert [p for _, p in hook.requests] == [
+            f"/members/{key}/heartbeat",
+            f"/members/{key}/inbox/take",
+        ]
 
 
 def test_the_tenant_is_hotline_tenant(hook: Hook, setup: Setup, capsys) -> None:
@@ -363,4 +374,171 @@ def test_a_superseded_registration_registers_again(
     assert again.address == first.address
     assert again.member_key == first.member_key
     assert again.member_token != first.member_token
+    assert [m.name for m in roster(setup)] == ["cluster-15"]
+
+
+# --- Mail delivered mid-turn, acknowledged once (Task 5) ---
+
+ME = "cluster/cluster-15"
+
+
+def mail_to(setup: Setup, docket: Any, text: str = "hello", to: str = ME) -> str:
+    """A message from alice to ``to``; its task id."""
+    from kubed.mcp.tasks import Docket
+
+    async def go() -> str:
+        setup.app.override(Docket, docket)
+        hub = await setup.app.resolve(Hub)
+        record = await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to=to, message=text), wait=0
+        )
+        return record.task_id
+
+    return setup.loop.call(go())
+
+
+def task_state(setup: Setup, task_id: str) -> str:
+    async def read() -> str:
+        records = await setup.app.resolve(TaskRecords)
+        return (await records.get(DEFAULT_TENANT, task_id)).state.value
+
+    return setup.loop.call(read())
+
+
+def waiting(setup: Setup) -> int:
+    async def read() -> int:
+        mail = await setup.app.resolve(Mail)
+        namespace, _, name = ME.partition("/")
+        return await mail.waiting(DEFAULT_TENANT, namespace, name)
+
+    return setup.loop.call(read())
+
+
+@pytest.fixture
+def member(hook: Hook) -> Hook:
+    """``hook``, with its session already registered as ``cluster/cluster-15``."""
+    assert hook.run("SessionStart", session_title="cluster-15")[0] == 0
+    hook.requests.clear()
+    return hook
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "UserPromptSubmit", "PostToolBatch"])
+def test_each_event_delivers_waiting_mail(
+    event: str, member: Hook, setup: Setup, docket
+) -> None:
+    task_id = mail_to(setup, docket)
+    member.now += 61
+    code, out = member.run(event, session_title="cluster-15")
+    assert code == 0
+    assert f"from alice (task {task_id}):\nhello" in specific(out)["additionalContext"]
+    assert task_state(setup, task_id) == "working"
+    assert waiting(setup) == 0
+    member.now += 61
+    code, out = member.run(event, session_title="cluster-15")
+    assert code == 0
+    assert "Hotline mail" not in out  # SessionStart still says who you are
+
+
+def test_stop_blocks_once_with_the_mail(member: Hook, setup: Setup, docket) -> None:
+    task_id = mail_to(setup, docket)
+    code, out = member.run("Stop", session_title="cluster-15")
+    assert code == 0
+    assert json.loads(out) == {
+        "decision": "block",
+        "reason": claude.mail_text(
+            ME, [{"from": "alice", "task_id": task_id, "text": "hello"}]
+        ),
+    }
+    assert waiting(setup) == 0
+    other = mail_to(setup, docket, "again")
+    member.requests.clear()
+    assert member.run("Stop", stop_hook_active=True) == (0, "")
+    assert member.requests == []
+    assert waiting(setup) == 1
+    assert task_state(setup, other) == "submitted"
+
+
+class Broken(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError("closed")
+
+
+def test_mail_is_acked_only_after_it_is_written(
+    member: Hook, setup: Setup, docket
+) -> None:
+    mail_to(setup, docket)
+    code, _ = member.run("PostToolBatch", out=Broken())
+    assert code == 0
+    assert waiting(setup) == 1
+
+
+@pytest.fixture
+def quick_retake(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+
+
+def test_a_failed_ack_is_owed_and_never_printed_twice(
+    member: Hook, setup: Setup, docket, quick_retake, monkeypatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def spy(cls: type) -> None:
+        real = cls.ack
+
+        async def ack(self: Any, key: str, token: str, ids: list[str]) -> int:
+            calls.append(ids)
+            if len(calls) == 1:
+                raise Refused("Hotline could not be reached", None)
+            return await real(self, key, token, ids)
+
+        monkeypatch.setattr(cls, "ack", ack)
+
+    spy(member_cli.HttpTransport)
+    spy(member_cli.DirectTransport)
+    task_id = mail_to(setup, docket)
+    code, out = member.run("PostToolBatch", session_title="cluster-15")
+    assert code == 0
+    assert f"(task {task_id})" in specific(out)["additionalContext"]
+    (taken,) = calls[0]
+    assert member.state().owed == [taken]
+    assert waiting(setup) == 1
+    code, out = member.run("PostToolBatch", session_title="cluster-15")
+    assert (code, out) == (0, "")
+    assert calls[1] == [taken]
+    assert member.state().owed == []
+    assert waiting(setup) == 0
+
+
+def test_at_most_ten_messages_an_event(member: Hook, setup: Setup, docket) -> None:
+    for number in range(12):
+        mail_to(setup, docket, f"m{number}")
+    _, first = member.run("PostToolBatch", session_title="cluster-15")
+    assert specific(first)["additionalContext"].count("(task ") == 10
+    _, second = member.run("PostToolBatch", session_title="cluster-15")
+    assert specific(second)["additionalContext"].count("(task ") == 2
+    assert member.run("PostToolBatch", session_title="cluster-15") == (0, "")
+
+
+def test_heartbeats_at_most_once_a_minute(member: Hook, setup: Setup) -> None:
+    start = member.now
+    for later in (61, 91, 122):
+        member.now = start + later
+        assert member.run("PostToolBatch", session_title="cluster-15")[0] == 0
+    if setup.mode == "http":
+        beats = [p for _, p in member.requests if p.endswith("/heartbeat")]
+        assert len(beats) == 2
+    assert member.state().beat_at == start + 122
+
+
+def test_a_new_title_is_sent_with_the_next_heartbeat(
+    member: Hook, setup: Setup
+) -> None:
+    member.now += 5  # not due: only the new title brings a heartbeat
+    code, _ = member.run("UserPromptSubmit", session_title="renamed")
+    assert code == 0
+    if setup.mode == "http":
+        assert [p for _, p in member.requests if p.endswith("/heartbeat")]
+    record = setup.record("cluster", "cluster-15")
+    assert record.title == "renamed"
+    assert member.state().address == ME
     assert [m.name for m in roster(setup)] == ["cluster-15"]
