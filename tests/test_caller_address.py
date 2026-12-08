@@ -233,8 +233,14 @@ async def test_a_self_asserted_address_reads_its_members_tasks(app) -> None:
     await join(app, "ops", "bob")
     mine = await join(app, "cluster", "cluster-15")
     task_id = await send(app, creds(mine))
-    for headers in ({AGENT: "cluster/cluster-15"},):
-        assert (await read(app, headers, task_id))["task_id"] == task_id
+    by_header = await read(app, {AGENT: "cluster/cluster-15"}, task_id)
+    assert by_header["task_id"] == task_id
+    # The ``?agent=`` form is the same caller.
+    async with over_http(
+        app, url="http://test/mcp?agent=cluster%2Fcluster-15"
+    ) as client:
+        got = await client.call_tool("get_task", {"task_id": task_id})
+    assert got.structured_content["task_id"] == task_id
     await unseen(app, {AGENT: "cluster-15"}, task_id)
 
 

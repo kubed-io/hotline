@@ -130,7 +130,7 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
 
     values = request_values(request)
     if values is None:
-        return default
+        return canonical(default)
     query, headers = values
     return _agent(_read(query, headers, AGENT), default)
 

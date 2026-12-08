@@ -76,6 +76,12 @@ def test_agent_of_reads_the_header_then_the_query_then_the_default() -> None:
     assert agent_of(_request()) == "default/anonymous"
 
 
+def test_agent_of_with_no_request_is_the_canonical_default() -> None:
+    # Off HTTP there are no request values: the default is still an address.
+    assert agent_of(None) == "default/anonymous"
+    assert agent_of(None, default="a2a") == "default/a2a"
+
+
 @pytest.mark.parametrize("value", ["A", "a b", "a" * 65])
 def test_agent_of_refuses_a_bad_agent_with_mcp_1s_text(value: str) -> None:
     with pytest.raises(InvalidRequest) as refused:
