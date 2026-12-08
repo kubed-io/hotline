@@ -31,11 +31,13 @@ from .errors import (
     MemberNotFound,
     NameTaken,
     NoScheduler,
+    NoWake,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
+    WakeConflict,
     WatchStopped,
     Words,
 )
@@ -75,6 +77,13 @@ from .states import (
     TaskState,
 )
 from .tenant import BAD_TENANT, DEFAULT_TENANT, slug_refusal, tenant_key, tenant_slug
+from .wakes import (
+    WakeClaim,
+    WakeEvent,
+    WakeRecord,
+    WakeState,
+    WakeView,
+)
 
 __all__ = [
     "A2A_STATE",
@@ -117,6 +126,7 @@ __all__ = [
     "NameCondition",
     "NameTaken",
     "NoScheduler",
+    "NoWake",
     "Part",
     "PendingInput",
     "Registration",
@@ -136,6 +146,12 @@ __all__ = [
     "TaskTerminal",
     "TextPart",
     "UnknownAgent",
+    "WakeClaim",
+    "WakeConflict",
+    "WakeEvent",
+    "WakeRecord",
+    "WakeState",
+    "WakeView",
     "WatchStopped",
     "Words",
     "agent_message",
