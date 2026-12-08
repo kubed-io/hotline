@@ -95,7 +95,9 @@ async def test_a_send_to_an_online_member_is_mail(
     hub: Hub, docket, inbox, records, service
 ) -> None:
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hello"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hello"), wait=0
+    )
     assert record.state == TaskState.SUBMITTED
     assert record.box == key
     assert record.agent == "ops/x"
@@ -110,7 +112,7 @@ async def test_a_send_to_an_online_member_is_mail(
     assert [k for k, _ in docket.added] == [expire_key(DEFAULT_TENANT, record.task_id)]
     assert docket.added[0][1] == (DEFAULT_TENANT, record.task_id, key)
     assert docket.replaced == []
-    assert not any(k.startswith("turn:") for k, _ in docket.added)
+    assert not any(":turn:" in k for k, _ in docket.added)
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
@@ -120,7 +122,9 @@ async def test_the_expiry_is_scheduled_at_answer_timeout(
 ) -> None:
     await join(service)
     before = datetime.now(UTC)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     after = datetime.now(UTC)
     when = docket.whens[expire_key(DEFAULT_TENANT, record.task_id)]
     assert when.tzinfo is not None
@@ -140,7 +144,9 @@ async def test_the_message_is_sent_with_message_ttl(
         return await real(self, box, message, **kw)
 
     monkeypatch.setattr(Inbox, "send", spy)
-    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     assert seen == [TTL]
 
 
@@ -161,7 +167,9 @@ async def test_a_message_leaves_its_box_after_message_ttl(
     hub = await app_brief.resolve(Hub)
     key = await join(await app_brief.resolve(Members))
     inbox = await app_brief.resolve(Inbox)
-    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
     await asyncio.sleep(2.5)
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
@@ -174,7 +182,9 @@ async def test_a_send_to_an_offline_member_is_mail(
         DEFAULT_TENANT, Registration(namespace="ops", name="x")
     )
     await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     assert record.state == TaskState.SUBMITTED
     assert record.box == joined.member_key
     assert len(await waiting(inbox, joined.member_key)) == 1
@@ -184,7 +194,9 @@ async def test_a_send_to_an_offline_member_is_mail(
 async def test_a_send_to_an_open_name_nobody_holds_is_mail(
     hub: Hub, docket, inbox, service
 ) -> None:
-    record = await hub.send("alice", SendRequest(to="open/ghost", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="open/ghost", message="hi"), wait=0
+    )
     assert record.state == TaskState.SUBMITTED
     assert record.box is not None and record.box.startswith("mbr_")
     assert await waiting(inbox, record.box) == [
@@ -204,7 +216,9 @@ async def test_the_message_joins_the_text_parts_of_the_send(
     hub: Hub, inbox, service
 ) -> None:
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="a\nb"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="a\nb"), wait=0
+    )
     [sent] = await waiting(inbox, key)
     assert sent["text"] == "a\nb"
     assert record.box == key
@@ -212,7 +226,9 @@ async def test_the_message_joins_the_text_parts_of_the_send(
 
 async def test_a_send_with_a_context_keeps_it(hub: Hub, inbox, service) -> None:
     key = await join(service)
-    first = await hub.send("alice", SendRequest(to="ops/x", message="one"), wait=0)
+    first = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="one"), wait=0
+    )
     [sent] = await waiting(inbox, key)
     assert sent["context_id"] == first.context_id
 
@@ -224,10 +240,14 @@ async def test_a_send_to_a_name_with_no_box_is_unknown(
     hub: Hub, docket, records
 ) -> None:
     with pytest.raises(UnknownAgent):
-        await hub.send("alice", SendRequest(to="ops/nobody", message="hi"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/nobody", message="hi"), wait=0
+        )
     with pytest.raises(UnknownAgent):
         # ``registered`` is the default mode: no box without a member.
-        await hub.send("alice", SendRequest(to="elsewhere/x", message="hi"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="elsewhere/x", message="hi"), wait=0
+        )
     assert docket.added == []
 
 
@@ -238,11 +258,13 @@ async def test_a_send_to_a_configured_agent_still_runs_its_backend(
 
     wire(docket, hub)
     scripted.results = [completed("hi")]
-    record = await hub.send("alice", SendRequest(to="assistant", message="hi"), wait=5)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=5
+    )
     assert record.state == TaskState.COMPLETED
     assert record.box is None
     assert scripted.sent == ["hi"]
-    assert [k for k, _ in docket.added] == [f"turn:{record.task_id}:1"]
+    assert [k for k, _ in docket.added] == [f"t:default:turn:{record.task_id}:1"]
 
 
 async def test_a_send_to_a_member_has_no_member_mail_refusal() -> None:
@@ -259,7 +281,9 @@ async def test_an_open_namespace_never_boxes_a_configured_name(
 
     wire(docket, hub)
     scripted.results = [completed("hi")]
-    record = await hub.send("alice", SendRequest(to="assistant", message="hi"), wait=5)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=5
+    )
     assert record.box is None
 
 
@@ -279,7 +303,7 @@ async def test_mcp_path_b_returns_the_submitted_task_and_how_to_poll(
     assert out["status_message"] == STILL_WORKING.format(task_id=out["task_id"])
     assert len(await waiting(inbox, key)) == 1
     assert scripted.sent == []
-    assert not any(k.startswith("turn:") for k, _ in docket.added)
+    assert not any(":turn:" in k for k, _ in docket.added)
 
 
 async def test_mcp_path_a_waits_bounded_and_runs_no_turn(
@@ -287,7 +311,7 @@ async def test_mcp_path_a_waits_bounded_and_runs_no_turn(
 ) -> None:
     from kubed.hotline.hub import Turns
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, *args: Any) -> str:
         raise AssertionError("mail queues no turn")
 
     async def run_turn(self: Hub, *args: Any, **kwargs: Any) -> None:
@@ -335,7 +359,7 @@ async def test_a2a_send_message_to_a_member_returns_the_submitted_task(
     assert sent["task_id"] == task["id"]
     assert sent["text"] == "hello"
     assert scripted.sent == []
-    assert not any(k.startswith("turn:") for k, _ in docket.added)
+    assert not any(":turn:" in k for k, _ in docket.added)
 
 
 # --- Expiry: a task waits answer_timeout, and never takes its message ---
@@ -347,7 +371,9 @@ async def test_firing_expiry_fails_a_submitted_task_and_keeps_the_message(
     # Changed: the expiry used to ack the message and say "never picked up".
     wire(docket, hub, mail)
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
@@ -362,7 +388,9 @@ async def test_the_expiry_names_a_default_namespace_member_bare(
 ) -> None:
     wire(docket, hub, mail)
     await join(service, "x", "default")
-    record = await hub.send("alice", SendRequest(to="x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="x", message="hi"), wait=0
+    )
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.status_message == "no answer from x"
@@ -409,7 +437,9 @@ async def test_firing_expiry_on_a_finished_task_changes_nothing(
     # Changed: it used to ack the message of a finished task.
     wire(docket, hub, mail)
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     await records.update(
         DEFAULT_TENANT,
         record.task_id,
@@ -427,7 +457,9 @@ async def test_an_expiry_whose_write_fails_raises_and_keeps_the_message(
 ) -> None:
     wire(docket, hub, mail)
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
 
     async def down(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionError("store down")
@@ -443,7 +475,9 @@ async def test_firing_expiry_with_no_task_record_does_nothing(
 ) -> None:
     wire(docket, hub, mail)
     key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     await records._store.delete(f"t:default:task:{record.task_id}")
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     assert await records.get(DEFAULT_TENANT, record.task_id) is None
@@ -465,9 +499,11 @@ async def test_a_failed_post_fails_the_task_with_a_fixed_text(
 
     monkeypatch.setattr(Inbox, "send", broken)
     with pytest.raises(ConnectionError):
-        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+        )
     assert sends == [box_name(DEFAULT_TENANT, key)]
-    page = await hub.list_tasks("alice", _query("ops/x"))
+    page = await hub.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))
     [record] = page.tasks
     assert record.state == TaskState.FAILED
     assert record.status_message == "the mail couldn't be posted; send again"
@@ -487,9 +523,11 @@ async def test_a_failed_arm_makes_no_task_and_no_message(
 
     monkeypatch.setattr(docket, "add", broken)
     with pytest.raises(ConnectionError):
-        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+        )
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
-    assert (await hub.list_tasks("alice", _query("ops/x"))).tasks == []
+    assert (await hub.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))).tasks == []
 
 
 class Crash(BaseException):
@@ -509,8 +547,10 @@ async def test_a_crash_after_the_record_still_ends_by_the_expiry(
 
     monkeypatch.setattr(records, "create", create_then_die)
     with pytest.raises(Crash):
-        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+        )
+    [record] = (await hub.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))).tasks
     assert record.state == TaskState.SUBMITTED
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
     [(armed, args)] = docket.added
@@ -535,8 +575,10 @@ async def test_a_crash_after_the_send_still_ends_by_the_expiry(
 
     monkeypatch.setattr(Inbox, "send", send_then_die)
     with pytest.raises(Crash):
-        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+        )
+    [record] = (await hub.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))).tasks
     assert record.state == TaskState.SUBMITTED
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
@@ -569,7 +611,9 @@ async def test_the_timer_is_armed_before_the_record_and_the_send(
     monkeypatch.setattr(docket, "add", add)
     monkeypatch.setattr(records, "create", create)
     monkeypatch.setattr(Inbox, "send", send)
-    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     assert order == ["arm", "record", "send"]
 
 
@@ -581,6 +625,7 @@ async def test_a_send_refused_for_its_context_arms_no_expiry(
 
     with pytest.raises(ContextNotFound):
         await hub.send(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="ops/x", message="two", context_id="ctx_nobody"),
             wait=0,
@@ -605,7 +650,9 @@ async def test_reading_an_open_name_claims_nothing_and_a_send_claims_it(
     assert (card.kind, card.status) == ("member", "offline")
     assert [call for call, _ in asked if call != "get" and call != "get_many"] == []
     asked.clear()
-    record = await hub.send("alice", SendRequest(to="open/ghost", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="open/ghost", message="hi"), wait=0
+    )
     assert any(call == "update" for call, _ in asked)
     assert record.box is not None
     assert await join(service, "ghost", "open") == record.box
@@ -654,7 +701,7 @@ async def test_a2a_sends_to_an_offline_member_post_mail(
         card = await http.get("/agents/ops/x/.well-known/agent-card.json")
         assert card.status_code == 404
     assert len(await waiting(inbox, key)) == 1
-    assert not any(k.startswith("turn:") for k, _ in docket.added)
+    assert not any(":turn:" in k for k, _ in docket.added)
 
 
 async def test_a2a_streaming_send_to_an_offline_member_posts_mail(
@@ -692,14 +739,18 @@ async def test_a2a_streaming_send_to_an_offline_member_posts_mail(
                     assert "TASK_STATE_SUBMITTED" in line
                     break
     assert len(await waiting(inbox, key)) == 1
-    assert not any(k.startswith("turn:") for k, _ in docket.added)
+    assert not any(":turn:" in k for k, _ in docket.added)
 
 
 async def test_a_redelivered_send_posts_once(hub: Hub, docket, inbox, service) -> None:
     key = await join(service)
     request = SendRequest(to="ops/x", message="hi")
-    first = await hub.accept("alice", request, task_id="tsk_aaaaaaaaaaaa")
-    again = await hub.accept("alice", request, task_id="tsk_aaaaaaaaaaaa")
+    first = await hub.accept(
+        DEFAULT_TENANT, "alice", request, task_id="tsk_aaaaaaaaaaaa"
+    )
+    again = await hub.accept(
+        DEFAULT_TENANT, "alice", request, task_id="tsk_aaaaaaaaaaaa"
+    )
     assert again.record.task_id == first.record.task_id
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
 
@@ -724,7 +775,9 @@ async def enrol(service: Members, name: str = "x", namespace: str = "ops"):
 
 
 async def mailed(hub: Hub, text: str = "hi", to: str = "ops/x"):
-    return await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+    return await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to=to, message=text), wait=0
+    )
 
 
 async def test_a_take_gives_the_message_and_starts_the_task(
@@ -819,7 +872,9 @@ async def test_a_take_delivers_the_terminal_and_the_rest(
         dead.task_id,
         lambda old: old.model_copy(update={"state": TaskState.FAILED}),
     )
-    other = await hub.send("bob", SendRequest(to="ops/x", message="alive"), wait=0)
+    other = await hub.send(
+        DEFAULT_TENANT, "bob", SendRequest(to="ops/x", message="alive"), wait=0
+    )
     taken = await mail.take(DEFAULT_TENANT, key, token)
     assert sorted(t["task_id"] for t in taken) == sorted([dead.task_id, other.task_id])
     assert (await records.get(DEFAULT_TENANT, other.task_id)).state == TaskState.WORKING
@@ -865,7 +920,12 @@ async def mail_short(app_short) -> Mail:
 async def test_a_take_honours_count(hub: Hub, mail, service) -> None:
     key, token = await enrol(service)
     for n in range(3):
-        await hub.send("c" + str(n), SendRequest(to="ops/x", message=str(n)), wait=0)
+        await hub.send(
+            DEFAULT_TENANT,
+            "c" + str(n),
+            SendRequest(to="ops/x", message=str(n)),
+            wait=0,
+        )
     assert len(await mail.take(DEFAULT_TENANT, key, token, count=2)) == 2
     assert len(await mail.take(DEFAULT_TENANT, key, token, count=2)) == 1
 
@@ -921,7 +981,9 @@ async def test_a_failure_mid_batch_loses_nothing(
     monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
     key, token = await enrol(service)
     sent = [
-        await hub.send(f"c{n}", SendRequest(to="ops/x", message=str(n)), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, f"c{n}", SendRequest(to="ops/x", message=str(n)), wait=0
+        )
         for n in range(3)
     ]
     real = records.update
@@ -992,7 +1054,9 @@ async def test_an_unknown_key_is_not_found_and_makes_no_box(mail, inbox, store) 
 
 
 async def test_an_open_key_nobody_joined_yet_cannot_be_taken(hub: Hub, mail) -> None:
-    record = await hub.send("alice", SendRequest(to="open/ghost", message="hi"), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="open/ghost", message="hi"), wait=0
+    )
     assert record.box is not None
     with pytest.raises(MemberNotFound):
         await mail.take(DEFAULT_TENANT, record.box, "t")
@@ -1039,11 +1103,11 @@ async def test_a_follow_up_to_a_mail_task_is_refused_then_terminal(
     record = await mailed(hub)
     follow = SendRequest(to="ops/x", message="more", task_id=record.task_id)
     with pytest.raises(TaskNotAcceptingInput) as seen:
-        await hub.send("alice", follow, wait=0)
+        await hub.send(DEFAULT_TENANT, "alice", follow, wait=0)
     assert not isinstance(seen.value, TaskTerminal)
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     with pytest.raises(TaskTerminal):
-        await hub.send("alice", follow, wait=0)
+        await hub.send(DEFAULT_TENANT, "alice", follow, wait=0)
 
 
 # --- Races ---
@@ -1118,7 +1182,7 @@ async def test_a_cleanup_failure_does_not_swallow_a_cancellation(
     monkeypatch.setattr(hub, "_open", cancelled)
     monkeypatch.setattr(hub._records, "get", down)
     with pytest.raises(asyncio.CancelledError):
-        await hub.accept("alice", SendRequest(to="ops/x", message="hi"))
+        await hub.accept(DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"))
 
 
 async def test_mail_timers_cancel_says_nothing_without_a_docket(app) -> None:
@@ -1149,7 +1213,9 @@ async def test_an_answer_completes_the_open_task_and_posts_nothing(
     key, _ = await enrol(service)
     other, _ = await enrol(service, "y")
     asked = await mailed(hub, "q")
-    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="done"), wait=0
+    )
     assert answer.task_id == asked.task_id
     assert answer.state == TaskState.COMPLETED
     assert said(answer) == ["done"]
@@ -1168,6 +1234,7 @@ async def test_an_answer_needs_no_matching_context(hub: Hub, service) -> None:
     await enrol(service)
     asked = await mailed(hub, "q")
     answer = await hub.send(
+        DEFAULT_TENANT,
         "ops/x",
         SendRequest(to="alice", message="a", context_id="ctx_unrelated"),
         wait=0,
@@ -1183,7 +1250,9 @@ async def test_an_answer_from_the_wrong_member_does_nothing(
     await enrol(service, "y")
     asked = await mailed(hub, "q")
     with pytest.raises(UnknownAgent):
-        await hub.send("ops/y", SendRequest(to="alice", message="mine"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "ops/y", SendRequest(to="alice", message="mine"), wait=0
+        )
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
     assert said(stored) == []
@@ -1197,11 +1266,15 @@ async def test_an_answer_to_a_backend_task_does_nothing(
 
     wire(docket, hub)
     scripted.results = [completed("hi")]
-    backend = await hub.send("alice", SendRequest(to="assistant", message="x"), wait=5)
+    backend = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="x"), wait=5
+    )
     # Even a pair that names it is no mail: it is left as it is.
     await records.claim_pair(DEFAULT_TENANT, "alice", "ops/x", backend.task_id)
     with pytest.raises(UnknownAgent):
-        await hub.send("ops/x", SendRequest(to="alice", message="mine"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="mine"), wait=0
+        )
     stored = await records.get(DEFAULT_TENANT, backend.task_id)
     assert stored is not None and stored.version == backend.version
 
@@ -1211,7 +1284,9 @@ async def test_a_send_with_nothing_open_to_a_non_agent_is_unknown(
 ) -> None:
     await enrol(service)
     with pytest.raises(UnknownAgent):
-        await hub.send("ops/x", SendRequest(to="alice", message="hello"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="hello"), wait=0
+        )
 
 
 async def test_a_by_the_way_send_with_nothing_open_is_a_new_message(
@@ -1219,10 +1294,16 @@ async def test_a_by_the_way_send_with_nothing_open_is_a_new_message(
 ) -> None:
     x, _ = await enrol(service)
     await enrol(service, "y")
-    first = await hub.send("ops/x", SendRequest(to="ops/y", message="q"), wait=0)
-    answer = await hub.send("ops/y", SendRequest(to="ops/x", message="a"), wait=0)
+    first = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="ops/y", message="q"), wait=0
+    )
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/y", SendRequest(to="ops/x", message="a"), wait=0
+    )
     assert answer.task_id == first.task_id and answer.state == TaskState.COMPLETED
-    btw = await hub.send("ops/y", SendRequest(to="ops/x", message="btw"), wait=0)
+    btw = await hub.send(
+        DEFAULT_TENANT, "ops/y", SendRequest(to="ops/x", message="btw"), wait=0
+    )
     assert btw.task_id != first.task_id
     assert btw.state == TaskState.SUBMITTED
     assert btw.box == x
@@ -1233,14 +1314,18 @@ async def test_a_self_asserted_caller_answers_like_a_member(hub: Hub, service) -
     # No member headers: the caller is whatever it says it is (Dr K accepts it).
     await enrol(service)
     asked = await mailed(hub, "q")
-    answer = await hub.send("ops/x", SendRequest(to="alice", message="ok"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="ok"), wait=0
+    )
     assert (answer.task_id, answer.state) == (asked.task_id, TaskState.COMPLETED)
 
 
 async def test_a_bare_name_answers_as_default_namespace(hub: Hub, service) -> None:
     await enrol(service, "z", "default")
     asked = await mailed(hub, "q", "z")
-    answer = await hub.send("default/z", SendRequest(to="alice", message="ok"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "default/z", SendRequest(to="alice", message="ok"), wait=0
+    )
     assert answer.task_id == asked.task_id
 
 
@@ -1269,6 +1354,7 @@ async def test_a_supersede_settles_the_context_for_the_new_send(
     await enrol(service)
     old = await mailed(hub, "first")
     new = await hub.send(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="ops/x", message="second", context_id=old.context_id),
         wait=0,
@@ -1283,8 +1369,12 @@ async def test_a_send_that_answers_never_also_supersedes(
 ) -> None:
     await enrol(service)
     await enrol(service, "y")
-    mine = await hub.send("ops/x", SendRequest(to="ops/y", message="q"), wait=0)
-    theirs = await hub.send("ops/y", SendRequest(to="ops/x", message="q2"), wait=0)
+    mine = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="ops/y", message="q"), wait=0
+    )
+    theirs = await hub.send(
+        DEFAULT_TENANT, "ops/y", SendRequest(to="ops/x", message="q2"), wait=0
+    )
     assert theirs.task_id == mine.task_id
     assert theirs.state == TaskState.COMPLETED
     assert await records.pair(DEFAULT_TENANT, "ops/y", "ops/x") is None
@@ -1295,8 +1385,8 @@ async def test_a_redelivered_send_does_not_supersede_itself(
 ) -> None:
     await enrol(service)
     request = SendRequest(to="ops/x", message="once")
-    first = await hub.accept("alice", request, task_id="tsk_aa")
-    again = await hub.accept("alice", request, task_id="tsk_aa")
+    first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id="tsk_aa")
+    again = await hub.accept(DEFAULT_TENANT, "alice", request, task_id="tsk_aa")
     assert again.record.task_id == first.record.task_id
     stored = await records.get(DEFAULT_TENANT, "tsk_aa")
     assert stored is not None and stored.state == TaskState.SUBMITTED
@@ -1306,7 +1396,7 @@ async def test_a_cancel_clears_the_pair(hub: Hub, records, service) -> None:
     await enrol(service)
     asked = await mailed(hub)
     assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == asked.task_id
-    await hub.cancel("alice", asked.task_id)
+    await hub.cancel(DEFAULT_TENANT, "alice", asked.task_id)
     assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") is None
 
 
@@ -1331,7 +1421,12 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
         "send_message", {"to": "ops/x", "message": "q", "wait_seconds": 0.05}
     )
     task_id = sent.structured_content["task_id"]
-    await hub.send("ops/x", SendRequest(to="anonymous", message="the answer"), wait=0)
+    await hub.send(
+        DEFAULT_TENANT,
+        "ops/x",
+        SendRequest(to="anonymous", message="the answer"),
+        wait=0,
+    )
     result = await app.server.call_tool("get_task", {"task_id": task_id})
     assert result.structured_content["state"] == "completed"
     assert result.structured_content["message"] == "the answer"
@@ -1345,7 +1440,9 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
             path="/agents/ops/x/a2a",
         )
         a2a_id = a2a.json()["result"]["task"]["id"]
-        await hub.send("ops/x", SendRequest(to="a2a", message="a2a answer"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "ops/x", SendRequest(to="a2a", message="a2a answer"), wait=0
+        )
         got = await rpc(http, "GetTask", {"id": a2a_id}, path="/agents/ops/x/a2a")
     task = got.json()["result"]
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
@@ -1355,12 +1452,16 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
 async def test_an_answer_wakes_a_waiting_sender(hub: Hub, records, service) -> None:
     await enrol(service)
     waiter = asyncio.ensure_future(
-        hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=ENDS)
+        hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=ENDS
+        )
     )
     async with asyncio.timeout(ENDS):
         while not await records.pair(DEFAULT_TENANT, "alice", "ops/x"):
             await asyncio.sleep(0.001)
-    await hub.send("ops/x", SendRequest(to="alice", message="ok"), wait=0)
+    await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="ok"), wait=0
+    )
     async with asyncio.timeout(ENDS):
         record = await waiter
     assert record.state == TaskState.COMPLETED
@@ -1393,7 +1494,9 @@ async def test_an_a2a_sender_waits_for_the_members_answer(engine) -> None:
         [one] = taken
         assert one["text"] == "ping"
         await mail.ack(DEFAULT_TENANT, key, token, [one["id"]])
-        await hub.send("ops/x", SendRequest(to="a2a", message="pong"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT, "ops/x", SendRequest(to="a2a", message="pong"), wait=0
+        )
         async with asyncio.timeout(ENDS):
             answer = await sent
     task = answer.json()["result"]["task"]
@@ -1411,8 +1514,8 @@ async def test_two_answers_race_to_one_completion(
     await enrol(service)
     asked = await mailed(hub)
     results = await asyncio.gather(
-        hub.send("ops/x", SendRequest(to="alice", message="a"), wait=0),
-        hub.send("ops/x", SendRequest(to="alice", message="b"), wait=0),
+        hub.send(DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="a"), wait=0),
+        hub.send(DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="b"), wait=0),
         return_exceptions=True,
     )
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
@@ -1431,7 +1534,7 @@ async def test_a_take_an_answer_and_an_expiry_end_in_one_state(
     asked = await mailed(hub)
     results = await asyncio.gather(
         mail.take(DEFAULT_TENANT, key, token),
-        hub.send("ops/x", SendRequest(to="alice", message="r"), wait=0),
+        hub.send(DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="r"), wait=0),
         docket.fire(expire_key(DEFAULT_TENANT, asked.task_id)),
         return_exceptions=True,
     )
@@ -1456,7 +1559,9 @@ async def test_an_answer_and_a_supersede_end_in_one_state(
     await enrol(service)
     old = await mailed(hub, "first")
     results = await asyncio.gather(
-        hub.send("ops/x", SendRequest(to="alice", message="ans"), wait=0),
+        hub.send(
+            DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="ans"), wait=0
+        ),
         mailed(hub, "second"),
         return_exceptions=True,
     )
@@ -1499,6 +1604,7 @@ async def test_a_send_refused_for_its_context_keeps_the_open_task(
     old = await mailed(hub, "first")
     with pytest.raises(ContextNotFound):
         await hub.send(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="ops/x", message="two", context_id="ctx_nobody"),
             wait=0,
@@ -1514,9 +1620,9 @@ async def test_a_redelivered_older_send_supersedes_nothing(
 ) -> None:
     await enrol(service)
     request = SendRequest(to="ops/x", message="one")
-    older = await hub.accept("alice", request, task_id="tsk_old")
+    older = await hub.accept(DEFAULT_TENANT, "alice", request, task_id="tsk_old")
     newer = await mailed(hub, "two")
-    again = await hub.accept("alice", request, task_id="tsk_old")
+    again = await hub.accept(DEFAULT_TENANT, "alice", request, task_id="tsk_old")
     assert again.record.task_id == older.record.task_id
     stored = await records.get(DEFAULT_TENANT, newer.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
@@ -1562,8 +1668,8 @@ async def test_a_redelivered_answer_returns_the_same_completed_task(
     await enrol(service)
     asked = await mailed(hub, "q")
     request = SendRequest(to="alice", message="done")
-    first = await hub.accept("ops/x", request, task_id="tsk_ans")
-    again = await hub.accept("ops/x", request, task_id="tsk_ans")
+    first = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
+    again = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
     assert first.record.task_id == again.record.task_id == asked.task_id
     assert again.record.state == TaskState.COMPLETED
     assert await records.get(DEFAULT_TENANT, "tsk_ans") is None
@@ -1594,7 +1700,9 @@ async def test_a_failed_arm_keeps_the_open_task(
     assert await records.pair(DEFAULT_TENANT, "alice", "ops/x") == old.task_id
     assert expire_key(DEFAULT_TENANT, old.task_id) not in docket.cancelled
     assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
-    assert len((await hub.list_tasks("alice", _query("ops/x"))).tasks) == 1
+    assert (
+        len((await hub.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))).tasks) == 1
+    )
 
 
 async def test_a_failed_post_ends_the_displaced_task_too(
@@ -1634,7 +1742,9 @@ async def test_a_failed_remember_does_not_fail_the_answer(
         raise ConnectionError("down")
 
     monkeypatch.setattr(records, "remember_answer", broken)
-    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="done"), wait=0
+    )
     assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
@@ -1660,7 +1770,9 @@ async def test_the_pair_and_answer_keys_expire(app, hub: Hub, service) -> None:
     asked = await mailed(hub, "q")
     pair = await seconds_left(app, pair_key(DEFAULT_TENANT, "alice", "ops/x"))
     assert 0 < pair <= ANSWER + 60
-    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="done"), wait=0
+    )
     assert answer.task_id == asked.task_id
     message_id = next(m.message_id for m in answer.messages if m.role == "agent")
     kept = await seconds_left(app, answer_key(DEFAULT_TENANT, message_id))
@@ -1679,7 +1791,7 @@ async def test_an_answer_is_remembered_past_dockets_redelivery_timeout(
     await enrol(service)
     asked = await mailed(hub, "q")
     request = SendRequest(to="alice", message="done")
-    first = await hub.accept("ops/x", request, task_id="tsk_late")
+    first = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_late")
     assert first.record.task_id == asked.task_id
     assert await seconds_left(app, answer_key(DEFAULT_TENANT, "msg_late")) > 301
 
@@ -1700,7 +1812,7 @@ async def test_a_new_mail_without_a_docket_refuses_before_writing(
     with pytest.raises(NoScheduler):
         await mailed(bare)
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
-    assert (await bare.list_tasks("alice", _query("ops/x"))).tasks == []
+    assert (await bare.list_tasks(DEFAULT_TENANT, "alice", _query("ops/x"))).tasks == []
 
 
 async def test_a_backend_send_without_a_docket_leaves_no_failed_task(
@@ -1709,8 +1821,12 @@ async def test_a_backend_send_without_a_docket_leaves_no_failed_task(
     from kubed.hotline.domain import NoScheduler
 
     with pytest.raises(NoScheduler):
-        await bare.send("alice", SendRequest(to="assistant", message="hi"), wait=0)
-    assert (await bare.list_tasks("alice", _query("assistant"))).tasks == []
+        await bare.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=0
+        )
+    assert (
+        await bare.list_tasks(DEFAULT_TENANT, "alice", _query("assistant"))
+    ).tasks == []
 
 
 async def test_a_follow_up_without_a_docket_keeps_the_open_task(
@@ -1745,7 +1861,9 @@ async def test_an_answer_without_a_docket_still_works(
 
     monkeypatch.setattr(hub._turns, "_docket", gone)
     monkeypatch.setattr(hub._mail._timers, "_docket", gone)
-    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    answer = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="done"), wait=0
+    )
     assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED
 
 
@@ -1755,7 +1873,9 @@ async def test_an_answer_without_a_docket_still_works(
 async def a_work_task(hub: Hub, service: Members) -> Any:
     """A mail task as the hub made it, moved by hand into the ``work`` tenant."""
     await join(service)
-    sent = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    sent = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
     return sent.model_copy(update={"tenant": "work"})
 
 

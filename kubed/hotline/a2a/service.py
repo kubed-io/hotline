@@ -149,6 +149,7 @@ async def frames(
     while record.state not in SETTLED:
         try:
             woken = await hub.wait(
+                caller.tenant,
                 caller.agent,
                 record.task_id,
                 after=record.version,
@@ -285,7 +286,7 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.agent, request, wait=wait, accepted=accepted
+                caller.tenant, caller.agent, request, wait=wait, accepted=accepted
             )
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)
@@ -320,7 +321,7 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.agent, request, wait=0, accepted=accepted
+                caller.tenant, caller.agent, request, wait=0, accepted=accepted
             )
             first = frames(
                 self._hub, caller, agent, record, history_length=history_length
@@ -339,7 +340,9 @@ class A2A:
             TaskNotFound: no such task, or it is another caller's or agent's.
         """
         history_length = _history(params.history_length)
-        record = await self._hub.get(caller.agent, params.id, agent=agent)
+        record = await self._hub.get(
+            caller.tenant, caller.agent, params.id, agent=agent
+        )
         return task_of(record, history_length=history_length)
 
     async def list_tasks(
@@ -363,6 +366,7 @@ class A2A:
                 tasks=[], next_page_token="", page_size=size, total_size=0
             )
         page = await self._hub.list_tasks(
+            caller.tenant,
             caller.agent,
             TaskQuery(
                 agent=canonical(agent),
@@ -397,7 +401,9 @@ class A2A:
             TaskNotFound: as ``get_task``; nothing is cancelled.
             TaskNotCancelable: it is already terminal.
         """
-        return task_of(await self._hub.cancel(caller.agent, params.id, agent=agent))
+        return task_of(
+            await self._hub.cancel(caller.tenant, caller.agent, params.id, agent=agent)
+        )
 
     async def subscribe_to_task(
         self, agent: str, caller: Caller, params: wire.SubscribeToTaskRequest
@@ -412,7 +418,9 @@ class A2A:
         """
         taken: str | None = None
         with refusals(lambda: taken):
-            record = await self._hub.get(caller.agent, params.id, agent=agent)
+            record = await self._hub.get(
+                caller.tenant, caller.agent, params.id, agent=agent
+            )
             if record.state in TERMINAL_STATES:
                 text = SETTLED_TASK.format(task_id=record.task_id, state=record.state)
                 raise A2AError(UNSUPPORTED_OPERATION, text)

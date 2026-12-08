@@ -351,6 +351,7 @@ def register(mcp: QuickMCP) -> None:
             key = request.path_params["member_key"]
             caller = await members.identify(tenant, key, _token(request))
             record = await hub.send(
+                tenant,
                 caller,
                 SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
                 wait=0,

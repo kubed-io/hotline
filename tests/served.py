@@ -21,7 +21,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.caller import ANONYMOUS
-from kubed.hotline.domain import TaskRecord
+from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord
 from kubed.hotline.hub import Hub
 from tests.mock_backends import OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
@@ -201,4 +201,4 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def stored(app: QuickMCP, task_id: str, caller: str = ANONYMOUS) -> TaskRecord:
     """``caller``'s task as ``app``'s hub reads it from the store."""
-    return await (await app.resolve(Hub)).get(caller, task_id)
+    return await (await app.resolve(Hub)).get(DEFAULT_TENANT, caller, task_id)

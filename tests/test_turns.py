@@ -24,8 +24,8 @@ async def test_enqueue_adds_the_turn_under_its_key(mcp) -> None:
     fake = FakeDocket()
     mcp.override(Docket, fake)
     turns = await mcp.resolve(Turns)
-    assert await turns.enqueue("tsk_1", 2) == "turn:tsk_1:2"
-    assert fake.added == [("turn:tsk_1:2", ("tsk_1", 2))]
+    assert await turns.enqueue(DEFAULT_TENANT, "tsk_1", 2) == "t:default:turn:tsk_1:2"
+    assert fake.added == [("t:default:turn:tsk_1:2", (DEFAULT_TENANT, "tsk_1", 2))]
 
 
 async def test_cancel_cancels_the_key(mcp) -> None:

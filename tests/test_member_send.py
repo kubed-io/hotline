@@ -56,7 +56,7 @@ def creds(joined: Any, **more: str) -> dict[str, str]:
 
 async def callers(app, to: str = "ops/y") -> list[str]:
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks("ops/x", TaskQuery(agent=to))
+    page = await hub.list_tasks(DEFAULT_TENANT, "ops/x", TaskQuery(agent=to))
     return [t.caller for t in page.tasks]
 
 
@@ -64,7 +64,7 @@ async def every_caller(app) -> list[str]:
     store = await app.resolve(Hub)
     seen: list[str] = []
     for who in ("ops/x", "anonymous", "someone-else"):
-        page = await store.list_tasks(who, TaskQuery(agent="ops/y"))
+        page = await store.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         seen += [t.caller for t in page.tasks]
     return seen
 
@@ -213,7 +213,9 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
             out = (await client.call_tool("send_message", args)).structured_content
     hub = await app.resolve(Hub)
     for who in ("ops/x", "anonymous", "someone-else"):
-        for t in (await hub.list_tasks(who, TaskQuery(agent="ops/y"))).tasks:
+        for t in (
+            await hub.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
+        ).tasks:
             if t.task_id == out["task_id"]:
                 return t.caller
     raise AssertionError("no such task")

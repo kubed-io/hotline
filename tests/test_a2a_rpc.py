@@ -93,12 +93,14 @@ async def sent(
 ) -> TaskRecord:
     """A task the hub ran to its end with the backend's next result."""
     request = SendRequest(to=to, message="hi", **fields)
-    return await hub.send(caller, request, wait=WAIT)
+    return await hub.send(DEFAULT_TENANT, caller, request, wait=WAIT)
 
 
 async def accepted(hub: Hub, caller: str = "a2a", to: str = "assistant") -> TaskRecord:
     """A submitted task, its turn queued and not run."""
-    return (await hub.accept(caller, SendRequest(to=to, message="hi"))).record
+    return (
+        await hub.accept(DEFAULT_TENANT, caller, SendRequest(to=to, message="hi"))
+    ).record
 
 
 # --- The envelope (A2A-3, A2A-4, A2A-7) ---
@@ -219,7 +221,7 @@ async def test_no_version_is_refused_before_anything_runs(
     }
     assert scripted.sent == []
     assert docket.added == []
-    page = await hub.list_tasks("a2a", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, "a2a", TaskQuery(agent="assistant"))
     assert page.tasks == []
 
 
@@ -562,7 +564,7 @@ async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:
 
 async def test_cancel_task(http, hub, docket, records) -> None:
     record = await accepted(hub)
-    key = turn_key(record.task_id, 1)
+    key = turn_key(DEFAULT_TENANT, record.task_id, 1)
     await records.update(
         DEFAULT_TENANT,
         record.task_id,

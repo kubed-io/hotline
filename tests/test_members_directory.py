@@ -287,7 +287,9 @@ async def test_the_default_agent_still_counts_configured_agents_only(
 
 async def test_a_send_to_a_member_is_mail_not_a_refusal(app, hub: Hub, service) -> None:
     joined = await join(service)
-    accepted = await hub.accept("alice", SendRequest(to="ops/x", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi")
+    )
     assert accepted.mail
     assert accepted.record.box == joined.member_key
     records = await app.resolve(TaskRecords)

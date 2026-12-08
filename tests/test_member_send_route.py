@@ -10,7 +10,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from kubed.hotline.domain import TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.hub import Hub
 
 pytestmark = pytest.mark.unit
@@ -68,7 +68,7 @@ async def test_a_send_answers_the_open_task(web, hub: Hub) -> None:
     assert reply.status_code == 200
     assert reply.headers["cache-control"] == NO_STORE
     assert reply.json() == {"task_id": opened["task_id"], "state": "completed"}
-    record = await hub.get("ops/a", opened["task_id"])
+    record = await hub.get(DEFAULT_TENANT, "ops/a", opened["task_id"])
     assert record.state == TaskState.COMPLETED
     assert record.caller == "ops/a"
 
@@ -106,7 +106,7 @@ async def test_a_busy_conversation_is_a_409_context_busy(web, hub: Hub) -> None:
     a = await join(web, "a")
     first = await send(web, a, {"to": "assistant", "text": "one"})
     assert first.status_code == 200, first.text
-    held = await hub.get("ops/a", first.json()["task_id"])
+    held = await hub.get(DEFAULT_TENANT, "ops/a", first.json()["task_id"])
     reply = await send(
         web, a, {"to": "assistant", "text": "two", "context_id": held.context_id}
     )

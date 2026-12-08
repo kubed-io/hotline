@@ -29,7 +29,7 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
-from kubed.hotline.domain import TaskQuery, TaskRecord, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, said, status_of
@@ -51,9 +51,9 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
     seen: list[tuple[str, int]] = []
     real = Turns.enqueue
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         seen.append((task_id, number))
-        return await real(self, task_id, number)
+        return await real(self, tenant, task_id, number)
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     return seen
@@ -65,7 +65,9 @@ async def only_task(app: QuickMCP, agent: str) -> TaskRecord:
     found: list[TaskRecord] = []
 
     async def listed() -> bool:
-        found[:] = (await hub.list_tasks(ANONYMOUS, TaskQuery(agent=agent))).tasks
+        found[:] = (
+            await hub.list_tasks(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent=agent))
+        ).tasks
         return bool(found)
 
     await until(listed, timeout=ENDS)

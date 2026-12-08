@@ -207,12 +207,16 @@ async def deliver(
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 try:
                     a = await hub.accept(
-                        caller.agent, request, task_id=request_id, scope=caller.agents
+                        caller.tenant,
+                        caller.agent,
+                        request,
+                        task_id=request_id,
+                        scope=caller.agents,
                     )
                     accepted(a.record)
                     if not a.mail:
                         record = await hub.run_turn(
-                            a.record.task_id, a.turn, runner=runner
+                            a.record.tenant, a.record.task_id, a.turn, runner=runner
                         )
                 except anyio.get_cancelled_exc_class():
                     # An answer's task is the one it names; a new task's is the
@@ -221,6 +225,7 @@ async def deliver(
                     with anyio.CancelScope(shield=True):
                         await _abandon(
                             hub,
+                            caller.tenant,
                             request.task_id or request_id,
                             runner,
                             message_id_for(request_id),
@@ -236,6 +241,7 @@ async def deliver(
                 while record.state == TaskState.WORKING:
                     try:
                         record = await hub.wait(
+                            caller.tenant,
                             caller.agent,
                             record.task_id,
                             after=record.version,
@@ -252,6 +258,7 @@ async def deliver(
             return TaskView.of(record, via=via)
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
             record = await hub.send(
+                caller.tenant,
                 caller.agent,
                 request,
                 wait=wait_seconds,
@@ -271,11 +278,13 @@ def _answer(record: TaskRecord, via: str) -> TaskView:
     return view
 
 
-async def _abandon(hub: Hub, task_id: str, runner: str, message_id: str) -> None:
+async def _abandon(
+    hub: Hub, tenant: str, task_id: str, runner: str, message_id: str
+) -> None:
     """``Hub.abandon``, best effort: a failure is logged, redacted, and never
     replaces the cancellation that called it."""
     try:
-        await hub.abandon(task_id, runner, message_id=message_id)
+        await hub.abandon(tenant, task_id, runner, message_id=message_id)
     except Exception as failed:  # noqa: BLE001 - the cancellation goes on regardless
         trace = redact("".join(traceback.format_exception(failed)))
         log.warning(
@@ -407,15 +416,16 @@ async def get_task(
     or cancel it."""
     with refusals():
         if cancel:
-            record = await hub.cancel(caller.agent, task_id)
+            record = await hub.cancel(caller.tenant, caller.agent, task_id)
         else:
-            record = await hub.get(caller.agent, task_id)
+            record = await hub.get(caller.tenant, caller.agent, task_id)
             if wait_seconds:
                 # After the version read here, so a change in between is not missed.
                 # The bus closing (the server stopping) leaves the task as read, as
                 # a wait that runs out does.
                 with suppress(WatchStopped):
                     record = await hub.wait(
+                        caller.tenant,
                         caller.agent,
                         task_id,
                         after=record.version,

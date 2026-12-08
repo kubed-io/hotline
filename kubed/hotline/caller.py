@@ -112,12 +112,20 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
 
 
 def _process_tenant() -> str:
-    """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``
-    when it is a slug, else ``default``. Never read where a request exists."""
-    try:
-        return tenant_slug((os.environ.get("HOTLINE_TENANT") or "").strip())
-    except InvalidRequest:
+    """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``,
+    else ``default`` when it is unset or blank. One that is set and no slug is
+    refused, naming the variable and never quoting it: a mistyped tenant must not
+    quietly be ``default``. Never read where a request exists."""
+    named = (os.environ.get("HOTLINE_TENANT") or "").strip()
+    if not named:
         return DEFAULT_TENANT
+    try:
+        return tenant_slug(named)
+    except InvalidRequest:
+        raise InvalidRequest(
+            "HOTLINE_TENANT must be a slug: lowercase letters, digits and hyphens, "
+            "at most 64 characters."
+        ) from None
 
 
 def tenant_of(

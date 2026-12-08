@@ -83,7 +83,7 @@ def task_in(answer: httpx2.Response) -> dict[str, Any]:
 
 
 async def tasks_of(hub: Hub) -> list[str]:
-    page = await hub.list_tasks("a2a", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, "a2a", TaskQuery(agent="assistant"))
     return [r.task_id for r in page.tasks]
 
 
@@ -314,7 +314,7 @@ async def test_a_hung_up_answer_reads_as_finished(
     with monkeypatch.context() as patch:
         reached = hung_up(patch, hub)
         answer = SendRequest(to="assistant", task_id=first["id"], decision="approve")
-        send = asyncio.ensure_future(hub.send("a2a", answer, wait=0))
+        send = asyncio.ensure_future(hub.send(DEFAULT_TENANT, "a2a", answer, wait=0))
         await hang_up(send, reached)
     stored = await records.get(DEFAULT_TENANT, first["id"])
     assert stored is not None and stored.state == TaskState.CANCELLED

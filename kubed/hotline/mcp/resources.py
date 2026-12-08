@@ -51,7 +51,7 @@ async def task(
     """The caller's task record, without its backend state. Not found for anyone
     else, as FastMCP's own not-found is: ``INVALID_PARAMS``, with the URI."""
     try:
-        record = await hub.get(caller.agent, task_id)
+        record = await hub.get(caller.tenant, caller.agent, task_id)
     except TaskNotFound as missing:
         uri = TASK_URI.format(task_id=task_id)
         raise MCPError(INVALID_PARAMS, str(missing), data={"uri": uri}) from None

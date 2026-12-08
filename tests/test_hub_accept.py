@@ -118,7 +118,9 @@ async def test_clamp_wait(hub) -> None:
 
 
 async def test_a_new_task_is_submitted_with_its_message(hub, records) -> None:
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hello"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hello")
+    )
     assert isinstance(accepted, Accepted)
     assert accepted.turn == 1
     record = accepted.record
@@ -140,7 +142,7 @@ async def test_a_new_task_is_submitted_with_its_message(hub, records) -> None:
 async def test_a_carried_id_names_the_task_and_its_message(hub) -> None:
     tid = carried()
     accepted = await hub.accept(
-        "alice", SendRequest(to="assistant", message="hi"), task_id=tid
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), task_id=tid
     )
     assert accepted.record.task_id == tid
     assert accepted.record.messages[0].message_id == message_id_for(tid)
@@ -159,7 +161,9 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
         ),
     )
     accepted = await hub.accept(
-        "alice", SendRequest(to="assistant", message="more", context_id="ctx_1")
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="more", context_id="ctx_1"),
     )
     assert accepted.record.context_id == "ctx_1"
     assert accepted.record.backend_state == {"cursor": "resp_1"}
@@ -176,7 +180,9 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
 
 async def test_an_unknown_agent_is_refused(hub) -> None:
     with pytest.raises(UnknownAgent) as refused:
-        await hub.accept("alice", SendRequest(to="nobody", message="hi"))
+        await hub.accept(
+            DEFAULT_TENANT, "alice", SendRequest(to="nobody", message="hi")
+        )
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
         "Call list_agents to inspect."
@@ -186,6 +192,7 @@ async def test_an_unknown_agent_is_refused(hub) -> None:
 async def test_accept_is_scoped(hub, records) -> None:
     with pytest.raises(UnknownAgent) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", message="hi"),
             scope=Selection.parse("other"),
@@ -194,18 +201,22 @@ async def test_accept_is_scoped(hub, records) -> None:
         "Unknown agent 'assistant'. Available agents in this session's "
         "Hotline-Agents selection: none. Call list_agents to inspect."
     )
-    assert (await hub.list_tasks("alice", TaskQuery(agent="assistant"))).tasks == []
+    assert (
+        await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
+    ).tasks == []
 
 
 async def test_an_offline_agent_is_refused(hub) -> None:
     with pytest.raises(AgentOffline) as refused:
-        await hub.accept("alice", SendRequest(to="reviewer", message="hi"))
+        await hub.accept(
+            DEFAULT_TENANT, "alice", SendRequest(to="reviewer", message="hi")
+        )
     assert str(refused.value) == "Agent 'reviewer' is currently offline."
 
 
 async def test_neither_message_nor_decision_is_refused(hub) -> None:
     with pytest.raises(InvalidRequest) as refused:
-        await hub.accept("alice", SendRequest(to="assistant"))
+        await hub.accept(DEFAULT_TENANT, "alice", SendRequest(to="assistant"))
     assert str(refused.value) == (
         "send_message needs a message, or a decision with task_id."
     )
@@ -213,7 +224,9 @@ async def test_neither_message_nor_decision_is_refused(hub) -> None:
 
 async def test_a_decision_without_a_task_is_refused(hub) -> None:
     with pytest.raises(InvalidRequest) as refused:
-        await hub.accept("alice", SendRequest(to="assistant", decision="approve"))
+        await hub.accept(
+            DEFAULT_TENANT, "alice", SendRequest(to="assistant", decision="approve")
+        )
     assert str(refused.value) == (
         "decision requires task_id for an input_required approval task."
     )
@@ -230,6 +243,7 @@ async def test_another_callers_or_agents_task_is_not_found(
     )
     with pytest.raises(TaskNotFound) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -239,7 +253,9 @@ async def test_another_callers_or_agents_task_is_not_found(
 async def test_a_missing_task_is_not_found(hub) -> None:
     with pytest.raises(TaskNotFound) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", task_id="tsk_x", message="hi")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", task_id="tsk_x", message="hi"),
         )
     assert str(refused.value) == "Task 'tsk_x' not found."
 
@@ -251,6 +267,7 @@ async def test_a_terminal_or_working_task_takes_no_input(
     await records.create(task(state=now))
     with pytest.raises(TaskNotAcceptingInput) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -267,6 +284,7 @@ async def test_a_message_to_a_finished_task_is_task_terminal(
     await records.create(task(state=now))
     with pytest.raises(TaskTerminal) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -281,6 +299,7 @@ async def test_a_message_to_a_working_task_is_not_terminal(hub, records) -> None
     await records.create(task(state=TaskState.WORKING))
     with pytest.raises(TaskNotAcceptingInput) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -293,7 +312,9 @@ async def test_input_required_needs_a_decision(hub, records) -> None:
     )
     with pytest.raises(DecisionRequired) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", task_id="tsk_x", message="hi")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", task_id="tsk_x", message="hi"),
         )
     assert str(refused.value) == (
         "Task 'tsk_x' is waiting on input call-1: answer it with decision."
@@ -306,6 +327,7 @@ async def test_two_pending_inputs_need_an_input_id(hub, records) -> None:
     )
     with pytest.raises(InvalidRequest) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -320,6 +342,7 @@ async def test_an_input_id_that_isnt_pending_is_refused(hub, records) -> None:
     )
     with pytest.raises(InvalidRequest) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(
                 to="assistant", task_id="tsk_x", decision="reject", input_id="call-9"
@@ -333,7 +356,9 @@ async def test_an_input_id_that_isnt_pending_is_refused(hub, records) -> None:
 async def test_a_missing_context_is_refused(hub) -> None:
     with pytest.raises(ContextNotFound) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi", context_id="ctx_9")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi", context_id="ctx_9"),
         )
     assert str(refused.value) == (
         "Context 'ctx_9' not found for agent 'assistant'; "
@@ -348,6 +373,7 @@ async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
     """Dr K on PR #39: refused as a missing task before the store is asked."""
     with pytest.raises(TaskNotFound) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id=task_id, decision="approve"),
         )
@@ -362,7 +388,9 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
     """As a missing conversation, before the store is asked."""
     with pytest.raises(ContextNotFound) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi", context_id=context_id)
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi", context_id=context_id),
         )
     assert str(refused.value) == (
         f"Context '{context_id}' not found for agent 'assistant'; "
@@ -382,7 +410,9 @@ async def test_a_busy_context_is_refused(hub, records) -> None:
     )
     with pytest.raises(ContextBusy) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi", context_id="ctx_1")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
         )
     assert str(refused.value) == (
         "Context 'ctx_1' is busy with task 'tsk_x' (working); poll or answer it first."
@@ -401,6 +431,7 @@ async def test_an_answer_makes_the_task_working_with_its_decision(hub, records) 
         )
     )
     accepted = await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(
             to="assistant", task_id="tsk_x", decision="approve", message="go ahead"
@@ -425,6 +456,7 @@ async def test_an_answer_without_a_message_carries_only_the_decision(
         task(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1", "call-2"))
     )
     accepted = await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(
             to="assistant", task_id="tsk_x", decision="reject", input_id="call-2"
@@ -456,6 +488,7 @@ async def test_an_answer_that_finds_the_task_moved_on_is_refused(
     monkeypatch.setattr(records, "update", cancelled_first)
     with pytest.raises(TaskNotAcceptingInput, match="is cancelled and takes no input"):
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )
@@ -469,8 +502,8 @@ async def test_a_redelivered_new_task_returns_the_record_unchanged(
 ) -> None:
     tid = carried()
     request = SendRequest(to="assistant", message="hello")
-    first = await hub.accept("alice", request, task_id=tid)
-    second = await hub.accept("alice", request, task_id=tid)
+    first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=tid)
+    second = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=tid)
     assert second == first
     assert (second.turn, second.record.version) == (1, first.record.version)
     page = await records.list(
@@ -483,10 +516,15 @@ async def test_a_redelivered_new_task_returns_the_record_unchanged(
 
 async def test_a_redelivered_new_task_of_another_caller_is_not_found(hub) -> None:
     tid = carried()
-    await hub.accept("bob", SendRequest(to="assistant", message="hi"), task_id=tid)
+    await hub.accept(
+        DEFAULT_TENANT, "bob", SendRequest(to="assistant", message="hi"), task_id=tid
+    )
     with pytest.raises(TaskNotFound, match=f"Task '{tid}' not found."):
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi"), task_id=tid
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi"),
+            task_id=tid,
         )
 
 
@@ -496,9 +534,9 @@ async def test_a_redelivered_answer_is_found_by_its_message(hub, records) -> Non
     )
     request = SendRequest(to="assistant", task_id="tsk_x", decision="approve")
     rid = carried()
-    first = await hub.accept("alice", request, task_id=rid)
+    first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=rid)
     assert first.record.state == TaskState.WORKING
-    second = await hub.accept("alice", request, task_id=rid)
+    second = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=rid)
     assert second.turn == 2
     assert second.record == first.record
     assert first.record.messages[-1].message_id == message_id_for(rid)
@@ -517,7 +555,9 @@ async def test_accept_retries_a_store_conflict_on_create(
         return await real(record)
 
     monkeypatch.setattr(records, "create", flaky)
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
+    )
     assert len(calls) == 2
     assert await records.get(DEFAULT_TENANT, accepted.record.task_id) == accepted.record
 
@@ -539,7 +579,9 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
     results = await asyncio.gather(
         *(
             hub.accept(
-                "alice", SendRequest(to="assistant", message=m, context_id="ctx_1")
+                DEFAULT_TENANT,
+                "alice",
+                SendRequest(to="assistant", message=m, context_id="ctx_1"),
             )
             for m in ("a", "b")
         ),
@@ -572,7 +614,9 @@ async def test_a_claim_without_its_task_is_busy_within_the_grace(hub, records) -
     )
     with pytest.raises(ContextBusy) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi", context_id="ctx_1")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
         )
     assert str(refused.value) == (
         "Context 'ctx_1' is busy with task 'tsk_gone' (submitted); "
@@ -589,7 +633,9 @@ async def test_a_claim_without_its_task_is_free_after_the_grace(hub, records) ->
         ContextRecord(latest_task_id="tsk_gone", updated_at=ago(11)),
     )
     accepted = await hub.accept(
-        "alice", SendRequest(to="assistant", message="hi", context_id="ctx_1")
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="hi", context_id="ctx_1"),
     )
     assert accepted.turn == 1
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
@@ -608,6 +654,7 @@ async def test_a_redelivery_whose_create_died_after_its_claim_is_accepted(
         ContextRecord(latest_task_id=tid, updated_at=utc_now()),
     )
     accepted = await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="assistant", message="hi", context_id="ctx_1"),
         task_id=tid,
@@ -621,13 +668,13 @@ async def test_a_redelivery_whose_create_died_after_its_claim_is_accepted(
 
 async def test_get_and_wait_refuse_another_callers_task(hub, records) -> None:
     await records.create(task(caller="bob"))
-    assert (await hub.get("bob", "tsk_x")).caller == "bob"
+    assert (await hub.get(DEFAULT_TENANT, "bob", "tsk_x")).caller == "bob"
     with pytest.raises(TaskNotFound, match=r"^Task 'tsk_x' not found\.$"):
-        await hub.get("alice", "tsk_x")
+        await hub.get(DEFAULT_TENANT, "alice", "tsk_x")
     with pytest.raises(TaskNotFound, match=r"^Task 'tsk_x' not found\.$"):
-        await hub.wait("alice", "tsk_x", timeout=5)
+        await hub.wait(DEFAULT_TENANT, "alice", "tsk_x", timeout=5)
     with pytest.raises(TaskNotFound, match=r"^Task 'tsk_missing' not found\.$"):
-        await hub.get("alice", "tsk_missing")
+        await hub.get(DEFAULT_TENANT, "alice", "tsk_missing")
 
 
 async def test_every_id_kubed_mcps_store_would_refuse_is_not_found(hub, asked) -> None:
@@ -642,7 +689,7 @@ async def test_every_id_kubed_mcps_store_would_refuse_is_not_found(hub, asked) -
     for c in refused:
         task_id = f"tsk{c}x"
         with pytest.raises(TaskNotFound) as missing:
-            await hub.get("alice", task_id)
+            await hub.get(DEFAULT_TENANT, "alice", task_id)
         assert str(missing.value) == f"Task '{task_id}' not found."
     assert asked == []
 
@@ -650,7 +697,7 @@ async def test_every_id_kubed_mcps_store_would_refuse_is_not_found(hub, asked) -
 async def test_wait_returns_on_a_change(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
     start = time.monotonic()
-    waiter = asyncio.create_task(hub.wait("alice", "tsk_x", timeout=5))
+    waiter = asyncio.create_task(hub.wait(DEFAULT_TENANT, "alice", "tsk_x", timeout=5))
     try:
         await asyncio.sleep(0.2)
         await records.progress(DEFAULT_TENANT, "tsk_x", "half")
@@ -665,7 +712,7 @@ async def test_wait_after_a_version_it_has_seen_returns_at_once(hub, records) ->
     await records.create(task(state=TaskState.WORKING))
     await records.progress(DEFAULT_TENANT, "tsk_x", "half")
     start = time.monotonic()
-    got = await hub.wait("alice", "tsk_x", after=0, timeout=5)
+    got = await hub.wait(DEFAULT_TENANT, "alice", "tsk_x", after=0, timeout=5)
     assert got.version == 1
     assert time.monotonic() - start < 0.5
 
@@ -674,7 +721,7 @@ async def test_list_tasks_is_the_records_list(hub, records) -> None:
     await records.create(task(task_id="tsk_a"))
     await records.create(task(task_id="tsk_b", caller="bob"))
     query = TaskQuery(agent="assistant")
-    page = await hub.list_tasks("alice", query)
+    page = await hub.list_tasks(DEFAULT_TENANT, "alice", query)
     assert page == await records.list(DEFAULT_TENANT, "alice", query)
     assert [t.task_id for t in page.tasks] == ["tsk_a"]
 
@@ -684,7 +731,7 @@ async def test_list_tasks_is_the_records_list(hub, records) -> None:
 
 async def test_require_comes_before_the_request_checks(hub) -> None:
     with pytest.raises(UnknownAgent, match=r"^Unknown agent 'nobody'\."):
-        await hub.accept("alice", SendRequest(to="nobody"))
+        await hub.accept(DEFAULT_TENANT, "alice", SendRequest(to="nobody"))
 
 
 async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
@@ -692,7 +739,7 @@ async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
 ) -> None:
     tid = carried()
     first = await hub.accept(
-        "alice", SendRequest(to="assistant", message="hi"), task_id=tid
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), task_id=tid
     )
     c = first.record.context_id
     newer = task(task_id="tsk_newer", context_id=c, state=TaskState.WORKING)
@@ -702,7 +749,10 @@ async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
     )
     assert claimed
     again = await hub.accept(
-        "alice", SendRequest(to="assistant", message="hi", context_id=c), task_id=tid
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="hi", context_id=c),
+        task_id=tid,
     )
     assert again == first
     assert again.turn == 1
@@ -733,7 +783,9 @@ async def test_a_lost_claim_whose_recheck_passes_is_busy(
     monkeypatch.setattr(records, "claim_context", lose_once)
     with pytest.raises(ContextBusy) as refused:
         await hub.accept(
-            "alice", SendRequest(to="assistant", message="hi", context_id="ctx_1")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
         )
     assert str(refused.value) == (
         "Context 'ctx_1' is busy with task 'tsk_old' (submitted); "
@@ -766,6 +818,7 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     monkeypatch.setattr(records, "update", replaced_first)
     with pytest.raises(InvalidRequest) as refused:
         await hub.accept(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
         )

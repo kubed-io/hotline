@@ -54,9 +54,10 @@ def carried() -> str:
 
 async def run(hub: Hub, task_id: str, number: int = 1, **kwargs: Any) -> TaskRecord:
     return await hub.run_turn(
+        DEFAULT_TENANT,
         task_id,
         number,
-        runner=kwargs.pop("runner", turn_key(task_id, number)),
+        runner=kwargs.pop("runner", turn_key(DEFAULT_TENANT, task_id, number)),
         **kwargs,
     )
 
@@ -106,6 +107,7 @@ async def test_the_context_is_written_before_the_result_is_applied(
     assert done.state == TaskState.COMPLETED
     # A send right after the turn continues from the new cursor.
     follow = await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="assistant", message="more", context_id=record.context_id),
     )
@@ -121,6 +123,7 @@ async def test_pending_inputs_are_replaced(hub, records, scripted) -> None:
     first = await run(hub, record.task_id)
     assert [p.input_id for p in first.pending_inputs] == ["a", "b"]
     answer = await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(
             to="assistant", task_id=record.task_id, decision="approve", input_id="a"
@@ -192,7 +195,7 @@ async def test_a_redelivered_turn_after_its_send_fails_without_resending(
             update={
                 "state": TaskState.WORKING,
                 "turn": 1,
-                "runner_key": turn_key(tid, 1),
+                "runner_key": turn_key(DEFAULT_TENANT, tid, 1),
                 "backend_state": {"sent_turn": 1},
             }
         ),
@@ -219,18 +222,18 @@ async def test_a_redelivered_answer_after_its_send_fails_without_resending(
     request_id = carried()
     request = SendRequest(to="assistant", task_id=tid, decision="approve")
     runner = "mcp:" + request_id
-    first = await hub.accept("alice", request, task_id=request_id)
+    first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=request_id)
     assert first.turn == 2
     scripted.raises = Crash()
     with pytest.raises(Crash):
-        await hub.run_turn(tid, first.turn, runner=runner)
+        await hub.run_turn(DEFAULT_TENANT, tid, first.turn, runner=runner)
     assert scripted.answered == [("call-1", True, None)]
 
-    again = await hub.accept("alice", request, task_id=request_id)
+    again = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=request_id)
     assert again.turn == 2
     assert again.record.state == TaskState.WORKING
     scripted.raises = None
-    done = await hub.run_turn(tid, again.turn, runner=runner)
+    done = await hub.run_turn(DEFAULT_TENANT, tid, again.turn, runner=runner)
     assert done.state == TaskState.FAILED
     assert done.status_message == "interrupted by a restart; send again"
     assert done.runner_key is None
@@ -295,7 +298,7 @@ async def test_a_turn_not_yet_sent_is_sent(hub, records, scripted) -> None:
             update={
                 "state": TaskState.WORKING,
                 "turn": 2,
-                "runner_key": turn_key(tid, 2),
+                "runner_key": turn_key(DEFAULT_TENANT, tid, 2),
                 "messages": [*old.messages, agent_message("?"), answer],
                 "backend_state": {"sent_turn": 1},
             }
@@ -321,8 +324,8 @@ async def test_two_runners_one_send(hub, records, scripted, racy) -> None:
     scripted.results = [completed(), completed()]
     record = await new_task(hub)
     await asyncio.gather(
-        hub.run_turn(record.task_id, 1, runner="a"),
-        hub.run_turn(record.task_id, 1, runner="b"),
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner="a"),
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner="b"),
     )
     assert len(scripted.sent) == 1
     stored = await records.get(DEFAULT_TENANT, record.task_id)
@@ -353,8 +356,8 @@ async def test_two_runners_with_one_key_one_send(
 
     monkeypatch.setattr(records, "update", update)
     await asyncio.gather(
-        hub.run_turn(record.task_id, 1, runner="a"),
-        hub.run_turn(record.task_id, 1, runner="a"),
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner="a"),
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner="a"),
     )
     assert len(scripted.sent) == 1
     stored = await records.get(DEFAULT_TENANT, record.task_id)
@@ -539,6 +542,7 @@ async def test_an_unknown_input_fails_the_turn(hub, records, scripted) -> None:
     record = await new_task(hub)
     await run(hub, record.task_id)
     await hub.accept(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="assistant", task_id=record.task_id, decision="reject"),
     )
@@ -703,9 +707,9 @@ async def test_a_raising_progress_callback_is_logged(
 
 async def test_start_queues_the_turn_under_its_key(hub, docket) -> None:
     record = await new_task(hub)
-    key = await hub.start(record.task_id, 1)
-    assert key == turn_key(record.task_id, 1)
-    assert docket.added == [(key, (record.task_id, 1))]
+    key = await hub.start(DEFAULT_TENANT, record.task_id, 1)
+    assert key == turn_key(DEFAULT_TENANT, record.task_id, 1)
+    assert docket.added == [(key, (DEFAULT_TENANT, record.task_id, 1))]
 
 
 async def test_send_returns_a_working_task_after_the_wait(
@@ -715,7 +719,7 @@ async def test_send_returns_a_working_task_after_the_wait(
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
     record = await hub.send(
-        "alice", SendRequest(to="assistant", message="hello"), wait=0.05
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hello"), wait=0.05
     )
     assert record.state == TaskState.WORKING
     scripted.gate.set()
@@ -730,6 +734,7 @@ async def test_send_returns_the_message_in_time(hub, scripted, docket) -> None:
     asyncio.get_running_loop().call_later(0.05, scripted.gate.set)
     seen: list[str] = []
     record = await hub.send(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="assistant", message="hello"),
         wait=5,
@@ -738,7 +743,12 @@ async def test_send_returns_the_message_in_time(hub, scripted, docket) -> None:
     assert record.state == TaskState.COMPLETED
     assert record.messages[-1].parts == [TextPart(text="hi there")]
     assert seen == [record.task_id]
-    assert docket.added == [(turn_key(record.task_id, 1), (record.task_id, 1))]
+    assert docket.added == [
+        (
+            turn_key(DEFAULT_TENANT, record.task_id, 1),
+            (DEFAULT_TENANT, record.task_id, 1),
+        )
+    ]
 
 
 async def test_a_send_on_a_closed_bus_returns_the_task_as_it_is(
@@ -752,7 +762,10 @@ async def test_a_send_on_a_closed_bus_returns_the_task_as_it_is(
     with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
         async with asyncio.timeout(ENDS):
             record = await hub.send(
-                "alice", SendRequest(to="assistant", message="hello"), wait=ENDS
+                DEFAULT_TENANT,
+                "alice",
+                SendRequest(to="assistant", message="hello"),
+                wait=ENDS,
             )
     assert record.state == TaskState.SUBMITTED
     warned = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -786,6 +799,7 @@ async def test_a_turn_that_cant_be_queued_fails_its_task(
     seen: list[TaskRecord] = []
     with pytest.raises(QueueDown):
         await hub.send(
+            DEFAULT_TENANT,
             "alice",
             SendRequest(to="assistant", message="hello"),
             wait=0,
@@ -798,6 +812,7 @@ async def test_a_turn_that_cant_be_queued_fails_its_task(
     assert stored.runner_key is None
     monkeypatch.setattr(docket, "add", real_add)
     again = await hub.send(
+        DEFAULT_TENANT,
         "alice",
         SendRequest(to="assistant", message="again", context_id=stored.context_id),
         wait=0,
@@ -820,7 +835,12 @@ async def test_a_failed_queue_raises_its_own_error_when_the_store_fails_too(
         caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"),
         pytest.raises(QueueDown),
     ):
-        await hub.send("alice", SendRequest(to="assistant", message="hello"), wait=0)
+        await hub.send(
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", message="hello"),
+            wait=0,
+        )
     assert "RuntimeError: redis://***@store.example.com" in caplog.text
     assert "u:p@" not in caplog.text
 
@@ -837,7 +857,9 @@ async def test_a_stale_runner_never_reclaims_an_answered_task(
     tid = record.task_id
     await run(hub, tid)
     answered = await hub.accept(
-        "alice", SendRequest(to="assistant", task_id=tid, decision="approve")
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", task_id=tid, decision="approve"),
     )
     stale = await run(hub, tid, 1)
     assert stale == answered.record

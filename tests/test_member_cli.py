@@ -542,7 +542,9 @@ def send(setup: Setup, docket: Any, to: str, text: str) -> str:
     async def go() -> str:
         setup.app.override(Docket, docket)
         hub = await setup.app.resolve(Hub)
-        record = await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+        record = await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to=to, message=text), wait=0
+        )
         return record.task_id
 
     return setup.loop.call(go())
@@ -665,7 +667,11 @@ def test_take_and_ack_in_direct_mode_over_redis(capsys, own_prefix) -> None:
     async def send_two() -> list[str]:
         hub = await app.resolve(Hub)
         return [
-            (await hub.send("alice", SendRequest(to="ns/a", message=t), wait=0)).task_id
+            (
+                await hub.send(
+                    DEFAULT_TENANT, "alice", SendRequest(to="ns/a", message=t), wait=0
+                )
+            ).task_id
             for t in ("one", "two")
         ]
 
@@ -796,7 +802,9 @@ def open_context(setup: Setup, sender: str, task_id: str) -> str:
     """The conversation ``sender``'s task ``task_id`` is in."""
 
     async def go() -> str:
-        record = await (await setup.app.resolve(Hub)).get(sender, task_id)
+        record = await (await setup.app.resolve(Hub)).get(
+            DEFAULT_TENANT, sender, task_id
+        )
         return record.context_id
 
     return setup.loop.call(go())
@@ -846,7 +854,9 @@ def tasks_of(setup: Setup, caller: str, agent: str) -> list[Any]:
 
     async def go() -> list[Any]:
         hub = await setup.app.resolve(Hub)
-        return (await hub.list_tasks(caller, TaskQuery(agent=agent))).tasks
+        return (
+            await hub.list_tasks(DEFAULT_TENANT, caller, TaskQuery(agent=agent))
+        ).tasks
 
     return setup.loop.call(go())
 
@@ -968,7 +978,9 @@ def test_send_in_direct_mode_over_redis(capsys, own_prefix) -> None:
 
     async def open_task() -> str:
         hub = await app.resolve(Hub)
-        record = await hub.send("ns/a", SendRequest(to="ns/b", message="q"), wait=0)
+        record = await hub.send(
+            DEFAULT_TENANT, "ns/a", SendRequest(to="ns/b", message="q"), wait=0
+        )
         return record.task_id
 
     opened = asyncio.run(open_task())

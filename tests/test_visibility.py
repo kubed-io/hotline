@@ -191,9 +191,9 @@ async def test_tasks_off_runs_path_b(served, scripted, monkeypatch) -> None:
     queued: list[tuple[str, int]] = []
     real = Turns.enqueue
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         queued.append((task_id, number))
-        return await real(self, task_id, number)
+        return await real(self, tenant, task_id, number)
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     scripted.results = [completed("first"), completed("second")]
@@ -352,7 +352,9 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
 
 async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
     hub = await app.resolve(Hub)
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     await records.update(
         DEFAULT_TENANT,
@@ -388,7 +390,9 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 
 async def test_task_resource_is_not_found_for_another_caller(app) -> None:
     hub = await app.resolve(Hub)
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     uri = f"task://{task_id}"
     async with Client(app.server) as client:

@@ -85,9 +85,9 @@ def ran_on(monkeypatch: pytest.MonkeyPatch) -> list[Hub]:
     seen: list[Hub] = []
     real = Hub.run_turn
 
-    async def run_turn(self: Hub, task_id: str, number: int, **options: Any) -> Any:
+    async def run_turn(self: Hub, *args: Any, **options: Any) -> Any:
         seen.append(self)
-        return await real(self, task_id, number, **options)
+        return await real(self, *args, **options)
 
     monkeypatch.setattr(Hub, "run_turn", run_turn)
     return seen
@@ -366,7 +366,9 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
             )
             await until(lambda: ran_on and polled(mock), timeout=ENDS)
             _, other = split(pair, ran_on[0])
-            page = await other.hub.list_tasks(CALLER, TaskQuery(agent="worker"))
+            page = await other.hub.list_tasks(
+                DEFAULT_TENANT, CALLER, TaskQuery(agent="worker")
+            )
             [running] = page.tasks
             # The runner, path A's execution, listens on the task's cancel topic.
             heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
@@ -575,7 +577,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 before = await clients()
                 [warmed] = (
                     await (await served.app.resolve(Hub)).list_tasks(
-                        CALLER, TaskQuery(agent="assistant")
+                        DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                     )
                 ).tasks
                 started = await asyncio.gather(
@@ -590,7 +592,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 )
                 await until(lambda: mock.waiting == turns, timeout=ENDS)
                 page = await (await served.app.resolve(Hub)).list_tasks(
-                    CALLER, TaskQuery(agent="assistant")
+                    DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                 )
                 ids = [t.task_id for t in page.tasks if t.task_id != warmed.task_id]
                 during_subscribers = await numsub(ids)

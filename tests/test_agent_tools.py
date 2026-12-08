@@ -87,9 +87,9 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
     seen: list[tuple[str, int]] = []
     real = Turns.enqueue
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         seen.append((task_id, number))
-        return await real(self, task_id, number)
+        return await real(self, tenant, task_id, number)
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     return seen
@@ -245,7 +245,9 @@ async def test_a_call_runs_as_send_message(app, scripted, queued) -> None:
     # Path B: queued on Docket, as a plain send_message is.
     assert queued == [(out["task_id"], 1)]
     hub = await app.resolve(Hub)
-    assert (await hub.get(ANONYMOUS, out["task_id"])).agent == "default/a"
+    assert (
+        await hub.get(DEFAULT_TENANT, ANONYMOUS, out["task_id"])
+    ).agent == "default/a"
 
 
 async def test_an_agent_tool_takes_no_to(app, scripted, queued) -> None:
@@ -258,7 +260,9 @@ async def test_an_agent_tool_takes_no_to(app, scripted, queued) -> None:
     assert queued == []
     hub = await app.resolve(Hub)
     for agent in ("a", "ns/b"):
-        assert (await hub.list_tasks(ANONYMOUS, TaskQuery(agent=agent))).tasks == []
+        assert (
+            await hub.list_tasks(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent=agent))
+        ).tasks == []
 
 
 async def test_a_stale_agent_tool_is_unknown(app, scripted) -> None:
@@ -331,7 +335,7 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
         task = await call_tool_task(client, "r", {"message": "deploy"})
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get("foo", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "foo", out["task_id"])
     assert names == ["r"]
     assert out["state"] == "input_required"
     assert out["status_message"] == (
