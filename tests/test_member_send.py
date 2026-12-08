@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import ToolError
+from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import (
     CARRIED_MEMBER,
@@ -22,8 +23,10 @@ from kubed.hotline.domain import (
     MemberNotFound,
     Registration,
     TaskQuery,
+    TaskState,
 )
 from kubed.hotline.hub import Hub, Members
+from kubed.hotline.hub.member_records import box_name
 from kubed.hotline.hub.members import LEFT
 from tests.test_caller import _request
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
@@ -311,3 +314,53 @@ async def test_a_member_is_not_told_it_is_anonymous(app) -> None:
     # A partial set of member headers is a member's too: nothing is echoed either.
     half = await instructed(app, {KEY_HEADER: sender.member_key, "Hotline-Agent": "x"})
     assert "You are" not in half
+
+
+# A sender is shown as displayed (MBR-7, MAIL-2).
+
+
+async def join_in_default(app, name: str) -> Any:
+    members = await app.resolve(Members)
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="default", name=name)
+    )
+
+
+async def sent_from_default(app) -> tuple[Any, Any, dict[str, Any], str]:
+    """Member ``default/x`` sends to ``ops/y``; returns both, y's message and the task."""
+    recipient = await join(app, "y")
+    sender = await join_in_default(app, "x")
+    async with over_http(app, creds(sender)) as client:
+        sent = await client.call_tool(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+    inbox = await app.resolve(Inbox)
+    taken = await inbox.take(
+        box_name(DEFAULT_TENANT, recipient.member_key), reader="the-test", count=10
+    )
+    [(_, message)] = taken
+    return sender, recipient, message, sent.structured_content["task_id"]
+
+
+async def test_a_members_message_in_default_is_from_its_bare_name(app) -> None:
+    _, _, message, _ = await sent_from_default(app)
+    assert message["from"] == "x"
+
+
+async def test_an_answer_to_the_shown_from_reaches_the_pair(app) -> None:
+    sender, recipient, message, task_id = await sent_from_default(app)
+    async with over_http(app, creds(recipient)) as client:
+        await client.call_tool(
+            "send_message",
+            {"to": message["from"], "message": "back", "wait_seconds": 0},
+        )
+    hub = await app.resolve(Hub)
+    task = await hub.get(DEFAULT_TENANT, "default/x", task_id)
+    assert task.state == TaskState.COMPLETED
+    inbox = await app.resolve(Inbox)
+    assert (
+        await inbox.take(
+            box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
+        )
+        == []
+    )

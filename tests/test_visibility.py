@@ -304,6 +304,21 @@ async def test_instructions_per_mode(mcp) -> None:
     )
 
 
+def test_the_instructions_show_the_caller_as_displayed() -> None:
+    default = INSTRUCTIONS["directory"](
+        Caller(agent="default/bob", tenant=DEFAULT_TENANT)
+    )
+    assert "You are 'bob'." in default
+    other = INSTRUCTIONS["directory"](Caller(agent="ops/bob", tenant=DEFAULT_TENANT))
+    assert "You are 'ops/bob'." in other
+
+
+def test_the_instructions_fit_with_the_longest_address() -> None:
+    caller = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
+    for mode, write in INSTRUCTIONS.items():
+        assert len(write(caller)) < 800, mode
+
+
 @pytest.mark.parametrize(
     "headers", [{"Hotline-Agents": "a, ns/b"}, {"Hotline-Agents": "nobody"}, {}]
 )

@@ -167,7 +167,7 @@ class Mail:
             {
                 "task_id": record.task_id,
                 "context_id": record.context_id,
-                "from": record.caller,
+                "from": display(*address(record.caller)),
                 "text": text,
             },
             ttl=self._settings.message_ttl,
