@@ -7,31 +7,63 @@ it from its own request, so no tool has an identity argument.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from typing import Literal
+from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import Request
 
 from .backends.base import SLUG
-from .domain import EVERY, InvalidRequest, Selection, new_id
+from .config import address, canonical
+from .domain import (
+    DEFAULT_TENANT,
+    EVERY,
+    InvalidRequest,
+    Selection,
+    new_id,
+    slug_refusal,
+    tenant_slug,
+)
 
 ANONYMOUS = "anonymous"
 # The caller of an A2A request that names none (A2A-8).
 A2A_ANONYMOUS = "a2a"
+
+# MCP-1's refusal of a bad ``Hotline-Agent`` or ``?agent=``: it names the header and has
+# no place a value could have gone.
+BAD_AGENT = (
+    "Hotline-Agent must be a name or namespace/name, each a slug: lowercase letters, "
+    "digits and hyphens, at most 64 characters."
+)
 
 # (header, query parameter), headers lowercased as request_values() returns them.
 AGENT = ("hotline-agent", "agent")
 TASKS = ("hotline-tasks", "tasks")
 TOOLS = ("hotline-tools", "tools")
 AGENTS = ("hotline-agents", "agents")
+TENANT = ("hotline-tenant", "tenant")
+# A member's own key and token (MBR-7): headers only, never a query parameter, which a
+# URL would carry into a log. ``check_inbox`` is a plain call, so neither is carried.
+MEMBER_KEY = "hotline-member-key"
+MEMBER_TOKEN = "hotline-member-token"
+# The member address ``HotlineVisibility`` resolved on the live request from the key
+# and token, and wrote on every MCP call (a worker's snapshot too): never the token.
+CARRIED_MEMBER = "hotline-carried-member"
+# Where ``HotlineVisibility`` notes, on the live request's ASGI scope, the member it
+# resolved. A scope is the server's own: a client's header can't write it, which is why
+# ``caller_of`` reads the member from here and never from the client's headers.
+BOUND_MEMBER = "hotline.member"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
 # The mode and the selection as the live request gave them: a worker has no query.
 CARRIED_TOOLS = "hotline-carried-tools"
 CARRIED_AGENTS = "hotline-carried-agents"
+# The tenant the live request named, validated: a worker has no header or query.
+CARRIED_TENANT = "hotline-carried-tenant"
 
 
 class Caller(BaseModel):
@@ -40,10 +72,28 @@ class Caller(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    agent: str = ANONYMOUS
+    agent: str = Field(default=ANONYMOUS, validate_default=True)
     tasks: Literal["auto", "off"] = "auto"
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
+    tenant: str
+    # The agent is a member proven by its key and token on this request, not an
+    # address the client wrote: only then do its labels count for an ``accepts``.
+    bound: bool = False
+
+    @field_validator("agent")
+    @classmethod
+    def _an_address(cls, value: str) -> str:
+        """The caller as ``namespace/name``, a bare name in ``default``. A door has
+        refused anything else, so a part that is no slug is a programming error."""
+        if not _is_address(value):
+            raise ValueError("a caller is an address")
+        return canonical(value)
+
+
+def _is_address(value: str) -> bool:
+    """True when every part of ``value`` is a slug: a name, or ``namespace/name``."""
+    return all(re.fullmatch(SLUG, part) for part in address(value))
 
 
 def _read(
@@ -57,6 +107,28 @@ def _read(
     return found[0].strip() or None if found else None
 
 
+def _read_all(
+    query: Mapping[str, list[str]],
+    headers: Mapping[str, list[str]],
+    names: tuple[str, str],
+) -> str | None:
+    """Every value of a repeatable setting, a header beating a query parameter whole:
+    each stripped, blanks dropped, joined with ``,`` (a repeat is OR, as a comma is);
+    None when nothing is left."""
+    header, param = names
+    found = headers.get(header) or query.get(param) or []
+    kept = [value.strip() for value in found if value.strip()]
+    return ",".join(kept) or None
+
+
+def _ascii(text: str | None) -> str | None:
+    """``text`` with each non-ASCII character percent-encoded: the carry holds latin-1
+    only. Only a label value can hold one, and the grammar decodes it back."""
+    if text is None:
+        return None
+    return "".join(c if c.isascii() else quote(c, safe="") for c in text)
+
+
 def on_worker() -> bool:
     """True only in a tasked call's worker, never in a request handler."""
     from kubed.mcp.container import WORKER
@@ -65,27 +137,103 @@ def on_worker() -> bool:
 
 
 def _agent(value: str | None, default: str) -> str:
-    """MCP-1's rule for the caller: a slug, or ``default`` when none is given. The
-    refusal names the header and never quotes the value."""
-    if value is not None and not re.fullmatch(SLUG, value):
-        raise InvalidRequest(
-            "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-            "at most 64 characters."
-        )
-    return value or default
+    """MCP-1's rule for the caller: a name or ``namespace/name``, each a slug, read as
+    ``<namespace>/<name>`` (a bare name is in ``default``); ``default`` when none is
+    given. The one parser of the header and the query. The refusal names the header and
+    never quotes the value."""
+    if value is None:
+        return canonical(default)
+    if not _is_address(value):
+        raise InvalidRequest(BAD_AGENT)
+    return canonical(value)
 
 
 def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
-    """The caller's agent alone: ``Hotline-Agent``, then ``?agent=``, then
-    ``default``. No other header is read, so none is refused: what A2A, which routes
-    by its URL, takes (A2A-8)."""
+    """The caller's agent alone, as ``<namespace>/<name>``: ``Hotline-Agent``, then
+    ``?agent=``, then ``default``. No other header is read, so none is refused: what
+    A2A, which routes by its URL, takes (A2A-8)."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)
     if values is None:
-        return default
+        return canonical(default)
     query, headers = values
     return _agent(_read(query, headers, AGENT), default)
+
+
+def _process_tenant() -> str:
+    """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``,
+    else ``default`` when it is unset or blank. One that is set and no slug is
+    refused, naming the variable and never quoting it: a mistyped tenant must not
+    quietly be ``default``. Never read where a request exists.
+
+    "No request" means stdio today and nothing else: in an HTTP server a path B job
+    (``work.turn``, ``work.expire_mail``) never calls ``tenant_of``, a path A worker
+    has the carry, and the handshake's instructions run on the live request. A new
+    request-less caller in an HTTP server must not rely on this."""
+    named = (os.environ.get("HOTLINE_TENANT") or "").strip()
+    if not named:
+        return DEFAULT_TENANT
+    try:
+        return tenant_slug(named)
+    except InvalidRequest:
+        raise InvalidRequest(slug_refusal("HOTLINE_TENANT")) from None
+
+
+def tenant_of(
+    request: Request | None = None, *, params: Mapping[str, object] | None = None
+) -> str:
+    """The request's tenant: ``Hotline-Tenant``, then ``?tenant=``, else ``default``;
+    on a worker the carried one, and off HTTP the process's ``HOTLINE_TENANT``, else
+    ``default``. A bad value is refused naming the header, never quoted.
+
+    ``params`` is an A2A request's own: a ``tenant`` in it must be a string, blank
+    is unset, and one that differs from the header or query is refused.
+    """
+    from kubed.mcp.request import request_values
+
+    named: str | None = None
+    values = request_values(request)
+    if values is None:
+        named = _process_tenant() if request is None else None
+    else:
+        query, headers = values
+        if request is None and on_worker():
+            found = _read({}, headers, (CARRIED_TENANT, ""))
+        else:
+            found = _read(query, headers, TENANT)
+        named = tenant_slug(found) if found is not None else None
+    if params is not None and "tenant" in params:
+        given = params["tenant"]
+        if not isinstance(given, str):
+            raise InvalidRequest("tenant must be a string.")
+        if given.strip():
+            try:
+                own = tenant_slug(given.strip())
+            except InvalidRequest:
+                raise InvalidRequest(slug_refusal("tenant")) from None
+            if named is not None and named != own:
+                raise InvalidRequest(
+                    "params.tenant and Hotline-Tenant name different tenants."
+                )
+            named = own
+    return named or DEFAULT_TENANT
+
+
+def selection_of(request: Request | None = None) -> Selection:
+    """The request's selection: every ``Hotline-Agents`` header, else every ``?agents=``
+    parameter, repeats joined as OR (MCP-1, MCP-23). On a worker the carried one, and
+    off HTTP every agent. A bad item is refused naming the header. No other header is
+    read, so none is refused."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    if values is None:
+        return EVERY
+    query, headers = values
+    if request is None and on_worker():
+        return Selection.parse(_read_all({}, headers, (CARRIED_AGENTS, "")))
+    return Selection.parse(_read_all(query, headers, AGENTS))
 
 
 def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Caller:
@@ -95,22 +243,36 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     never quoted. On a worker the agent, the tools mode and the selection are the ones
     the carry snapshotted (the query is lost there); on a live request
     ``hotline-carried-*`` is ignored. Off HTTP every value is its default.
+
+    A member's address is the caller only where it was resolved from a key and a token:
+    on a worker from the carry, on a live call from what ``HotlineVisibility`` bound to
+    it. Never from a raw ``Hotline-Carried-Member`` header, which is the client's own.
     """
     from kubed.mcp.request import request_values
 
     values = request_values(request)
     if values is None:
-        return Caller(agent=default)
+        return Caller(agent=default, tenant=tenant_of(request))
     query, headers = values
 
     agent = _read(query, headers, AGENT)
     tools = _read(query, headers, TOOLS)
-    agents = _read(query, headers, AGENTS)
     if request is None and on_worker():
         agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
-        agents = _read({}, headers, (CARRIED_AGENTS, ""))
     agent = _agent(agent, default)
+    proven = False
+    if request is None:
+        # A member's own address, resolved from its key and token by
+        # ``HotlineVisibility`` on every MCP call. On a worker it is in the carry,
+        # whose snapshot that middleware wrote; on a live call it is what the
+        # middleware bound, and none where no hook ran (the handshake): the client's
+        # own header there is never trusted. A route's request is the client's too.
+        found = (
+            _read({}, headers, (CARRIED_MEMBER, "")) if on_worker() else bound_member()
+        )
+        agent = found or agent
+        proven = found is not None
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -119,9 +281,39 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
     return Caller(
         agent=agent,
+        bound=proven,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
-        agents=Selection.parse(agents),
+        agents=selection_of(request),
+        tenant=tenant_of(request),
+    )
+
+
+def bound_member() -> str | None:
+    """The member address ``HotlineVisibility`` bound to the live MCP call, or None:
+    no member, no hook yet (the handshake), or no live request."""
+    from kubed.mcp.request import get_http_request
+
+    try:
+        found = get_http_request().scope.get(BOUND_MEMBER)
+    except RuntimeError:  # no live HTTP request
+        return None
+    return found if isinstance(found, str) and found else None
+
+
+def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
+    """The member key and token the request's headers carry, None for each that is
+    absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
+    only ``check_inbox`` reads it, and hands it straight to ``Mail``."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    if values is None:
+        return None, None
+    headers = values[1]
+    return (
+        _read({}, headers, (MEMBER_KEY, "")),
+        _read({}, headers, (MEMBER_TOKEN, "")),
     )
 
 
@@ -137,7 +329,8 @@ def carried(request: Request) -> Mapping[str, str | None]:
     return {
         CARRIED_AGENT: caller_of(request).agent,
         CARRIED_TOOLS: _read(query, headers, TOOLS),
-        CARRIED_AGENTS: _read(query, headers, AGENTS),
+        CARRIED_AGENTS: _ascii(_read_all(query, headers, AGENTS)),
+        CARRIED_TENANT: caller_of(request).tenant,
         CARRIED_TASK: new_id("tsk"),
     }
 

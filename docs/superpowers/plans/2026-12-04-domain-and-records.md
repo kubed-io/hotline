@@ -1,6 +1,9 @@
 # Domain and Records Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built the task and context records on kubed-mcp's `Store` and `Bus`, and the agent
+> cards. SHIPPED in PR #37 (Epic 1, kubed-io/hotline#2, its #4). Its requirements are DOM-1 to
+> DOM-10 and STA-1 to STA-5 in the wiki spec. A `reply` field of the task view is `message` (MCP-11,
+> DOM-10), and a "peer" is a member. **Do not execute: this plan is history.**
 
 **Goal:** Keep tasks and conversations in kubed-mcp's `Store`, wake waiters through its `Bus`, and serve every configured agent as a card, so any replica can read, wake and list a task (#4).
 

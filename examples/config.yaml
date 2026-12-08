@@ -18,6 +18,14 @@ a2a:
   public_url: https://hotline.example.com
   # default_agent: assistant   # or namespace/name; the sole agent when unset
 
+members:
+  ttl: 300               # seconds a member's presence lasts after its last heartbeat
+  join_ttl: 3600         # seconds a joined member's first presence lasts
+  answer_timeout: 3600   # seconds a mail task waits for an answer (< hub.task_ttl)
+  message_ttl: 43200     # seconds a message waits in the inbox, whatever its task did
+  namespaces:
+  - name: ops
+
 # store: {engine: memory}   # or redis, with a redis: section
 
 # Connections. One entry serves every agent that names it; a {key} in a URL is filled
@@ -63,6 +71,7 @@ agents:
 - name: ops
   description: Reads the cluster's state and answers questions about it.
   backend: n8n
+  tenants: [work]             # only in the work tenant; unset, an agent is in every tenant
   params:
     agent_id: def456
 - name: researcher

@@ -32,7 +32,16 @@ from kubed.mcp.protocol import (
     types,
 )
 
-from ..caller import Caller, caller_of
+from ..caller import (
+    BOUND_MEMBER,
+    CARRIED_MEMBER,
+    MEMBER_KEY,
+    MEMBER_TOKEN,
+    Caller,
+    caller_of,
+    member_of,
+    tenant_of,
+)
 from ..config import canonical
 from ..domain import AgentTool, InvalidSelection, Selection
 from .agent_tools import agent_tool
@@ -40,11 +49,12 @@ from .resources import TASK_URI
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
-    from ..hub import Directory
+    from ..hub import Directory, Members
 
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
 SEND = "send_message"
+INBOX = "check_inbox"
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
 REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 
@@ -119,10 +129,12 @@ def _caller(refusing: Callable[[], AbstractContextManager[None]]) -> Caller:
             raise
 
 
-async def _validated(directory: Directory, scope: Selection) -> list[AgentTool]:
+async def _validated(
+    directory: Directory, tenant: str, scope: Selection
+) -> list[AgentTool]:
     """``directory.select(scope)``, two items that clash refused as invalid params."""
     try:
-        return await directory.select(scope)
+        return await directory.select(tenant, scope)
     except InvalidSelection as refused:
         raise _invalid_params(refused) from None
 
@@ -152,11 +164,22 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
         return context
     with refusals():
         found = next(
-            (s for s in await directory.select(caller.agents) if s.tool == name), None
+            (
+                s
+                for s in await directory.select(caller.tenant, caller.agents)
+                if s.tool == name
+            ),
+            None,
         )
         if found is None:
             if caller.tools == "agents":
-                raise await directory.unknown(name, caller.agents)
+                raise await directory.unknown(
+                    caller.tenant,
+                    name,
+                    caller.agents,
+                    caller=caller.agent,
+                    bound=caller.bound,
+                )
             return context
     arguments = dict(message.arguments or {})
     if "to" in arguments:
@@ -167,29 +190,68 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
+def _bind_member(address: str | None, *, strip: bool = True) -> None:
+    """Writes the member a call is from into the live request's headers. Whatever
+    the client sent as the carried member is always removed first, so no client names
+    itself a member: this runs on every MCP call, member headers or not. With
+    ``strip`` the member's key and token go too: the call, and a path A worker's
+    snapshot of it, read the address and never the token. A request that isn't HTTP
+    has none."""
+    from fastmcp.server.dependencies import get_http_request
+
+    try:
+        request = get_http_request()
+    except RuntimeError:
+        return
+    gone = {CARRIED_MEMBER.encode()}
+    if strip:
+        gone |= {MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
+    headers = request.scope["headers"]
+    headers[:] = [(k, v) for k, v in headers if k.lower() not in gone]
+    request.scope.pop(BOUND_MEMBER, None)
+    if address is not None:
+        headers.append((CARRIED_MEMBER.encode(), address.encode("latin-1")))
+        # What ``caller_of`` reads on this live call: the scope is the server's.
+        request.scope[BOUND_MEMBER] = address
+    # Starlette's Request caches its Headers: rebuilt from the scope.
+    request.__dict__.pop("_headers", None)
+
+
 class HotlineVisibility(Middleware):
     """What a caller sees and calls. ``directory`` resolves the ``Directory`` on use:
     a middleware is added at registration, before the container builds anything."""
 
-    def __init__(self, directory: Callable[[], Awaitable[Directory]]) -> None:
+    def __init__(
+        self,
+        directory: Callable[[], Awaitable[Directory]],
+        members: Callable[[], Awaitable[Members]] | None = None,
+    ) -> None:
         self._directory = directory
+        self._members = members
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
         if ctx is None or ctx.request_context is None:
             # No request, as the wiki generator lists: every tool.
             return await call_next(context)
+        # A listing never refuses a member: it only shapes what is shown.
+        await self._identify(strict=False, strip=False)
         caller = _caller(_mcp_refusals)
         directory = await self._directory()
         # The whole selection is validated before anything runs, in every mode, and
         # the agents mode lists it: with no selection, that is every agent.
         selected: list[AgentTool] = []
         if caller.agents.items is not None or caller.tools == "agents":
-            selected = await _validated(directory, caller.agents)
+            selected = await _validated(directory, caller.tenant, caller.agents)
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
         tools = await call_next(context)
+        # check_inbox (MBR-7) is for a connection that carries a member key: no other
+        # has an inbox to check. It is still callable by name, and refuses with the
+        # headers it needs.
+        member = member_of()[0] is not None
+        tools = [tool for tool in tools if member or tool.name != INBOX]
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
@@ -199,24 +261,37 @@ class HotlineVisibility(Middleware):
         listed = [agent_tool(send, s) for s in selected] if send else []
         if not tasks_client:
             listed += [tool for tool in tools if tool.name == "get_task"]
+        listed += [tool for tool in tools if tool.name == INBOX]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
-        if str(context.message.uri).startswith(TASK_SCHEME):
-            # task:// is the caller's: a bad header is refused with its own text, not
-            # as the caller's dependency failing to resolve.
+        task = str(context.message.uri).startswith(TASK_SCHEME)
+        # task:// is the caller's, so a member there is proven; any other resource
+        # reads no caller, and only has the client's carried member removed.
+        try:
+            await self._identify(strict=task, strip=False, resolve=task)
+        except ToolError as refused:
+            raise MCPError(INVALID_REQUEST, str(refused)) from None
+        if task:
+            # A bad header is refused with its own text, not as the caller's
+            # dependency failing to resolve.
             caller = _caller(_mcp_refusals)
             if caller.agents.items is not None:
-                await _validated(await self._directory(), caller.agents)
+                await _validated(await self._directory(), caller.tenant, caller.agents)
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        # The member, once for the call, before any caller is read from it. A tool
+        # that reads no member headers (the inbox takes them itself) only has the
+        # client's carried member removed.
+        own = context.message.name == INBOX
+        await self._identify(strict=True, strip=not own, resolve=not own)
         caller = _caller(refusals)
         directory = await self._directory()
         if caller.agents.items is not None:
             # The whole selection, before anything runs: a clash is the same refusal
             # on every call, never a tool error from inside send_message.
-            await _validated(directory, caller.agents)
+            await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
@@ -225,3 +300,27 @@ class HotlineVisibility(Middleware):
                 # Before the tasks extension reads it: the call runs as path B.
                 _strip_tasks(request.meta)
         return await call_next(context)
+
+    async def _identify(
+        self, *, strict: bool, strip: bool, resolve: bool = True
+    ) -> None:
+        """The member of this MCP call, from its key and token, resolved here on the
+        live request because a path A worker has no request to read them from and the
+        carry is not async. The address is ``Caller.agent`` on every tool
+        (``caller_of``). ``strict``: a bad key or token, or a member that left, is
+        refused here, before any task is made, and never falls back to
+        ``Hotline-Agent``; otherwise it is simply no member. No member headers: no
+        member. The client's own carried member is removed on every call."""
+        address = None
+        if resolve and self._members is not None:
+            key, token = member_of()
+            if key is not None or token is not None:
+                try:
+                    with refusals():
+                        address = await (await self._members()).identify(
+                            tenant_of(), key, token
+                        )
+                except ToolError:
+                    if strict:
+                        raise
+        _bind_member(address, strip=strip)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ..domain import (
     A2A_STATE,
+    DEFAULT_TENANT,
     AgentCard,
     Artifact,
     Message,
@@ -21,23 +22,49 @@ AWAITING = (
     "{decision: approve | reject, inputId}."
 )
 JSON = "application/json"
+MAIL_EXTENSION = "https://github.com/kubed-io/hotline/wiki/Mail"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
 
 
-def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
+def card_of(
+    card: AgentCard,
+    *,
+    base_url: str,
+    version: str,
+    tenant: str,
+    waiting: int | None = None,
+) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
-    wire."""
+    wire. A member's card declares the Mail extension with its labels and presence
+    (A2A-19), and ``waiting``, the mail in its box now, when given; a configured
+    agent's declares none. The card's ``wake`` is not declared: an offline member's
+    card is a 404, and a presence clears the wake. Outside ``default`` every interface
+    declares ``tenant``, so an A2A client sends it by itself (TNT-10)."""
+    extensions = None
+    if card.kind == "member":
+        params: dict[str, object] = {
+            "labels": dict(card.labels),
+            "presence": "offline" if card.status == "offline" else "online",
+        }
+        if waiting is not None:
+            params["waiting"] = waiting
+        extensions = [wire.AgentExtension(uri=MAIL_EXTENSION, params=params)]
     return wire.AgentCard(
         name=card.title,
         description=card.description,
         version=version,
         supported_interfaces=[
             wire.AgentInterface(
-                url=f"{base_url}/agents/{card.namespace}/{card.name}/a2a"
+                url=f"{base_url}/agents/{card.namespace}/{card.name}/a2a",
+                tenant=None if tenant == DEFAULT_TENANT else tenant,
             )
         ],
-        capabilities=wire.AgentCapabilities(streaming=True, push_notifications=False),
+        capabilities=wire.AgentCapabilities(
+            streaming=card.capabilities.streaming,
+            push_notifications=card.capabilities.push_notifications,
+            extensions=extensions,
+        ),
         skills=[
             wire.AgentSkill(
                 id=skill.id,
@@ -77,7 +104,7 @@ def artifact_of(artifact: Artifact) -> wire.Artifact:
 
 
 def status_of(record: TaskRecord) -> wire.Message | None:
-    """The status message: in ``completed``, the agent's reply when it has the last
+    """The status message: in ``completed``, the agent's message when it has the last
     word, so a streaming client reads the answer from the final status update; in
     ``input_required``, how to answer and one data part per pending input; otherwise
     the record's ``status_message``, or None."""

@@ -18,6 +18,7 @@ from kubed.hotline.a2a import wire
 from kubed.hotline.a2a.service import A2A, METHODS, NO_PUSH, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
@@ -32,8 +33,13 @@ async def _tools(mcp) -> dict:
     return {tool.name: tool for tool in await mcp.server.list_tools()}
 
 
-async def test_three_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == ["get_task", "list_agents", "send_message"]
+async def test_four_tools_are_served(mcp) -> None:
+    assert sorted(await _tools(mcp)) == [
+        "check_inbox",
+        "get_task",
+        "list_agents",
+        "send_message",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -86,6 +92,7 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
         "list_agents": (True, False, True, False),
         "send_message": (False, False, False, True),
         "get_task": (False, False, True, False),
+        "check_inbox": (False, False, False, False),
     }
 
 
@@ -232,7 +239,9 @@ async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
 def test_the_caller_defaults_off_http() -> None:
     from kubed.hotline.caller import caller_of
 
-    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="directory")
+    assert caller_of() == Caller(
+        agent="anonymous", tasks="auto", tools="directory", tenant=DEFAULT_TENANT
+    )
 
 
 def test_every_blank_names_its_rows_and_its_issue() -> None:

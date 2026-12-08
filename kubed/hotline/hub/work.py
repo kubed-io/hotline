@@ -9,16 +9,46 @@ from __future__ import annotations
 from kubed.mcp import Inject
 
 from .hub import Hub
+from .mail import Mail
 from .turns import turn_key
+from .wakes import Wakes
 
 
-async def turn(task_id: str, number: int, hub: Inject[Hub]) -> None:
-    """One backend exchange for one task.
+async def turn(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> None:
+    """One backend exchange for one task, in its tenant: the worker reads the task
+    under the tenant it was queued with, never from anywhere else (TNT-15).
 
     ``Inject`` resolves here once the tasks component binds its container for the
     worker (kubed-mcp TSK-9, kubed-io/quick-mcp#111).
     """
-    await hub.run_turn(task_id, number, runner=turn_key(task_id, number))
+    await hub.run_turn(
+        tenant, task_id, number, runner=turn_key(tenant, task_id, number)
+    )
+
+
+async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -> None:
+    """A mail's ``expire:`` timer (MAIL-5, MAIL-16): ``Mail.expire``, in its tenant."""
+    await mail.expire(tenant, task_id, box)
+
+
+async def wake_stuck(
+    tenant: str, member_key: str, attempt: int, wakes: Inject[Wakes]
+) -> None:
+    """A wake's ``stuck:`` timer (MAIL-9, MAIL-16): ``Wakes.stuck``, in its tenant."""
+    await wakes.stuck(tenant, member_key, attempt)
+
+
+async def wake_webhook(
+    tenant: str, member_key: str, attempt: int, wakes: Inject[Wakes]
+) -> None:
+    """A wake's ``hook:`` timer (MAIL-10, MAIL-16): ``Wakes.call_webhook``, on a worker
+    so a slow webhook never holds a request."""
+    await wakes.call_webhook(tenant, member_key, attempt)
+
+
+async def lapse(tenant: str, member_key: str, wakes: Inject[Wakes]) -> None:
+    """A member's ``lapse:`` timer (MAIL-8, MAIL-16): ``Wakes.lapsed``."""
+    await wakes.lapsed(tenant, member_key)
 
 
 async def stop_hub(hub: Inject[Hub]) -> None:
@@ -26,4 +56,4 @@ async def stop_hub(hub: Inject[Hub]) -> None:
     await hub.stop()
 
 
-WORK = (turn,)
+WORK = (turn, expire_mail, wake_stuck, wake_webhook, lapse)

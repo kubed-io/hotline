@@ -1,4 +1,4 @@
-"""Pins on kubed-mcp 0.10 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
+"""Pins on kubed-mcp 0.11 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
 and the MCP surface rely on, what agent tools need, what the A2A surface needs
 from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
 plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
@@ -1155,11 +1155,11 @@ def _replica(config: dict[str, Any]) -> QuickMCP:
     return build(load_config(components=parts, config=config))
 
 
-def _redis_store() -> dict[str, Any]:
+def _redis_store(prefix: str) -> dict[str, Any]:
     """A store section on the test Redis, under a prefix of its own."""
     port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
     return {
-        "store": {"engine": "redis", "prefix": f"hotline-test-{uuid4().hex}"},
+        "store": {"engine": "redis", "prefix": prefix},
         "redis": {"host": REDIS_HOST, "port": port},
     }
 
@@ -1200,12 +1200,12 @@ async def _hubs_that_ran(a: QuickMCP, b: QuickMCP) -> tuple[set[Hub], set[Hub]]:
 
 
 @needs_redis
-async def test_two_apps_on_one_redis_share_one_docket_queue() -> None:
+async def test_two_apps_on_one_redis_share_one_docket_queue(own_prefix: str) -> None:
     """Two apps on one Redis and ``store.prefix`` share Docket's queue
     (``<prefix>-tasks``), and both lifespans run at once in one loop, each with a
     worker of its own: work added on A's Docket runs on B's worker while A's only
     slot is busy."""
-    store = _redis_store()
+    store = _redis_store(own_prefix)
     hubs, ran_on = await _hubs_that_ran(_replica(store), _replica(store))
 
     assert ran_on == hubs
@@ -1245,12 +1245,12 @@ async def test_two_apps_on_the_memory_engine_under_two_prefixes_share_nothing() 
 
 
 @needs_redis
-async def test_a_bus_topic_is_a_redis_channel_under_the_prefix() -> None:
+async def test_a_bus_topic_is_a_redis_channel_under_the_prefix(own_prefix: str) -> None:
     """``Bus.publish(T, m)`` publishes ``m`` as JSON on the Redis channel
     ``<store.prefix>:bus:T``, so a plain Redis subscriber hears a cancel."""
     import redis.asyncio
 
-    config = _redis_store()
+    config = _redis_store(own_prefix)
     channel = f"{config['store']['prefix']}:bus:cancel:task:x"
     app = _replica(config)
     client = redis.asyncio.Redis(host=REDIS_HOST, port=config["redis"]["port"])
@@ -1286,7 +1286,7 @@ def test_the_worker_redelivery_timeout_is_not_public() -> None:
 
 @needs_redis
 async def test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, own_prefix: str
 ) -> None:
     """``FASTMCP_DOCKET_REDELIVERY_TIMEOUT`` (an ISO 8601 duration), set before the
     app is built, is the worker's redelivery timeout: kubed-mcp passes none, so
@@ -1295,7 +1295,7 @@ async def test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs(
     ``probe(1)``'s lease, and B's worker runs it again."""
     monkeypatch.setenv("FASTMCP_DOCKET_REDELIVERY_TIMEOUT", "PT1S")
     _probe.reset()
-    store = _redis_store()
+    store = _redis_store(own_prefix)
     a, b = _replica(store), _replica(store)
     hub_a, hub_b = await a.resolve(Hub), await b.resolve(Hub)
     served = anyio.Event()

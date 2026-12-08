@@ -16,6 +16,7 @@ from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 
 from kubed.hotline.config import address
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
@@ -150,7 +151,7 @@ async def test_the_root_card_is_the_default_agent() -> None:
 
 async def test_the_card_has_no_metadata() -> None:
     app = app_of()
-    domain = await (await app.resolve(Directory)).card("assistant")
+    domain = await (await app.resolve(Directory)).card(DEFAULT_TENANT, "assistant")
     assert "backend_streaming" in domain.metadata
     answer = await get_card(app, card_path("assistant"))
     assert "metadata" not in answer.json()
@@ -242,3 +243,135 @@ async def test_card_resource_is_scoped() -> None:
         {"uri": "card://default/assistant"},
     )
     assert error.message.startswith("Unknown agent 'assistant'.")
+
+
+# --- A card per tenant (TNT-10, TNT-11, A2A-5) ---
+
+WORK, PERSONAL = "work", "personal"
+ROOT = "/.well-known/agent-card.json"
+BAD_TENANT = {"Hotline-Tenant": "Not A Slug"}
+
+
+def tenants_in(card: Any) -> list[Any]:
+    """Every ``tenant`` value anywhere in the card JSON."""
+    found: list[Any] = []
+    if isinstance(card, dict):
+        for key, value in card.items():
+            if key == "tenant":
+                found.append(value)
+            found += tenants_in(value)
+    elif isinstance(card, list):
+        for value in card:
+            found += tenants_in(value)
+    return found
+
+
+async def get_in(app: QuickMCP, path: str, **headers: str) -> httpx2.Response:
+    async with client(app) as http:
+        return await http.get(path, headers=headers)
+
+
+async def test_a_default_card_declares_no_tenant() -> None:
+    app = app_of()
+    for path in (card_path("assistant"), card_path("ops/a")):
+        plain = await get_in(app, path)
+        named = await get_in(app, path, **{"Hotline-Tenant": DEFAULT_TENANT})
+        assert tenants_in(plain.json()) == [] and "tenant" not in plain.text
+        assert named.json() == plain.json()
+
+
+@pytest.mark.parametrize("how", ["header", "query"])
+async def test_a_card_outside_default_declares_its_tenant(how: str) -> None:
+    app = app_of()
+    path = card_path("assistant")
+    if how == "header":
+        answer = await get_in(app, path, **{"Hotline-Tenant": WORK})
+    else:
+        answer = await get_in(app, f"{path}?tenant={WORK}")
+    assert answer.status_code == 200
+    card = answer.json()
+    assert [i["tenant"] for i in card["supportedInterfaces"]] == [WORK]
+    assert card["supportedInterfaces"][0]["url"] == (
+        "http://test/agents/default/assistant/a2a"
+    )
+
+
+async def test_a_card_resource_declares_the_callers_tenant() -> None:
+    app = app_of(public_url=PUBLIC)
+    async with over_http(app, {"Hotline-Tenant": WORK}) as mcp:
+        contents = await mcp.read_resource("card://default/assistant")
+    card = json.loads(contents[0].text)
+    assert [i["tenant"] for i in card["supportedInterfaces"]] == [WORK]
+    async with over_http(app, {}) as mcp:
+        contents = await mcp.read_resource("card://default/assistant")
+    assert tenants_in(json.loads(contents[0].text)) == []
+
+
+async def test_one_card_per_agent_per_tenant() -> None:
+    app = app_of()
+    work = (
+        await get_in(app, card_path("assistant"), **{"Hotline-Tenant": WORK})
+    ).json()
+    personal = (
+        await get_in(app, card_path("assistant"), **{"Hotline-Tenant": PERSONAL})
+    ).json()
+    assert work != personal
+    for card in (work, personal):
+        card["supportedInterfaces"][0].pop("tenant")
+    assert work == personal == expected("http://test/agents/default/assistant/a2a")
+
+
+async def test_a_card_of_another_tenants_agent_is_404() -> None:
+    from kubed.hotline.domain import Registration
+    from kubed.hotline.hub import Members
+
+    app = app_of()
+    members = await app.resolve(Members)
+    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    path = card_path("repo/cluster-1")
+    seen = await get_in(app, path, **{"Hotline-Tenant": WORK})
+    assert seen.status_code == 200
+    assert [i["tenant"] for i in seen.json()["supportedInterfaces"]] == [WORK]
+    for headers in ({"Hotline-Tenant": PERSONAL}, {}):
+        gone = await get_in(app, path, **headers)
+        assert (gone.status_code, gone.json()) == (404, NO_AGENT)
+
+
+@pytest.mark.parametrize("path", [card_path("assistant"), card_path("ops/a"), ROOT])
+async def test_a_bad_tenant_on_a_card_fetch_is_a_400(path: str) -> None:
+    app = app_of(default_agent="assistant")
+    for answer in (
+        await get_in(app, path, **BAD_TENANT),
+        await get_in(app, f"{path}?tenant=Not%20A%20Slug"),
+    ):
+        assert answer.status_code == 400
+        body = answer.json()
+        assert body["error"] == "invalid_request"
+        assert "Not A Slug" not in answer.text
+
+
+async def test_the_root_card_and_endpoint_use_the_tenants_default_agent() -> None:
+    from kubed.hotline.domain import Registration
+    from kubed.hotline.hub import Members
+
+    # a2a.default_agent names one agent for every tenant.
+    chosen = app_of(default_agent="ops/a")
+    card = await get_in(chosen, ROOT, **{"Hotline-Tenant": WORK})
+    assert card.status_code == 200
+    [interface] = card.json()["supportedInterfaces"]
+    assert (interface["url"], interface["tenant"]) == (
+        "http://test/agents/ops/a/a2a",
+        WORK,
+    )
+    # The sole agent is counted in the request's tenant: a member only in work makes
+    # work's second agent, so work has no default and personal has the sole one.
+    app = app_of([AGENTS[0]])
+    members = await app.resolve(Members)
+    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    personal = await get_in(app, ROOT, **{"Hotline-Tenant": PERSONAL})
+    assert personal.status_code == 200
+    assert personal.json()["supportedInterfaces"][0]["tenant"] == PERSONAL
+    # Configured agents are in every tenant, so the sole configured agent still is
+    # the sole agent of work: a member is not counted.
+    work = await get_in(app, ROOT, **{"Hotline-Tenant": WORK})
+    assert work.status_code == 200
