@@ -1,6 +1,9 @@
 # OpenAI Responses Adapter Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built the `openai_responses` backend and moved backend discovery onto kubed-mcp's
+> entry-point `Group`. SHIPPED in PR #37 (Epic 1, kubed-io/hotline#2, its #5). Its requirements are
+> BCK-2 to BCK-19, BCK-27 and BCK-29 in the wiki spec. It replaced the wiki's
+> `plans/2026-12-03-responses-adapter`. **Do not execute: this plan is history.**
 
 **Goal:** Fill `OpenAIResponsesBackend.send`, `answer` and `cancel`, so one brand-agnostic backend serves n8n Agents and OpenAI alike, chosen by per-agent settings. Then move backend discovery onto kubed-mcp 0.10's entry-point `Group`, with each backend built through `Implementations[Backend]`.
 

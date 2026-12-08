@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hotline": {
+      "type": "http",
+      "url": "https://hotline.example.com/mcp",
+      "headers": {
+        "Hotline-Member-Key": "${HOTLINE_MEMBER_KEY:-}",
+        "Hotline-Member-Token": "${HOTLINE_MEMBER_TOKEN:-}",
+        "Hotline-Tenant": "${HOTLINE_TENANT:-default}"
+      }
+    }
+  }
+}

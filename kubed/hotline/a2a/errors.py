@@ -18,6 +18,7 @@ from ..domain import (
     DecisionRequired,
     HotlineError,
     InvalidRequest,
+    NotAccepted,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
@@ -118,10 +119,14 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
 
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll with GetTask; without one, it reads "try
-    again". An ``A2AError`` raised inside passes unchanged.
+    again". An ``A2AError`` raised inside passes unchanged, and so does a
+    ``NotAccepted``: ``rpc.serve`` answers it as the route's 404, as for an agent that
+    isn't there (A2A-7).
     """
     try:
         yield
+    except NotAccepted:
+        raise
     except HotlineError as refused:
         raise A2AError(code_of(refused), refused.text_for(WORDS)) from None
     except A2AError:

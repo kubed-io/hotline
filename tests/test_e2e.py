@@ -28,8 +28,7 @@ from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
-from kubed.hotline.domain import TaskQuery, TaskRecord, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, said, status_of
@@ -51,9 +50,9 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
     seen: list[tuple[str, int]] = []
     real = Turns.enqueue
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         seen.append((task_id, number))
-        return await real(self, task_id, number)
+        return await real(self, tenant, task_id, number)
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     return seen
@@ -65,7 +64,11 @@ async def only_task(app: QuickMCP, agent: str) -> TaskRecord:
     found: list[TaskRecord] = []
 
     async def listed() -> bool:
-        found[:] = (await hub.list_tasks(ANONYMOUS, TaskQuery(agent=agent))).tasks
+        found[:] = (
+            await hub.list_tasks(
+                DEFAULT_TENANT, "default/anonymous", TaskQuery(agent=agent)
+            )
+        ).tasks
         return bool(found)
 
     await until(listed, timeout=ENDS)
@@ -93,7 +96,7 @@ async def test_mcp_path_b_end_to_end(app, queued) -> None:
             read = await client.read_resource(f"task://{out['task_id']}")
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert queued == [(out["task_id"], 1)], "path B: queued on Docket"
     assert polled.structured_content == out
     resource = json.loads(read[0].text)
@@ -115,7 +118,7 @@ async def test_mcp_path_a_end_to_end(app, queued) -> None:
             out = (await task.result()).structured_content
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert queued == [], "path A runs in its own execution"
     assert (record.state, record.agent) == (TaskState.COMPLETED, "default/assistant")
     assert len(seen) == 1
@@ -177,7 +180,7 @@ async def test_the_agents_mode_reaches_the_backend(app) -> None:
             record = await stored(app, out["task_id"])
         seen = posts(mock)
     assert names == ["assistant", "get_task"]
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert record.agent == "default/assistant"
     assert len(seen) == 1
 
@@ -202,7 +205,7 @@ async def test_an_approval_round_trip_over_mcp(app, queued) -> None:
         seen = posts(mock)
     assert asked["state"] == "input_required"
     assert pending["input_id"].startswith("mcpr_")
-    assert (done["task_id"], done["state"], done["reply"]) == (
+    assert (done["task_id"], done["state"], done["message"]) == (
         asked["task_id"],
         "completed",
         "deployed",
@@ -241,7 +244,7 @@ async def test_a2a_json_rpc_end_to_end(app) -> None:
             task = await a2a_send(client, "hi")
             got = await client.get_task(GetTaskRequest(id=task.id))
             listed = await client.list_tasks(ListTasksRequest())
-            record = await stored(app, task.id, A2A_ANONYMOUS)
+            record = await stored(app, task.id, "default/a2a")
         seen = posts(mock)
     [interface] = [
         i for i in card.supported_interfaces if i.protocol_binding == "JSONRPC"
@@ -270,7 +273,7 @@ async def test_a2a_cancel_end_to_end(app, fast_polls) -> None:
             )
             cancelled = await client.cancel_task(CancelTaskRequest(id=task.id))
             await until(lambda: mock.cancelled, timeout=ENDS)
-            record = await stored(app, task.id, A2A_ANONYMOUS)
+            record = await stored(app, task.id, "default/a2a")
         told, seen = list(mock.cancelled), posts(mock)
     assert cancelled.id == task.id
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
@@ -297,7 +300,7 @@ async def test_a2a_sse_end_to_end(app) -> None:
                 mock.gate.set()
             first = events[0]
             assert first.WhichOneof("payload") == "task", first
-            record = await stored(app, first.task.id, A2A_ANONYMOUS)
+            record = await stored(app, first.task.id, "default/a2a")
         seen = posts(mock)
     task_id = first.task.id
     later = events[1:]
@@ -344,7 +347,7 @@ async def test_a2a_blocking_send_returns_at_max_wait(engine) -> None:
 
             await until(completed, timeout=ENDS)
             got = await client.get_task(GetTaskRequest(id=task.id))
-            record = await stored(app, task.id, A2A_ANONYMOUS)
+            record = await stored(app, task.id, "default/a2a")
         seen = posts(mock)
     assert task.status.state == A2AState.TASK_STATE_WORKING
     assert texts_of(got.status.message) == ["turn 1"]

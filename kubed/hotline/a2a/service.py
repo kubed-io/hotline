@@ -16,10 +16,11 @@ from typing import NamedTuple
 from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
-from ..config import A2ASettings, canonical
+from ..config import A2ASettings, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
+    AgentOffline,
     InvalidRequest,
     Selection,
     SendRequest,
@@ -27,7 +28,7 @@ from ..domain import (
     TaskRecord,
     WatchStopped,
 )
-from ..hub import Hub
+from ..hub import Hub, Mail
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
@@ -147,6 +148,7 @@ async def frames(
     while record.state not in SETTLED:
         try:
             woken = await hub.wait(
+                caller.tenant,
                 caller.agent,
                 record.task_id,
                 after=record.version,
@@ -216,29 +218,49 @@ UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 class A2A:
     """Every method takes the agent the URL named and the request's caller."""
 
-    def __init__(self, hub: Hub, settings: A2ASettings) -> None:
+    def __init__(self, hub: Hub, settings: A2ASettings, mail: Mail) -> None:
         self._hub = hub
+        self._mail = mail
         self.settings = settings
 
     async def card(
-        self, agent: str, *, base_url: str, scope: Selection = EVERY
+        self, tenant: str, agent: str, *, base_url: str, scope: Selection = EVERY
     ) -> wire.AgentCard:
-        """The card of the agent at the address ``agent``, its interface under
-        ``base_url`` (A2A-5).
+        """The card of the agent at the address ``agent`` in ``tenant``, its interface
+        under ``base_url``; outside ``default`` it declares the tenant (A2A-5).
 
         Raises:
             UnknownAgent: no such agent, or none in ``scope``.
             AgentOffline: the agent is disabled.
         """
-        card = await self._hub.directory.require(agent, scope=scope)
-        return card_of(card, base_url=base_url, version=package_version())
+        card = await self._hub.directory.require(tenant, agent, scope=scope)
+        if card.status == "offline":
+            # ``require`` lets an offline member through, to take mail (MAIL-3); its
+            # card stays a 404 here (A2A-5).
+            raise AgentOffline(
+                f"Agent '{display(card.namespace, card.name)}' is currently offline."
+            )
+        waiting = (
+            await self._mail.waiting(tenant, card.namespace, card.name)
+            if card.kind == "member"
+            else None
+        )
+        return card_of(
+            card,
+            base_url=base_url,
+            version=package_version(),
+            tenant=tenant,
+            waiting=waiting,
+        )
 
-    async def default_agent(self) -> str | None:
-        """The canonical address of ``a2a.default_agent``, or of the sole configured
-        agent whatever its status, or None (A2A-6)."""
+    async def default_agent(self, tenant: str) -> str | None:
+        """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of
+        the sole configured agent of ``tenant`` whatever its status, or None (A2A-6)."""
+        cards = await self._hub.directory.cards(tenant, status="all", members=False)
         if self.settings.default_agent is not None:
-            return canonical(self.settings.default_agent)
-        cards = await self._hub.directory.cards(status="all")
+            chosen = canonical(self.settings.default_agent)
+            held = {canonical(f"{c.namespace}/{c.name}") for c in cards}
+            return chosen if chosen in held else None
         if len(cards) != 1:
             return None
         return canonical(f"{cards[0].namespace}/{cards[0].name}")
@@ -269,7 +291,7 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.agent, request, wait=wait, accepted=accepted
+                caller.tenant, caller.agent, request, wait=wait, accepted=accepted
             )
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)
@@ -304,7 +326,7 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.agent, request, wait=0, accepted=accepted
+                caller.tenant, caller.agent, request, wait=0, accepted=accepted
             )
             first = frames(
                 self._hub, caller, agent, record, history_length=history_length
@@ -323,7 +345,9 @@ class A2A:
             TaskNotFound: no such task, or it is another caller's or agent's.
         """
         history_length = _history(params.history_length)
-        record = await self._hub.get(caller.agent, params.id, agent=agent)
+        record = await self._hub.get(
+            caller.tenant, caller.agent, params.id, agent=agent
+        )
         return task_of(record, history_length=history_length)
 
     async def list_tasks(
@@ -347,6 +371,7 @@ class A2A:
                 tasks=[], next_page_token="", page_size=size, total_size=0
             )
         page = await self._hub.list_tasks(
+            caller.tenant,
             caller.agent,
             TaskQuery(
                 agent=canonical(agent),
@@ -381,7 +406,9 @@ class A2A:
             TaskNotFound: as ``get_task``; nothing is cancelled.
             TaskNotCancelable: it is already terminal.
         """
-        return task_of(await self._hub.cancel(caller.agent, params.id, agent=agent))
+        return task_of(
+            await self._hub.cancel(caller.tenant, caller.agent, params.id, agent=agent)
+        )
 
     async def subscribe_to_task(
         self, agent: str, caller: Caller, params: wire.SubscribeToTaskRequest
@@ -396,7 +423,9 @@ class A2A:
         """
         taken: str | None = None
         with refusals(lambda: taken):
-            record = await self._hub.get(caller.agent, params.id, agent=agent)
+            record = await self._hub.get(
+                caller.tenant, caller.agent, params.id, agent=agent
+            )
             if record.state in TERMINAL_STATES:
                 text = SETTLED_TASK.format(task_id=record.task_id, state=record.state)
                 raise A2AError(UNSUPPORTED_OPERATION, text)

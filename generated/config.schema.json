@@ -135,6 +135,37 @@
           "title": "Backend",
           "type": "string"
         },
+        "tenants": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The tenants the agent is in (TNT-5); in every tenant when unset. Elsewhere it is unknown. Each is its own agent there, with its own tasks and contexts.",
+          "title": "Tenants"
+        },
+        "accepts": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "title": "Accepts"
+        },
         "params": {
           "additionalProperties": {
             "anyOf": [
@@ -438,6 +469,91 @@
         }
       },
       "title": "LoggingSettings",
+      "type": "object"
+    },
+    "MembersSettings": {
+      "additionalProperties": false,
+      "description": "How long a member's presence and records live (CFG-13).",
+      "properties": {
+        "ttl": {
+          "arg": "--members-ttl",
+          "default": 300,
+          "description": "Seconds a member's presence lasts after its last heartbeat.",
+          "env": "MEMBERS_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Ttl",
+          "type": "integer"
+        },
+        "join_ttl": {
+          "arg": "--members-join-ttl",
+          "default": 3600,
+          "description": "Seconds a joined member stays present after it joins, before a heartbeat.",
+          "env": "MEMBERS_JOIN_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Join Ttl",
+          "type": "integer"
+        },
+        "answer_timeout": {
+          "arg": "--members-answer-timeout",
+          "default": 3600,
+          "description": "Seconds a mail task waits for an answer before it fails; less than hub.task_ttl.",
+          "env": "MEMBERS_ANSWER_TIMEOUT",
+          "exclusiveMinimum": 0,
+          "title": "Answer Timeout",
+          "type": "integer"
+        },
+        "message_ttl": {
+          "arg": "--members-message-ttl",
+          "default": 43200,
+          "description": "Seconds a message waits in a member's inbox, whatever became of its task.",
+          "env": "MEMBERS_MESSAGE_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Message Ttl",
+          "type": "integer"
+        },
+        "namespaces": {
+          "arg": "--members-namespaces",
+          "description": "The listed namespaces, as a YAML list or a JSON array.",
+          "env": "MEMBERS_NAMESPACES",
+          "items": {
+            "$ref": "#/$defs/NamespaceEntry"
+          },
+          "title": "Namespaces",
+          "type": "array"
+        }
+      },
+      "title": "MembersSettings",
+      "type": "object"
+    },
+    "NamespaceEntry": {
+      "additionalProperties": false,
+      "description": "One listed namespace of ``members.namespaces``.",
+      "properties": {
+        "name": {
+          "description": "The namespace's name, a slug.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "mailbox": {
+          "default": "registered",
+          "description": "Whose name has a mailbox: a registered member's only, or any well-formed name's (open).",
+          "enum": [
+            "registered",
+            "open"
+          ],
+          "title": "Mailbox",
+          "type": "string"
+        },
+        "wake": {
+          "$ref": "#/$defs/WakeSettings",
+          "description": "How mail to an absent member wakes it."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NamespaceEntry",
       "type": "object"
     },
     "OpenAIResponsesConfig": {
@@ -747,6 +863,65 @@
       },
       "title": "TelemetrySettings",
       "type": "object"
+    },
+    "WakeSettings": {
+      "additionalProperties": false,
+      "description": "How a namespace wakes an absent member (CFG-13).",
+      "properties": {
+        "stuck_after": {
+          "default": 900,
+          "description": "Seconds a wake may go unclaimed before the box is stuck.",
+          "exclusiveMinimum": 0,
+          "title": "Stuck After",
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 5,
+          "description": "Wakes sent for one box before mail stops redriving it.",
+          "exclusiveMinimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "webhook": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeWebhook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A URL to POST each wake to; none means the bus alone."
+        }
+      },
+      "title": "WakeSettings",
+      "type": "object"
+    },
+    "WakeWebhook": {
+      "additionalProperties": false,
+      "description": "Where Hotline POSTs a wake (CFG-13, MAIL-10).",
+      "properties": {
+        "url": {
+          "description": "The endpoint a wake is POSTed to: an http or https URL.",
+          "title": "Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth"
+        },
+        "timeout": {
+          "default": 10,
+          "description": "Seconds the POST may take.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "WakeWebhook",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -812,6 +987,9 @@
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
+    },
+    "members": {
+      "$ref": "#/$defs/MembersSettings"
     }
   },
   "title": "Config",

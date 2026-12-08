@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime
@@ -16,7 +17,8 @@ from typing import Any
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
-from ..config import HubSettings, canonical
+from ..backends.base import TurnResult
+from ..config import HubSettings, MembersSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -27,8 +29,11 @@ from ..domain import (
     TaskRecord,
     TaskState,
     WatchStopped,
+    tenant_key,
     utc_now,
 )
+
+log = logging.getLogger(__name__)
 
 # The refusal of a page token, in Words' placeholders.
 NOT_OUR_TOKEN = "{page_token} is not one this server issued"
@@ -37,10 +42,34 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
+# Seconds a pair key outlives ``members.answer_timeout``, so a crash can't leave it
+# for good while the timer, which ends the task and clears it, has room to fire.
+PAIR_MARGIN = 60
+
 
 # A waiter returns on these whatever the version: the task needs nothing more from
 # the backend until the caller acts.
 SETTLED = TERMINAL_STATES | INTERRUPTED_STATES
+
+
+def finished(old: TaskRecord, result: TurnResult, status: str | None) -> TaskRecord:
+    """``old`` with ``result`` applied, as a backend's completion writes it: the state,
+    its artifacts and message, the inputs it waits on, ``status`` (the result's own
+    text, redacted by the caller), and the backend's state less the hub's ``sent_turn``
+    mark. The runner's claim is cleared."""
+    update: dict[str, Any] = {
+        "state": result.state,
+        "artifacts": [*old.artifacts, *result.artifacts],
+        "pending_inputs": list(result.pending_inputs),
+        "status_message": status,
+        "backend_state": {
+            k: v for k, v in result.backend_state.items() if k != "sent_turn"
+        },
+        "runner_key": None,
+    }
+    if result.message is not None:
+        update["messages"] = [*old.messages, result.message]
+    return old.model_copy(update=update)
 
 
 def is_key_safe(part: str) -> bool:
@@ -53,20 +82,30 @@ def is_key_safe(part: str) -> bool:
     )
 
 
-def task_key(task_id: str) -> str:
-    return f"task:{task_id}"
+def task_key(tenant: str, task_id: str) -> str:
+    return tenant_key(tenant, f"task:{task_id}")
 
 
-def context_key(caller: str, agent: str, context_id: str) -> str:
-    return f"ctx:{caller}:{agent}:{context_id}"
+def context_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
+    return tenant_key(tenant, f"ctx:{caller}:{agent}:{context_id}")
 
 
-def caller_index_key(caller: str) -> str:
-    return f"idx:caller:{caller}"
+def pair_key(tenant: str, caller: str, agent: str) -> str:
+    """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
+    return tenant_key(tenant, f"pair:{canonical(caller)}:{canonical(agent)}")
 
 
-def context_index_key(caller: str, agent: str, context_id: str) -> str:
-    return f"idx:ctx:{caller}:{agent}:{context_id}"
+def answer_key(tenant: str, message_id: str) -> str:
+    """The key remembering which task an answering message completed."""
+    return tenant_key(tenant, f"ans:{message_id}")
+
+
+def caller_index_key(tenant: str, caller: str) -> str:
+    return tenant_key(tenant, f"idx:caller:{caller}")
+
+
+def context_index_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
+    return tenant_key(tenant, f"idx:ctx:{caller}:{agent}:{context_id}")
 
 
 def _token(record: TaskRecord) -> str:
@@ -90,14 +129,19 @@ def _after(token: str) -> tuple[str, str]:
     return key[0], key[1]
 
 
-def changed_topic(task_id: str) -> str:
+def topic(tenant: str, name: str) -> str:
+    """The one builder of a bus topic: ``t:<tenant>:<name>``."""
+    return tenant_key(tenant, name)
+
+
+def changed_topic(tenant: str, task_id: str) -> str:
     """The bus topic a task write notifies (BUS-5)."""
-    return f"changed:{task_key(task_id)}"
+    return f"changed:{task_key(tenant, task_id)}"
 
 
-def cancel_topic(task_id: str) -> str:
+def cancel_topic(tenant: str, task_id: str) -> str:
     """The bus topic that asks the replica running a task's turn to stop (STA-13)."""
-    return f"cancel:task:{task_id}"
+    return topic(tenant, f"cancel:task:{task_id}")
 
 
 def _woken(record: TaskRecord, after: int) -> bool:
@@ -105,21 +149,41 @@ def _woken(record: TaskRecord, after: int) -> bool:
     return record.version > after or record.state in SETTLED
 
 
+def _ours(tenant: str, value: Any) -> TaskRecord | None:
+    """The record ``value`` holds when it is ``tenant``'s, else None: a key built
+    for one tenant never holds another's, so a mismatch is a key bug, and reads as
+    missing. The warning names no value."""
+    record = TaskRecord.model_validate(value)
+    if record.tenant != tenant:
+        log.warning("a task record's tenant differs from its key's; read as missing")
+        return None
+    return record
+
+
 class TaskRecords:
     """Every write is a ``Store.update``, except that a forgotten context is deleted.
     Task writes notify, and only ``update`` raises ``version``: ``create`` keeps the
     version it is given (STA-2, STA-5). No method lists keys (STA-4)."""
 
-    def __init__(self, store: Store, bus: Bus, settings: HubSettings) -> None:
+    def __init__(
+        self,
+        store: Store,
+        bus: Bus,
+        settings: HubSettings,
+        members: MembersSettings,
+    ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
+        self._members = members
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
         exists is kept as it is, and its record is the one returned."""
         record = record.model_copy(update={"agent": canonical(record.agent)})
         seen: list[TaskRecord] = []
+
+        tenant = record.tenant
 
         def write(existing: Any) -> Any:
             seen.clear()
@@ -131,19 +195,21 @@ class TaskRecords:
 
         ttl = self._settings.task_ttl
         await self._store.update(
-            task_key(record.task_id), write, create=True, ttl=ttl, notify=True
+            task_key(tenant, record.task_id), write, create=True, ttl=ttl, notify=True
         )
         # The record that is there, never the argument, names the indexes.
         stored = seen[0]
         await self._prepend(
-            caller_index_key(stored.caller),
+            tenant,
+            caller_index_key(tenant, stored.caller),
             [stored.task_id, stored.created_at],
             task_id=stored.task_id,
             cap=CALLER_INDEX_MAX,
             ttl=ttl,
         )
         await self._prepend(
-            context_index_key(stored.caller, stored.agent, stored.context_id),
+            tenant,
+            context_index_key(tenant, stored.caller, stored.agent, stored.context_id),
             stored.task_id,
             task_id=stored.task_id,
             cap=CONTEXT_INDEX_MAX,
@@ -152,7 +218,7 @@ class TaskRecords:
         return stored
 
     async def _prepend(
-        self, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
+        self, tenant: str, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
     ) -> None:
         """Puts ``entry`` first in the index at ``key``, without ``task_id``'s older
         entry and without the tasks that have expired. Cut to ``cap``."""
@@ -162,7 +228,7 @@ class TaskRecords:
 
         current = await self._store.get(key) or []
         ids = [id_of(item) for item in current]
-        found = await self._store.get_many(task_key(i) for i in ids)
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
         dead = {i for i, value in zip(ids, found, strict=True) if value is None}
         drop = dead | {task_id}
 
@@ -172,12 +238,15 @@ class TaskRecords:
 
         await self._store.update(key, write, create=True, ttl=ttl)
 
-    async def get(self, task_id: str) -> TaskRecord | None:
-        value = await self._store.get(task_key(task_id))
-        return None if value is None else TaskRecord.model_validate(value)
+    async def get(self, tenant: str, task_id: str) -> TaskRecord | None:
+        value = await self._store.get(task_key(tenant, task_id))
+        return None if value is None else _ours(tenant, value)
 
     async def update(
-        self, task_id: str, change: Callable[[TaskRecord], TaskRecord | None]
+        self,
+        tenant: str,
+        task_id: str,
+        change: Callable[[TaskRecord], TaskRecord | None],
     ) -> TaskRecord | None:
         """A compare-and-set on one task. ``change`` returns the new record, or None
         to leave it as it is. It may run more than once. None when there is no task."""
@@ -185,7 +254,9 @@ class TaskRecords:
 
         def write(stored: Any) -> Any:
             seen.clear()
-            old = TaskRecord.model_validate(stored)
+            old = _ours(tenant, stored)
+            if old is None:
+                return Store.KEEP
             new = change(old)
             if new is None:
                 seen.append(old)
@@ -197,12 +268,77 @@ class TaskRecords:
             return new.model_dump(mode="json")
 
         result = await self._store.update(
-            task_key(task_id), write, ttl=self._settings.task_ttl, notify=True
+            task_key(tenant, task_id),
+            write,
+            ttl=self._settings.task_ttl,
+            notify=True,
         )
-        return None if result is None else seen[0]
+        if result is None or not seen:
+            return None
+        new = seen[0]
+        # A mail task that ends frees its pair, whoever ended it: an answer, a
+        # supersede, the timer, a cancel. Idempotent, and a pair held by another
+        # task is left alone.
+        if new.box is not None and new.state in TERMINAL_STATES:
+            await self.release_pair(tenant, new.caller, new.agent, new.task_id)
+        return new
+
+    async def pair(self, tenant: str, caller: str, agent: str) -> str | None:
+        """The id of the open mail task from ``caller`` to ``agent``, if one is
+        named. The task may have ended: the caller checks its state."""
+        value = await self._store.get(pair_key(tenant, caller, agent))
+        return value if isinstance(value, str) else None
+
+    async def remember_answer(self, tenant: str, message_id: str, task_id: str) -> None:
+        """Notes that the answering message ``message_id`` completed ``task_id``, for
+        as long as the answered record lives (``hub.task_ttl``), so its redelivery
+        finds the same task however late Docket makes it."""
+        await self._store.update(
+            answer_key(tenant, message_id),
+            lambda _old: task_id,
+            create=True,
+            ttl=self._settings.task_ttl,
+        )
+
+    async def answered(self, tenant: str, message_id: str) -> str | None:
+        """The task the answering message ``message_id`` completed, if remembered."""
+        value = await self._store.get(answer_key(tenant, message_id))
+        return value if isinstance(value, str) else None
+
+    async def claim_pair(
+        self, tenant: str, caller: str, agent: str, task_id: str
+    ) -> str | None:
+        """Makes ``task_id`` the open mail task from ``caller`` to ``agent``, by
+        compare-and-set. Returns the other task it displaced, which the caller
+        ends, or None."""
+        displaced: list[str] = []
+
+        def write(old: Any) -> Any:
+            displaced.clear()
+            if isinstance(old, str) and old != task_id:
+                displaced.append(old)
+            return task_id
+
+        await self._store.update(
+            pair_key(tenant, caller, agent),
+            write,
+            create=True,
+            ttl=self._members.answer_timeout + PAIR_MARGIN,
+        )
+        return displaced[0] if displaced else None
+
+    async def release_pair(
+        self, tenant: str, caller: str, agent: str, task_id: str
+    ) -> None:
+        """Clears the pair, only while it still names ``task_id``."""
+
+        def clear(old: Any) -> Any:
+            return Store.DELETE if old == task_id else Store.KEEP
+
+        await self._store.update(pair_key(tenant, caller, agent), clear)
 
     async def wait(
-        self, task_id: str, *, after: int, timeout: float
+        self, tenant: str, task_id: str, *, after: int, timeout: float
     ) -> TaskRecord | None:
         """The record once its ``version`` is past ``after`` or it is terminal or
         ``input_required``; the record as it is after ``timeout`` seconds (STA-5).
@@ -212,19 +348,21 @@ class TaskRecords:
                 answered in under half of ``timeout`` with the record unchanged, which
                 a live bus never does. A ``timeout`` of 0 never raises.
         """
-        record = await self.get(task_id)
+        record = await self.get(tenant, task_id)
         if record is None or _woken(record, after):
             return record
 
         async def check() -> TaskRecord | None:
-            record = await self.get(task_id)
+            record = await self.get(tenant, task_id)
             return record if record is not None and _woken(record, after) else None
 
         started = monotonic()
-        woken = await self._bus.wait_for(changed_topic(task_id), check, timeout=timeout)
+        woken = await self._bus.wait_for(
+            changed_topic(tenant, task_id), check, timeout=timeout
+        )
         if woken is not None:
             return woken
-        record = await self.get(task_id)
+        record = await self.get(tenant, task_id)
         if (
             record is not None
             and not _woken(record, after)
@@ -233,7 +371,7 @@ class TaskRecords:
             raise WatchStopped(task_id)
         return record
 
-    async def progress(self, task_id: str, text: str) -> None:
+    async def progress(self, tenant: str, task_id: str, text: str) -> None:
         """Sets a working task's ``status_message`` from a backend that streams."""
 
         def set_message(old: TaskRecord) -> TaskRecord | None:
@@ -241,25 +379,26 @@ class TaskRecords:
                 return None
             return old.model_copy(update={"status_message": text})
 
-        await self.update(task_id, set_message)
+        await self.update(tenant, task_id, set_message)
 
-    async def list(self, caller: str, query: TaskQuery) -> TaskPage:
+    async def list(self, tenant: str, caller: str, query: TaskQuery) -> TaskPage:
         """A caller's tasks from its index, newest first (STA-1, STA-3)."""
         agent = canonical(query.agent)
         after = _after(query.page_token) if query.page_token else None
         if query.context_id is None:
-            entries = await self._store.get(caller_index_key(caller)) or []
+            entries = await self._store.get(caller_index_key(tenant, caller)) or []
             ids = [entry[0] for entry in entries]
         elif is_key_safe(query.context_id):
-            key = context_index_key(caller, agent, query.context_id)
+            key = context_index_key(tenant, caller, agent, query.context_id)
             ids = await self._store.get(key) or []
         else:
             ids = []  # no conversation is under it
-        found = await self._store.get_many(task_key(i) for i in ids)
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
         matches = [
             record
-            for record in (TaskRecord.model_validate(v) for v in found if v is not None)
-            if record.caller == caller
+            for record in (_ours(tenant, v) for v in found if v is not None)
+            if record is not None
+            and record.caller == caller
             and record.agent == agent
             and (query.context_id is None or record.context_id == query.context_id)
             and (query.state is None or record.state == query.state)
@@ -282,18 +421,25 @@ class TaskRecords:
         )
 
     async def context(
-        self, caller: str, agent: str, context_id: str
+        self, tenant: str, caller: str, agent: str, context_id: str
     ) -> ContextRecord | None:
-        value = await self._store.get(context_key(caller, canonical(agent), context_id))
+        value = await self._store.get(
+            context_key(tenant, caller, canonical(agent), context_id)
+        )
         return None if value is None else ContextRecord.model_validate(value)
 
     async def put_context(
-        self, caller: str, agent: str, context_id: str, record: ContextRecord
+        self,
+        tenant: str,
+        caller: str,
+        agent: str,
+        context_id: str,
+        record: ContextRecord,
     ) -> None:
         """A blind write, for setup. The hub writes a context only through
         ``claim_context`` and ``set_cursor``."""
         await self._store.update(
-            context_key(caller, canonical(agent), context_id),
+            context_key(tenant, caller, canonical(agent), context_id),
             lambda _old: record.model_dump(mode="json"),
             create=True,
             ttl=self._settings.context_ttl,
@@ -301,6 +447,7 @@ class TaskRecords:
 
     async def claim_context(
         self,
+        tenant: str,
         caller: str,
         agent: str,
         context_id: str,
@@ -333,7 +480,7 @@ class TaskRecords:
             ).model_dump(mode="json")
 
         await self._store.update(
-            context_key(caller, canonical(agent), context_id),
+            context_key(tenant, caller, canonical(agent), context_id),
             claim,
             create=True,
             ttl=self._settings.context_ttl,
@@ -341,7 +488,14 @@ class TaskRecords:
         return claimed[0]
 
     async def set_cursor(
-        self, caller: str, agent: str, context_id: str, cursor: str, *, task_id: str
+        self,
+        tenant: str,
+        caller: str,
+        agent: str,
+        context_id: str,
+        cursor: str,
+        *,
+        task_id: str,
     ) -> None:
         """Stores the backend's cursor on the conversation (BCK-19), and changes
         nothing else, so it never undoes a newer task's claim. A conversation that
@@ -359,14 +513,16 @@ class TaskRecords:
             return record.model_dump(mode="json")
 
         await self._store.update(
-            context_key(caller, canonical(agent), context_id),
+            context_key(tenant, caller, canonical(agent), context_id),
             write,
             create=True,
             ttl=self._settings.context_ttl,
         )
 
-    async def forget_context(self, caller: str, agent: str, context_id: str) -> None:
+    async def forget_context(
+        self, tenant: str, caller: str, agent: str, context_id: str
+    ) -> None:
         """Drops a conversation the backend no longer has (BCK-19)."""
         agent = canonical(agent)
-        await self._store.delete(context_key(caller, agent, context_id))
-        await self._store.delete(context_index_key(caller, agent, context_id))
+        await self._store.delete(context_key(tenant, caller, agent, context_id))
+        await self._store.delete(context_index_key(tenant, caller, agent, context_id))

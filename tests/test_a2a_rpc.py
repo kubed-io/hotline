@@ -15,10 +15,13 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.a2a import errors, mapping
 from kubed.hotline.a2a.service import UNSUPPORTED
+from kubed.hotline.caller import BAD_AGENT
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     Artifact,
     DataPart,
     SendRequest,
+    TaskNotFound,
     TaskQuery,
     TaskRecord,
     TaskState,
@@ -40,10 +43,7 @@ NOT_A_METHOD = (
 )
 NOT_A_REQUEST = "The body isn't a JSON-RPC 2.0 request with a method and an id."
 NO_PUSH = "Hotline doesn't send push notifications yet."
-BAD_CALLER = (
-    "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-    "at most 64 characters."
-)
+BAD_CALLER = BAD_AGENT
 HELLO = {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}}
 # How long a test lets a send wait for its turn, which the wired docket runs at once.
 WAIT = 5.0
@@ -88,16 +88,20 @@ def dumped(record: TaskRecord, **options: Any) -> dict[str, Any]:
 
 
 async def sent(
-    hub: Hub, caller: str = "a2a", to: str = "assistant", **fields: Any
+    hub: Hub, caller: str = "default/a2a", to: str = "assistant", **fields: Any
 ) -> TaskRecord:
     """A task the hub ran to its end with the backend's next result."""
     request = SendRequest(to=to, message="hi", **fields)
-    return await hub.send(caller, request, wait=WAIT)
+    return await hub.send(DEFAULT_TENANT, caller, request, wait=WAIT)
 
 
-async def accepted(hub: Hub, caller: str = "a2a", to: str = "assistant") -> TaskRecord:
+async def accepted(
+    hub: Hub, caller: str = "default/a2a", to: str = "assistant"
+) -> TaskRecord:
     """A submitted task, its turn queued and not run."""
-    return (await hub.accept(caller, SendRequest(to=to, message="hi"))).record
+    return (
+        await hub.accept(DEFAULT_TENANT, caller, SendRequest(to=to, message="hi"))
+    ).record
 
 
 # --- The envelope (A2A-3, A2A-4, A2A-7) ---
@@ -218,7 +222,9 @@ async def test_no_version_is_refused_before_anything_runs(
     }
     assert scripted.sent == []
     assert docket.added == []
-    page = await hub.list_tasks("a2a", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/a2a", TaskQuery(agent="assistant")
+    )
     assert page.tasks == []
 
 
@@ -301,10 +307,21 @@ async def test_a_bad_caller_is_32602(http) -> None:
     assert error_of(answer) == (-32602, BAD_CALLER)
 
 
+async def test_a_namespaced_caller_is_read(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    answer = await rpc(
+        http, "SendMessage", HELLO, headers={"Hotline-Agent": "cluster/cluster-15"}
+    )
+    task_id = result_of(answer)["task"]["id"]
+    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15", task_id)
+    assert record.caller == "cluster/cluster-15"
+
+
 async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
     """A2A routes by its URL: ``Hotline-Agents``, ``Hotline-Tools`` and
     ``Hotline-Tasks`` are never read, so never refused and never quoted."""
-    record = await accepted(hub, caller="alice")
+    record = await accepted(hub, caller="default/alice")
     ignored = {
         "Hotline-Agents": "UPPER",
         "Hotline-Tools": "bogus",
@@ -331,7 +348,7 @@ async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
 
 
 async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> None:
-    record = await accepted(hub, caller="alice")
+    record = await accepted(hub, caller="default/alice")
     params = {"id": record.task_id}
 
     by_header = await rpc(http, "GetTask", params, headers={"Hotline-Agent": "alice"})
@@ -370,7 +387,7 @@ async def test_get_task(http, hub, docket, scripted, records) -> None:
     scripted.results = [completed("hello")]
     record = await sent(hub)
     assert record.state == TaskState.COMPLETED
-    stored = await records.get(record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
 
     whole = result_of(await rpc(http, "GetTask", {"id": record.task_id}))
     assert whole == dumped(stored)
@@ -390,14 +407,14 @@ async def test_another_callers_or_agents_task_is_not_found(
     http, hub, scripted, records
 ) -> None:
     """Review Focus 3: nothing is read or cancelled across callers or endpoints."""
-    bobs = await accepted(hub, caller="bob")
+    bobs = await accepted(hub, caller="default/bob")
     ops = await accepted(hub, to="ops/a")
     for record in (bobs, ops):
-        before = await records.get(record.task_id)
+        before = await records.get(DEFAULT_TENANT, record.task_id)
         for method in ("GetTask", "CancelTask"):
             answer = await rpc(http, method, {"id": record.task_id})
             assert error_of(answer) == (-32001, f"Task '{record.task_id}' not found.")
-        assert await records.get(record.task_id) == before
+        assert await records.get(DEFAULT_TENANT, record.task_id) == before
     assert scripted.cancelled == []
 
     at_ops = await rpc(http, "GetTask", {"id": ops.task_id}, path="/agents/ops/a/a2a")
@@ -429,7 +446,7 @@ async def test_list_tasks(http, hub, docket, scripted) -> None:
     second = await sent(hub)
     third = await accepted(hub)
     await accepted(hub, to="ops/a")
-    await accepted(hub, caller="bob")
+    await accepted(hub, caller="default/bob")
 
     page = result_of(await rpc(http, "ListTasks", {"pageSize": 2}))
     assert [t["id"] for t in page["tasks"]] == [third.task_id, second.task_id]
@@ -561,8 +578,9 @@ async def test_list_tasks_refuses_a_page_token_that_isnt_hotlines(http) -> None:
 
 async def test_cancel_task(http, hub, docket, records) -> None:
     record = await accepted(hub)
-    key = turn_key(record.task_id, 1)
+    key = turn_key(DEFAULT_TENANT, record.task_id, 1)
     await records.update(
+        DEFAULT_TENANT,
         record.task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": key}
@@ -596,7 +614,7 @@ async def test_cancel_task(http, hub, docket, records) -> None:
 async def test_store_errors_are_fixed_texts(
     http, monkeypatch, caplog, raised: Exception, text: str | None
 ) -> None:
-    async def get(self: TaskRecords, task_id: str) -> TaskRecord | None:
+    async def get(self: TaskRecords, tenant: str, task_id: str) -> TaskRecord | None:
         raise raised
 
     monkeypatch.setattr(TaskRecords, "get", get)
@@ -685,10 +703,11 @@ async def test_an_rpc_to_an_unknown_agent_is_404(http, path: str) -> None:
 
 async def test_a_disabled_agent_still_serves_reads(http, records) -> None:
     record = TaskRecord(
+        tenant=DEFAULT_TENANT,
         task_id="tsk_reviewed",
         context_id="ctx_1",
         agent="default/reviewer",
-        caller="a2a",
+        caller="default/a2a",
         state=TaskState.COMPLETED,
         created_at="2026-12-06T10:00:00Z",
         updated_at="2026-12-06T10:00:00Z",
@@ -697,4 +716,214 @@ async def test_a_disabled_agent_still_serves_reads(http, records) -> None:
     answer = await rpc(
         http, "GetTask", {"id": "tsk_reviewed"}, path="/agents/reviewer/a2a"
     )
-    assert result_of(answer) == dumped(await records.get("tsk_reviewed"))
+    assert result_of(answer) == dumped(
+        await records.get(DEFAULT_TENANT, "tsk_reviewed")
+    )
+
+
+# --- The tenant (TNT-6, TNT-10, A2A-7, A2A-8) ---
+
+WORK, PERSONAL = "work", "personal"
+DIFFER = "params.tenant and Hotline-Tenant name different tenants."
+BAD_PARAMS_TENANT = "tenant must be a slug: lowercase letters, digits and hyphens, at most 64 characters."
+TENANT_PATH = "/agents/assistant/a2a"
+
+
+def with_tenant(tenant: Any, **fields: Any) -> dict[str, Any]:
+    return {**HELLO, "tenant": tenant, **fields}
+
+
+async def sent_in(http, tenant: Any = None, **kwargs: Any) -> str:
+    """The id of the task a SendMessage in ``tenant`` made."""
+    params = HELLO if tenant is None else with_tenant(tenant)
+    return result_of(await rpc(http, "SendMessage", params, **kwargs))["task"]["id"]
+
+
+async def where(hub: Hub, task_id: str) -> set[str]:
+    """The tenants (of those a test uses) that hold the task."""
+    found: set[str] = set()
+    for tenant in (DEFAULT_TENANT, WORK, PERSONAL):
+        try:
+            await hub.get(tenant, "default/a2a", task_id)
+        except TaskNotFound:
+            continue
+        found.add(tenant)
+    return found
+
+
+async def test_params_tenant_alone_routes_the_request(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    task_id = await sent_in(http, WORK)
+    assert await where(hub, task_id) == {WORK}
+    got = await rpc(http, "GetTask", {"id": task_id, "tenant": WORK})
+    assert result_of(got)["id"] == task_id
+    for params in ({"id": task_id}, {"id": task_id, "tenant": PERSONAL}):
+        missing = await rpc(http, "GetTask", params)
+        assert error_of(missing) == (-32001, f"Task '{task_id}' not found.")
+
+
+async def test_a_header_alone_routes_it(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    task_id = await sent_in(http, headers={"Hotline-Tenant": WORK})
+    assert await where(hub, task_id) == {WORK}
+
+
+async def test_the_query_alone_routes_it(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    task_id = await sent_in(http, path=f"{TENANT_PATH}?tenant={WORK}")
+    assert await where(hub, task_id) == {WORK}
+
+
+async def test_params_tenant_and_header_that_differ_are_invalid_params(
+    http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed(), completed()]
+    answer = await rpc(
+        http, "SendMessage", with_tenant(WORK), headers={"Hotline-Tenant": PERSONAL}
+    )
+    assert answer.status_code == 200
+    assert error_of(answer) == (-32602, DIFFER)
+    assert scripted.sent == []
+    for tenant in (DEFAULT_TENANT, WORK, PERSONAL):
+        assert (
+            await hub.list_tasks(tenant, "default/a2a", TaskQuery(agent="assistant"))
+        ).tasks == []
+    same = await rpc(
+        http, "SendMessage", with_tenant(WORK), headers={"Hotline-Tenant": WORK}
+    )
+    assert await where(hub, result_of(same)["task"]["id"]) == {WORK}
+
+
+async def test_an_empty_params_tenant_is_unset(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed(), completed()]
+    blank = await sent_in(http, "")
+    assert await where(hub, blank) == {DEFAULT_TENANT}
+    spaces = await sent_in(http, "  ", headers={"Hotline-Tenant": WORK})
+    assert await where(hub, spaces) == {WORK}
+
+
+@pytest.mark.parametrize("tenant", ["Not A Slug", "a" * 65, "-x"])
+async def test_a_bad_params_tenant_is_invalid_params_without_the_value(
+    http, tenant: str
+) -> None:
+    answer = await rpc(http, "ListTasks", {"tenant": tenant})
+    assert answer.status_code == 200
+    assert error_of(answer) == (-32602, BAD_PARAMS_TENANT)
+    assert tenant not in answer.text
+
+
+@pytest.mark.parametrize("tenant", [5, True, ["work"], {"a": 1}, None])
+async def test_a_non_string_tenant_is_invalid_params(http, tenant: Any) -> None:
+    answer = await rpc(http, "ListTasks", {"tenant": tenant})
+    assert error_of(answer) == (-32602, "tenant must be a string.")
+
+
+async def test_every_method_takes_the_tenant(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed(), completed(), completed()]
+    for tenant in (WORK, PERSONAL):
+        other = PERSONAL if tenant == WORK else WORK
+        # SendMessage and SendStreamingMessage.
+        task_id = await sent_in(http, tenant)
+        assert await where(hub, task_id) == {tenant}
+        streamed = await rpc(http, "SendStreamingMessage", with_tenant(tenant))
+        assert streamed.status_code == 200
+        assert "data:" in streamed.text and "error" not in streamed.text, streamed.text
+        # GetTask, ListTasks.
+        got = await rpc(http, "GetTask", {"id": task_id, "tenant": tenant})
+        assert result_of(got)["id"] == task_id
+        listed = await rpc(http, "ListTasks", {"tenant": tenant})
+        assert task_id in [t["id"] for t in result_of(listed)["tasks"]]
+        theirs = await rpc(http, "ListTasks", {"tenant": other})
+        assert task_id not in [t["id"] for t in result_of(theirs)["tasks"]]
+        # CancelTask and SubscribeToTask find the task in its tenant only.
+        for method in ("CancelTask", "SubscribeToTask"):
+            lost = await rpc(http, method, {"id": task_id, "tenant": other})
+            assert error_of(lost) == (-32001, f"Task '{task_id}' not found.")
+        done = await rpc(http, "SubscribeToTask", {"id": task_id, "tenant": tenant})
+        assert error_of(done)[0] == -32004  # found: it is settled
+        cancelled = await rpc(http, "CancelTask", {"id": task_id, "tenant": tenant})
+        assert error_of(cancelled)[0] == -32002  # found: it is not cancelable
+
+
+async def test_the_order_of_refusals_is_unchanged(http) -> None:
+    bad = {"Hotline-Tenant": "Not A Slug"}
+    # The agent's 404 first, even for a body that isn't JSON.
+    nowhere = await http.post(
+        "/agents/nobody/a2a",
+        content=b"{no",
+        headers={"A2A-Version": "1.0", **bad},
+    )
+    assert nowhere.status_code == 404
+    # Then the body, its shape, the version and the method, each before the tenant.
+    raw = {"A2A-Version": "1.0", "Content-Type": "application/json", **bad}
+    parse = await http.post(TENANT_PATH, content=b"{no", headers=raw)
+    assert (parse.status_code, parse.json()["error"]["code"]) == (400, -32700)
+    shape = await http.post(TENANT_PATH, json={"jsonrpc": "2.0"}, headers=raw)
+    assert (shape.status_code, shape.json()["error"]["code"]) == (400, -32600)
+    version = await rpc(http, "ListTasks", {}, headers={**bad, "A2A-Version": "0.3"})
+    assert error_of(version)[0] == -32009
+    push = await rpc(http, "GetTaskPushNotificationConfig", {}, headers=bad)
+    assert error_of(push)[0] == -32003
+    unsupported = await rpc(http, "GetExtendedAgentCard", {}, headers=bad)
+    assert error_of(unsupported)[0] == -32004
+    unknown = await rpc(http, "Nope", {}, headers=bad)
+    assert error_of(unknown)[0] == -32601
+    # Then the tenant, an agent that exists in default reaching it.
+    last = await rpc(http, "ListTasks", {}, headers=bad)
+    assert last.status_code == 200
+    assert error_of(last)[0] == -32602 and "Not A Slug" not in last.text
+
+
+async def test_an_agent_not_in_the_tenant_is_404(app, http) -> None:
+    from kubed.hotline.domain import Registration
+    from kubed.hotline.hub import Members
+
+    members = await app.resolve(Members)
+    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    path = "/agents/repo/cluster-1/a2a"
+    seen = await rpc(http, "ListTasks", {"tenant": WORK}, path=path)
+    assert result_of(seen)["tasks"] == []
+    for params in ({"tenant": PERSONAL}, {}):
+        gone = await rpc(http, "ListTasks", params, path=path)
+        assert (gone.status_code, gone.json()) == (
+            404,
+            {"error": "not_found", "detail": "No such agent."},
+        )
+
+
+async def test_the_default_endpoint_takes_the_tenant_too(
+    engine, scripted, docket
+) -> None:
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    chosen = create_app(
+        {
+            **engine,
+            "backends": BACKENDS,
+            "agents": ROSTER,
+            "a2a": {"default_agent": "assistant"},
+        }
+    )
+    chosen.override(OpenAIResponsesBackend, scripted)
+    chosen.override(Docket, docket)
+    hub = await chosen.resolve(Hub)
+    wire(docket, hub)
+    scripted.results = [completed()]
+    async with client_of(chosen) as http:
+        answer = await rpc(http, "SendMessage", with_tenant(WORK), path="/a2a")
+        task_id = result_of(answer)["task"]["id"]
+        assert await where(hub, task_id) == {WORK}
+        lost = await rpc(http, "GetTask", {"id": task_id}, path="/a2a")
+        assert error_of(lost) == (-32001, f"Task '{task_id}' not found.")
+        bad = await rpc(http, "ListTasks", {"tenant": "No Slug"}, path="/a2a")
+        assert error_of(bad)[0] == -32602

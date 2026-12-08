@@ -1,6 +1,11 @@
 # Hub and MCP Surface Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built `Hub`, the turns and the MCP front door: `list_agents`, `send_message`,
+> `get_task`, both execution paths. SHIPPED in PR #37 (Epic 1, kubed-io/hotline#2, its #6). Its
+> requirements are MCP-1 to MCP-22 and STA-5 to STA-14 in the wiki spec. A `reply` field of the task
+> view is `message` (MCP-11, DOM-10), and a "peer" is a member. Hotline registers four tools,
+> `check_inbox` being the fourth (MBR-7), and it serves no `agent://`: an agent's card is `card://`
+> (MCP-19). **Do not execute: this plan is history.**
 
 **Goal:** Join the records, the backends and the MCP front door, so that a caller can list agents, send one a message and get the reply or a task to poll, on either path. A turn runs as Docket work, or inside an MCP task's own execution, and any replica can cancel it (#6).
 

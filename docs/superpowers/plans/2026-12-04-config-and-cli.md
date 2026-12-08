@@ -1,6 +1,10 @@
 # Config and CLI on kubed-mcp 0.10 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Ported the skeleton to kubed-mcp 0.10's `Cli`, health built-in and `mcp.resolve`,
+> and built the config models and load checks of the `backends` and `agents` lists. SHIPPED in PR
+> #37 (Epic 1, kubed-io/hotline#2, its #3). Its requirements are CFG-1 to CFG-16, BCK-22 and BCK-27
+> in the wiki spec. The pin is now kubed-mcp 0.11 (PKG-5), so its 0.10 steps are overtaken. It
+> replaced the wiki's `plans/2026-12-03-config-and-cli`. **Do not execute: this plan is history.**
 
 **Goal:** Move the skeleton onto kubed-mcp 0.10's own `Cli`, health built-in and `mcp.resolve`. Then make a config that breaks one of the spec's rules fail the load and name the rule. The rules are: an unset or empty env reference, a URL with a credential or with no HTTP scheme, a `max_wait` below `default_wait`, a `default_agent` address that no agent has, two agents in one namespace with one name, two backends with one name, an agent that names no backend, a placeholder with no value, and a `params` key that no placeholder uses. Each agent resolves into one value of its backend's config model at load (BCK-27). The repo commits the config's JSON Schema and OpenAPI document under `generated/`, and an example config that loads.
 

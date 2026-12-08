@@ -14,13 +14,14 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import BaseModel, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
+from .backends.base import PLACEHOLDER, SLUG, AgentAuth, AgentUrl
 
 
 def address(value: str) -> tuple[str, str]:
@@ -116,6 +117,121 @@ class A2ASettings(BaseModel):
     )
 
 
+def _no_placeholder(value: str) -> str:
+    """No ``{placeholder}``: a wake has no agent to fill one."""
+    if PLACEHOLDER.search(value):
+        raise ValueError("must not hold a placeholder")
+    return value
+
+
+class WakeWebhook(BaseModel):
+    """Where Hotline POSTs a wake (CFG-13, MAIL-10)."""
+
+    model_config = STRICT
+
+    url: Annotated[AgentUrl, AfterValidator(_no_placeholder)] = Field(
+        description="The endpoint a wake is POSTed to: an http or https URL."
+    )
+    auth: AgentAuth = Field(default_factory=AgentAuth)
+    timeout: float = Field(10, gt=0, description="Seconds the POST may take.")
+
+
+class WakeSettings(BaseModel):
+    """How a namespace wakes an absent member (CFG-13)."""
+
+    model_config = STRICT
+
+    stuck_after: int = Field(
+        900,
+        gt=0,
+        description="Seconds a wake may go unclaimed before the box is stuck.",
+    )
+    max_attempts: int = Field(
+        5, gt=0, description="Wakes sent for one box before mail stops redriving it."
+    )
+    webhook: WakeWebhook | None = Field(
+        None, description="A URL to POST each wake to; none means the bus alone."
+    )
+
+
+class NamespaceEntry(BaseModel):
+    """One listed namespace of ``members.namespaces``."""
+
+    model_config = STRICT
+
+    name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
+    mailbox: Literal["registered", "open"] = Field(
+        "registered",
+        description="Whose name has a mailbox: a registered member's only, or any "
+        "well-formed name's (open).",
+    )
+    wake: WakeSettings = Field(
+        default_factory=WakeSettings,
+        description="How mail to an absent member wakes it.",
+    )
+
+
+@config("members")
+class MembersSettings(BaseModel):
+    """How long a member's presence and records live (CFG-13)."""
+
+    # The rest of CFG-13 (bus_ingress) lands in #17, when it reads it.
+
+    model_config = STRICT
+
+    ttl: int = Item(
+        300,
+        gt=0,
+        doc="Seconds a member's presence lasts after its last heartbeat.",
+        env="MEMBERS_TTL",
+        arg="--members-ttl",
+    )
+    join_ttl: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a joined member stays present after it joins, before a heartbeat.",
+        env="MEMBERS_JOIN_TTL",
+        arg="--members-join-ttl",
+    )
+    answer_timeout: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a mail task waits for an answer before it fails; less than "
+        "hub.task_ttl.",
+        env="MEMBERS_ANSWER_TIMEOUT",
+        arg="--members-answer-timeout",
+    )
+    message_ttl: int = Item(
+        43200,
+        gt=0,
+        doc="Seconds a message waits in a member's inbox, whatever became of its task.",
+        env="MEMBERS_MESSAGE_TTL",
+        arg="--members-message-ttl",
+    )
+    namespaces: list[NamespaceEntry] = Item(
+        default_factory=list,
+        doc="The listed namespaces, as a YAML list or a JSON array.",
+        env="MEMBERS_NAMESPACES",
+        arg="--members-namespaces",
+    )
+
+    @model_validator(mode="after")
+    def _namespace_names_are_unique(self) -> MembersSettings:
+        seen: set[str] = set()
+        for entry in self.namespaces:
+            if entry.name in seen:
+                raise ValueError(f"two namespaces are named {entry.name}")
+            seen.add(entry.name)
+        return self
+
+    def wake_for(self, namespace: str) -> WakeSettings:
+        """The listed entry's wake settings, else the defaults."""
+        for entry in self.namespaces:
+            if entry.name == namespace:
+                return entry.wake
+        return WakeSettings()
+
+
 def _backend_entry() -> Any:
     """What one entry of ``backends`` is: the ``config`` of whichever installed
     backend its ``kind`` names, so each kind's own fields are validated and in the
@@ -184,4 +300,18 @@ class HotlineConfig(BaseModel):
             (agent.namespace, agent.name) for agent in self.agents
         }:
             raise ValueError("a2a.default_agent names no configured agent")
+        return self
+
+    @model_validator(mode="after")
+    def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-13: both sections are fields only on the composed config. A task must
+        outlive the wait for its answer."""
+        members = getattr(self, "members", None)
+        hub = getattr(self, "hub", None)
+        if (
+            members is not None
+            and hub is not None
+            and hub.task_ttl <= members.answer_timeout
+        ):
+            raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
         return self
