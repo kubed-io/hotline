@@ -108,6 +108,19 @@ async def test_presence_is_changed_only_by_the_hash_it_holds(members) -> None:
     )  # nothing there: no error
 
 
+async def test_a_stale_hash_is_written_over_or_dropped_only_when_held(members) -> None:
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") is None
+    assert await members.set_presence(DEFAULT_TENANT, "mbr_1", "h1", 60, stale="h0")
+    assert not await members.set_presence(DEFAULT_TENANT, "mbr_1", "h2", 60, stale="h3")
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") == "h1"
+    assert await members.set_presence(DEFAULT_TENANT, "mbr_1", "h2", 60, stale="h1")
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") == "h2"
+    await members.drop_presence(DEFAULT_TENANT, "mbr_1", "h1", stale="h3")
+    assert await members.present(DEFAULT_TENANT, ["mbr_1"]) == [True]
+    await members.drop_presence(DEFAULT_TENANT, "mbr_1", "h1", stale="h2")
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") is None
+
+
 async def test_claim_name_gives_one_key(members) -> None:
     k1, k2 = await live(members, 2)
     assert await members.claim_name(DEFAULT_TENANT, "ops", "a", k1) == k1
