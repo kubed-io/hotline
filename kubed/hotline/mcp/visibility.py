@@ -32,7 +32,14 @@ from kubed.mcp.protocol import (
     types,
 )
 
-from ..caller import Caller, caller_of, member_of
+from ..caller import (
+    CARRIED_MEMBER,
+    MEMBER_KEY,
+    MEMBER_TOKEN,
+    Caller,
+    caller_of,
+    member_of,
+)
 from ..config import canonical
 from ..domain import AgentTool, InvalidSelection, Selection
 from .agent_tools import agent_tool
@@ -40,7 +47,7 @@ from .resources import TASK_URI
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
-    from ..hub import Directory
+    from ..hub import Directory, Members
 
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
@@ -168,12 +175,38 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
+def _bind_member(address: str | None) -> None:
+    """Writes the member a send is from into the live request's headers, and takes
+    the member's key and token out of them: the call, and a path A worker's snapshot
+    of it, read the address and never the token. Whatever the client sent as the
+    carried member is overwritten (None deletes it). A request that isn't HTTP has
+    none."""
+    from fastmcp.server.dependencies import get_http_request
+
+    try:
+        request = get_http_request()
+    except RuntimeError:
+        return
+    gone = {CARRIED_MEMBER.encode(), MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
+    headers = request.scope["headers"]
+    headers[:] = [(k, v) for k, v in headers if k.lower() not in gone]
+    if address is not None:
+        headers.append((CARRIED_MEMBER.encode(), address.encode("latin-1")))
+    # Starlette's Request caches its Headers: rebuilt from the scope.
+    request.__dict__.pop("_headers", None)
+
+
 class HotlineVisibility(Middleware):
     """What a caller sees and calls. ``directory`` resolves the ``Directory`` on use:
     a middleware is added at registration, before the container builds anything."""
 
-    def __init__(self, directory: Callable[[], Awaitable[Directory]]) -> None:
+    def __init__(
+        self,
+        directory: Callable[[], Awaitable[Directory]],
+        members: Callable[[], Awaitable[Members]] | None = None,
+    ) -> None:
         self._directory = directory
+        self._members = members
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
@@ -225,6 +258,8 @@ class HotlineVisibility(Middleware):
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.agents)
         context = await _rewrite(context, caller, directory)
+        if context.message.name == SEND and self._members is not None:
+            await self._identify()
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None
@@ -232,3 +267,17 @@ class HotlineVisibility(Middleware):
                 # Before the tasks extension reads it: the call runs as path B.
                 _strip_tasks(request.meta)
         return await call_next(context)
+
+    async def _identify(self) -> None:
+        """A send's member, from its key and token, resolved here on the live request
+        because a path A worker has no request to read them from and the carry is not
+        async. The address is what ``send_message`` reads (``carried_member``); a bad
+        key or token, or a member that left, is refused here, before any task is made,
+        and never falls back to ``Hotline-Agent``. No member headers: no member."""
+        assert self._members is not None
+        key, token = member_of()
+        address = None
+        if key is not None or token is not None:
+            with refusals():
+                address = await (await self._members()).identify(key, token)
+        _bind_member(address)

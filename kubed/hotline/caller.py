@@ -30,6 +30,9 @@ AGENTS = ("hotline-agents", "agents")
 # URL would carry into a log. ``check_inbox`` is a plain call, so neither is carried.
 MEMBER_KEY = "hotline-member-key"
 MEMBER_TOKEN = "hotline-member-token"
+# The member address ``HotlineVisibility`` resolved on the live request from the key
+# and token, and wrote for ``send_message`` (and its worker): never the token.
+CARRIED_MEMBER = "hotline-carried-member"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
@@ -143,6 +146,18 @@ def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
         _read({}, headers, (MEMBER_KEY, "")),
         _read({}, headers, (MEMBER_TOKEN, "")),
     )
+
+
+def carried_member() -> str | None:
+    """The address of the member a ``send_message`` call is from, resolved by
+    ``HotlineVisibility`` from the live request's key and token: on a live request and
+    on a path A worker alike. None for a send without member headers."""
+    from kubed.mcp.request import request_values
+
+    values = request_values()
+    if values is None:
+        return None
+    return _read({}, values[1], (CARRIED_MEMBER, ""))
 
 
 def carried(request: Request) -> Mapping[str, str | None]:

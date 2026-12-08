@@ -22,12 +22,11 @@ from kubed.mcp.tasks import Docket
 from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
     InvalidRequest,
-    MemberForbidden,
     TaskRecord,
     TaskState,
     TextPart,
 )
-from .members import LEFT, Members
+from .members import Members
 from .records import TaskRecords, is_key_safe
 
 log = logging.getLogger(__name__)
@@ -235,8 +234,7 @@ class Mail:
     async def _active(self, key: str, token: str | None) -> None:
         """``Members.authorise``, and a member that has left is refused as
         ``heartbeat`` refuses it: the mail waits for a later join."""
-        if (await self._members.authorise(key, token)).left:
-            raise MemberForbidden(LEFT)
+        await self._members.identify(key, token)
 
     async def _start(self, key: str, message_id: str, body: Any) -> dict[str, Any]:
         """The wire message for ``body``. Its task moves from ``submitted`` to

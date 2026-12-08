@@ -422,6 +422,18 @@ class Members:
             raise MemberForbidden("the member token is missing, wrong or superseded")
         return record
 
+    async def identify(self, key: str | None, token: str | None) -> str:
+        """The address (``<namespace>/<name>``) of the member that ``key`` and ``token``
+        prove, for a send: ``authorise``, and a member that has left is refused as
+        ``heartbeat`` refuses it. No key is ``MemberNotFound``, so a token alone never
+        falls back to a self-asserted caller."""
+        if key is None:
+            raise MemberNotFound("no such member")
+        record = await self.authorise(key, token)
+        if record.left:
+            raise MemberForbidden(LEFT)
+        return f"{record.namespace}/{record.name}"
+
     async def heartbeat(self, key: str, token: str | None, change: Heartbeat) -> None:
         """Refreshes the presence (it revives a lapsed one while the record lives),
         and changes the title, status or binding given. An expired record is not
