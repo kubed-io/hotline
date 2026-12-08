@@ -870,6 +870,126 @@ paths:
           content:
             application/json:
               schema: *id001
+  /members/{member_key}/wake:
+    post:
+      operationId: redrive_wake
+      summary: Sends a box's wake again, past `max_attempts`, from any state.
+      description: 'The wake is attempt `n + 1` (the first with none), `pending`, and a `wake`
+
+        event goes out. Takes no body and no member token.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Sends a box's wake again, past `max_attempts`, from any state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WakeView'
+        '400':
+          description: The body isn't valid for this call, or the tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: The box has no wake, or no such box.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The agent is present, or the box is empty.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy, or there is no scheduler; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/wake/claim:
+    post:
+      operationId: claim_wake
+      summary: 'Answers a box''s wake: the waker says it took it, or could not.'
+      description: 'A claim marks the wake `claimed` with `by`, `ref` and `note`; a second claim
+
+        replaces the first''s. With `failed` the wake becomes `stuck` and `note` says
+
+        why. With `attempt`, a claim for an attempt that has since been sent again is
+
+        refused. Takes no member token: the key names the box.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WakeClaim'
+      responses:
+        '200':
+          description: 'Answers a box''s wake: the waker says it took it, or could not.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WakeView'
+        '400':
+          description: The body isn't valid for this call, or the tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: The box has no wake, or no such box.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The wake is stuck, or has moved on from `attempt`.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy, or there is no scheduler; try again.
+          content:
+            application/json:
+              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -1651,6 +1771,101 @@ components:
       required:
       - signals
       title: TelemetryHealth
+      type: object
+    WakeClaim:
+      additionalProperties: false
+      description: 'A waker''s answer to a wake (MAIL-17): who took it, and with what. ``failed``
+
+        says it could not start the agent, which marks the wake ``stuck``. ``attempt``
+
+        refuses a claim for a wake that has since been sent again.'
+      properties:
+        by:
+          description: Who claims it.
+          maxLength: 128
+          minLength: 1
+          title: By
+          type: string
+        ref:
+          anyOf:
+          - maxLength: 512
+            type: string
+          - type: 'null'
+          default: null
+          description: 'What it started: a job, a run.'
+          title: Ref
+        note:
+          anyOf:
+          - maxLength: 1024
+            type: string
+          - type: 'null'
+          default: null
+          title: Note
+        failed:
+          default: false
+          description: It could not start the agent.
+          title: Failed
+          type: boolean
+        attempt:
+          anyOf:
+          - minimum: 1
+            type: integer
+          - type: 'null'
+          default: null
+          description: The attempt the waker heard; a later one refuses.
+          title: Attempt
+      required:
+      - by
+      title: WakeClaim
+      type: object
+    WakeView:
+      description: What a box shows of its wake.
+      properties:
+        member_key:
+          title: Member Key
+          type: string
+        state:
+          enum:
+          - pending
+          - claimed
+          - stuck
+          title: State
+          type: string
+        since:
+          title: Since
+          type: string
+        attempt:
+          title: Attempt
+          type: integer
+        waiting:
+          description: Mail waiting in the box since the wake.
+          title: Waiting
+          type: integer
+        by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: By
+        ref:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Ref
+        note:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Note
+      required:
+      - member_key
+      - state
+      - since
+      - attempt
+      - waiting
+      title: WakeView
       type: object
     kubed__hotline__a2a__wire__AgentCapabilities:
       properties:

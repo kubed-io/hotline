@@ -36,14 +36,19 @@ from ..domain import (
     MemberNotFound,
     MemberSend,
     NameTaken,
+    NoScheduler,
+    NoWake,
     Registration,
     SendRequest,
     Sent,
     Taken,
     TakeRequest,
     UnknownAgent,
+    WakeClaim,
+    WakeConflict,
+    WakeView,
 )
-from ..hub import Hub, Mail, Members
+from ..hub import Hub, Mail, Members, Wakes
 from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
@@ -66,6 +71,7 @@ FIXED: tuple[tuple[type[Exception], str], ...] = (
     (ContextNotFound, "no such conversation with that agent"),
     (ContextBusy, "the conversation is busy with an earlier task"),
     (AgentOffline, "the agent is offline"),
+    (NoScheduler, "the scheduler isn't available; try again."),
 )
 
 # One table: a refusal's type to its status and error name. The first match wins, so
@@ -79,6 +85,9 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (ContextNotFound, 404, "context_not_found"),
     (ContextBusy, 409, "context_busy"),
     (AgentOffline, 409, "agent_offline"),
+    (NoWake, 404, "no_wake"),
+    (WakeConflict, 409, "wake_conflict"),
+    (NoScheduler, 503, "unavailable"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
     (StoreConflict, 503, "unavailable"),
@@ -113,6 +122,7 @@ _FIELDS = (
     | set(TakeRequest.model_fields)
     | set(AckRequest.model_fields)
     | set(MemberSend.model_fields)
+    | set(WakeClaim.model_fields)
 )
 
 
@@ -355,4 +365,65 @@ def register(mcp: QuickMCP) -> None:
             out.response = JSONResponse(
                 Sent(task_id=record.task_id, state=record.state.value).model_dump()
             )
+        return _sealed(out.response)
+
+    wake_errors = {
+        400: "The body isn't valid for this call, or the tenant isn't a slug.",
+        404: "The box has no wake, or no such box.",
+        409: "The wake can't take that: see the detail.",
+        503: "Hotline's store is busy, or there is no scheduler; try again.",
+    }
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/wake/claim",
+        body=WakeClaim,
+        response=WakeView,
+        parameters=[TENANT, TENANT_QUERY],
+        errors={
+            **wake_errors,
+            409: "The wake is stuck, or has moved on from `attempt`.",
+        },
+        tags=["members"],
+    )
+    async def claim_wake(request: Request) -> Response:
+        """Answers a box's wake: the waker says it took it, or could not.
+
+        A claim marks the wake `claimed` with `by`, `ref` and `note`; a second claim
+        replaces the first's. With `failed` the wake becomes `stuck` and `note` says
+        why. With `attempt`, a claim for an attempt that has since been sent again is
+        refused. Takes no member token: the key names the box.
+        """
+        with refusals() as out:
+            tenant = tenant_of(request)
+            ask = await _read(request, WakeClaim, empty_ok=False)
+            wakes = await mcp.resolve(Wakes)
+            key = request.path_params["member_key"]
+            view = await wakes.claim(tenant, key, ask)
+            out.response = JSONResponse(view.model_dump(mode="json"))
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/wake",
+        response=WakeView,
+        parameters=[TENANT, TENANT_QUERY],
+        errors={
+            **wake_errors,
+            409: "The agent is present, or the box is empty.",
+        },
+        tags=["members"],
+    )
+    async def redrive_wake(request: Request) -> Response:
+        """Sends a box's wake again, past `max_attempts`, from any state.
+
+        The wake is attempt `n + 1` (the first with none), `pending`, and a `wake`
+        event goes out. Takes no body and no member token.
+        """
+        with refusals() as out:
+            tenant = tenant_of(request)
+            wakes = await mcp.resolve(Wakes)
+            key = request.path_params["member_key"]
+            view = await wakes.redrive(tenant, key)
+            out.response = JSONResponse(view.model_dump(mode="json"))
         return _sealed(out.response)

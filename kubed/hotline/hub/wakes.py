@@ -20,7 +20,10 @@ from kubed.mcp.tasks import Docket
 from ..config import MembersSettings, address
 from ..domain import (
     NoScheduler,
+    NoWake,
     TaskRecord,
+    WakeClaim,
+    WakeConflict,
     WakeEvent,
     WakeRecord,
     WakeView,
@@ -339,6 +342,138 @@ class Wakes:
         written = await self._records.update_wake(tenant, key, mark)
         if moved and written is not None:
             await self.publish_stuck(tenant, written)
+
+    # -- a waker answers (MAIL-17, MAIL-18) ---------------------------------
+
+    async def claim(self, tenant: str, key: str, claim: WakeClaim) -> WakeView:
+        """A waker's answer. ``pending`` or ``claimed`` becomes ``claimed`` with its
+        ``by``, ``ref`` and ``note`` (a second claim replaces the first's), ``since``
+        kept; ``failed`` makes it ``stuck`` and publishes ``wake.stuck``.
+
+        Raises:
+            NoWake: the key is no member key, or the box has no wake.
+            WakeConflict: the wake is ``stuck``, or has moved on from ``attempt``.
+        """
+        self._known(key)
+        refused: list[str] = []
+        moved: list[bool] = []
+
+        def change(old: WakeRecord | None) -> WakeRecord | None:
+            refused.clear()
+            moved.clear()
+            if old is None:
+                refused.append("none")
+                return None
+            if old.state == "stuck":
+                refused.append("stuck")
+                return None
+            if claim.attempt is not None and claim.attempt != old.attempt:
+                refused.append("moved")
+                return None
+            moved.append(claim.failed)
+            return old.model_copy(
+                update={
+                    "state": "stuck" if claim.failed else "claimed",
+                    "by": claim.by,
+                    "ref": claim.ref,
+                    "note": claim.note,
+                }
+            )
+
+        written = await self._records.update_wake(tenant, key, change)
+        if refused == ["none"] or written is None:
+            raise NoWake("this box has no wake.")
+        if refused == ["stuck"]:
+            raise WakeConflict("the wake is stuck; redrive it.")
+        if refused == ["moved"]:
+            raise WakeConflict("the wake has moved on.")
+        if moved == [True]:
+            await self.publish_stuck(tenant, written)
+        return WakeView.of(written)
+
+    async def redrive(self, tenant: str, key: str) -> WakeView:
+        """Sends the box's wake again as attempt ``n + 1`` (1 with no record), past
+        ``max_attempts``, from any state.
+
+        Raises:
+            NoWake: the key is no member key, or neither a wake nor a member is known.
+            WakeConflict: the agent is present, the box is empty, or the wake kept
+                changing under the redrive.
+        """
+        self._known(key)
+        for _ in range(ATTEMPTS):
+            old = await self._records.wake(tenant, key)
+            agent = await self._address(tenant, key, old)
+            if await self._present(tenant, key):
+                raise WakeConflict("the agent is present; nothing to wake.")
+            size = await self._inbox.size(box_name(tenant, key))
+            if size == 0:
+                raise WakeConflict("the box is empty; nothing to wake.")
+            namespace, name = address(agent)
+            settings = self._settings.wake_for(namespace)
+            attempt = 1 if old is None else old.attempt + 1
+            since = utc_now()
+            # The timer first, so a crash after the write is ended by it.
+            when = datetime.now(UTC) + timedelta(seconds=settings.stuck_after)
+            await self._timers.arm_stuck(tenant, key, attempt, when)
+            lost: list[bool] = []
+
+            def change(
+                stored: WakeRecord | None,
+                old: WakeRecord | None = old,
+                agent: str = agent,
+                attempt: int = attempt,
+                since: str = since,
+                size: int = size,
+                lost: list[bool] = lost,
+            ) -> WakeRecord | None:
+                lost.clear()
+                if (stored is None) != (old is None) or (
+                    stored is not None
+                    and old is not None
+                    and stored.attempt != old.attempt
+                ):
+                    lost.append(True)
+                    return None
+                return WakeRecord(
+                    tenant=tenant,
+                    member_key=key,
+                    agent=agent,
+                    state="pending",
+                    since=since,
+                    attempt=attempt,
+                    waiting=size,
+                    task_id=None if old is None else old.task_id,
+                    message_id=None if old is None else old.message_id,
+                )
+
+            written = await self._records.update_wake(tenant, key, change)
+            if lost or written is None:
+                continue
+            if await self._present(tenant, key):
+                # As in ``_wake``: the wake must not outlive a presence.
+                await self._records.clear_wake(tenant, key)
+                raise WakeConflict("the agent is present; nothing to wake.")
+            await self._publish(tenant, key, written, namespace, name)
+            return WakeView.of(written)
+        raise WakeConflict("the wake has moved on.")
+
+    @staticmethod
+    def _known(key: str) -> None:
+        """A key that isn't a member key is no box, and the store isn't asked."""
+        from .members import MEMBER_KEY
+
+        if not MEMBER_KEY.fullmatch(key):
+            raise NoWake("this box has no wake.")
+
+    async def _address(self, tenant: str, key: str, old: WakeRecord | None) -> str:
+        """The box's address: its wake's, else its member's."""
+        if old is not None:
+            return old.agent
+        member = await self._records.get(tenant, key)
+        if member is None:
+            raise NoWake("this box has no wake.")
+        return f"{member.namespace}/{member.name}"
 
     async def publish_stuck(self, tenant: str, wake: WakeRecord) -> None:
         """``wake.stuck`` for a wake that has just moved into ``stuck``."""
