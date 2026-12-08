@@ -1,6 +1,8 @@
 # The selection grammar Implementation Plan (#59)
 
-> **History.** Proposed; not built. #59 (kubed-io/hotline#59) is the second sub-issue of Epic 6
+> **History.** Built in #59, with the controller's rulings R1-R7 (below, under "Later"): the spec
+> rows are MCP-23 to MCP-26, HTTP-2 and MBR-18, and the code is the truth. Do not execute this plan
+> again. #59 (kubed-io/hotline#59) is the second sub-issue of Epic 6
 > (#57), from the design talk of 2026-12-08
 > (`wiki/superpowers/plans/2026-12-08-tenants-and-mesh-design.md`, §3.3): the `Hotline-Agents`
 > selection grows name globs, `label:` items, `;` for AND and `,` or a repeat for OR, so a
@@ -500,6 +502,20 @@ with `url="http://test/mcp?agents=…"` where a test repeats the parameter.
   `select`, `cards`, `card`, `require`, `unknown` keep their signatures.
 - **Proportion.** Six tasks; Task 3 is the only one that reshapes code, and Found 9 sizes its
   fallout at one test.
+
+## Later
+
+Left open on purpose after the build:
+
+- **Roster reads per request, no cache.** `select` reads the tenant's roster on every scoped
+  call, and `_rewrite` reads the member roster on every non-registered tool call in every mode.
+  A per-request memo is the follow-up if the roster grows.
+- **Rulings that overrode this plan.** With no selection the `agents` mode lists configured
+  agents only, and any item, `*/*` included, reaches members (R1). A glob or label clash renames
+  to `<namespace>__<name>`; two exact items that clash are refused (R2). The ghost text under a
+  selection lists the selected online members (R4). `GET /agents` reads the header, then
+  `agents=` (R7).
+- Accept lists and MCP-30 (#61), which reuse `matches`; `a2a://` resources (Epic 7).
 
 ## Questions for the controller
 

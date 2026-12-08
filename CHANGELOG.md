@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Hotline-Tools: directory | agents | off` chooses whether the model sees Hotline's tools, and `Hotline-Tasks: off` keeps calls synchronous.
 - `Hotline-Tools: agents` shows each selected agent as a tool of its own, which sends to that agent as `send_message` does.
 - `Hotline-Agents` (or `?agents=`) scopes a session to some agents, with aliases (`reviewer=ns/name`) and whole namespaces (`ns/*`).
+- `Hotline-Agents` takes globs (`*/cluster-*`), `label:KEY[=VALUE]` items and `;` for AND, and selects members as well as configured agents; a repeated header or parameter adds items.
+- `GET /agents` takes `agents=` (or `Hotline-Agents`).
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails (a config whose `hub.task_ttl` is at or below it does not load), and a box keeps its mail for `members.message_ttl` after its latest message. A message from a member in `default` shows its bare name in `from`.
@@ -52,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A selection item, `*/*` included, reaches members: a glob or label clash renames the tool `<namespace>__<name>` instead of refusing it.
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.
 - The server instructions are trimmed to stay under 800 characters with a namespaced caller.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.

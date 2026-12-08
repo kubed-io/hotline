@@ -70,7 +70,7 @@ so the mounted file must be readable by it. A full example is in
 | `check_inbox` | Take your mail (members only, on the member headers) |
 
 `Hotline-Tools: directory` (default) lists these, `agents` gives one tool per agent, `off` hides
-them. `Hotline-Agents` picks which agents a caller sees. Reference:
+them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label. Reference:
 [Tools](https://github.com/kubed-io/hotline/wiki/Tools).
 
 ## 📎 Resources
@@ -115,7 +115,7 @@ Decided, not built yet:
   `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
 - Resources first: `send_message` becomes the one tool, and everything readable is an `a2a://`
   resource (`a2a://agents`, `a2a://tasks/{id}`, `a2a://inbox`).
-- The mesh: selection globs, labels and accept lists.
+- The mesh: accept lists.
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---
