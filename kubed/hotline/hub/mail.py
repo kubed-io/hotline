@@ -22,12 +22,14 @@ from kubed.mcp.tasks import Docket
 from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
     InvalidRequest,
+    NoScheduler,
     TaskRecord,
     TaskState,
     TextPart,
 )
 from .members import Members
 from .records import TaskRecords, is_key_safe
+from .turns import resolved
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +84,7 @@ class MailTimers:
         timer under the key already is kept."""
         from . import work
 
-        await (await self._docket()).add(
+        await (await resolved(self._docket)).add(
             work.expire_mail, when=when, key=expire_key(task_id)
         )(task_id, box)
 
@@ -91,8 +93,8 @@ class MailTimers:
         Outside a serving app (``hotline member`` on the store) there is no Docket
         and so no timer: nothing is cancelled, and nothing is said."""
         try:
-            docket = await self._docket()
-        except LookupError:
+            docket = await resolved(self._docket)
+        except NoScheduler:
             log.debug("task %s: no Docket here, so no expiry to cancel", task_id)
             return
         await docket.cancel(expire_key(task_id))

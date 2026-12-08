@@ -287,6 +287,7 @@ class Hub:
         *,
         task_id: str | None = None,
         scope: Selection = EVERY,
+        queued: bool = False,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -297,6 +298,12 @@ class Hub:
 
         ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
         outside it is unknown, an answer's too.
+
+        ``queued`` says the caller will queue the turn on Docket (``send``, path B):
+        a send that is no answer is then refused with ``NoScheduler`` before anything
+        is written, where there is no Docket (``hotline member`` on the store). Mail
+        needs Docket for its expiry whoever calls, and is refused the same way at its
+        arm. An answer needs none.
 
         A new task on a conversation claims it first (``claim_context``), so of two
         senders on one conversation one is accepted and the other is ``ContextBusy``.
@@ -309,15 +316,17 @@ class Hub:
         The order for mail, so a refused send never destroys the open task: a send
         to a member that holds an open mail task to the same member first checks
         what ``_open`` would refuse (the conversation, read only, with the task it
-        is about to end not counted as in the way); a new send (no record under
+        is about to end not counted as in the way); the new task's expiry is armed
+        (a Docket that fails there has ended nothing); a new send (no record under
         ``task_id`` yet) then ends the open one as superseded, so the context claim
         sees it settled; the new task is created; and ``claim_pair`` makes it the
         open one, ending any other task it displaced (two racing sends leave one
         open). A redelivery of a send already recorded supersedes nothing.
 
         A send that answers an open mail task completes it and returns it; its
-        redelivery (the same ``task_id``) finds the same task within a few minutes
-        (``records.answered``), however the pair has moved on.
+        redelivery (the same ``task_id``) finds the same task for as long as the
+        answered record lives, ``hub.task_ttl`` (``records.answered``), however the
+        pair has moved on and however late Docket redelivers.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
@@ -353,6 +362,8 @@ class Hub:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.decision is not None and request.task_id is None:
             raise InvalidRequest.worded(DECISION_NEEDS_TASK)
+        if queued:
+            await self._turns.ready()
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
         box = None
@@ -366,19 +377,21 @@ class Hub:
             )
             return opened
         new = task_id or new_id("tsk")
-        # A new message ends the open one to the same member, before the conversation
-        # is claimed (the redelivery of this very task is not an older one).
-        if task_id is None or await self._records.get(task_id) is None:
+        # A new message ends the open one to the same member, but only once its own
+        # expiry is armed (the redelivery of this very task is not an older one).
+        supersedes = task_id is None or await self._records.get(task_id) is None
+        if supersedes and request.context_id is not None:
+            # What ``_open`` would refuse, read only, before anything is armed or ended.
             held = await self._records.pair(caller, agent)
-            if request.context_id is not None:
-                # What ``_open`` would refuse, before anything is ended.
-                await self._free_context(
-                    caller, agent, shown, request.context_id, own=new, ignore=held
-                )
-            await self._supersede(caller, agent, keep=new)
-        # The expiry first, so every later crash is ended by it (MAIL-5).
+            await self._free_context(
+                caller, agent, shown, request.context_id, own=new, ignore=held
+            )
+        # The expiry first, so every later crash is ended by it (MAIL-5), and a send
+        # refused for it destroys nothing.
         await self._mail.arm(new, box)
         try:
+            if supersedes:
+                await self._supersede(caller, agent, keep=new)
             opened, fresh = await self._open(
                 caller, agent, shown, request, message_id, new, box
             )
@@ -418,16 +431,21 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
-        if displaced is not None:
-            # Another send to the member got in since ``accept`` read the pair. The
-            # new task is posted whatever becomes of that one: a failure leaves it to
-            # its timer.
-            try:
-                await self._end_superseded(record.caller, record.agent, displaced)
-            except Exception as exc:  # noqa: BLE001 - its timer ends it
-                _log_failure(
-                    logging.WARNING, displaced, "it wasn't ended as superseded", exc
-                )
+        finally:
+            if displaced is not None:
+                # Another send to the member got in since ``accept`` read the pair. It
+                # is ended whatever becomes of the post: no pair names it now, and
+                # only its timer would. A failure here leaves it to that timer, and
+                # never replaces what is propagating.
+                try:
+                    await self._end_superseded(record.caller, record.agent, displaced)
+                except Exception as exc:  # noqa: BLE001 - its timer ends it
+                    _log_failure(
+                        logging.WARNING,
+                        displaced,
+                        "it wasn't ended as superseded",
+                        exc,
+                    )
 
     async def _answered(
         self, caller: str, to: str, text: str, message_id: str
@@ -472,7 +490,17 @@ class Hub:
         if record is None or not wrote:
             await self._records.release_pair(asker, sender, held)  # a stale pair
             return None
-        await self._records.remember_answer(message_id, held)
+        # The answer stands: a store that fails to note it, for a redelivery, is
+        # logged and no more (``disarm`` does the same for its own).
+        try:
+            await self._records.remember_answer(message_id, held)
+        except Exception as exc:  # noqa: BLE001 - the answer was written
+            _log_failure(
+                logging.WARNING,
+                held,
+                "its answer wasn't remembered for a redelivery",
+                exc,
+            )
         await self._mail.disarm(held)
         return Accepted(record, 1)
 
@@ -1091,7 +1119,9 @@ class Hub:
         task_id = request.task_id or request_id
         message_id = message_id_for(request_id)
         try:
-            a = await self.accept(caller, request, task_id=request_id, scope=scope)
+            a = await self.accept(
+                caller, request, task_id=request_id, scope=scope, queued=True
+            )
             if accepted is not None:
                 accepted(a.record)
             if not a.mail:  # mail runs no turn: a member takes it (MAIL-3)

@@ -144,3 +144,9 @@ class MemberForbidden(HotlineError):
 
 class NameTaken(HotlineError):
     """Another member holds the name."""
+
+
+class NoScheduler(HotlineError):
+    """Docket isn't there: it resolves only while a server serves, so a turn or an
+    expiry can't be scheduled. A send that needs one is refused before anything is
+    written."""

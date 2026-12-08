@@ -792,6 +792,149 @@ def test_a_blank_send_is_a_usage_error(setup: Setup, docket, capsys, text) -> No
     assert capsys.readouterr().err == "the message text is blank\n"
 
 
+def open_context(setup: Setup, sender: str, task_id: str) -> str:
+    """The conversation ``sender``'s task ``task_id`` is in."""
+
+    async def go() -> str:
+        record = await (await setup.app.resolve(Hub)).get(sender, task_id)
+        return record.context_id
+
+    return setup.loop.call(go())
+
+
+@pytest.mark.parametrize(
+    ("to", "extra", "text"),
+    [
+        ("selenium-flow/nobody", [], "no such agent"),
+        (
+            "selenium-flow/box-b",
+            ["--context-id", "ctx_nope"],
+            "no such conversation with that agent",
+        ),
+        ("reviewer", [], "the agent is offline"),
+    ],
+    ids=["unknown_agent", "context_not_found", "agent_offline"],
+)
+def test_a_refused_send_reads_the_code_s_fixed_text(
+    setup: Setup, docket, capsys, to: str, extra: list[str], text: str
+) -> None:
+    a = joined(setup, capsys, docket, "box-a")
+    join(setup, capsys, name="box-b")
+    assert setup.cli(["send", to, "hi", *extra], a) == 1
+    assert capsys.readouterr().err == f"hotline member: {text}\n"
+
+
+def test_a_busy_conversation_reads_the_code_s_fixed_text(
+    setup: Setup, docket, capsys
+) -> None:
+    """A configured agent's task stays ``submitted`` under the fake Docket, so the
+    conversation it holds is busy for the next send."""
+    a = joined(setup, capsys, docket, "box-a")
+    assert setup.cli(["send", "assistant", "one"], a) == 0
+    first = one_line(capsys)
+    context = open_context(setup, "selenium-flow/box-a", first["task_id"])
+    assert setup.cli(["send", "assistant", "two", "--context-id", context], a) == 1
+    err = capsys.readouterr().err
+    assert err == "hotline member: the conversation is busy with an earlier task\n"
+
+
+# --- A send without a server (#15, I1 direct mode) ------------------------
+
+
+def tasks_of(setup: Setup, caller: str, agent: str) -> list[Any]:
+    from kubed.hotline.domain import TaskQuery
+
+    async def go() -> list[Any]:
+        hub = await setup.app.resolve(Hub)
+        return (await hub.list_tasks(caller, TaskQuery(agent=agent))).tasks
+
+    return setup.loop.call(go())
+
+
+def test_a_direct_send_to_a_backend_agent_leaves_no_failed_task(
+    setup: Setup, capsys
+) -> None:
+    """Direct mode has no Docket: the send is refused before a task is made."""
+    if setup.mode == "http":
+        pytest.skip("direct mode only")
+    a = setup.env(**mine(join(setup, capsys, name="box-a")))
+    capsys.readouterr()
+    assert setup.cli(["send", "assistant", "hi"], a) == 1
+    assert member_cli.NO_SERVER in capsys.readouterr().err
+    assert tasks_of(setup, "selenium-flow/box-a", "assistant") == []
+
+
+def test_a_direct_follow_up_keeps_the_open_task(setup: Setup, docket, capsys) -> None:
+    if setup.mode == "http":
+        pytest.skip("direct mode only")
+    from kubed.hotline.domain import TaskState
+
+    a = joined(setup, capsys, docket, "box-a")
+    join(setup, capsys, name="box-b")
+    assert setup.cli(["send", "selenium-flow/box-b", "first"], a) == 0
+    opened = one_line(capsys)
+
+    async def without() -> None:
+        hub = await setup.app.resolve(Hub)
+
+        async def gone() -> Any:
+            raise LookupError("Docket")
+
+        hub._turns._docket = gone
+        hub._mail._timers._docket = gone
+
+    setup.loop.call(without())
+    assert setup.cli(["send", "selenium-flow/box-b", "second"], a) == 1
+    assert member_cli.NO_SERVER in capsys.readouterr().err
+    [task] = tasks_of(setup, "selenium-flow/box-a", "selenium-flow/box-b")
+    assert task.task_id == opened["task_id"] and task.state == TaskState.SUBMITTED
+
+
+def test_a_direct_answer_needs_no_server(setup: Setup, docket, capsys) -> None:
+    if setup.mode == "http":
+        pytest.skip("direct mode only")
+    a = joined(setup, capsys, docket, "box-a")
+    b = setup.env(**mine(join(setup, capsys, name="box-b")))
+    assert setup.cli(["send", "selenium-flow/box-b", "question"], a) == 0
+    opened = one_line(capsys)
+
+    async def without() -> None:
+        hub = await setup.app.resolve(Hub)
+
+        async def gone() -> Any:
+            raise LookupError("Docket")
+
+        hub._turns._docket = gone
+        hub._mail._timers._docket = gone
+
+    setup.loop.call(without())
+    assert setup.cli(["send", "selenium-flow/box-a", "answer"], b) == 0
+    assert one_line(capsys) == {"task_id": opened["task_id"], "state": "completed"}
+
+
+@pytest.mark.parametrize("argv", [["take"], ["ack", "0-0"], ["heartbeat"]])
+def test_a_lookup_error_is_not_reported_as_needing_the_server(
+    setup: Setup, capsys, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    """Only the missing Docket reads as "needs Hotline's server": any other
+    ``LookupError`` is a bug, never that text."""
+    if setup.mode == "http":
+        pytest.skip("direct mode only")
+    got = join(setup, capsys, name="box-a")
+    env = setup.env(**mine(got))
+
+    async def broken(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise KeyError("a bug in the hub")
+
+    for kind in (Mail, Members):
+        for name in ("take", "ack", "heartbeat"):
+            monkeypatch.setattr(kind, name, broken, raising=False)
+    capsys.readouterr()
+    with pytest.raises(KeyError):
+        setup.cli(argv, env)
+    assert member_cli.NO_SERVER not in capsys.readouterr().err
+
+
 @pytest.mark.skipif(
     not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
 )

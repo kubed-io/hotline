@@ -37,6 +37,7 @@ from .domain import (
     MemberForbidden,
     MemberNotFound,
     NameTaken,
+    NoScheduler,
     Registration,
     UnknownAgent,
 )
@@ -309,6 +310,7 @@ _DIRECT_TEXT: tuple[tuple[type[Exception], str], ...] = (
     (ContextNotFound, REFUSED_CODE["context_not_found"]),
     (AgentOffline, REFUSED_CODE["agent_offline"]),
     (ContextBusy, REFUSED_CODE["context_busy"]),
+    (NoScheduler, NO_SERVER),
 )
 
 
@@ -366,8 +368,6 @@ class DirectTransport:
                 if isinstance(e, kind):
                     raise Refused(text) from None
             raise Refused("the store refused the request") from None
-        except LookupError:  # Docket resolves only while a server serves
-            raise Refused(NO_SERVER) from None
         except OSError:
             raise Refused("the store is unreachable") from None
 

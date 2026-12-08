@@ -1551,3 +1551,181 @@ async def test_a_redelivered_answer_returns_the_same_completed_task(
     assert await records.get("tsk_ans") is None
     stored = await records.get(asked.task_id)
     assert stored is not None and said(stored) == ["done"]
+
+
+# --- Final review, pass A: arm before supersede; no Docket; ttls; failed writes ---
+
+
+async def test_a_failed_arm_keeps_the_open_task(
+    hub: Hub, docket, inbox, records, service, monkeypatch
+) -> None:
+    """R4: a refused send never destroys the open task. The expiry is armed first, so
+    a Docket that fails there leaves the open task and its pair as they were."""
+    key, _ = await enrol(service)
+    old = await mailed(hub, "first")
+
+    def broken(*args: Any, **kwargs: Any):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(docket, "add", broken)
+    with pytest.raises(ConnectionError):
+        await mailed(hub, "second")
+    stored = await records.get(old.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+    assert stored.status_message is None
+    assert await records.pair("alice", "ops/x") == old.task_id
+    assert f"expire:{old.task_id}" not in docket.cancelled
+    assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
+    assert len((await hub.list_tasks("alice", _query("ops/x"))).tasks) == 1
+
+
+async def test_a_failed_post_ends_the_displaced_task_too(
+    hub: Hub, inbox, records, service, monkeypatch
+) -> None:
+    """M2: ``claim_pair`` displaced a racing send's task, then the post failed. The
+    new task fails unposted and the displaced one, named by no pair now, is ended."""
+    await enrol(service)
+    old = await mailed(hub, "first")
+    real_pair = records.pair
+
+    async def blind(caller, agent):
+        return None  # the early supersede sees nothing: the claim displaces ``old``
+
+    async def broken(self: Inbox, *args: Any, **kwargs: Any):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(records, "pair", blind)
+    monkeypatch.setattr(Inbox, "send", broken)
+    with pytest.raises(ConnectionError):
+        await mailed(hub, "second")
+    monkeypatch.setattr(records, "pair", real_pair)
+    ended = await records.get(old.task_id)
+    assert ended is not None and ended.state == TaskState.CANCELLED
+    assert ended.status_message == "superseded by a newer message"
+    assert await records.pair("alice", "ops/x") is None
+
+
+async def test_a_failed_remember_does_not_fail_the_answer(
+    hub: Hub, records, service, monkeypatch, caplog
+) -> None:
+    """M3: the completing write stands, so the answerer is told it worked."""
+    await enrol(service)
+    asked = await mailed(hub, "q")
+
+    async def broken(message_id: str, task_id: str) -> None:
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(records, "remember_answer", broken)
+    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED
+    stored = await records.get(asked.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert any("remember" in r.getMessage() for r in caplog.records)
+
+
+async def seconds_left(app, key: str) -> int:
+    """The remaining seconds of the store key ``key``: -1 for none, -2 missing."""
+    from kubed.mcp.store import Store
+
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    return await conn.ttl(store._full(key))
+
+
+async def test_the_pair_and_answer_keys_expire(app, hub: Hub, service) -> None:
+    """M9 and I2: a dropped ``ttl=`` would leave a key with no expiry in a persistent
+    Redis. ``pair:`` lives ``answer_timeout`` and a minute; ``ans:`` as long as the
+    answered record, ``hub.task_ttl``."""
+    from kubed.hotline.hub.records import answer_key, pair_key
+
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    pair = await seconds_left(app, pair_key("alice", "ops/x"))
+    assert 0 < pair <= ANSWER + 60
+    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    assert answer.task_id == asked.task_id
+    message_id = next(m.message_id for m in answer.messages if m.role == "agent")
+    kept = await seconds_left(app, answer_key(message_id))
+    ttl = hub.settings.task_ttl
+    assert 0 < kept <= ttl
+    assert kept > ttl - 30, "close to hub.task_ttl, not a constant"
+
+
+async def test_an_answer_is_remembered_past_dockets_redelivery_timeout(
+    app, hub: Hub, records, service
+) -> None:
+    """I2: Docket redelivers a worker's message only after its ``redelivery_timeout``
+    (300 s by default, and tunable) and a sweep, so the memory outlives it."""
+    from kubed.hotline.hub.records import answer_key
+
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    request = SendRequest(to="alice", message="done")
+    first = await hub.accept("ops/x", request, task_id="tsk_late")
+    assert first.record.task_id == asked.task_id
+    assert await seconds_left(app, answer_key("msg_late")) > 301
+
+
+@pytest.fixture
+async def bare(app):
+    """The app's hub with no Docket: it resolves only while a server serves, so
+    ``hotline member`` on the store has none."""
+    return await app.resolve(Hub)
+
+
+async def test_a_new_mail_without_a_docket_refuses_before_writing(
+    bare: Hub, inbox, service
+) -> None:
+    from kubed.hotline.domain import NoScheduler
+
+    key, _ = await enrol(service)
+    with pytest.raises(NoScheduler):
+        await mailed(bare)
+    assert await inbox.size(key) == 0
+    assert (await bare.list_tasks("alice", _query("ops/x"))).tasks == []
+
+
+async def test_a_backend_send_without_a_docket_leaves_no_failed_task(
+    bare: Hub,
+) -> None:
+    from kubed.hotline.domain import NoScheduler
+
+    with pytest.raises(NoScheduler):
+        await bare.send("alice", SendRequest(to="assistant", message="hi"), wait=0)
+    assert (await bare.list_tasks("alice", _query("assistant"))).tasks == []
+
+
+async def test_a_follow_up_without_a_docket_keeps_the_open_task(
+    hub: Hub, docket, inbox, records, service, monkeypatch
+) -> None:
+    from kubed.hotline.domain import NoScheduler
+
+    key, _ = await enrol(service)
+    old = await mailed(hub, "first")
+
+    async def gone() -> Any:
+        raise LookupError("Docket")
+
+    monkeypatch.setattr(hub._turns, "_docket", gone)
+    monkeypatch.setattr(hub._mail._timers, "_docket", gone)
+    with pytest.raises(NoScheduler):
+        await mailed(hub, "second")
+    stored = await records.get(old.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+    assert await records.pair("alice", "ops/x") == old.task_id
+    assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
+
+
+async def test_an_answer_without_a_docket_still_works(
+    hub: Hub, docket, records, service, monkeypatch
+) -> None:
+    await enrol(service)
+    asked = await mailed(hub, "q")
+
+    async def gone() -> Any:
+        raise LookupError("Docket")
+
+    monkeypatch.setattr(hub._turns, "_docket", gone)
+    monkeypatch.setattr(hub._mail._timers, "_docket", gone)
+    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED

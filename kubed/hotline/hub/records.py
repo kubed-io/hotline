@@ -42,9 +42,6 @@ CONTEXT_INDEX_MAX = 100
 # for good while the timer, which ends the task and clears it, has room to fire.
 PAIR_MARGIN = 60
 
-# Seconds a redelivered answer finds the task it answered.
-ANSWER_MEMORY = 300
-
 
 # A waiter returns on these whatever the version: the task needs nothing more from
 # the backend until the caller acts.
@@ -262,12 +259,13 @@ class TaskRecords:
 
     async def remember_answer(self, message_id: str, task_id: str) -> None:
         """Notes that the answering message ``message_id`` completed ``task_id``, for
-        ``ANSWER_MEMORY`` seconds, so its redelivery finds the same task."""
+        as long as the answered record lives (``hub.task_ttl``), so its redelivery
+        finds the same task however late Docket makes it."""
         await self._store.update(
             answer_key(message_id),
             lambda _old: task_id,
             create=True,
-            ttl=ANSWER_MEMORY,
+            ttl=self._settings.task_ttl,
         )
 
     async def answered(self, message_id: str) -> str | None:
