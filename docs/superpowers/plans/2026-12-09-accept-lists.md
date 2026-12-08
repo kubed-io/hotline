@@ -1,7 +1,9 @@
 # Accept lists Implementation Plan (#61)
 
-> **History.** Proposed; not built. #61 (kubed-io/hotline#61) is the fourth and last part of
-> Epic 6 (#57), from the design talk of 2026-12-08
+> **History.** Built in #61; do not execute. The controller's rulings on the questions below are
+> in the spec rows (TNT-12, TNT-13, MCP-30, MBR-23, CFG-8) and override this plan: labels only from
+> a bound member (Question 2), the A2A route's `404` (3), a string only (4), no alias (5). #61
+> (kubed-io/hotline#61) is the fourth and last part of Epic 6 (#57), from the design talk of 2026-12-08
 > (`wiki/superpowers/plans/2026-12-08-tenants-and-mesh-design.md`, §3.4): an agent says who may
 > send to it, in the selection grammar #59 built, matched against the caller's address and
 > labels. Its requirements are TNT-12 to TNT-14 (`tenants.md`), MCP-30 (`mcp-surface.md`),
@@ -521,3 +523,8 @@ Probed on the memory engine with the test config's `assistant` and disabled `rev
    list in config, joined with `,`, is a small addition if wanted.
 5. **An alias in `accepts` is refused**, and its length is capped at 4096 (Decided 1-2). Neither
    is in the rows; both keep a member record bounded and a meaningless alias from passing.
+
+## Later
+
+- A YAML list for `accepts` in config, joined with `,` (Question 4).
+- Hiding a refusing agent from listings and cards (Question 1), if a caller should not see it.
