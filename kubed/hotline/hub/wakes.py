@@ -254,8 +254,10 @@ class Wakes:
                         **latest,
                     )
                 outcome.append("counted")
+                # The box's size is the truth: a message that landed with the one
+                # that wrote this record is already in it, and must not count twice.
                 return stored.model_copy(
-                    update={"waiting": stored.waiting + 1, **latest}
+                    update={"waiting": max(stored.waiting, size), **latest}
                 )
 
             written = await self._records.update_wake(tenant, key, change)

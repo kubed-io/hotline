@@ -275,6 +275,33 @@ async def test_racing_mail_sends_one_wake(
     assert record is not None and record.waiting == 5
 
 
+async def test_mail_that_landed_with_the_first_is_counted_once(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch
+) -> None:
+    """Two messages are both in the box before either send reaches ``Wakes``: the first
+    wake's ``waiting`` is the box's size, and the second send must not count its message
+    again (two replicas racing)."""
+    joined = await join(service)
+    await leave(service, joined)
+    real = Wakes.landed
+    landed: list[object] = []
+    both = asyncio.Event()
+
+    async def landed_after_both(self: Wakes, record: Any) -> None:
+        landed.append(record)
+        if len(landed) == 2:
+            both.set()
+        await both.wait()
+        await real(self, record)
+
+    monkeypatch.setattr(Wakes, "landed", landed_after_both)
+    async with asyncio.timeout(ENDS):
+        await asyncio.gather(send(hub, "ops/x", text="a"), send(hub, "ops/x", text="b"))
+    assert len(wakes_on(heard)) == 1
+    record = await members.wake(DEFAULT_TENANT, joined.member_key)
+    assert record is not None and record.waiting == 2
+
+
 # --- A wake never fails what caused it ---
 
 

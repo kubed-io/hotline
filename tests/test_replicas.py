@@ -43,8 +43,8 @@ from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
-from kubed.hotline.hub import Hub
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
+from kubed.hotline.hub import Hub, MemberRecords
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, status_of
@@ -614,3 +614,79 @@ async def test_one_subscriber_per_running_path_a_turn(
     assert len(ids) == turns
     assert during_subscribers == [1] * turns
     assert [r["state"] for r in results] == ["completed"] * turns
+
+
+async def test_two_replicas_send_one_wake(shared) -> None:
+    """Mail to one absent member, sent on both replicas at once, sends one ``wake``
+    (MAIL-7): the compare-and-set that writes ``pending`` is the one that publishes, and
+    the other send counts its message. Heard through redis-py on the literal channel."""
+    import json
+
+    import redis.asyncio
+
+    mock = OpenAIMock()
+    channel = f"{shared['store']['prefix']}:bus:t:{DEFAULT_TENANT}:wake"
+    client = redis.asyncio.Redis(**shared["redis"])
+    pubsub = client.pubsub()
+    events: list[dict[str, Any]] = []
+    sentinel = {"sentinel": True}
+    try:
+        await pubsub.subscribe(channel)
+        async with asyncio.timeout(ENDS):
+            while True:
+                reply = await pubsub.get_message(
+                    ignore_subscribe_messages=False, timeout=0.1
+                )
+                if reply is not None and reply["type"] == "subscribe":
+                    break
+        async with background() as start, replicas(shared, mock) as (a, b):
+            async with asyncio.timeout(ENDS):
+                joined = (
+                    await a.http.post(
+                        "/members/register",
+                        json={"namespace": "default", "name": "sleeper"},
+                    )
+                ).json()
+                await a.http.delete(
+                    f"/members/{joined['member_key']}",
+                    headers={"Hotline-Member-Token": joined["member_token"]},
+                )
+
+                async def read() -> None:
+                    while True:
+                        reply = await pubsub.get_message(
+                            ignore_subscribe_messages=True, timeout=0.1
+                        )
+                        if reply is not None and reply["type"] == "message":
+                            events.append(json.loads(reply["data"]))
+
+                start(read())
+                await asyncio.gather(
+                    *(
+                        r.hub.send(
+                            DEFAULT_TENANT,
+                            "alice",
+                            SendRequest(to="sleeper", message=text),
+                            wait=0,
+                        )
+                        for r, text in ((a, "from a"), (b, "from b"))
+                    )
+                )
+                await until(lambda: events, timeout=ENDS)
+                # Both sends have returned, so every wake they published precedes this.
+                await client.publish(channel, json.dumps(sentinel))
+                await until(lambda: sentinel in events, timeout=ENDS)
+            records = await a.app.resolve(MemberRecords)
+            wake = await records.wake(DEFAULT_TENANT, joined["member_key"])
+    finally:
+        await pubsub.aclose()
+        await client.aclose()
+    heard = [e for e in events if e != sentinel]
+    [event] = heard
+    assert (event["member_key"], event["agent"]) == (
+        joined["member_key"],
+        "default/sleeper",
+    )
+    assert event["attempt"] == 1
+    assert wake is not None
+    assert (wake.state, wake.waiting) == ("pending", 2)
