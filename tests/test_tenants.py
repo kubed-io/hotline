@@ -483,7 +483,9 @@ async def test_a_path_a_task_runs_in_the_carried_tenant(
         stored = await records.get(WORK, out["task_id"])
         assert stored is not None and stored.runner_key is None
         assert stored.tenant == WORK and out["message"] == "hi"
-        ours = await records.context(WORK, "anonymous", "assistant", stored.context_id)
+        ours = await records.context(
+            WORK, "default/anonymous", "assistant", stored.context_id
+        )
         assert ours is not None and ours.backend_cursor == "r1"
         assert await records.get(PERSONAL, out["task_id"]) is None
         assert await records.get(DEFAULT_TENANT, out["task_id"]) is None

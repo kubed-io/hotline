@@ -73,13 +73,15 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
         schema:
           type: string
       - name: Hotline-Tenant
@@ -264,13 +266,15 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
         schema:
           type: string
       - name: Hotline-Tenant
@@ -384,13 +388,15 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
         schema:
           type: string
       - name: Hotline-Tenant

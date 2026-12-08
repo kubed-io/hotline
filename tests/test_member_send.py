@@ -66,7 +66,7 @@ async def callers(app, to: str = "ops/y") -> list[str]:
 async def every_caller(app) -> list[str]:
     store = await app.resolve(Hub)
     seen: list[str] = []
-    for who in ("ops/x", "anonymous", "someone-else"):
+    for who in ("ops/x", "default/anonymous", "default/someone-else"):
         page = await store.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         seen += [t.caller for t in page.tasks]
     return seen
@@ -114,7 +114,19 @@ async def test_without_member_headers_the_caller_is_the_agent_slug(app) -> None:
         await client.call_tool(
             "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
         )
-    assert await every_caller(app) == ["someone-else"]
+    assert await every_caller(app) == ["default/someone-else"]
+
+
+async def test_a_member_beats_a_namespaced_hotline_agent(app) -> None:
+    await join(app, "y")
+    sender = await join(app)
+    async with over_http(
+        app, creds(sender, **{"Hotline-Agent": "cluster/liar"})
+    ) as client:
+        await client.call_tool(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+    assert await every_caller(app) == ["ops/x"]
 
 
 @pytest.mark.parametrize("fault", ["token", "none", "key", "key-less", "left"])
@@ -215,7 +227,7 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
         else:
             out = (await client.call_tool("send_message", args)).structured_content
     hub = await app.resolve(Hub)
-    for who in ("ops/x", "anonymous", "someone-else"):
+    for who in ("ops/x", "default/anonymous", "default/someone-else"):
         for t in (
             await hub.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         ).tasks:
@@ -227,9 +239,9 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
 @pytest.mark.parametrize("tasked", [False, True])
 async def test_a_forged_carried_member_is_nobody(app, tasked: bool) -> None:
     await join(app, "y")
-    assert await sent_by(app, FORGED, tasked=tasked) == "anonymous"
+    assert await sent_by(app, FORGED, tasked=tasked) == "default/anonymous"
     got = await sent_by(app, {**FORGED, "Hotline-Agent": "someone-else"}, tasked=tasked)
-    assert got == "someone-else"
+    assert got == "default/someone-else"
 
 
 async def test_a_forged_carried_member_reads_no_task(app) -> None:

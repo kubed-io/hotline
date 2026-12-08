@@ -17,7 +17,7 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 from kubed.mcp.store import Store
 
-from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
+from kubed.hotline.caller import A2A_ANONYMOUS
 from kubed.hotline.domain import TaskNotFound, TaskState
 from kubed.hotline.hub import TaskRecords
 from kubed.hotline.main import create_app
@@ -77,9 +77,9 @@ async def test_a_turn_runs_in_the_tenant_that_sent_it(engine) -> None:
             task = await a2a_send(client, "three")
             seen = posts(mock)
             turns = [
-                (path_b["task_id"], ANONYMOUS),
-                (path_a["task_id"], ANONYMOUS),
-                (task.id, A2A_ANONYMOUS),
+                (path_b["task_id"], "default/anonymous"),
+                (path_a["task_id"], "default/anonymous"),
+                (task.id, "default/a2a"),
             ]
             records = [await stored(app, i, c, tenant=WORK) for i, c in turns]
             for task_id, caller in turns:
@@ -126,7 +126,7 @@ async def test_the_same_agent_in_two_tenants_keeps_two_conversations(engine) -> 
                     )
                     second[tenant] = sent.structured_content
             cursors = {
-                t: await cursor_in(app, t, ANONYMOUS, first[t]["task_id"])
+                t: await cursor_in(app, t, "default/anonymous", first[t]["task_id"])
                 for t in (WORK, PERSONAL)
             }
         seen = {p.json["input"]: p.json for p in posts(mock)}
@@ -160,18 +160,18 @@ async def test_a_cancel_reaches_its_tenants_turn(engine) -> None:
             )
 
             async def work_ended() -> bool:
-                record = await stored(app, tasks[WORK].id, A2A_ANONYMOUS, tenant=WORK)
+                record = await stored(app, tasks[WORK].id, "default/a2a", tenant=WORK)
                 return record.state == TaskState.CANCELLED
 
             await until(work_ended, timeout=ENDS)
             still = await stored(
-                app, tasks[PERSONAL].id, A2A_ANONYMOUS, tenant=PERSONAL
+                app, tasks[PERSONAL].id, "default/a2a", tenant=PERSONAL
             )
             mock.gate.set()
 
             async def personal_done() -> bool:
                 record = await stored(
-                    app, tasks[PERSONAL].id, A2A_ANONYMOUS, tenant=PERSONAL
+                    app, tasks[PERSONAL].id, "default/a2a", tenant=PERSONAL
                 )
                 return record.state == TaskState.COMPLETED
 
@@ -179,7 +179,7 @@ async def test_a_cancel_reaches_its_tenants_turn(engine) -> None:
             polled = await clients[PERSONAL].get_task(
                 GetTaskRequest(id=tasks[PERSONAL].id, tenant=PERSONAL)
             )
-            ended = await stored(app, tasks[WORK].id, A2A_ANONYMOUS, tenant=WORK)
+            ended = await stored(app, tasks[WORK].id, "default/a2a", tenant=WORK)
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
     assert ended.state == TaskState.CANCELLED
     assert still.state in (TaskState.SUBMITTED, TaskState.WORKING)
@@ -240,15 +240,15 @@ async def test_mail_in_a_tenant_wakes_nobody_else_and_expires_in_its_tenant(
             nobody = await take(served, members[PERSONAL], 0)
 
             async def failed() -> bool:
-                record = await stored(app, mine.id, A2A_ANONYMOUS, tenant=WORK)
+                record = await stored(app, mine.id, "default/a2a", tenant=WORK)
                 return record.state == TaskState.FAILED
 
             await until(failed, timeout=ENDS)
-            expired = await stored(app, mine.id, A2A_ANONYMOUS, tenant=WORK)
-            superseded = await stored(app, old.id, A2A_ANONYMOUS, tenant=PERSONAL)
-            untouched = await stored(app, new.id, A2A_ANONYMOUS, tenant=PERSONAL)
-            await missing(app, mine.id, A2A_ANONYMOUS, PERSONAL)
-            await missing(app, new.id, A2A_ANONYMOUS, WORK)
+            expired = await stored(app, mine.id, "default/a2a", tenant=WORK)
+            superseded = await stored(app, old.id, "default/a2a", tenant=PERSONAL)
+            untouched = await stored(app, new.id, "default/a2a", tenant=PERSONAL)
+            await missing(app, mine.id, "default/a2a", PERSONAL)
+            await missing(app, new.id, "default/a2a", WORK)
     assert message["text"] == "new"
     assert mail["text"] == "ping"
     assert nobody == []
@@ -275,7 +275,7 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
             task = await a2a_send(a2a, "hello")
             got = await a2a.get_task(GetTaskRequest(id=task.id))
             record = await stored(app, sent["task_id"])
-            theirs = await stored(app, task.id, A2A_ANONYMOUS)
+            theirs = await stored(app, task.id, "default/a2a")
             joined = await served.http.post(
                 "/members/register", json={"namespace": "default", "name": "m"}
             )

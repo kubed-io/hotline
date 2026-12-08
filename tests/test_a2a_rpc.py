@@ -15,6 +15,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.a2a import errors, mapping
 from kubed.hotline.a2a.service import UNSUPPORTED
+from kubed.hotline.caller import BAD_AGENT
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     Artifact,
@@ -42,10 +43,7 @@ NOT_A_METHOD = (
 )
 NOT_A_REQUEST = "The body isn't a JSON-RPC 2.0 request with a method and an id."
 NO_PUSH = "Hotline doesn't send push notifications yet."
-BAD_CALLER = (
-    "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-    "at most 64 characters."
-)
+BAD_CALLER = BAD_AGENT
 HELLO = {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}}
 # How long a test lets a send wait for its turn, which the wired docket runs at once.
 WAIT = 5.0
@@ -90,14 +88,16 @@ def dumped(record: TaskRecord, **options: Any) -> dict[str, Any]:
 
 
 async def sent(
-    hub: Hub, caller: str = "a2a", to: str = "assistant", **fields: Any
+    hub: Hub, caller: str = "default/a2a", to: str = "assistant", **fields: Any
 ) -> TaskRecord:
     """A task the hub ran to its end with the backend's next result."""
     request = SendRequest(to=to, message="hi", **fields)
     return await hub.send(DEFAULT_TENANT, caller, request, wait=WAIT)
 
 
-async def accepted(hub: Hub, caller: str = "a2a", to: str = "assistant") -> TaskRecord:
+async def accepted(
+    hub: Hub, caller: str = "default/a2a", to: str = "assistant"
+) -> TaskRecord:
     """A submitted task, its turn queued and not run."""
     return (
         await hub.accept(DEFAULT_TENANT, caller, SendRequest(to=to, message="hi"))
@@ -222,7 +222,9 @@ async def test_no_version_is_refused_before_anything_runs(
     }
     assert scripted.sent == []
     assert docket.added == []
-    page = await hub.list_tasks(DEFAULT_TENANT, "a2a", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/a2a", TaskQuery(agent="assistant")
+    )
     assert page.tasks == []
 
 
@@ -305,10 +307,21 @@ async def test_a_bad_caller_is_32602(http) -> None:
     assert error_of(answer) == (-32602, BAD_CALLER)
 
 
+async def test_a_namespaced_caller_is_read(http, hub, docket, scripted) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    answer = await rpc(
+        http, "SendMessage", HELLO, headers={"Hotline-Agent": "cluster/cluster-15"}
+    )
+    task_id = result_of(answer)["task"]["id"]
+    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15", task_id)
+    assert record.caller == "cluster/cluster-15"
+
+
 async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
     """A2A routes by its URL: ``Hotline-Agents``, ``Hotline-Tools`` and
     ``Hotline-Tasks`` are never read, so never refused and never quoted."""
-    record = await accepted(hub, caller="alice")
+    record = await accepted(hub, caller="default/alice")
     ignored = {
         "Hotline-Agents": "UPPER",
         "Hotline-Tools": "bogus",
@@ -335,7 +348,7 @@ async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
 
 
 async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> None:
-    record = await accepted(hub, caller="alice")
+    record = await accepted(hub, caller="default/alice")
     params = {"id": record.task_id}
 
     by_header = await rpc(http, "GetTask", params, headers={"Hotline-Agent": "alice"})
@@ -394,7 +407,7 @@ async def test_another_callers_or_agents_task_is_not_found(
     http, hub, scripted, records
 ) -> None:
     """Review Focus 3: nothing is read or cancelled across callers or endpoints."""
-    bobs = await accepted(hub, caller="bob")
+    bobs = await accepted(hub, caller="default/bob")
     ops = await accepted(hub, to="ops/a")
     for record in (bobs, ops):
         before = await records.get(DEFAULT_TENANT, record.task_id)
@@ -433,7 +446,7 @@ async def test_list_tasks(http, hub, docket, scripted) -> None:
     second = await sent(hub)
     third = await accepted(hub)
     await accepted(hub, to="ops/a")
-    await accepted(hub, caller="bob")
+    await accepted(hub, caller="default/bob")
 
     page = result_of(await rpc(http, "ListTasks", {"pageSize": 2}))
     assert [t["id"] for t in page["tasks"]] == [third.task_id, second.task_id]
@@ -694,7 +707,7 @@ async def test_a_disabled_agent_still_serves_reads(http, records) -> None:
         task_id="tsk_reviewed",
         context_id="ctx_1",
         agent="default/reviewer",
-        caller="a2a",
+        caller="default/a2a",
         state=TaskState.COMPLETED,
         created_at="2026-12-06T10:00:00Z",
         updated_at="2026-12-06T10:00:00Z",
@@ -731,7 +744,7 @@ async def where(hub: Hub, task_id: str) -> set[str]:
     found: set[str] = set()
     for tenant in (DEFAULT_TENANT, WORK, PERSONAL):
         try:
-            await hub.get(tenant, "a2a", task_id)
+            await hub.get(tenant, "default/a2a", task_id)
         except TaskNotFound:
             continue
         found.add(tenant)
@@ -779,7 +792,7 @@ async def test_params_tenant_and_header_that_differ_are_invalid_params(
     assert scripted.sent == []
     for tenant in (DEFAULT_TENANT, WORK, PERSONAL):
         assert (
-            await hub.list_tasks(tenant, "a2a", TaskQuery(agent="assistant"))
+            await hub.list_tasks(tenant, "default/a2a", TaskQuery(agent="assistant"))
         ).tasks == []
     same = await rpc(
         http, "SendMessage", with_tenant(WORK), headers={"Hotline-Tenant": WORK}

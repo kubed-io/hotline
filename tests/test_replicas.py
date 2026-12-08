@@ -56,8 +56,8 @@ from tests.streaming_asgi import StreamingASGITransport
 pytestmark = pytest.mark.unit
 
 REDIS_HOST = os.environ.get("HOTLINE_TEST_REDIS_HOST")
-CALLER = "alice"
-ALICE = {"Hotline-Agent": CALLER}
+CALLER = "default/alice"
+ALICE = {"Hotline-Agent": "alice"}
 COMPLETED = A2AState.TASK_STATE_COMPLETED
 STOPPED = "the server stopped; send again"
 # B's wait in the wake test: past ``ENDS / 2``, so a wake the bus never sends fails
