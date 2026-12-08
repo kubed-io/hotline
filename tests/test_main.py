@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -165,12 +166,13 @@ def test_help_lists_the_hook_command(capsys) -> None:
     )
 
 
-def test_a_hook_loads_neither_fastmcp_nor_the_hub() -> None:
+def test_a_hook_loads_neither_fastmcp_nor_the_hub(tmp_path) -> None:
     """A hook runs on every prompt: it is a light client."""
     code = (
-        "import sys, io, contextlib, json\n"
+        "import sys, io, contextlib, json, os\n"
         "from kubed.hotline.main import cli\n"
-        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/'}\n"
+        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/',\n"
+        "       'XDG_STATE_HOME': os.environ['XDG_STATE_HOME']}\n"
         "sys.stdin = io.StringIO(json.dumps({'session_id': 'S'}))\n"
         "out = io.StringIO()\n"
         "with contextlib.redirect_stdout(out):\n"
@@ -180,6 +182,11 @@ def test_a_hook_loads_neither_fastmcp_nor_the_hub() -> None:
         "sys.exit(f'imported: {bad}' if bad else 0)\n"
     )
     ran = subprocess.run(
-        [sys.executable, "-c", code], check=False, capture_output=True, text=True
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "XDG_STATE_HOME": str(tmp_path)},
     )
     assert ran.returncode == 0, ran.stderr
+    assert (tmp_path / "hotline/hooks/claude/S.json").is_file()

@@ -27,6 +27,7 @@ from .session import (
     HOOK_BUDGET,
     HOOK_TIMEOUT,
     LEAVE_TIMEOUT,
+    MEMBER_VAR,
     NO_CREDENTIALS,
     QUIET_FOR,
     MemberSession,
@@ -95,6 +96,22 @@ def run(
     return 0
 
 
+def _resumable(
+    saved: SessionState | None, environ: Mapping[str, str], tenant: str | None
+) -> SessionState | None:
+    """``saved`` when this environment may carry it on, else None (start fresh): a
+    state of another tenant, or of a member the job no longer (or newly) names, would
+    otherwise stick for the whole session."""
+    if saved is None or saved.tenant != tenant:
+        return None
+    named = environ.get(MEMBER_VAR)
+    if saved.member_key and (
+        saved.joined != bool(named) or (saved.joined and saved.address != named)
+    ):
+        return None
+    return saved
+
+
 async def _bounded(*args: object) -> None:
     """``_pass`` within ``HOOK_BUDGET``, whatever the store's own calls do."""
     async with asyncio.timeout(HOOK_BUDGET):
@@ -128,7 +145,7 @@ async def _pass(
         )
 
     files = StateFile(root or default_root(environ), "claude")
-    state = files.load(hook.session_id) or SessionState(
+    state = _resumable(files.load(hook.session_id), environ, tenant) or SessionState(
         session_id=hook.session_id, tenant=tenant
     )
     session = MemberSession(transport, files, state, environ, now, leaver)
@@ -148,8 +165,12 @@ async def _pass(
             await outcome.settle()
         failed = False
     except Refused as refusal:
-        if refusal.status is None and str(refusal) != NO_CREDENTIALS:
+        # Away: unreachable over HTTP (no status) or a store that is down (503).
+        if refusal.status in (None, 503) and str(refusal) != NO_CREDENTIALS:
             state.quiet_until = now() + QUIET_FOR
+        raise
+    except asyncio.CancelledError:  # HOOK_BUDGET ran out: as good as away
+        state.quiet_until = now() + QUIET_FOR
         raise
     finally:
         try:

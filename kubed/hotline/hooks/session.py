@@ -145,6 +145,9 @@ class MemberSession:
         except Refused:
             state.owe(shown)
             return
+        except BaseException:  # the budget, or anything unexpected: owed all the same
+            state.owe(shown)
+            raise
         state.owed = [i for i in state.owed if i not in taken]
 
     def forget(self) -> None:

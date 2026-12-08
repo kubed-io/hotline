@@ -36,7 +36,6 @@ class SessionState(BaseModel):
     title: str = ""
     beat_at: float = 0
     quiet_until: float = 0
-    told: bool = False
     lost: bool = False
     owed: list[str] = []
 

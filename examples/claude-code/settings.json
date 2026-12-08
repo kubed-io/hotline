@@ -13,7 +13,7 @@
       {"hooks": [{"type": "command", "command": "hotline hook claude Stop", "timeout": 10}]}
     ],
     "SessionEnd": [
-      {"hooks": [{"type": "command", "command": "hotline hook claude SessionEnd", "timeout": 2}]}
+      {"hooks": [{"type": "command", "command": "hotline hook claude SessionEnd", "timeout": 5}]}
     ]
   }
 }

@@ -13,11 +13,12 @@ from typing import Any
 
 import httpx2
 import pytest
+from kubed.mcp.store import StoreUnavailable
 
 from kubed.hotline import hooks, member_cli
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hooks import claude
-from kubed.hotline.hooks.state import StateFile
+from kubed.hotline.hooks.state import SessionState, StateFile
 from kubed.hotline.hub import Hub, Mail, Members, TaskRecords
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.member_cli import Refused
@@ -59,19 +60,6 @@ def test_unreadable_input_exits_0_quietly(stdin, tmp_path, capsys) -> None:
     assert code == 0
     assert out == ""
     assert capsys.readouterr().err == NOT_UNDERSTOOD
-
-
-def test_a_subagents_hook_does_nothing(tmp_path, capsys) -> None:
-    def factory(*_a, **_k):
-        raise AssertionError("a subagent's hook made a call")
-
-    stdin = json.dumps({"session_id": "S", "agent_id": "sub-1"})
-    code, out = _run(
-        ["claude", "PostToolBatch"], stdin, tmp_path, client_factory=factory
-    )
-    assert (code, out) == (0, "")
-    assert capsys.readouterr().err == ""
-    assert not (tmp_path / "state").exists()
 
 
 def test_an_input_is_never_echoed(tmp_path, capsys) -> None:
@@ -463,6 +451,50 @@ def test_stop_blocks_once_with_the_mail(member: Hook, setup: Setup, docket) -> N
     assert task_state(setup, other) == "submitted"
 
 
+def test_a_subagents_hook_does_nothing(
+    member: Hook, setup: Setup, docket, capsys
+) -> None:
+    mail_to(setup, docket)
+    member.now += 61
+    member.timeouts.clear()
+    capsys.readouterr()
+    code, out = member.run("PostToolBatch", session_title="cluster-15", agent_id="sub")
+    assert (code, out) == (0, "")
+    assert member.requests == [] and member.timeouts == []
+    assert capsys.readouterr().err == ""
+    assert waiting(setup) == 1  # still in the box: the main agent's to take
+
+
+def test_stop_prints_nothing_to_a_taken_over_member(
+    setup: Setup, tmp_path, capsys
+) -> None:
+    env = joined_env(setup, capsys)
+    one = Hook(setup, tmp_path / "state", env)
+    assert one.run("SessionStart")[0] == 0
+    joined_env(setup, capsys)  # the same name again: a new token
+    one.now += 61
+    capsys.readouterr()
+    assert one.run("Stop") == (0, "")
+    assert not one.state().lost  # the next prompt or tool batch says so
+    code, out = one.run("UserPromptSubmit")
+    assert code == 0
+    assert specific(out)["additionalContext"] == claude.LOST.format(
+        address="selenium-flow/code-245"
+    )
+
+
+def test_stop_does_not_attach_or_say_who_you_are(hook: Hook, setup: Setup) -> None:
+    root = hook.root
+    assert Away().run("SessionStart", root, session_title="cluster-15")[0] == 0
+    hook.now = T0 + 61  # Hotline is back
+    assert hook.run("Stop", session_title="cluster-15") == (0, "")
+    assert roster(setup) == []
+    assert hook.state().member_key is None
+    code, out = hook.run("UserPromptSubmit", session_title="cluster-15")
+    assert code == 0
+    assert specific(out)["additionalContext"].startswith(f"You are {ME}")
+
+
 class Broken(io.StringIO):
     def write(self, text: str) -> int:
         raise OSError("closed")
@@ -512,6 +544,34 @@ def test_a_failed_ack_is_owed_and_never_printed_twice(
     assert calls[1] == [taken]
     assert member.state().owed == []
     assert waiting(setup) == 0
+
+
+def test_an_ack_that_fails_unexpectedly_is_owed_too(
+    member: Hook, setup: Setup, docket, quick_retake, monkeypatch, capsys
+) -> None:
+    calls: list[list[str]] = []
+
+    def spy(cls: type) -> None:
+        real = cls.ack
+
+        async def ack(self: Any, key: str, token: str, ids: list[str]) -> int:
+            calls.append(ids)
+            if len(calls) == 1:
+                raise RuntimeError("not a refusal")
+            return await real(self, key, token, ids)
+
+        monkeypatch.setattr(cls, "ack", ack)
+
+    spy(member_cli.HttpTransport)
+    spy(member_cli.DirectTransport)
+    task_id = mail_to(setup, docket)
+    code, out = member.run("PostToolBatch", session_title="cluster-15")
+    assert code == 0 and f"(task {task_id})" in specific(out)["additionalContext"]
+    assert capsys.readouterr().err == "hotline hook: failed (RuntimeError)\n"
+    assert member.state().owed == calls[0]
+    assert member.run("PostToolBatch", session_title="cluster-15") == (0, "")
+    assert calls[1] == calls[0]
+    assert member.state().owed == []
 
 
 def test_at_most_ten_messages_an_event(member: Hook, setup: Setup, docket) -> None:
@@ -595,9 +655,7 @@ class Away:
         return code, out.getvalue()
 
 
-@pytest.mark.parametrize(
-    "event", ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"]
-)
+@pytest.mark.parametrize("event", ["SessionStart", "UserPromptSubmit", "PostToolBatch"])
 def test_an_unreachable_hotline_is_quiet_and_bounded(event, tmp_path, capsys) -> None:
     away = Away()
     assert away.run(event, tmp_path / "state") == (0, "")
@@ -638,8 +696,6 @@ def test_a_hotline_that_comes_back_is_joined_by_the_next_event(
 def test_no_transport_is_silent(tmp_path, capsys) -> None:
     root = tmp_path / "state"
     files = StateFile(root, "claude")
-    from kubed.hotline.hooks.state import SessionState
-
     files.save(SessionState(session_id="S", quiet_until=0, address="a/b"))
     code = hooks.run(
         ["claude", "PostToolBatch"],
@@ -754,25 +810,78 @@ def test_session_end_clears_its_state_even_when_hotline_is_down(
     assert member.state() is None
 
 
-def test_a_slow_store_is_cut_off_at_the_budget(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setattr(hooks, "HOOK_BUDGET", 0.2)
-
-    async def never() -> None:
-        await asyncio.Event().wait()
-
+def _direct(root: Path, members_of, now: float, session_id: str = "S", env=None):
     started = time.monotonic()
     code = hooks.run(
         ["claude", "PostToolBatch"],
-        {},
-        stdin=io.StringIO(json.dumps({"session_id": "S"})),
+        {"STORE_ENGINE": "memory", **(env or {})},
+        stdin=io.StringIO(json.dumps({"session_id": session_id})),
         stdout=io.StringIO(),
-        state_root=tmp_path / "state",
-        members_of=never,
-        mail_of=never,
+        state_root=root,
+        members_of=members_of,
+        mail_of=members_of,
+        now=lambda: now,
     )
-    assert code == 0
-    assert time.monotonic() - started < 2
+    return code, time.monotonic() - started
+
+
+def test_a_slow_store_is_cut_off_at_the_budget(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(hooks, "HOOK_BUDGET", 0.2)
+    calls: list[int] = []
+
+    async def never() -> None:
+        calls.append(1)
+        await asyncio.Event().wait()
+
+    root = tmp_path / "state"
+    code, took = _direct(root, never, T0)
+    assert code == 0 and took < 2
     assert capsys.readouterr().out == ""
+    asked = len(calls)
+    assert asked
+    # The budget ran out: as good as away, so the next event within the minute
+    # makes no call and returns at once.
+    code, took = _direct(root, never, T0 + 30)
+    assert code == 0 and took < 0.1
+    assert len(calls) == asked
+    _direct(root, never, T0 + 61)
+    assert len(calls) > asked
+
+
+def test_an_unreachable_store_is_not_asked_again_for_a_minute(tmp_path, capsys) -> None:
+    calls: list[int] = []
+
+    async def down() -> None:
+        calls.append(1)
+        raise StoreUnavailable("down")
+
+    root = tmp_path / "state"
+    assert _direct(root, down, T0)[0] == 0
+    asked = len(calls)
+    assert asked
+    assert "busy" in capsys.readouterr().err
+    assert _direct(root, down, T0 + 30)[0] == 0
+    assert len(calls) == asked
+    assert capsys.readouterr().err == ""
+
+
+def test_a_joined_member_without_credentials_never_starts_the_quiet_minute(
+    tmp_path,
+) -> None:
+    root = tmp_path / "state"
+    env = {"HOTLINE_URL": URL, "HOTLINE_MEMBER": "a/b"}
+    for _ in range(2):
+        hooks.run(
+            ["claude", "PostToolBatch"],
+            env,
+            stdin=io.StringIO(json.dumps({"session_id": "S"})),
+            stdout=io.StringIO(),
+            state_root=root,
+            client_factory=Away().factory,
+            now=lambda: T0,
+        )
+    saved = StateFile(root, "claude").load("S")
+    assert saved is None or saved.quiet_until == 0
 
 
 @pytest.mark.parametrize("title", ["x" * 201, "two\nlines", "!!!", "   "])
@@ -856,7 +965,7 @@ def test_the_example_settings_hook_every_event() -> None:
         assert one == {
             "type": "command",
             "command": f"hotline hook claude {event}",
-            "timeout": 2 if event == "SessionEnd" else 10,
+            "timeout": 5 if event == "SessionEnd" else 10,
         }
 
 
@@ -873,3 +982,115 @@ def test_the_example_mcp_config_carries_the_member_headers() -> None:
             },
         }
     }
+
+
+# --- What a saved state may be resumed by, and the cases the mutants showed ---
+
+
+def test_a_state_from_another_tenant_is_started_afresh(
+    hook: Hook, setup: Setup
+) -> None:
+    assert hook.run("SessionStart", session_title="cluster-15")[0] == 0
+    assert hook.state().tenant is None
+    hook.env["HOTLINE_TENANT"] = "work"
+    hook.now += 5
+    assert hook.run("PostToolBatch", session_title="cluster-15")[0] == 0
+    assert hook.state().tenant == "work"
+    assert [m.name for m in roster(setup, "work")] == ["cluster-15"]
+
+
+def test_a_joined_state_resumed_without_the_job_starts_afresh(
+    setup: Setup, tmp_path, capsys
+) -> None:
+    env = joined_env(setup, capsys)
+    root = tmp_path / "state"
+    assert Hook(setup, root, env).run("SessionStart")[0] == 0
+    assert Hook(setup, root, env).state().joined
+    capsys.readouterr()
+    later = Hook(setup, root, setup.env(HOTLINE_NAMESPACE="cluster"))
+    later.now = T0 + 5
+    later.run("PostToolBatch", session_title="cluster-16")
+    err = capsys.readouterr().err
+    assert "no member key" not in err  # it did not carry the job's state on
+    assert (
+        not later.state().joined and later.state().address != "selenium-flow/code-245"
+    )
+
+
+def test_a_self_registered_state_resumed_in_a_job_binds_the_job_member(
+    setup: Setup, tmp_path, capsys
+) -> None:
+    root = tmp_path / "state"
+    StateFile(root, "claude").save(
+        SessionState(session_id="S", address="cluster/old", member_key="mbr_old")
+    )
+    job = Hook(setup, root, joined_env(setup, capsys))
+    job.now = T0 + 5
+    assert job.run("PostToolBatch")[0] == 0
+    assert job.state().joined
+    assert job.state().address == "selenium-flow/code-245"
+    assert setup.record("selenium-flow", "code-245").member_id == "claude:S"
+
+
+def test_a_self_registered_session_with_no_title_gets_no_session_title(
+    hook: Hook,
+) -> None:
+    code, out = hook.run("SessionStart", source="startup")
+    assert code == 0
+    assert "sessionTitle" not in specific(out)
+
+
+@pytest.mark.parametrize("source", ["resume", "compact", "clear"])
+def test_session_start_after_a_resume_says_who_you_are_again(
+    source: str, member: Hook
+) -> None:
+    code, out = member.run("SessionStart", source=source, session_title="cluster-15")
+    assert code == 0
+    assert specific(out)["additionalContext"] == claude.YOU_ARE.format(address=ME)
+
+
+def test_a_bind_to_a_member_id_held_elsewhere_is_quiet_and_not_asked_again(
+    setup: Setup, tmp_path, capsys
+) -> None:
+    first = Hook(setup, tmp_path / "one", joined_env(setup, capsys))
+    assert first.run("SessionStart", "S2")[0] == 0
+    two = Hook(setup, tmp_path / "two", joined_env(setup, capsys, name="code-246"))
+    capsys.readouterr()
+    assert two.run("SessionStart", "S2") == (0, "")  # claude:S2 is code-245's
+    assert capsys.readouterr().err == ""
+    assert two.state("S2").lost
+    two.requests.clear()
+    two.now += 61
+    assert two.run("UserPromptSubmit", "S2") == (0, "")
+    assert two.requests == []
+
+
+def test_a_leave_hotline_refuses_is_reported_unless_gone_or_taken_over(
+    member: Hook, capsys
+) -> None:
+    saved, files = member.state(), StateFile(member.root, "claude")
+    capsys.readouterr()
+    for status, reported in ((403, False), (404, False), (500, True)):
+        files.save(saved)
+        assert Away(status).run("SessionEnd", member.root, member.now) == (0, "")
+        err = capsys.readouterr().err
+        assert err.startswith("hotline hook: ") if reported else err == ""
+        assert member.state() is None  # the state goes either way
+
+
+def test_session_end_in_the_quiet_minute_only_deletes_the_state(
+    member: Hook, setup: Setup
+) -> None:
+    saved = member.state()
+    saved.quiet_until = member.now + 1000
+    StateFile(member.root, "claude").save(saved)
+    member.requests.clear()
+    assert member.run("SessionEnd") == (0, "")
+    assert member.state() is None
+    assert [r for r in member.requests if r[0] == "DELETE"] == []
+    record = setup.record("cluster", "cluster-15")
+    assert record is not None and not record.left
+    # The record kept its name: a later session with the title comes back suffixed.
+    assert member.run("SessionStart", "S2", session_title="cluster-15")[0] == 0
+    assert member.state("S2").address != ME
+    assert member.state("S2").address.startswith(ME + "-")

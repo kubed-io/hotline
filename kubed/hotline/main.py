@@ -99,14 +99,14 @@ server = Cli(
 def cli(
     argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None
 ) -> int:
-    """The console script: ``hotline member ...`` goes to ``member_cli``, anything
-    else to kubed-mcp's ``Cli`` unchanged.
+    """The console script: ``hotline member ...`` goes to ``member_cli``, ``hotline
+    hook ...`` to ``hooks``, anything else to kubed-mcp's ``Cli`` unchanged.
 
     TEMPORARY. A kubed-mcp command cannot take its own arguments or subcommands, so
-    ``member`` is dispatched here. This function exists only until
+    ``member`` and ``hook`` are dispatched here. This function exists only until
     kubed-io/quick-mcp#170 ("A Cli command can take its own arguments and
-    subcommands") ships; then ``member`` becomes a real command and this dispatcher is
-    deleted, ``server`` becoming ``cli``.
+    subcommands") ships; then ``member`` and ``hook`` become real commands and this
+    dispatcher is deleted, ``server`` becoming ``cli``.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if environ is None else environ

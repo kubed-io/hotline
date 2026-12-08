@@ -79,8 +79,10 @@ def mail_text(address: str, messages: list[dict[str, Any]]) -> str:
 
 async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outcome:
     """What one event does and prints. ``SessionEnd`` leaves a self-registered
-    member and prints nothing. ``Stop`` under ``stop_hook_active`` does nothing at
-    all: a second block would loop the turn."""
+    member and prints nothing. ``Stop`` only takes mail, and only for a session that
+    already holds a member: it never attaches or heartbeats, so it blocks the turn for
+    mail alone. Under ``stop_hook_active`` it does nothing at all: a second block
+    would loop the turn."""
     from .session import Outcome
 
     if event == "SessionEnd":
@@ -91,7 +93,9 @@ async def handle(event: str, hook: ClaudeInput, session: MemberSession) -> Outco
     cwd = Path(hook.cwd) if hook.cwd else Path.cwd()
     title = hook.session_title or None
     state = session.state
-    if event == "SessionStart" or not state.member_key:
+    if event == "Stop":
+        notices = []
+    elif event == "SessionStart" or not state.member_key:
         notices = await session.attach(cwd, title)
     else:
         notices = await session.beat(title, cwd)
