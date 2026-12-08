@@ -40,6 +40,7 @@ from ..domain import (
 )
 from ..domain.members import NAME_MAX, SLUG
 from .member_records import MemberRecords
+from .wakes import Wakes
 
 # What a left member is told by every call that needs it present (MBR-3).
 LEFT = "the member has left"
@@ -84,10 +85,12 @@ class Members:
         records: MemberRecords,
         settings: MembersSettings,
         backends: BackendRegistry,
+        wakes: Wakes,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
+        self._wakes = wakes
 
     # -- register and join --------------------------------------------------
 
@@ -120,13 +123,14 @@ class Members:
         )
 
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
-        """Where a presence starts: #16's wake and ``lapse:`` timer hang here
+        """Where a presence starts: its wake is cleared and its ``lapse:`` timer set
         (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
         await self._records.set_presence(
             record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
+        await self._wakes.present(record.tenant, record.member_key, ttl)
 
     async def _update_if(
         self,
@@ -521,6 +525,7 @@ class Members:
             await self._records.drop_presence(tenant, key, record.token_hash)
             return
         await self._records.refresh(updated)
+        await self._wakes.present(tenant, key, ttl)
 
     async def leave(self, tenant: str, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
@@ -528,8 +533,6 @@ class Members:
         record = await self.authorise(tenant, key, token)
         if record.left:
             return
-        # Where a presence ends: #16's wake and ``lapse:`` timer hang here
-        # (MAIL-7, MAIL-16).
         updated, applied = await self._update_if(
             tenant,
             key,
@@ -542,6 +545,8 @@ class Members:
             raise MemberForbidden("the member token is superseded")
         await self._records.drop_presence(tenant, key, record.token_hash)
         await self._records.refresh(updated)
+        # Where a presence ends: mail still in the box wakes (MAIL-7, MAIL-16).
+        await self._wakes.absent(tenant, key)
 
     # -- read ---------------------------------------------------------------
 

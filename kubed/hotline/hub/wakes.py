@@ -19,6 +19,7 @@ from kubed.mcp.tasks import Docket
 
 from ..config import MembersSettings, address
 from ..domain import (
+    NoScheduler,
     TaskRecord,
     WakeEvent,
     WakeRecord,
@@ -46,6 +47,16 @@ def stuck_key(tenant: str, member_key: str, attempt: int) -> str:
     return tenant_key(tenant, f"stuck:{member_key}:{attempt}")
 
 
+def lapse_key(tenant: str, member_key: str) -> str:
+    """The Docket key of a member's ``lapse:`` timer, under its tenant (MAIL-16)."""
+    return tenant_key(tenant, f"lapse:{member_key}")
+
+
+# Seconds after the presence expires that its ``lapse:`` timer fires, so the store has
+# dropped the presence by then.
+LAPSE_MARGIN = 1
+
+
 class WakeTimers:
     """The wake's Docket timers. ``docket`` is lazy: Docket resolves only while the
     server serves (as ``MailTimers``'s does)."""
@@ -71,6 +82,32 @@ class WakeTimers:
         await (await resolved(self._docket)).add(
             work.wake_stuck, when=when, key=stuck_key(tenant, key, attempt)
         )(tenant, key, attempt)
+
+    async def replace_lapse(self, tenant: str, key: str, when: datetime) -> None:
+        """Queues ``work.lapse`` for ``when`` under ``lapse:<key>``, in place of the
+        timer under the key.
+
+        Raises:
+            NoScheduler: where Docket does not resolve.
+        """
+        from . import work
+
+        await (await resolved(self._docket)).replace(
+            work.lapse, when=when, key=lapse_key(tenant, key)
+        )(tenant, key)
+
+    async def cancel_lapse(self, tenant: str, key: str) -> None:
+        """Cancels the ``lapse:`` timer, best effort: where there is no Docket there
+        is no timer.
+
+        Raises:
+            NoScheduler: never.
+        """
+        try:
+            docket = await resolved(self._docket)
+        except NoScheduler:
+            return
+        await docket.cancel(lapse_key(tenant, key))
 
 
 class Wakes:
@@ -106,17 +143,32 @@ class Wakes:
             )
 
     async def _landed(self, record: TaskRecord, key: str) -> None:
-        tenant = record.tenant
-        (present,) = await self._records.present(tenant, [key])
-        if present:
-            return
-        namespace, name = address(record.agent)
-        settings = self._settings.wake_for(namespace)
         message_id = next(
             (m.message_id for m in record.messages if m.role == "user"), None
         )
+        await self._wake(record.tenant, key, record.agent, record.task_id, message_id)
+
+    async def _wake(
+        self,
+        tenant: str,
+        key: str,
+        agent: str,
+        task_id: str | None,
+        message_id: str | None,
+        *,
+        fresh: bool = False,
+    ) -> None:
+        """The wake for a box nobody is present for. ``fresh`` sends only where the
+        box has no wake record (a presence that ended: mail that landed since has its
+        own), and counts nothing."""
+        if await self._present(tenant, key):
+            return
+        namespace, name = address(agent)
+        settings = self._settings.wake_for(namespace)
         for _ in range(ATTEMPTS):
             old = await self._records.wake(tenant, key)
+            if fresh and old is not None:
+                return
             attempt = 0
             if old is None:
                 attempt = 1
@@ -129,6 +181,8 @@ class Wakes:
                 await self._timers.arm_stuck(tenant, key, attempt, when)
             outcome: list[str] = []
             size = await self._inbox.size(box_name(tenant, key))
+            if attempt and await self._present(tenant, key):
+                return
 
             def change(
                 stored: WakeRecord | None,
@@ -138,7 +192,7 @@ class Wakes:
                 size: int = size,
             ) -> WakeRecord | None:
                 outcome.clear()
-                latest = {"task_id": record.task_id, "message_id": message_id}
+                latest = {"task_id": task_id, "message_id": message_id}
                 if stored is None or (
                     stored.state == "stuck" and stored.attempt < settings.max_attempts
                 ):
@@ -150,7 +204,7 @@ class Wakes:
                     return WakeRecord(
                         tenant=tenant,
                         member_key=key,
-                        agent=record.agent,
+                        agent=agent,
                         state="pending",
                         since=since,
                         attempt=attempt,
@@ -166,8 +220,17 @@ class Wakes:
             if outcome == ["again"]:
                 continue
             if outcome == ["sent"] and written is not None:
-                await self._publish(tenant, key, written, record, namespace, name)
+                if await self._present(tenant, key):
+                    # A presence began since the check, and its clear may have come
+                    # before this write: the wake must not outlive it.
+                    await self._records.clear_wake(tenant, key)
+                    return
+                await self._publish(tenant, key, written, namespace, name)
             return
+
+    async def _present(self, tenant: str, key: str) -> bool:
+        (present,) = await self._records.present(tenant, [key])
+        return present
 
     async def _labels(self, tenant: str, key: str) -> dict[str, str]:
         member = await self._records.get(tenant, key)
@@ -178,7 +241,6 @@ class Wakes:
         tenant: str,
         key: str,
         wake: WakeRecord,
-        record: TaskRecord,
         namespace: str,
         name: str,
     ) -> None:
@@ -195,6 +257,71 @@ class Wakes:
             attempt=wake.attempt,
         )
         await self._bus.publish(topic(tenant, WAKE), event.model_dump(mode="json"))
+
+    # -- a presence that starts or ends (MAIL-7, MAIL-8, MAIL-21) -----------
+
+    async def present(self, tenant: str, key: str, ttl: int) -> None:
+        """A presence began or was refreshed for ``ttl`` seconds: the box's wake is
+        cleared (the member is there to take the mail) and the ``lapse:`` timer is
+        replaced to fire ``LAPSE_MARGIN`` after the presence expires. Never raises,
+        cancellation aside."""
+        try:
+            await self._records.clear_wake(tenant, key)
+            when = datetime.now(UTC) + timedelta(seconds=ttl + LAPSE_MARGIN)
+            await self._timers.replace_lapse(tenant, key, when)
+        except asyncio.CancelledError:
+            raise
+        except NoScheduler:
+            log.debug("member %s: no Docket here, so no lapse timer", key)
+        except Exception as exc:  # noqa: BLE001 - the join or heartbeat went well
+            log.warning(
+                "member %s: its presence wasn't noted (%s)", key, type(exc).__name__
+            )
+
+    async def absent(self, tenant: str, key: str) -> None:
+        """The member left: its ``lapse:`` timer is cancelled and mail still in its
+        box sends a wake. Never raises, cancellation aside."""
+        try:
+            await self._timers.cancel_lapse(tenant, key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the leave went well
+            log.warning(
+                "member %s: its lapse wasn't cancelled (%s)", key, type(exc).__name__
+            )
+        await self._ended(tenant, key)
+
+    async def lapsed(self, tenant: str, key: str) -> None:
+        """The ``lapse:`` timer fired: a member still not present with mail in its box
+        sends a wake; one that is present again, or has no mail, sends none."""
+        await self._ended(tenant, key)
+
+    async def _ended(self, tenant: str, key: str) -> None:
+        try:
+            member = await self._records.get(tenant, key)
+            if member is None or await self._present(tenant, key):
+                return
+            if await self._inbox.size(box_name(tenant, key)) == 0:
+                return
+            agent = f"{member.namespace}/{member.name}"
+            await self._wake(tenant, key, agent, None, None, fresh=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
+            log.warning("member %s: its wake wasn't sent (%s)", key, type(exc).__name__)
+
+    async def emptied(self, tenant: str, key: str) -> None:
+        """An ack ran: a box with nothing left in it has no wake. Never raises,
+        cancellation aside."""
+        try:
+            if await self._inbox.size(box_name(tenant, key)) == 0:
+                await self._records.clear_wake(tenant, key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the ack went well
+            log.warning(
+                "member %s: its wake wasn't cleared (%s)", key, type(exc).__name__
+            )
 
     async def stuck(self, tenant: str, key: str, attempt: int) -> None:
         """The ``stuck:<key>:<attempt>`` timer fired (MAIL-9): a wake still ``pending``

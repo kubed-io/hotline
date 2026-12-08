@@ -518,7 +518,7 @@ async def test_pair_supersede_and_answer_never_cross(
             await records.pair(tenant, "repo/asker", "repo/peer") == (opened[tenant][0])
         )
         assert f"t:{tenant}:expire:{opened[tenant][0]}" in docket.timers
-    assert len(docket.timers) == 2
+    assert len([k for k in docket.timers if ":expire:" in k]) == 2
     # B's send to A in personal completes personal's task only.
     answered = await hub.send(
         PERSONAL, "repo/peer", SendRequest(to="repo/asker", message="a"), wait=0
@@ -536,7 +536,8 @@ async def test_pair_supersede_and_answer_never_cross(
     # Two timers, one a tenant: firing personal's fails its task and work's stays.
     fresh = await hub.send(PERSONAL, "repo/asker", ask, wait=0)
     key = f"t:{PERSONAL}:expire:{fresh.task_id}"
-    assert sorted(docket.timers) == sorted([key, f"t:{WORK}:expire:{again.task_id}"])
+    expiring = sorted(k for k in docket.timers if ":expire:" in k)
+    assert expiring == sorted([key, f"t:{WORK}:expire:{again.task_id}"])
     await docket.fire(key)
     ended = await records.get(PERSONAL, fresh.task_id)
     assert ended is not None and ended.state == TaskState.FAILED

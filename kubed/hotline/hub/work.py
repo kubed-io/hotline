@@ -38,9 +38,14 @@ async def wake_stuck(
     await wakes.stuck(tenant, member_key, attempt)
 
 
+async def lapse(tenant: str, member_key: str, wakes: Inject[Wakes]) -> None:
+    """A member's ``lapse:`` timer (MAIL-8, MAIL-16): ``Wakes.lapsed``."""
+    await wakes.lapsed(tenant, member_key)
+
+
 async def stop_hub(hub: Inject[Hub]) -> None:
     """Before kubed-mcp drains the worker: the hub's last word (STA-14)."""
     await hub.stop()
 
 
-WORK = (turn, expire_mail, wake_stuck)
+WORK = (turn, expire_mail, wake_stuck, lapse)

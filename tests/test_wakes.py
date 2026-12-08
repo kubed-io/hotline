@@ -19,15 +19,18 @@ from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
+    Heartbeat,
     NoScheduler,
     Registration,
     SendRequest,
     TaskState,
+    hash_token,
 )
 from kubed.hotline.hub import Hub, MemberRecords, Members, Wakes
+from kubed.hotline.hub.mail import Mail
 from kubed.hotline.hub.member_records import box_name
 from kubed.hotline.hub.records import topic
-from kubed.hotline.hub.wakes import stuck_key
+from kubed.hotline.hub.wakes import lapse_key, stuck_key
 from tests.fakes import FakeDocket
 
 pytestmark = pytest.mark.unit
@@ -350,3 +353,223 @@ async def test_a_wake_is_heard_only_on_its_tenants_topic(
                 await theirs.__anext__()
     assert [t for t, _ in heard if t.endswith(":wake")] == ["t:work:wake"]
     assert stuck_key("work", joined.member_key, 1) in docket.whens
+
+
+# --- A presence that starts or ends ---
+
+LAPSE_MARGIN = 1  # seconds after the presence expires
+
+
+@pytest.fixture
+async def mail(app) -> Mail:
+    return await app.resolve(Mail)
+
+
+async def beat(service: Members, joined: Any, tenant: str = "default") -> None:
+    await service.heartbeat(tenant, joined.member_key, joined.member_token, Heartbeat())
+
+
+async def lapse(members: MemberRecords, joined: Any) -> None:
+    """The presence expires, as the store does it."""
+    await members.drop_presence(
+        DEFAULT_TENANT, joined.member_key, hash_token(joined.member_token)
+    )
+
+
+async def test_a_join_and_a_heartbeat_replace_the_lapse_timer(
+    hub, docket, wakes, service, app
+) -> None:
+    settings = (await app.resolve(MemberRecords))._settings
+    before = datetime.now(UTC)
+    joined = await join(service)
+    name = lapse_key(DEFAULT_TENANT, joined.member_key)
+    assert name == f"t:default:lapse:{joined.member_key}"
+    assert [k for k, _ in docket.replaced] == [name]
+    gap = timedelta(seconds=settings.join_ttl + LAPSE_MARGIN)
+    assert abs(docket.whens[name] - (before + gap)) < timedelta(seconds=5)
+    docket.replaced.clear()
+    before = datetime.now(UTC)
+    await beat(service, joined)
+    gap = timedelta(seconds=settings.ttl + LAPSE_MARGIN)
+    assert [k for k, _ in docket.replaced] == [name]
+    assert abs(docket.whens[name] - (before + gap)) < timedelta(seconds=5)
+
+
+async def test_a_leave_with_mail_waiting_wakes_and_cancels_the_lapse(
+    hub, docket, wakes, service, members: MemberRecords, heard, inbox
+) -> None:
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x", text="one")
+    await send(hub, "ops/x", text="two")
+    assert wakes_on(heard) == []
+    await leave(service, joined)
+    assert lapse_key(DEFAULT_TENANT, key) in docket.cancelled
+    [event] = wakes_on(heard)
+    assert event["task_id"] is None and event["message_id"] is None
+    assert event["member_key"] == key and event["agent"] == "ops/x"
+    assert (event["waiting"], event["attempt"]) == (2, 1)
+    assert event["labels"] == {"team": "a"}
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and record.state == "pending"
+    name = stuck_key(DEFAULT_TENANT, key, 1)
+    assert name in docket.whens
+
+
+async def test_a_leave_with_an_empty_box_wakes_nobody(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await leave(service, joined)
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
+
+
+async def test_a_lapse_with_mail_waiting_wakes(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await lapse(members, joined)
+    assert wakes_on(heard) == []
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    [event] = wakes_on(heard)
+    assert (event["task_id"], event["message_id"]) == (None, None)
+    assert event["waiting"] == 1 and event["member_key"] == key
+    record = await members.wake(DEFAULT_TENANT, key)
+    assert record is not None and record.state == "pending"
+
+
+async def test_a_lapse_that_finds_the_presence_still_there_does_nothing(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await send(hub, "ops/x")
+    await docket.fire(lapse_key(DEFAULT_TENANT, joined.member_key))
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
+
+
+async def test_a_lapse_with_an_empty_box_wakes_nobody(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    await lapse(members, joined)
+    await docket.fire(lapse_key(DEFAULT_TENANT, joined.member_key))
+    assert wakes_on(heard) == []
+
+
+async def test_a_heartbeat_racing_a_lapse_never_wakes_a_present_member(
+    hub, docket, wakes, service, members: MemberRecords, heard, racy
+) -> None:
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await lapse(members, joined)
+    async with asyncio.timeout(ENDS):
+        await asyncio.gather(
+            docket.fire(lapse_key(DEFAULT_TENANT, key)), beat(service, joined)
+        )
+    (present,) = await members.present(DEFAULT_TENANT, [key])
+    assert present
+    # A wake heard is fine only if the box was cleared by the presence after it.
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    assert docket.replaced and docket.replaced[-1][0] == lapse_key(DEFAULT_TENANT, key)
+    assert lapse_key(DEFAULT_TENANT, key) in docket.timers
+
+
+async def test_a_wake_written_as_a_presence_begins_is_cleared(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch
+) -> None:
+    """The presence begins between the absence check and the write."""
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await lapse(members, joined)
+    real = MemberRecords.update_wake
+
+    async def late(self: MemberRecords, tenant: str, k: str, change: Any) -> Any:
+        written = await real(self, tenant, k, change)
+        await beat(service, joined)
+        return written
+
+    monkeypatch.setattr(MemberRecords, "update_wake", late)
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    monkeypatch.undo()
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, key) is None
+
+
+@pytest.mark.parametrize("how", ["join", "heartbeat"])
+async def test_becoming_present_clears_the_wake(
+    hub, docket, wakes, service, members: MemberRecords, heard, how
+) -> None:
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x")
+    await lapse(members, joined)
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    assert await members.wake(DEFAULT_TENANT, key) is not None
+    if how == "join":
+        await join(service)
+    else:
+        await beat(service, joined)
+    assert await members.wake(DEFAULT_TENANT, key) is None
+
+
+async def test_acking_the_last_message_clears_the_wake(
+    hub, docket, wakes, service, mail: Mail, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    key, token = joined.member_key, joined.member_token
+    await send(hub, "ops/x", text="one")
+    await send(hub, "ops/x", text="two")
+    await lapse(members, joined)
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    assert await members.wake(DEFAULT_TENANT, key) is not None
+    first, second = await mail.take(DEFAULT_TENANT, key, token, count=2)
+    assert await mail.ack(DEFAULT_TENANT, key, token, [first["id"]]) == 1
+    assert await members.wake(DEFAULT_TENANT, key) is not None
+    assert await mail.ack(DEFAULT_TENANT, key, token, [second["id"]]) == 1
+    assert await members.wake(DEFAULT_TENANT, key) is None
+
+
+async def test_taken_unacked_mail_still_wakes(
+    hub, docket, wakes, service, mail: Mail, members: MemberRecords, heard
+) -> None:
+    joined = await join(service)
+    key, token = joined.member_key, joined.member_token
+    await send(hub, "ops/x")
+    [taken] = await mail.take(DEFAULT_TENANT, key, token)
+    assert taken["text"] == "hi"
+    await leave(service, joined)
+    [event] = wakes_on(heard)
+    assert event["waiting"] == 1
+
+
+@pytest.mark.parametrize("failing", ["docket", "bus"])
+async def test_presence_survives_a_failing_wake(
+    hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch, failing
+) -> None:
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("secret-host.example")
+
+    async def no_docket() -> Any:
+        raise LookupError("no docket")
+
+    if failing == "docket":
+        monkeypatch.setattr(wakes._timers, "_docket", no_docket)
+    else:
+        monkeypatch.setattr(Bus, "publish", down)
+    joined = await join(service)
+    await send(hub, "ops/x")
+    await beat(service, joined)
+    await leave(service, joined)
+    (present,) = await members.present(DEFAULT_TENANT, [joined.member_key])
+    assert not present
+    record = await members.get(DEFAULT_TENANT, joined.member_key)
+    assert record is not None and record.left
+    if failing == "docket":
+        assert await members.wake(DEFAULT_TENANT, joined.member_key) is None
+        assert wakes_on(heard) == []
