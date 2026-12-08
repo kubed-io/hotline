@@ -812,7 +812,7 @@ async def test_an_abandoned_registration_leaves_an_adopted_record(
         members,
         "claim_name",
         adopter,
-        when=lambda tenant, ns, name, key: name == "taken",
+        when=lambda tenant, ns, name, key, **kw: name == "taken",
     )
     with pytest.raises(NameTaken):
         await service.register(DEFAULT_TENANT, session("claude:m", alias="taken"))
@@ -1110,6 +1110,84 @@ async def test_a_stale_bind_does_not_lock_the_session_out(service, members) -> N
     assert await members.key_of_member_id(DEFAULT_TENANT, "claude:x") is None
     got = await service.register(DEFAULT_TENANT, session("claude:x", title="Work"))
     assert got.address == "ops/work"
+
+
+async def test_a_left_joined_member_frees_its_sessions_register(
+    service, members
+) -> None:
+    """A joined member that left holds its session's member_id no longer: the
+    session registers as itself, not a BOUND 409 until the record expires (#53)."""
+    job = await service.register(DEFAULT_TENANT, join())
+    await service.heartbeat(
+        DEFAULT_TENANT,
+        job.member_key,
+        job.member_token,
+        Heartbeat(member_id="claude:l"),
+    )
+    await service.leave(DEFAULT_TENANT, job.member_key, job.member_token)
+    got = await service.register(DEFAULT_TENANT, session("claude:l", title="Work"))
+    assert got.address == "ops/work" and got.member_key != job.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:l") == got.member_key
+    left = await service.find(DEFAULT_TENANT, "ops", "code-1")
+    assert left is not None and left.record.left  # its name and mail stay
+    assert left.record.member_key == job.member_key
+    again = await service.register(DEFAULT_TENANT, session("claude:l", title="Work"))
+    assert again.member_key == got.member_key  # the session's own, from now on
+
+
+async def test_a_double_register_with_two_aliases_keeps_its_name_claim(
+    service, members
+) -> None:
+    """Two registrations of one session renaming at once: the one whose record names
+    a held name keeps it, whichever finishes its rename last (#53)."""
+    await service.register(DEFAULT_TENANT, session(alias="a"))
+    seen: dict[str, Joined] = {}
+
+    async def back_to_a() -> None:
+        # The first rename wrote "b" and has yet to release "a".
+        seen["a"] = await service.register(DEFAULT_TENANT, session(alias="a"))
+
+    around(members, "release_name", back_to_a, when=lambda *a, **kw: a[2] == "a")
+    to_b = await service.register(DEFAULT_TENANT, session(alias="b"))
+    key = to_b.member_key
+    assert seen["a"].member_key == key
+    record = await members.get(DEFAULT_TENANT, key)
+    assert record is not None and record.name == "a"
+    assert await members.key_of(DEFAULT_TENANT, "ops", "a") == key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "b") is None
+    found = await service.find(DEFAULT_TENANT, "ops", "a")
+    assert found is not None and found.record.member_key == key
+
+
+async def test_a_register_inside_its_sessions_bind_registers_beside_it(
+    service, members
+) -> None:
+    """The BOUND ruling: an id is bound once the joined record carries it, so a
+    register that lands between a bind's claim and its write is not refused. It
+    makes the session a member of its own, and the joined member keeps its name and
+    token; a session's hooks bind or register, never both (MBR-16)."""
+    job = await service.register(DEFAULT_TENANT, join())
+    seen: dict[str, Joined] = {}
+
+    async def register() -> None:
+        seen["reg"] = await service.register(
+            DEFAULT_TENANT, session("claude:in", title="Work")
+        )
+
+    around(members, "claim_member_id", register, after=True)
+    await service.heartbeat(
+        DEFAULT_TENANT,
+        job.member_key,
+        job.member_token,
+        Heartbeat(member_id="claude:in"),
+    )
+    reg = seen["reg"]
+    assert reg.address == "ops/work" and reg.member_key != job.member_key
+    assert await members.key_of_member_id(DEFAULT_TENANT, "claude:in") == reg.member_key
+    assert await members.key_of(DEFAULT_TENANT, "ops", "code-1") == job.member_key
+    await service.heartbeat(
+        DEFAULT_TENANT, job.member_key, job.member_token, Heartbeat()
+    )
 
 
 @pytest.mark.parametrize("key", ["a b", "\x00", "k" * 5000, "mbr_" + "a" * 31])

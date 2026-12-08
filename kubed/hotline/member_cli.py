@@ -56,11 +56,19 @@ TENANT_HEADER = "Hotline-Tenant"
 # One text per cause, whatever the transport: the status is the cause.
 REFUSED: dict[int, str] = {
     400: "Hotline refused the request as invalid.",
+    401: "the gateway refused the call: set HOTLINE_TOKEN to a credential it takes",
     403: "the member's token is not current: its name may have been taken over",
     404: "no such member, agent or conversation: a member may have expired",
     409: "the name is held by a configured agent, or the member id is bound elsewhere",
     503: "Hotline's store is busy; try again.",
 }
+# A 403 or 404 whose body is not a Hotline route's ``{error, detail}``: something in
+# front of Hotline answered, so it says nothing of the member.
+FOREIGN: dict[int, str] = {
+    403: "the gateway refused the call: HOTLINE_TOKEN may not reach Hotline",
+    404: "nothing at HOTLINE_URL answered as Hotline: check HOTLINE_URL",
+}
+STORE_AWAY = "Hotline's store can't be reached; try again."
 NO_TEXT = "the message text is blank"
 UNREAD = "the message could not be read from stdin"
 # A refusal's ``error`` code, where it says more than its status does.
@@ -100,7 +108,8 @@ class Usage(Exception):
 class Refused(Exception):
     """A refusal or an unreachable Hotline: exit 1 with a fixed text. ``status`` is
     the HTTP status or the direct refusal's mapped one; None when Hotline was
-    unreachable, there was no transport, or its answer was not understood."""
+    unreachable, there was no transport, its answer was not understood, or a 403 or
+    404 was not Hotline's (``FOREIGN``)."""
 
     def __init__(self, text: str, status: int | None = None) -> None:
         super().__init__(text)
@@ -236,6 +245,8 @@ class HttpTransport:
             raise Refused(BAD_HEADER) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
+        if reply.status_code in FOREIGN and not self._hotlines(reply):
+            raise Refused(FOREIGN[reply.status_code])
         if reply.status_code in REFUSED:
             raise Refused(self._refusal(reply), reply.status_code)
         if reply.status_code not in (200, 204):
@@ -243,6 +254,19 @@ class HttpTransport:
                 f"Hotline answered with an unexpected status {reply.status_code}"
             )
         return reply
+
+    @staticmethod
+    def _hotlines(reply: httpx2.Response) -> bool:
+        """Whether the body is a Hotline route's refusal, ``{error, detail}``."""
+        try:
+            body = reply.json()
+        except ValueError:
+            return False
+        return (
+            isinstance(body, dict)
+            and isinstance(body.get("error"), str)
+            and isinstance(body.get("detail"), str)
+        )
 
     @staticmethod
     def _refusal(reply: httpx2.Response) -> str:
@@ -326,7 +350,6 @@ _STATUS: tuple[tuple[type[Exception], int], ...] = (
     (InvalidRequest, 400),
     (ValidationError, 400),
     (StoreConflict, 503),
-    (StoreUnavailable, 503),
 )
 
 
@@ -389,6 +412,8 @@ class DirectTransport:
         try:
             return await act(await (self._mail() if mail else self._members()))
         except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as e:
+            if isinstance(e, StoreUnavailable):
+                raise Refused(STORE_AWAY, 503) from None
             for kind, status in _STATUS:
                 if isinstance(e, kind):
                     raise Refused(REFUSED[status], status) from None

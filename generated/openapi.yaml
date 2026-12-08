@@ -614,7 +614,9 @@ paths:
     post:
       operationId: heartbeat
       summary: Refreshes a member's presence, and may change its title, status or binding.
-      description: The body may be empty. A lapsed presence is revived while the record lives.
+      description: 'The body may be empty. A lapsed presence is revived while the record lives.
+
+        The token is checked before the body.'
       tags:
       - members
       parameters:

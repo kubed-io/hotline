@@ -103,7 +103,7 @@ class Members:
         conflict: StoreConflict | None = None
         # A rename's old name still to release: kept across passes, so a failed
         # release is retried and never reported as a success.
-        memo: dict[str, tuple[MemberRecord, str, str]] = {}
+        memo: dict[str, tuple[MemberRecord, str, str, str]] = {}
         for attempt in range(ATTEMPTS):
             if attempt:
                 await asyncio.sleep(BACKOFF[attempt - 1])
@@ -266,7 +266,7 @@ class Members:
         reg: Registration,
         token: str,
         token_hash: str,
-        memo: dict[str, tuple[MemberRecord, str, str]],
+        memo: dict[str, tuple[MemberRecord, str, str, str]],
     ) -> Joined | None:
         member_id = reg.member_id
         assert member_id is not None and reg.harness is not None
@@ -276,10 +276,11 @@ class Members:
         held = await self._records.key_of_member_id(tenant, member_id)
         old = None if held is None else await self._records.get(tenant, held)
         if old is not None and old.joined:
-            if old.member_id == member_id:
+            if old.member_id == member_id and not old.left:
                 # A joined member keeps its name and its token (MBR-1, MBR-16).
                 raise NameTaken(BOUND)
-            # The claim is a stale bind (a join took the member since): let it go.
+            # The claim is a stale bind (a join took the member since, or the
+            # member left): let it go.
             await self._records.release_member_id(tenant, member_id, old.member_key)
             old = None
         adopted = None
@@ -330,7 +331,9 @@ class Members:
                 # Another registration of this session won: join its record.
                 await self._records.discard(tenant, key, token_hash)
                 return None
-            got = await self._claim_a_name(tenant, reg, key, names, retry=old is None)
+            got = await self._claim_a_name(
+                tenant, reg, key, names, retry=old is None, by=token_hash
+            )
             if got is None:
                 # An alias a box holds, made since the pass began: look again.
                 await self._abandon(
@@ -379,20 +382,22 @@ class Members:
         if old is not None and (old.namespace, old.name) != (namespace, won):
             # A crash between the record write above and this release leaves the old
             # claim held until its TTL: accepted, it is rare.
-            memo["rename"] = (updated, old.namespace, old.name)
+            memo["rename"] = (updated, old.namespace, old.name, old.token_hash)
             return await self._finish_rename(memo, token)
         await self._begin(updated, self._settings.ttl)
         return _joined_of(updated, token)
 
     async def _finish_rename(
-        self, memo: dict[str, tuple[MemberRecord, str, str]], token: str
+        self, memo: dict[str, tuple[MemberRecord, str, str, str]], token: str
     ) -> Joined:
-        """Releases the old name's claim (only while it names this key), then starts
-        the presence. A raise leaves ``memo`` for the next pass: the client is never
-        told a rename succeeded while the old name is still held."""
-        record, namespace, name = memo["rename"]
+        """Releases the old name's claim (only while it names this key, and no
+        registration since the old record's has claimed it: a racing one of the same
+        session may have named it again), then starts the presence. A raise leaves
+        ``memo`` for the next pass: the client is never told a rename succeeded
+        while the old name is still held."""
+        record, namespace, name, by = memo["rename"]
         await self._records.release_name(
-            record.tenant, namespace, name, record.member_key
+            record.tenant, namespace, name, record.member_key, by=by
         )
         del memo["rename"]
         await self._begin(record, self._settings.ttl)
@@ -406,13 +411,16 @@ class Members:
         names: Iterator[str],
         *,
         retry: bool,
+        by: str,
     ) -> str | None:
         """The first name that is free; None when an alias is held by an open box a
         new registration could adopt, so the caller looks again."""
         for name in names:
             if self._configured(tenant, reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
-            holder = await self._records.claim_name(tenant, reg.namespace, name, key)
+            holder = await self._records.claim_name(
+                tenant, reg.namespace, name, key, by=by
+            )
             if holder == key:
                 return name
             if reg.alias is not None:

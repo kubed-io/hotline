@@ -151,21 +151,28 @@ class MemberRecords:
         return None if result is None or not seen else seen[0]
 
     async def _claim(
-        self, tenant: str, claim: str, key: str, *, takeover: bool = True
+        self,
+        tenant: str,
+        claim: str,
+        key: str,
+        *,
+        takeover: bool = True,
+        by: str | None = None,
     ) -> str:
         """Writes the claim for ``key`` and returns the holder's key. The same key
-        again re-writes it, which refreshes its TTL. With ``takeover``, a holder whose
-        record is gone is replaced, by a compare-and-set that swaps only while the
-        claim still names that dead key (keys are never reused, so it cannot
-        revive)."""
+        again re-writes it, which refreshes its TTL, and marks it ``by`` when given.
+        With ``takeover``, a holder whose record is gone is replaced, by a
+        compare-and-set that swaps only while the claim still names that dead key
+        (keys are never reused, so it cannot revive)."""
         ttl = self._record_ttl
         seen: list[str] = []
+        mine = {"key": key} if by is None else {"key": key, "by": by}
 
         def write(stored: Any) -> Any:
             seen.clear()
             if stored is None or stored["key"] == key:
                 seen.append(key)
-                return {"key": key}
+                return mine
             seen.append(stored["key"])
             return Store.KEEP
 
@@ -191,7 +198,7 @@ class MemberRecords:
         """Re-writes the claim with a fresh TTL, only while it still holds ``key``."""
 
         def write(stored: Any) -> Any:
-            return {"key": key} if stored["key"] == key else Store.KEEP
+            return dict(stored) if stored["key"] == key else Store.KEEP
 
         await self._store.update(claim, write, ttl=self._record_ttl)
 
@@ -214,9 +221,12 @@ class MemberRecords:
             member_index_key(tenant), write, create=True, ttl=self._record_ttl
         )
 
-    async def _release(self, claim: str, key: str) -> None:
+    async def _release(self, claim: str, key: str, by: str | None = None) -> None:
         def write(stored: Any) -> Any:
-            return Store.DELETE if stored["key"] == key else Store.KEEP
+            ours = stored["key"] == key and (
+                by is None or stored.get("by") in (None, by)
+            )
+            return Store.DELETE if ours else Store.KEEP
 
         await self._store.update(claim, write)
 
@@ -228,13 +238,16 @@ class MemberRecords:
         value = await self._store.get(member_id_key(tenant, member_id))
         return None if value is None else value["key"]
 
-    async def claim_name(self, tenant: str, namespace: str, name: str, key: str) -> str:
+    async def claim_name(
+        self, tenant: str, namespace: str, name: str, key: str, by: str | None = None
+    ) -> str:
         """Writes the claim when none exists; returns the key that holds it after.
         Another key's is returned and nothing is written: the caller reuses it or
         refuses. A holder with no record is an open name's box (MAIL-6): it is never
-        taken over, a joiner adopts its key (``adoptable``)."""
+        taken over, a joiner adopts its key (``adoptable``). A registration marks
+        its claim ``by`` its token hash, so a rename's release can tell it apart."""
         return await self._claim(
-            tenant, name_key(tenant, namespace, name), key, takeover=False
+            tenant, name_key(tenant, namespace, name), key, takeover=False, by=by
         )
 
     async def adoptable(self, tenant: str, namespace: str, name: str) -> str | None:
@@ -316,10 +329,16 @@ class MemberRecords:
         await self.touch_open(tenant, namespace, name, key)
 
     async def release_name(
-        self, tenant: str, namespace: str, name: str, key: str
+        self,
+        tenant: str,
+        namespace: str,
+        name: str,
+        key: str,
+        by: str | None = None,
     ) -> None:
-        """Deletes the claim, only while it holds ``key``."""
-        await self._release(name_key(tenant, namespace, name), key)
+        """Deletes the claim, only while it holds ``key``. With ``by``, only while no
+        other registration has claimed it since: its mark is ``by`` or none."""
+        await self._release(name_key(tenant, namespace, name), key, by)
 
     async def claim_member_id(self, tenant: str, member_id: str, key: str) -> str:
         return await self._claim(tenant, member_id_key(tenant, member_id), key)

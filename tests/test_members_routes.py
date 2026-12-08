@@ -163,6 +163,24 @@ async def test_a_bad_heartbeat_body_is_a_400_that_quotes_nothing(web) -> None:
         assert SECRET not in reply.text
 
 
+async def test_a_heartbeat_checks_the_token_before_the_body(web) -> None:
+    """An unauthenticated caller learns nothing from the body's check (#53)."""
+    got = await join(web)
+    key, unknown = got["member_key"], "mbr_" + "0" * 32
+    for body in (b"not json", b'{"status": "offline"}'):
+        for path, headers, status in (
+            (f"/members/{key}/heartbeat", {}, 403),
+            (f"/members/{key}/heartbeat", {TOKEN: "mtk_wrong"}, 403),
+            (f"/members/{unknown}/heartbeat", auth(got), 404),
+        ):
+            reply = await web.post(path, content=body, headers=headers)
+            assert reply.status_code == status, (body, path, headers)
+        mine = await web.post(
+            f"/members/{key}/heartbeat", content=body, headers=auth(got)
+        )
+        assert mine.status_code == 400, body
+
+
 async def test_a_taken_name_is_a_409(web) -> None:
     configured = await web.post(
         "/members/register", json={"namespace": "default", "name": "assistant"}
