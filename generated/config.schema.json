@@ -531,6 +531,10 @@
           ],
           "title": "Mailbox",
           "type": "string"
+        },
+        "wake": {
+          "$ref": "#/$defs/WakeSettings",
+          "description": "How mail to an absent member wakes it."
         }
       },
       "required": [
@@ -845,6 +849,65 @@
         }
       },
       "title": "TelemetrySettings",
+      "type": "object"
+    },
+    "WakeSettings": {
+      "additionalProperties": false,
+      "description": "How a namespace wakes an absent member (CFG-13).",
+      "properties": {
+        "stuck_after": {
+          "default": 900,
+          "description": "Seconds a wake may go unclaimed before the box is stuck.",
+          "exclusiveMinimum": 0,
+          "title": "Stuck After",
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 5,
+          "description": "Wakes sent for one box before mail stops redriving it.",
+          "exclusiveMinimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "webhook": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeWebhook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A URL to POST each wake to; none means the bus alone."
+        }
+      },
+      "title": "WakeSettings",
+      "type": "object"
+    },
+    "WakeWebhook": {
+      "additionalProperties": false,
+      "description": "Where Hotline POSTs a wake (CFG-13, MAIL-10).",
+      "properties": {
+        "url": {
+          "description": "The endpoint a wake is POSTed to: an http or https URL.",
+          "title": "Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth"
+        },
+        "timeout": {
+          "default": 10,
+          "description": "Seconds the POST may take.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "WakeWebhook",
       "type": "object"
     }
   },

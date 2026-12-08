@@ -14,14 +14,14 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
-from .backends.base import SLUG
+from .backends.base import PLACEHOLDER, SLUG, AgentAuth, _http_url
 
 
 def address(value: str) -> tuple[str, str]:
@@ -117,6 +117,43 @@ class A2ASettings(BaseModel):
     )
 
 
+def _wake_url(value: str) -> str:
+    """CFG-3's check, and no ``{placeholder}``: a wake has no agent to fill one."""
+    if PLACEHOLDER.search(value):
+        raise ValueError("must not hold a placeholder")
+    return _http_url(value)
+
+
+class WakeWebhook(BaseModel):
+    """Where Hotline POSTs a wake (CFG-13, MAIL-10)."""
+
+    model_config = STRICT
+
+    url: Annotated[str, AfterValidator(_wake_url)] = Field(
+        description="The endpoint a wake is POSTed to: an http or https URL."
+    )
+    auth: AgentAuth = Field(default_factory=AgentAuth)
+    timeout: float = Field(10, gt=0, description="Seconds the POST may take.")
+
+
+class WakeSettings(BaseModel):
+    """How a namespace wakes an absent member (CFG-13)."""
+
+    model_config = STRICT
+
+    stuck_after: int = Field(
+        900,
+        gt=0,
+        description="Seconds a wake may go unclaimed before the box is stuck.",
+    )
+    max_attempts: int = Field(
+        5, gt=0, description="Wakes sent for one box before mail stops redriving it."
+    )
+    webhook: WakeWebhook | None = Field(
+        None, description="A URL to POST each wake to; none means the bus alone."
+    )
+
+
 class NamespaceEntry(BaseModel):
     """One listed namespace of ``members.namespaces``."""
 
@@ -128,14 +165,17 @@ class NamespaceEntry(BaseModel):
         description="Whose name has a mailbox: a registered member's only, or any "
         "well-formed name's (open).",
     )
+    wake: WakeSettings = Field(
+        default_factory=WakeSettings,
+        description="How mail to an absent member wakes it.",
+    )
 
 
 @config("members")
 class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
 
-    # The rest of CFG-13 (bus_ingress, namespaces[].wake, the wake webhook) lands
-    # in #16 and #17, when they read it.
+    # The rest of CFG-13 (bus_ingress) lands in #17, when it reads it.
 
     model_config = STRICT
 
@@ -183,6 +223,13 @@ class MembersSettings(BaseModel):
                 raise ValueError(f"two namespaces are named {entry.name}")
             seen.add(entry.name)
         return self
+
+    def wake_for(self, namespace: str) -> WakeSettings:
+        """The listed entry's wake settings, else the defaults."""
+        for entry in self.namespaces:
+            if entry.name == namespace:
+                return entry.wake
+        return WakeSettings()
 
 
 def _backend_entry() -> Any:
