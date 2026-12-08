@@ -70,7 +70,7 @@ POLL_FAILED = (
     "Hotline couldn't finish the call ({type}); poll get_task(task_id='{task_id}')."
 )
 
-# MCP-13: a path B reply that took longer than the wait.
+# MCP-13: a path B send that took longer than the wait.
 STILL_WORKING = (
     "Still working; call get_task(task_id='{task_id}') to poll for completion."
 )
@@ -203,7 +203,7 @@ async def deliver(
             runner = MCP_RUNNER + request_id
             seen = seen or request_id
             # The heartbeat alone reports, with MCP-14's text: a backend's partial
-            # reply is the record's, never the MCP task's status, and adds no report.
+            # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 try:
                     a = await hub.accept(
@@ -286,7 +286,7 @@ async def _abandon(hub: Hub, task_id: str, runner: str, message_id: str) -> None
 
 
 async def via_of(hub: Hub, caller: Caller, to: str) -> str:
-    """The tool a reply tells the model to answer an approval with (MCP-11).
+    """The tool a task result tells the model to answer an approval with (MCP-11).
 
     In the ``agents`` mode, the tool of the selected agent ``to`` names: the one the
     model sees, even when it sent by name. Otherwise, and for an agent with no tool,
@@ -323,7 +323,13 @@ async def list_agents(
 async def send_message(
     hub: Inject[Hub],
     ctx: Context,
-    to: Annotated[str, Field(description="The agent's name, from list_agents.")],
+    to: Annotated[
+        str,
+        Field(
+            description="The agent's name, from list_agents, or the `from` of a "
+            "message you took with check_inbox."
+        ),
+    ],
     message: Annotated[
         str | None,
         Field(
@@ -334,7 +340,7 @@ async def send_message(
     context_id: Annotated[
         str | None,
         Field(
-            description="Continue this conversation: the context_id an earlier reply "
+            description="Continue this conversation: the context_id an earlier message "
             "from the same agent returned. Omit to start a new one."
         ),
     ] = None,
@@ -357,13 +363,13 @@ async def send_message(
         float | None,
         Field(
             ge=0,
-            description="How long to wait for the reply before returning a task "
-            "that is still working. Defaults to the server's.",
+            description="How long to wait for the agent's message before returning a "
+            "task that is still working. Defaults to the server's.",
         ),
     ] = None,
 ) -> TaskView:
-    """Send a message to an agent and get its reply, or answer an approval it asked
-    for. A reply that takes longer than the wait comes back as a task still working:
+    """Send a message to an agent and get its message, or answer an approval it asked
+    for. A send that takes longer than the wait comes back as a task still working:
     poll it with get_task. A state of input_required lists pending_inputs to answer
     with another send_message carrying task_id and decision."""
     request = SendRequest(
@@ -432,8 +438,9 @@ async def check_inbox(
     ] = 0,
 ) -> Taken:
     """Take the messages waiting in your inbox, and acknowledge them in the same call:
-    a second call returns only newer mail. Your member key and token come from the
-    connection's headers, never from arguments."""
+    a second call returns only newer mail. Answer a message with
+    send_message(to=<its from>, message=...); don't pass task_id. Your member key and
+    token come from the connection's headers, never from arguments."""
     # The member's own headers, read here and handed straight to Mail: the token is in
     # no argument, no Caller and no log (MBR-7).
     key, token = member_of()

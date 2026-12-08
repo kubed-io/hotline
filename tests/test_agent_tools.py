@@ -237,7 +237,7 @@ async def test_a_call_runs_as_send_message(app, scripted, queued) -> None:
     async with over_http(app, SELECTED, mode="legacy") as client:
         result = await asyncio.wait_for(client.call_tool("a", {"message": "hi"}), ENDS)
     out = result.structured_content
-    assert (out["agent"], out["state"], out["reply"]) == ("a", "completed", "hi back")
+    assert (out["agent"], out["state"], out["message"]) == ("a", "completed", "hi back")
     assert out["status_message"] is None
     assert "backend_state" not in out
     assert scripted.sent == ["hi"]
@@ -285,8 +285,11 @@ async def test_an_agent_tool_is_callable_in_every_mode(app, scripted, queued) ->
     off = {"Hotline-Tools": "off", "Hotline-Agents": "ns/*"}
     async with over_http(app, off, mode="legacy") as client:
         hidden = await asyncio.wait_for(client.call_tool("b", {"message": "hi"}), ENDS)
-    assert directory.structured_content["reply"] == "one"
-    assert (hidden.structured_content["agent"], hidden.structured_content["reply"]) == (
+    assert directory.structured_content["message"] == "one"
+    assert (
+        hidden.structured_content["agent"],
+        hidden.structured_content["message"],
+    ) == (
         "ns/b",
         "two",
     )
@@ -311,7 +314,7 @@ async def test_a_tasks_client_gets_a_create_task_result(app, scripted) -> None:
         result = await asyncio.wait_for(task.result(), ENDS)
     assert task.task_id
     out = result.structured_content
-    assert (out["agent"], out["state"], out["reply"]) == ("a", "completed", "hi back")
+    assert (out["agent"], out["state"], out["message"]) == ("a", "completed", "hi back")
 
 
 async def test_the_query_form_survives_path_a(app, scripted) -> None:
@@ -339,7 +342,7 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
 
 
 async def test_get_task_names_the_agent_tool_in_its_approval(app, scripted) -> None:
-    """MCP-11, MCP-18: a polled approval says the same as the reply: ``r(...)`` in
+    """MCP-11, MCP-18: a polled approval says the same as the message: ``r(...)`` in
     the agents mode, where ``send_message`` isn't listed; ``send_message`` otherwise."""
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1")),

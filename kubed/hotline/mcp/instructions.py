@@ -26,13 +26,15 @@ def _directory(caller: Caller, named: bool = True) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Call list_agents to see who you can reach, then "
-        "send_message(to=<name>, message=...): the agent's reply comes back in the "
+        "send_message(to=<name>, message=...): the agent's message comes back in the "
         "result.\n"
-        "- context_id: pass the one a reply returned to continue that conversation; "
+        "- context_id: pass the one a message returned to continue that conversation; "
         "omit it to start a new one.\n"
         "- Approvals: a task in input_required waits on you. Answer it with "
         "send_message(to, task_id, decision='approve' or 'reject').\n"
-        "- get_task: a reply still working comes back with its task_id. Poll it with "
+        "- Mail: answer a message you took with send_message(to=<its from>, "
+        "message=...), with no task_id.\n"
+        "- get_task: a task still working comes back with its task_id. Poll it with "
         "get_task(task_id, wait_seconds=...); never send the message again.\n"
         "The full guide: skill://hotline/hotline/SKILL.md"
     )
@@ -42,11 +44,11 @@ def _agents(caller: Caller, named: bool = True) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Each tool except get_task sends to one agent.\n"
-        "- context_id: pass the one a reply returned to continue that conversation; "
+        "- context_id: pass the one a message returned to continue that conversation; "
         "omit it to start a new one.\n"
         "- Approvals: a task in input_required waits on you. Answer it with the same "
         "tool, passing task_id and decision='approve' or 'reject'.\n"
-        "- get_task: a reply still working comes back with its task_id. Poll it with "
+        "- get_task: a task still working comes back with its task_id. Poll it with "
         "get_task(task_id, wait_seconds=...); never send the message again.\n"
         "The full guide: skill://hotline/hotline/SKILL.md"
     )

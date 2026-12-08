@@ -66,7 +66,8 @@ REFUSED_CODE: dict[str, str] = {
     "context_busy": "the conversation is busy with an earlier task",
 }
 NO_SERVER = (
-    "a new message needs Hotline's server to time it: set HOTLINE_URL to its address"
+    "this send needs Hotline's server, to time the mail or run the agent: set "
+    "HOTLINE_URL to its address"
 )
 UNWRITABLE = "the mail could not be written to the output"
 NO_TRANSPORT = (

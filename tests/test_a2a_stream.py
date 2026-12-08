@@ -115,7 +115,7 @@ def with_artifact(text: str = "done") -> TurnResult:
 
 
 def reporting(scripted: Scripted, ready: asyncio.Event) -> None:
-    """``scripted`` waits on ``ready``, reports a partial reply, then waits on its
+    """``scripted`` waits on ``ready``, reports a partial message, then waits on its
     gate: a working status update the stream's first frame can't already hold."""
 
     async def send(
@@ -163,7 +163,7 @@ async def test_a_stream_is_the_task_then_updates(app, hub, docket, scripted) -> 
             assert answer.headers["x-accel-buffering"] == "no"
             async for line in lines:
                 seen.append(line)
-                # The task is out: let the backend report its partial reply, and
+                # The task is out: let the backend report its partial message, and
                 # once that status update is out too, let it finish.
                 ready.set()
                 if "statusUpdate" in line and THINKING in line:
@@ -400,7 +400,7 @@ async def test_a_slow_stream_is_never_taken_for_a_closed_bus(
     app, hub, docket, scripted, monkeypatch
 ) -> None:
     """Review Focus 5: a live wait runs its whole timeout, so a slow agent's stream
-    gets keep-alives and ends with its reply, never with the closed-bus error. The
+    gets keep-alives and ends with its message, never with the closed-bus error. The
     one assertion on timing in this module."""
     monkeypatch.setattr(service, "KEEPALIVE", 0.05, raising=False)
     wire(docket, hub)

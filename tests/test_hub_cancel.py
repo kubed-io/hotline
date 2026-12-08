@@ -300,7 +300,7 @@ async def test_a_cancelled_execution_says_why_after_a_progress_report(
 
     async def send(agent: Any, task: Any, text: str, *, progress: Any = None) -> Any:
         scripted.sent.append(text)
-        await progress("a partial reply")
+        await progress("a partial message")
         reported.set()
         return await scripted._next()
 
@@ -311,7 +311,7 @@ async def test_a_cancelled_execution_says_why_after_a_progress_report(
     )
     await asyncio.wait_for(reported.wait(), ENDS)
     progressed = await records.get(record.task_id)
-    assert progressed is not None and progressed.status_message == "a partial reply"
+    assert progressed is not None and progressed.status_message == "a partial message"
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)

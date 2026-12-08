@@ -94,7 +94,7 @@ def test_task_of() -> None:
     assert dumped(mapping.task_of(COMPLETED)) == {
         "id": "tsk_1",
         "contextId": "ctx_1",
-        # A completed task's status is the agent's reply, as the history's.
+        # A completed task's status is the agent's message, as the history's.
         "status": {
             "state": "TASK_STATE_COMPLETED",
             "message": AGENT,
@@ -158,11 +158,11 @@ def test_status_of_is_none_without_a_message() -> None:
     assert mapping.status_of(record_of(state=TaskState.WORKING)) is None
 
 
-def test_a_completed_status_is_the_agent_s_reply() -> None:
+def test_a_completed_status_is_the_agent_s_message() -> None:
     """A streaming client reads the answer from the final status update, as
     a2a-sdk's own server sends it: the agent's last message, its id kept."""
     assert dumped(mapping.status_of(COMPLETED)) == AGENT
-    # Even a history_length that drops the history keeps the reply in the status.
+    # Even a history_length that drops the history keeps the message in the status.
     task = dumped(mapping.task_of(COMPLETED, history_length=0))
     assert task["status"]["message"] == AGENT
 
@@ -177,7 +177,7 @@ def test_a_completed_status_is_the_agent_s_reply() -> None:
 def test_a_completed_status_without_the_agent_s_last_word(
     status_message: str | None, parts: list | None
 ) -> None:
-    """A completed record whose last message is the user's has no reply to show:
+    """A completed record whose last message is the user's has no message to show:
     its ``status_message`` as one text part, or None."""
     record = COMPLETED.model_copy(
         update={"status_message": status_message, "messages": COMPLETED.messages[:1]}
@@ -195,7 +195,7 @@ def test_a_completed_status_without_the_agent_s_last_word(
 
 
 @pytest.mark.parametrize("state", [s for s in TaskState if s != TaskState.COMPLETED])
-def test_only_completed_shows_the_agent_s_reply(state: TaskState) -> None:
+def test_only_completed_shows_the_agent_s_message(state: TaskState) -> None:
     record = COMPLETED.model_copy(
         update={"state": state, "status_message": "note", "pending_inputs": []}
     )

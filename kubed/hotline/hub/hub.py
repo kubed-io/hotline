@@ -5,7 +5,7 @@ MCP tools, A2A methods and HTTP routes each translate their own wire into a
 that comes back. The rules about who may send what to which task (MCP-9) are written
 here and nowhere else. A refusal is a ``domain.HotlineError``.
 
-How a message becomes a reply::
+How a message becomes a task result::
 
     accept()   validate, then create the task or take the answer        any replica
     start()    queue the turn on Docket                                 any replica

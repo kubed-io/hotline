@@ -207,7 +207,7 @@ async def test_tasks_off_runs_path_b(served, scripted, monkeypatch) -> None:
             ENDS,
         )
     out = result.structured_content
-    assert (out["state"], out["reply"]) == ("completed", "second")
+    assert (out["state"], out["message"]) == ("completed", "second")
     assert len(queued) == 2
 
 

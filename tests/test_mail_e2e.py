@@ -145,7 +145,7 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
                 sending.cancel()
             record = await stored(app, sent["task_id"])
     assert message["text"] == "ping"
-    assert (sent["state"], sent["reply"]) == ("completed", "pong")
+    assert (sent["state"], sent["message"]) == ("completed", "pong")
     assert record.state == TaskState.COMPLETED
 
 

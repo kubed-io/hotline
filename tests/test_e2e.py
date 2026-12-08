@@ -93,7 +93,7 @@ async def test_mcp_path_b_end_to_end(app, queued) -> None:
             read = await client.read_resource(f"task://{out['task_id']}")
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert queued == [(out["task_id"], 1)], "path B: queued on Docket"
     assert polled.structured_content == out
     resource = json.loads(read[0].text)
@@ -115,7 +115,7 @@ async def test_mcp_path_a_end_to_end(app, queued) -> None:
             out = (await task.result()).structured_content
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert queued == [], "path A runs in its own execution"
     assert (record.state, record.agent) == (TaskState.COMPLETED, "default/assistant")
     assert len(seen) == 1
@@ -177,7 +177,7 @@ async def test_the_agents_mode_reaches_the_backend(app) -> None:
             record = await stored(app, out["task_id"])
         seen = posts(mock)
     assert names == ["assistant", "get_task"]
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert record.agent == "default/assistant"
     assert len(seen) == 1
 
@@ -202,7 +202,7 @@ async def test_an_approval_round_trip_over_mcp(app, queued) -> None:
         seen = posts(mock)
     assert asked["state"] == "input_required"
     assert pending["input_id"].startswith("mcpr_")
-    assert (done["task_id"], done["state"], done["reply"]) == (
+    assert (done["task_id"], done["state"], done["message"]) == (
         asked["task_id"],
         "completed",
         "deployed",

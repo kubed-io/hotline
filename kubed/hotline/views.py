@@ -61,7 +61,7 @@ class TaskView(BaseModel):
     context_id: str
     agent: str
     state: TaskState
-    reply: str | None = Field(
+    message: str | None = Field(
         description="The text of the agent's latest message, or null (DOM-10)."
     )
     artifacts: list[Artifact]
@@ -74,10 +74,10 @@ class TaskView(BaseModel):
         approval: ``send_message``, or an agent's own tool (#33), which is bound to
         its agent and so takes no ``to``."""
         agent = display(*address(record.agent))
-        replies = [m for m in record.messages if m.role == "agent"]
-        reply = (
-            "".join(p.text for p in replies[-1].parts if isinstance(p, TextPart))
-            if replies
+        messages = [m for m in record.messages if m.role == "agent"]
+        message = (
+            "".join(p.text for p in messages[-1].parts if isinstance(p, TextPart))
+            if messages
             else None
         )
         status_message = record.status_message
@@ -92,7 +92,7 @@ class TaskView(BaseModel):
             context_id=record.context_id,
             agent=agent,
             state=record.state,
-            reply=reply,
+            message=message,
             artifacts=record.artifacts,
             pending_inputs=record.pending_inputs,
             status_message=status_message,

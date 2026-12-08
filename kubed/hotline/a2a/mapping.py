@@ -94,7 +94,7 @@ def artifact_of(artifact: Artifact) -> wire.Artifact:
 
 
 def status_of(record: TaskRecord) -> wire.Message | None:
-    """The status message: in ``completed``, the agent's reply when it has the last
+    """The status message: in ``completed``, the agent's message when it has the last
     word, so a streaming client reads the answer from the final status update; in
     ``input_required``, how to answer and one data part per pending input; otherwise
     the record's ``status_message``, or None."""

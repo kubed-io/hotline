@@ -1316,7 +1316,7 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
     await hub.send("ops/x", SendRequest(to="anonymous", message="the answer"), wait=0)
     result = await app.server.call_tool("get_task", {"task_id": task_id})
     assert result.structured_content["state"] == "completed"
-    assert result.structured_content["reply"] == "the answer"
+    assert result.structured_content["message"] == "the answer"
     transport = httpx2.ASGITransport(app=app.server.http_app())
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
         message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "q2"}]}

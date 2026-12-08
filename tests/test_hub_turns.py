@@ -711,8 +711,8 @@ async def test_send_returns_a_working_task_after_the_wait(
     await asyncio.gather(*docket.tasks.values())
 
 
-async def test_send_returns_the_reply_in_time(hub, scripted, docket) -> None:
-    """The claim changes the task first; ``send`` waits on past it for the reply."""
+async def test_send_returns_the_message_in_time(hub, scripted, docket) -> None:
+    """The claim changes the task first; ``send`` waits on past it for the message."""
     wire(docket, hub)
     scripted.gate = asyncio.Event()
     scripted.results = [completed("hi there")]
