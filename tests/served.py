@@ -199,6 +199,12 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
 
 
-async def stored(app: QuickMCP, task_id: str, caller: str = ANONYMOUS) -> TaskRecord:
-    """``caller``'s task as ``app``'s hub reads it from the store."""
-    return await (await app.resolve(Hub)).get(DEFAULT_TENANT, caller, task_id)
+async def stored(
+    app: QuickMCP,
+    task_id: str,
+    caller: str = ANONYMOUS,
+    *,
+    tenant: str = DEFAULT_TENANT,
+) -> TaskRecord:
+    """``caller``'s task in ``tenant`` as ``app``'s hub reads it from the store."""
+    return await (await app.resolve(Hub)).get(tenant, caller, task_id)
