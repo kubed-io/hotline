@@ -203,6 +203,15 @@ async def test_agents_mode_lists_the_selected_tools(app) -> None:
     )
 
 
+async def test_repeated_query_selections_are_or_when_served(app) -> None:
+    """MCP-1, MCP-23: two ``agents=`` parameters, a comma in the second, select as
+    one list."""
+    url = "http://test/mcp?tools=agents&agents=a&agents=ns/b,ns/c"
+    async with over_http(app, url=url) as client:
+        names = sorted(tool.name for tool in await client.list_tools())
+    assert names == ["a", "b", "c"]
+
+
 async def test_agents_mode_hides_get_task_from_a_tasks_client(app) -> None:
     async with over_http(app, SELECTED) as client:
         assert [tool.name for tool in await client.list_tools()] == ["a", "b"]
