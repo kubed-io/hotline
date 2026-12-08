@@ -72,16 +72,26 @@ def _member_help(_invocation: object) -> int:
     return 0
 
 
+def _hook_help(_invocation: object) -> int:
+    from .hooks import USAGE
+
+    print(USAGE)
+    return 0
+
+
 server = Cli(
     SERVER_NAME,
     build=build,
     components=components(),
-    # For ``hotline --help`` alone: ``cli`` sends ``member`` to ``member_cli`` before
-    # the Cli sees it.
+    # For ``hotline --help`` alone: ``cli`` sends ``member`` and ``hook`` to their
+    # modules before the Cli sees it.
     commands={
         "member": Command(
             _member_help, "compose", "join, heartbeat and leave as a member"
-        )
+        ),
+        "hook": Command(
+            _hook_help, "compose", "deliver a member's mail through a harness's hooks"
+        ),
     },
 )
 
@@ -104,4 +114,8 @@ def cli(
         from .member_cli import run
 
         return run(args[1:], env)
+    if args[:1] == ["hook"]:
+        from . import hooks
+
+        return hooks.run(args[1:], env)
     return server(argv, environ)

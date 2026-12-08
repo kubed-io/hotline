@@ -146,3 +146,40 @@ def test_member_take_loads_neither_fastmcp_nor_the_hub() -> None:
         [sys.executable, "-c", code], check=False, capture_output=True, text=True
     )
     assert ran.returncode == 0, ran.stderr
+
+
+def test_the_dispatcher_sends_hook_here(monkeypatch) -> None:
+    from kubed.hotline import hooks
+
+    seen = []
+    monkeypatch.setattr(hooks, "run", lambda argv, env: seen.append(list(argv)) or 0)
+    assert cli(["hook", "claude", "Stop"], {}) == 0
+    assert seen == [["claude", "Stop"]]
+
+
+def test_help_lists_the_hook_command(capsys) -> None:
+    assert cli(["--help"], {}) == 0
+    assert any(
+        line.lstrip().startswith("hook")
+        for line in capsys.readouterr().out.splitlines()
+    )
+
+
+def test_a_hook_loads_neither_fastmcp_nor_the_hub() -> None:
+    """A hook runs on every prompt: it is a light client."""
+    code = (
+        "import sys, io, contextlib, json\n"
+        "from kubed.hotline.main import cli\n"
+        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/'}\n"
+        "sys.stdin = io.StringIO(json.dumps({'session_id': 'S'}))\n"
+        "out = io.StringIO()\n"
+        "with contextlib.redirect_stdout(out):\n"
+        "    rc = cli(['hook', 'claude', 'PostToolBatch'], env)\n"
+        "assert rc == 0 and out.getvalue() == '', (rc, out.getvalue())\n"
+        "bad = [m for m in ('fastmcp', 'kubed.hotline.hub') if m in sys.modules]\n"
+        "sys.exit(f'imported: {bad}' if bad else 0)\n"
+    )
+    ran = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True
+    )
+    assert ran.returncode == 0, ran.stderr
