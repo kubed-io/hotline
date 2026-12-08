@@ -32,7 +32,6 @@ from ..domain import (
     MemberNotFound,
     NameTaken,
     Registration,
-    ReplyRequest,
     Taken,
     TakeRequest,
     TaskNotFound,
@@ -93,7 +92,6 @@ _FIELDS = (
     | set(Heartbeat.model_fields)
     | set(TakeRequest.model_fields)
     | set(AckRequest.model_fields)
-    | set(ReplyRequest.model_fields)
 )
 
 
@@ -285,27 +283,4 @@ def register(mcp: QuickMCP) -> None:
             key = request.path_params["member_key"]
             count = await mail.ack(key, _token(request), ask.ids)
             out.response = JSONResponse(Acked(acked=count).model_dump())
-        return _sealed(out.response)
-
-    @mcp.route(
-        "POST",
-        "/members/{member_key}/reply",
-        body=ReplyRequest,
-        responses={204: ("The task is completed with the reply.", None)},
-        parameters=[MEMBER_TOKEN],
-        errors={
-            **mail_errors,
-            404: "No such member (`not_found`), or no such task (`task_not_found`).",
-            409: "The task has ended.",
-        },
-        tags=["members"],
-    )
-    async def reply(request: Request) -> Response:
-        """Completes one of the member's mail tasks with `text`, taken or not."""
-        with refusals() as out:
-            ask = await _read(request, ReplyRequest, empty_ok=False)
-            mail = await mcp.resolve(Mail)
-            key = request.path_params["member_key"]
-            await mail.reply(key, _token(request), ask.task_id, ask.text)
-            out.response = Response(status_code=204)
         return _sealed(out.response)

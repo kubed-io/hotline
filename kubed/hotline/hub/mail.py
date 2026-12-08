@@ -18,21 +18,17 @@ from typing import Any
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..backends.base import TurnResult
 from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
     TERMINAL_STATES,
     InvalidRequest,
     MemberForbidden,
-    TaskNotFound,
     TaskRecord,
     TaskState,
-    TaskTerminal,
     TextPart,
-    agent_message,
 )
 from .members import LEFT, Members
-from .records import TaskRecords, finished, is_key_safe
+from .records import TaskRecords, is_key_safe
 
 log = logging.getLogger(__name__)
 
@@ -46,9 +42,6 @@ MAX_COUNT = 1000
 BAD_COUNT = f"count must be a whole number, from 1 to {MAX_COUNT}"
 BAD_WAIT = "wait must be a number of seconds, 0 or more"
 BAD_IDS = "ids must be message ids a take returned"
-BLANK_REPLY = "a reply needs text"
-NO_SUCH_TASK = "no such task"
-ENDED = "the task has ended"
 
 
 def _is_count(value: Any) -> bool:
@@ -315,40 +308,3 @@ class Mail:
             return await self._inbox.ack(key, ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
-
-    async def reply(self, key: str, token: str | None, task_id: str, text: str) -> None:
-        """Completes the member's task ``task_id`` with ``text`` (MBR-5), taken or
-        not, and cancels its ``expire:`` timer. The write is a compare-and-set, so a
-        racing expiry or reply loses cleanly.
-
-        Raises:
-            MemberNotFound, MemberForbidden: the key or the token.
-            TaskNotFound: no such task, or another box's.
-            TaskTerminal: the task has ended.
-            InvalidRequest: ``text`` is blank.
-        """
-        await self._active(key, token)
-        if not text.strip():
-            raise InvalidRequest(BLANK_REPLY)
-        if not is_key_safe(task_id):
-            raise TaskNotFound(NO_SUCH_TASK)
-        outcome = "gone"
-        result = TurnResult(state=TaskState.COMPLETED, message=agent_message(text))
-
-        def complete(old: TaskRecord) -> TaskRecord | None:
-            nonlocal outcome
-            if old.box != key:
-                outcome = "gone"
-                return None
-            if old.state in TERMINAL_STATES:
-                outcome = "ended"
-                return None
-            outcome = "done"
-            return finished(old, result, None)
-
-        await self._records.update(task_id, complete)
-        if outcome == "gone":
-            raise TaskNotFound(NO_SUCH_TASK)
-        if outcome == "ended":
-            raise TaskTerminal(ENDED)
-        await self._cancel_expiry(task_id)

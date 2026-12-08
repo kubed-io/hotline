@@ -1,4 +1,4 @@
-"""``hotline member join|heartbeat|leave|take|ack|reply``: a job or a session being a
+"""``hotline member join|heartbeat|leave|take|ack``: a job or a session being a
 member from a shell (MBR-4, MBR-15, MBR-17, MBR-19, MBR-21).
 
 Two transports with one interface: HTTP at ``HOTLINE_URL``, or, with none and a Redis
@@ -35,8 +35,6 @@ from .domain import (
     MemberNotFound,
     NameTaken,
     Registration,
-    TaskNotFound,
-    TaskTerminal,
 )
 from .workspace import workspace_namespace
 
@@ -53,11 +51,7 @@ REFUSED: dict[int, str] = {
     409: "the name is held by a configured agent, or the member id is bound elsewhere",
     503: "Hotline's store is busy; try again.",
 }
-# A reply's own refusals: its 404 may be the member's or the task's, and its 409 is
-# always the task's.
-NO_TASK = "no such task in this member's mail"
 UNWRITABLE = "the mail could not be written to the output"
-TASK_ENDED = "the task has already ended"
 NO_TRANSPORT = (
     "no way to reach Hotline: set HOTLINE_URL to its address, or set "
     "STORE_ENGINE=redis (with REDIS_HOST) to act on its store directly"
@@ -71,8 +65,7 @@ USAGE = (
     "hotline member heartbeat [--title T] [--status online|busy]\n"
     "hotline member leave\n"
     "hotline member take [--count N] [--wait SECONDS]\n"
-    "hotline member ack ID...\n"
-    "hotline member reply TASK_ID TEXT   (TEXT of - reads stdin)"
+    "hotline member ack ID..."
 )
 
 
@@ -148,9 +141,6 @@ def _parser() -> argparse.ArgumentParser:
     take.add_argument("--wait", type=_seconds, default=0)
     ack = commands.add_parser("ack", help="acknowledge messages by id")
     ack.add_argument("ids", nargs="+", metavar="ID")
-    reply = commands.add_parser("reply", help="answer a task the member took")
-    reply.add_argument("task_id", metavar="TASK_ID")
-    reply.add_argument("text", metavar="TEXT", help="the answer; - reads stdin")
     return parser
 
 
@@ -162,21 +152,11 @@ class Transport(Protocol):
         self, key: str, token: str, count: int, wait: float
     ) -> list[dict[str, Any]]: ...
     async def ack(self, key: str, token: str, ids: list[str]) -> int: ...
-    async def reply(self, key: str, token: str, task_id: str, text: str) -> None: ...
 
 
 ClientFactory = Callable[..., httpx2.Client]
 MembersOf = Callable[[], Awaitable[Any]]
 MailOf = Callable[[], Awaitable[Any]]
-
-
-def _says_no_task(reply: httpx2.Response) -> bool:
-    """A reply's two 404s are told apart by the body's ``error`` code: the member's
-    is ``not_found``, the task's ``task_not_found``."""
-    try:
-        return bool(reply.json().get("error") == "task_not_found")
-    except (ValueError, AttributeError):
-        return False
 
 
 class HttpTransport:
@@ -197,8 +177,6 @@ class HttpTransport:
         method: str,
         path: str,
         token: str | None = None,
-        *,
-        reply_verb: bool = False,
         **kw: Any,
     ) -> Any:
         headers = {MEMBER_TOKEN: token} if token else {}
@@ -208,10 +186,6 @@ class HttpTransport:
             raise Refused(BAD_HEADER) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
-        if reply_verb and reply.status_code == 409:
-            raise Refused(TASK_ENDED)
-        if reply_verb and reply.status_code == 404 and _says_no_task(reply):
-            raise Refused(NO_TASK)
         if reply.status_code in REFUSED:
             raise Refused(REFUSED[reply.status_code])
         if reply.status_code not in (200, 204):
@@ -266,15 +240,6 @@ class HttpTransport:
             return int(reply.json()["acked"])
         except (ValueError, KeyError, TypeError):
             raise Refused("Hotline's answer to the ack was not understood") from None
-
-    async def reply(self, key: str, token: str, task_id: str, text: str) -> None:
-        self._call(
-            "POST",
-            f"/members/{quote(key, safe='')}/reply",
-            token,
-            json={"task_id": task_id, "text": text},
-            reply_verb=True,
-        )
 
 
 # A refusal's type to its status: the first match wins.
@@ -334,10 +299,6 @@ class DirectTransport:
         try:
             return await act(await (self._mail() if mail else self._members()))
         except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as e:
-            if isinstance(e, TaskNotFound):
-                raise Refused(NO_TASK) from None
-            if isinstance(e, TaskTerminal):
-                raise Refused(TASK_ENDED) from None
             for kind, status in _STATUS:
                 if isinstance(e, kind):
                     raise Refused(REFUSED[status]) from None
@@ -363,9 +324,6 @@ class DirectTransport:
 
     async def ack(self, key: str, token: str, ids: list[str]) -> int:
         return await self._do(lambda m: m.ack(key, token, ids), mail=True)
-
-    async def reply(self, key: str, token: str, task_id: str, text: str) -> None:
-        await self._do(lambda m: m.reply(key, token, task_id, text), mail=True)
 
 
 def _transport(
@@ -506,11 +464,8 @@ async def _execute(
         # MBR-4: acknowledged only once the messages are out of this process.
         if taken:
             await transport.ack(key, token, [str(one["id"]) for one in taken])
-    elif args.command == "ack":
-        await transport.ack(key, token, args.ids)
     else:
-        text = sys.stdin.read().rstrip("\n") if args.text == "-" else args.text
-        await transport.reply(key, token, args.task_id, text)
+        await transport.ack(key, token, args.ids)
 
 
 def run(

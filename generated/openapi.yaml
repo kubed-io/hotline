@@ -585,58 +585,6 @@ paths:
           content:
             application/json:
               schema: *id001
-  /members/{member_key}/reply:
-    post:
-      operationId: reply
-      summary: Completes one of the member's mail tasks with `text`, taken or not.
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ReplyRequest'
-      responses:
-        '204':
-          description: The task is completed with the reply.
-        '400':
-          description: The body isn't valid for this call.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded, or the member left.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member (`not_found`), or no such task (`task_not_found`).
-          content:
-            application/json:
-              schema: *id001
-        '409':
-          description: The task has ended.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -1292,21 +1240,6 @@ components:
       required:
       - namespace
       title: Registration
-      type: object
-    ReplyRequest:
-      additionalProperties: false
-      description: A member's answer to a mail task.
-      properties:
-        task_id:
-          title: Task Id
-          type: string
-        text:
-          title: Text
-          type: string
-      required:
-      - task_id
-      - text
-      title: ReplyRequest
       type: object
     Started:
       description: Whether every component has started.

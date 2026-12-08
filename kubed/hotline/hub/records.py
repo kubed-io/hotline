@@ -48,8 +48,7 @@ def finished(old: TaskRecord, result: TurnResult, status: str | None) -> TaskRec
     """``old`` with ``result`` applied, as a backend's completion writes it: the state,
     its artifacts and message, the inputs it waits on, ``status`` (the result's own
     text, redacted by the caller), and the backend's state less the hub's ``sent_turn``
-    mark. The runner's claim is cleared. A reply from a member is a result too
-    (MBR-5)."""
+    mark. The runner's claim is cleared."""
     update: dict[str, Any] = {
         "state": result.state,
         "artifacts": [*old.artifacts, *result.artifacts],

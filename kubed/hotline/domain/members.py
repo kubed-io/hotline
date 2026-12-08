@@ -261,17 +261,3 @@ class Acked(BaseModel):
     """How many messages an ack removed."""
 
     acked: int
-
-
-class ReplyRequest(BaseModel):
-    """A member's answer to a mail task."""
-
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-    task_id: StrictStr
-    text: StrictStr
-
-    @model_validator(mode="before")
-    @classmethod
-    def _known(cls, data: Any) -> Any:
-        return _known_fields_only(cls, data)

@@ -299,7 +299,7 @@ class Hub:
         A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
         first (``Mail.arm``), then the task is recorded, then its message is posted
         (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
-        turn: a member takes it (``Mail.take``) and replies (``Mail.reply``).
+        turn: a member takes it (``Mail.take``) and answers it by sending a message.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.

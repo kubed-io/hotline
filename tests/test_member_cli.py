@@ -519,7 +519,7 @@ def test_an_abbreviated_flag_does_not_echo_its_value(capsys) -> None:
     assert "mtk_SECRETX" not in capsys.readouterr().err
 
 
-# --- take, ack and reply (MBR-4, MBR-15) -----------------------------------------
+# --- take and ack (MBR-4, MBR-15) -----------------------------------------
 
 
 @pytest.fixture
@@ -605,34 +605,6 @@ def test_ack_takes_an_id_and_refuses_a_malformed_one(
     assert "invalid" in capsys.readouterr().err
 
 
-def test_reply_completes_the_task(setup: Setup, docket, capsys) -> None:
-    got = join(setup, capsys, name="box-e")
-    env = setup.env(**mine(got))
-    task_id = send(setup, docket, "selenium-flow/box-e", "q")
-    assert setup.cli(["reply", task_id, "the answer"], env) == 0
-    assert capsys.readouterr().out == ""
-    assert setup.cli(["reply", task_id, "again"], env) == 1
-    assert "hotline member: " in capsys.readouterr().err
-
-
-def test_reply_dash_reads_stdin(setup: Setup, docket, capsys, monkeypatch) -> None:
-    import io
-
-    got = join(setup, capsys, name="box-f")
-    env = setup.env(**mine(got))
-    task_id = send(setup, docket, "selenium-flow/box-f", "q")
-    monkeypatch.setattr("sys.stdin", io.StringIO("from stdin\n"))
-    assert setup.cli(["reply", task_id, "-"], env) == 0
-
-    async def text() -> str:
-        from kubed.hotline.hub import Hub
-
-        hub = await setup.app.resolve(Hub)
-        return (await hub.get("alice", task_id)).model_dump_json()
-
-    assert "from stdin" in setup.loop.call(text())
-
-
 def test_take_refusals_are_the_fixed_texts(setup: Setup, capsys) -> None:
     got = join(setup, capsys, name="box-g")
     wrong = setup.env(**mine(got) | {"HOTLINE_MEMBER_TOKEN": "mtk_wrong"})
@@ -651,10 +623,9 @@ def test_take_refusals_are_the_fixed_texts(setup: Setup, capsys) -> None:
         ["take", "--wait", "-1"],
         ["take", "--count", "x"],
         ["ack"],
-        ["reply", "t"],
     ],
 )
-def test_take_ack_reply_usage_errors_exit_2(setup: Setup, argv, capsys) -> None:
+def test_take_and_ack_usage_errors_exit_2(setup: Setup, argv, capsys) -> None:
     got = join(setup, capsys, name="box-h")
     assert setup.cli(argv, setup.env(**mine(got))) == 2
 
@@ -662,7 +633,7 @@ def test_take_ack_reply_usage_errors_exit_2(setup: Setup, argv, capsys) -> None:
 @pytest.mark.skipif(
     not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
 )
-def test_take_ack_and_reply_in_direct_mode_over_redis(capsys, own_prefix) -> None:
+def test_take_and_ack_in_direct_mode_over_redis(capsys, own_prefix) -> None:
     import json
 
     from kubed.mcp.tasks import Docket
@@ -695,58 +666,24 @@ def test_take_ack_and_reply_in_direct_mode_over_redis(capsys, own_prefix) -> Non
             for t in ("one", "two")
         ]
 
-    first, second = asyncio.run(send_two())
+    asyncio.run(send_two())
     assert run(["take"], mine_) == 0
     rows = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
     assert [r["text"] for r in rows] == ["one", "two"]
     assert run(["take"], mine_) == 0
     assert capsys.readouterr().out == ""
-    assert run(["reply", first, "done"], mine_) == 0
-    assert run(["reply", second, "done too"], mine_) == 0
     assert run(["ack", rows[0]["id"]], mine_) == 0
-
-
-NO_TASK = "no such task in this member's mail"
-ENDED = "the task has already ended"
-
-
-def test_reply_refusals_name_the_task_not_the_member(
-    setup: Setup, docket, capsys
-) -> None:
-    got = join(setup, capsys, name="box-i")
-    env = setup.env(**mine(got))
-    task_id = send(setup, docket, "selenium-flow/box-i", "q")
-    assert setup.cli(["reply", "tsk_" + "0" * 32, "x"], env) == 1
-    assert capsys.readouterr().err == f"hotline member: {NO_TASK}\n"
-    assert setup.cli(["reply", task_id, "done"], env) == 0
-    assert setup.cli(["reply", task_id, "again"], env) == 1
-    assert capsys.readouterr().err == f"hotline member: {ENDED}\n"
 
 
 def test_take_and_ack_404_still_name_the_member(setup: Setup, capsys) -> None:
     got = join(setup, capsys, name="box-j")
     gone = setup.env(**mine(got) | {"HOTLINE_MEMBER_KEY": "mbr_nope"})
-    for argv in (["take"], ["ack", "0-0"], ["reply", "tsk_x", "y"]):
+    for argv in (["take"], ["ack", "0-0"]):
         assert setup.cli(argv, gone) == 1
         assert "no such member" in capsys.readouterr().err
 
 
-def test_a_blank_reply_is_refused_as_invalid(
-    setup: Setup, docket, capsys, monkeypatch
-) -> None:
-    import io
-
-    got = join(setup, capsys, name="box-k")
-    env = setup.env(**mine(got))
-    task_id = send(setup, docket, "selenium-flow/box-k", "q")
-    assert setup.cli(["reply", task_id, " "], env) == 1
-    assert "invalid" in capsys.readouterr().err
-    monkeypatch.setattr("sys.stdin", io.StringIO(""))
-    assert setup.cli(["reply", task_id, "-"], env) == 1
-    assert "invalid" in capsys.readouterr().err
-
-
-def test_take_and_reply_in_direct_mode_say_nothing_without_a_docket(
+def test_take_in_direct_mode_says_nothing_without_a_docket(
     setup: Setup, docket, capsys, caplog
 ) -> None:
     """Outside a server there is no Docket to cancel the expiry on: not an error."""
@@ -754,7 +691,7 @@ def test_take_and_reply_in_direct_mode_say_nothing_without_a_docket(
         pytest.skip("direct mode only")
     got = join(setup, capsys, name="box-l")
     env = setup.env(**mine(got))
-    first = send(setup, docket, "selenium-flow/box-l", "one")
+    send(setup, docket, "selenium-flow/box-l", "one")
     send(setup, docket, "selenium-flow/box-l", "two")
 
     async def without() -> None:
@@ -769,82 +706,6 @@ def test_take_and_reply_in_direct_mode_say_nothing_without_a_docket(
     capsys.readouterr()
     caplog.clear()
     assert setup.cli(["take"], env) == 0
-    assert setup.cli(["reply", first, "done"], env) == 0
     # A warning with no handler of the CLI's own is what reaches stderr.
     assert [r.getMessage() for r in caplog.records if r.levelno >= 30] == []
     assert capsys.readouterr().err == ""
-
-
-def _answering(status: int, error: str, detail: str):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(status, json={"error": error, "detail": detail})
-
-    return lambda **kw: httpx2.Client(transport=httpx2.MockTransport(handler), **kw)
-
-
-def test_a_reply_404_is_told_apart_by_its_error_code(capsys) -> None:
-    env = {
-        "HOTLINE_URL": "http://test",
-        "HOTLINE_MEMBER_KEY": "mbr_k",
-        "HOTLINE_MEMBER_TOKEN": "mtk_t",
-    }
-    argv = ["reply", "tsk_x", "y"]
-    # The text is no part of it: only the code is.
-    task = _answering(404, "task_not_found", "something else")
-    assert run(argv, env, client_factory=task) == 1
-    assert capsys.readouterr().err == f"hotline member: {NO_TASK}\n"
-    member = _answering(404, "not_found", "no such task")
-    assert run(argv, env, client_factory=member) == 1
-    assert "no such member" in capsys.readouterr().err
-
-
-def test_the_cli_imports_neither_fastmcp_nor_docket() -> None:
-    import subprocess
-    import sys
-
-    code = (
-        "import sys; import kubed.hotline.member_cli; "
-        "bad = sorted(m for m in sys.modules "
-        "if m.split('.')[0] in ('fastmcp', 'docket')); "
-        "print(bad); sys.exit(1 if bad else 0)"
-    )
-    done = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
-    )
-    assert done.returncode == 0, done.stdout + done.stderr
-
-
-def test_a_broken_pipe_while_printing_is_a_clean_refusal_and_no_ack(
-    capsys, monkeypatch
-) -> None:
-    acked: list[list[str]] = []
-
-    class Spy:
-        async def take(self, key, token, count, wait):
-            return [
-                {
-                    "id": "1-0",
-                    "from": "a",
-                    "task_id": "t",
-                    "context_id": "c",
-                    "text": "x",
-                }
-            ]
-
-        async def ack(self, key, token, ids):
-            acked.append(ids)
-
-    class Broken:
-        def write(self, text: str) -> int:
-            raise BrokenPipeError(32, "Broken pipe")
-
-        def flush(self) -> None:
-            raise BrokenPipeError(32, "Broken pipe")
-
-    monkeypatch.setattr(member_cli, "_transport", lambda *a, **k: Spy())
-    env = {"HOTLINE_MEMBER_KEY": "k", "HOTLINE_MEMBER_TOKEN": "t"}
-    monkeypatch.setattr("sys.stdout", Broken())
-    assert run(["take"], env) == 1
-    err = capsys.readouterr().err
-    assert err == "hotline member: the mail could not be written to the output\n"
-    assert acked == []

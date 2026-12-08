@@ -1,4 +1,4 @@
-"""The members' mail over HTTP: inbox take, inbox ack and reply (MBR-3), through the
+"""The members' mail over HTTP: inbox take and inbox ack (MBR-3), through the
 ASGI app."""
 
 from __future__ import annotations
@@ -46,7 +46,6 @@ async def mail(hub: Hub, to: str = "ops/code-245", text: str = "hello") -> str:
 BODIES = {
     "inbox/take": {},
     "inbox/ack": {"ids": []},
-    "reply": {"task_id": "t", "text": "x"},
 }
 
 
@@ -132,56 +131,7 @@ async def test_a_malformed_ack_is_a_400_or_nothing(web, body) -> None:
     assert "not-an-id" not in reply.text
 
 
-async def test_reply_completes_the_task_with_204(web, hub) -> None:
-    got = await join(web)
-    task_id = await mail(hub)
-    await web.post(url(got, "inbox/take"), json={}, headers=auth(got))
-    reply = await web.post(
-        url(got, "reply"), json={"task_id": task_id, "text": "done"}, headers=auth(got)
-    )
-    assert reply.status_code == 204
-    assert reply.headers["cache-control"] == NO_STORE
-    task = await hub.get("alice", task_id)
-    assert task.state.value == "completed"
-
-
-async def test_another_members_task_is_404_and_a_terminal_one_409(web, hub) -> None:
-    mine = await join(web)
-    other = await join(web, "other")
-    task_id = await mail(hub)
-    body = {"task_id": task_id, "text": "done"}
-    stranger = await web.post(url(other, "reply"), json=body, headers=auth(other))
-    assert stranger.status_code == 404
-    assert stranger.json()["error"] == "task_not_found"
-    assert task_id not in stranger.text
-    missing = await web.post(
-        url(mine, "reply"), json={"task_id": "nope", "text": "x"}, headers=auth(mine)
-    )
-    assert missing.status_code == 404
-    assert missing.json()["error"] == "task_not_found"
-    first = await web.post(url(mine, "reply"), json=body, headers=auth(mine))
-    assert first.status_code == 204
-    second = await web.post(url(mine, "reply"), json=body, headers=auth(mine))
-    assert second.status_code == 409
-    assert second.json()["error"] == "conflict"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"task_id": "t"},
-        {"text": "x"},
-        {"task_id": 1, "text": "x"},
-        {"task_id": "t", "text": " "},
-    ],
-)
-async def test_a_bad_reply_is_a_400(web, body) -> None:
-    got = await join(web)
-    reply = await web.post(url(got, "reply"), json=body, headers=auth(got))
-    assert reply.status_code == 400
-
-
-@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack", "reply"])
+@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack"])
 async def test_a_missing_or_wrong_token_is_403_and_a_bad_key_404(web, tail) -> None:
     got = await join(web)
     body = BODIES[tail]
@@ -195,7 +145,7 @@ async def test_a_missing_or_wrong_token_is_403_and_a_bad_key_404(web, tail) -> N
     assert odd.status_code == 404
 
 
-@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack", "reply"])
+@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack"])
 async def test_a_store_failure_is_a_503_with_a_fixed_text(
     web, monkeypatch: pytest.MonkeyPatch, tail
 ) -> None:
@@ -230,27 +180,15 @@ async def test_a_store_conflict_is_a_503_too(web, monkeypatch) -> None:
     assert "secret" not in reply.text
 
 
-async def test_the_document_lists_the_three_routes(web) -> None:
+async def test_the_document_lists_the_two_routes(web) -> None:
     paths = (await web.get("/openapi.json")).json()["paths"]
     take = paths["/members/{member_key}/inbox/take"]["post"]
     ack = paths["/members/{member_key}/inbox/ack"]["post"]
-    reply = paths["/members/{member_key}/reply"]["post"]
     assert {"200", "204"} <= set(take["responses"])
     assert "200" in ack["responses"]
-    assert "204" in reply["responses"]
-    for op in (take, ack, reply):
+    for op in (take, ack):
         assert {"400", "403", "404", "503"} <= set(op["responses"])
         assert any(p["name"] == TOKEN for p in op["parameters"])
-    assert "409" in reply["responses"]
-
-
-async def test_a_member_404_stays_not_found(web) -> None:
-    got = await join(web)
-    gone = await web.post(
-        "/members/mbr_nobody/reply", json=BODIES["reply"], headers=auth(got)
-    )
-    assert gone.status_code == 404
-    assert gone.json()["error"] == "not_found"
 
 
 @pytest.mark.parametrize(
@@ -273,7 +211,7 @@ async def test_a_huge_number_in_a_take_is_a_400(web, raw: str) -> None:
     assert reply.headers["cache-control"] == NO_STORE
 
 
-@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack", "reply"])
+@pytest.mark.parametrize("tail", ["inbox/take", "inbox/ack"])
 async def test_a_member_that_has_left_is_403(web, tail) -> None:
     got = await join(web)
     left = await web.delete(f"/members/{got['member_key']}", headers=auth(got))
