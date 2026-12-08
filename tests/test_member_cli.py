@@ -1102,9 +1102,13 @@ def test_a_refusal_carries_its_status() -> None:
             lambda: transport.heartbeat("mbr_k", "mtk_t", member_cli.Heartbeat())
         )
 
+    hotlines = {"error": "refused", "detail": "refused"}  # a Hotline route's body
     for status, text in member_cli.REFUSED.items():
-        got = status_of(lambda request, s=status: httpx2.Response(s))
+        got = status_of(lambda request, s=status: httpx2.Response(s, json=hotlines))
         assert (got.status, str(got)) == (status, text)
+    for status, text in member_cli.FOREIGN.items():
+        got = status_of(lambda request, s=status: httpx2.Response(s))
+        assert (got.status, str(got)) == (None, text)
 
     def unreachable(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("down", request=request)
@@ -1152,3 +1156,86 @@ def test_a_transport_takes_its_own_timeout() -> None:
     )
     assert asyncio.run(transport.take("mbr_k", "mtk_t", 1, 5.0)) == []
     assert calls == [7.0]
+
+
+def gateway(status: int, body: bytes = b"") -> member_cli.ClientFactory:
+    """A client whose every call gets ``status`` and ``body`` from something in front
+    of Hotline (a gateway, or whatever a wrong ``HOTLINE_URL`` names)."""
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, content=body)
+
+    return lambda **kw: httpx2.Client(transport=httpx2.MockTransport(answer), **kw)
+
+
+GATEWAY_ENV = {
+    "HOTLINE_URL": "http://test",
+    "HOTLINE_MEMBER_KEY": "mbr_" + "0" * 32,
+    "HOTLINE_MEMBER_TOKEN": "mtk_t",
+}
+
+
+def test_a_401_hints_at_hotline_token(capsys) -> None:
+    for argv in (["join", "--namespace", "n", "--name", "a"], ["heartbeat"]):
+        assert run(argv, GATEWAY_ENV, client_factory=gateway(401)) == 1
+        err = capsys.readouterr().err
+        assert "HOTLINE_TOKEN" in err and "unexpected" not in err, argv
+
+
+def test_a_gateway_403_is_not_the_members_token(capsys) -> None:
+    """Only the member route's own 403, ``{error, detail}``, is a token that is not
+    current: a gateway's, whatever its body, is the gateway refusing."""
+    for body in (b"", b"RBAC: access denied", b'{"message": "denied"}'):
+        factory = gateway(403, body)
+        assert run(["heartbeat"], GATEWAY_ENV, client_factory=factory) == 1
+        err = capsys.readouterr().err
+        assert OFF not in err and "HOTLINE_TOKEN" in err, body
+        got = refusal(
+            lambda f=factory: member_cli._transport(GATEWAY_ENV, f, None).heartbeat(
+                "mbr_k", "mtk_t", member_cli.Heartbeat()
+            )
+        )
+        assert got.status is None, body  # not Hotline's: a hook never reads it LOST
+
+
+def test_a_join_at_a_wrong_url_is_not_no_such_member(capsys) -> None:
+    for body in (b"Not Found", b"<html>404</html>", b'{"detail": "Not Found"}'):
+        argv = ["join", "--namespace", "n", "--name", "a"]
+        assert run(argv, GATEWAY_ENV, client_factory=gateway(404, body)) == 1
+        err = capsys.readouterr().err
+        assert "no such member" not in err and "HOTLINE_URL" in err, body
+
+
+def test_hotline_s_own_403_and_404_keep_their_texts(setup: Setup, capsys) -> None:
+    if setup.mode != "http":
+        pytest.skip("the body shape is HTTP's")
+    got = join(setup, capsys, name="box-own")
+    wrong = setup.env(**mine(got) | {"HOTLINE_MEMBER_TOKEN": "mtk_wrong"})
+    assert setup.cli(["heartbeat"], wrong) == 1
+    assert capsys.readouterr().err == f"hotline member: {OFF}\n"
+    gone = setup.env(**mine(got) | {"HOTLINE_MEMBER_KEY": "mbr_" + "0" * 32})
+    assert setup.cli(["heartbeat"], gone) == 1
+    assert "no such member" in capsys.readouterr().err
+
+
+def test_an_unreachable_store_is_not_busy(capsys) -> None:
+    """Direct mode: a Redis that can't be reached says so; a conflict is busy."""
+    from kubed.mcp.store import StoreConflict, StoreUnavailable
+
+    def failing(error: Exception) -> member_cli.MembersOf:
+        class Down:
+            async def register(self, *args: Any) -> Any:
+                raise error
+
+        async def members() -> Any:
+            return Down()
+
+        return members
+
+    argv = ["join", "--namespace", "n", "--name", "a"]
+    away = StoreUnavailable("the store at redis:6379 can't be reached: ConnectionError")
+    assert run(argv, {}, members_of=failing(away)) == 1
+    err = capsys.readouterr().err
+    assert "can't be reached" in err and "busy" not in err and "redis" not in err
+    assert run(argv, {}, members_of=failing(StoreConflict("x"))) == 1
+    assert "busy" in capsys.readouterr().err

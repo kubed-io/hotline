@@ -225,12 +225,14 @@ def register(mcp: QuickMCP) -> None:
         """Refreshes a member's presence, and may change its title, status or binding.
 
         The body may be empty. A lapsed presence is revived while the record lives.
+        The token is checked before the body.
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            change = await _read(request, Heartbeat, empty_ok=True)
             members = await mcp.resolve(Members)
             key = request.path_params["member_key"]
+            await members.authorise(tenant, key, _token(request))
+            change = await _read(request, Heartbeat, empty_ok=True)
             await members.heartbeat(tenant, key, _token(request), change)
             out.response = Response(status_code=204)
         assert out.response is not None

@@ -82,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Streams, sends and MCP's redelivery wait no longer spin while the server stops: a stream ends naming the task to poll, and a send returns the task as it is.
 - A cancelled, failed or stopped task lists no pending inputs.
 - After joins of one name race, the newest member no longer shows offline, and its leave ends its presence and wakes for waiting mail.
+- `hotline member` says to set `HOTLINE_TOKEN` on a 401, and no longer blames the member's token or name for a gateway's 403 or a wrong `HOTLINE_URL`'s 404.
+- In direct mode, a Redis that can't be reached says so instead of "busy".
+- A hung `git` delays a join or a session's registration by one timeout, not two.
+- A session registering twice at once under two aliases no longer loses its name.
+- A joined member that left no longer blocks its session from registering.
+- A heartbeat checks the member's token before its body.
 
 ## [0.1.0] - 2026-12-02
 

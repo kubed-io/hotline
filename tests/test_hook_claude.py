@@ -616,9 +616,14 @@ URL = "http://hotline.invalid"
 
 
 class Away:
-    """A Hotline that answers every request one way: unreachable, a status, a body."""
+    """A Hotline that answers every request one way: unreachable, a status, a body.
+    The default body is a Hotline route's refusal, so a 403 or 404 is Hotline's."""
 
-    def __init__(self, status: int | None = None, body: str = "{}") -> None:
+    def __init__(
+        self,
+        status: int | None = None,
+        body: str = '{"error": "refused", "detail": "refused"}',
+    ) -> None:
         self.status, self.body = status, body
         self.paths: list[str] = []
         self.kwargs: list[dict[str, Any]] = []
@@ -859,7 +864,7 @@ def test_an_unreachable_store_is_not_asked_again_for_a_minute(tmp_path, capsys) 
     assert _direct(root, down, T0)[0] == 0
     asked = len(calls)
     assert asked
-    assert "busy" in capsys.readouterr().err
+    assert "can't be reached" in capsys.readouterr().err
     assert _direct(root, down, T0 + 30)[0] == 0
     assert len(calls) == asked
     assert capsys.readouterr().err == ""
