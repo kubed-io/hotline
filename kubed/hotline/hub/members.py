@@ -518,11 +518,14 @@ class Members:
         if not await self._records.set_presence(tenant, key, record.token_hash, ttl):
             # Another token's presence is there: a join took the name over since the
             # write above (leave it be), or a stale write left its own over ours.
+            # Only the hash seen before the record read is taken back: one written
+            # after it is a newer join's (#52).
+            seen = await self._records.presence_holder(tenant, key)
             now = await self._records.get(tenant, key)
             if now is None or now.token_hash != record.token_hash or now.left:
                 return
             await self._records.set_presence(
-                tenant, key, record.token_hash, ttl, takeover=True
+                tenant, key, record.token_hash, ttl, stale=seen
             )
         # A leave or a join may have landed since the write: this token's presence
         # must not stay beside a record that is left or another's.
@@ -549,7 +552,15 @@ class Members:
             return
         if not applied:
             raise MemberForbidden("the member token is superseded")
-        await self._records.drop_presence(tenant, key, record.token_hash)
+        # Racing joins can leave an older token's presence (#52): it goes too while
+        # the record is still this one. A hash seen before the record read that
+        # isn't this token's is a stale write, never a newer join's.
+        seen = await self._records.presence_holder(tenant, key)
+        now = await self._records.get(tenant, key)
+        still = now is not None and now.token_hash == record.token_hash
+        await self._records.drop_presence(
+            tenant, key, record.token_hash, stale=seen if still else None
+        )
         await self._records.refresh(updated)
         # Where a presence ends: mail still in the box wakes (MAIL-7, MAIL-16).
         await self._wakes.absent(tenant, key)

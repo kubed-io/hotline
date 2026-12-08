@@ -19,6 +19,7 @@ from kubed.hotline.domain import (
     MemberNotFound,
     NameTaken,
     Registration,
+    hash_token,
     new_id,
     slug_of,
     token_matches,
@@ -621,6 +622,114 @@ async def test_a_join_between_a_stale_heartbeats_write_and_its_presence(
     async with asyncio.timeout(ENDS):
         await asyncio.sleep(1.2)  # past ttl: the join's own 60 s must still hold
     assert await members.present(DEFAULT_TENANT, [new.member_key]) == [True]
+
+
+def nth(n: int) -> Any:
+    """An ``around`` ``when`` that matches the ``n``-th call only."""
+    calls: list[int] = []
+
+    def when(*_: Any, **__: Any) -> bool:
+        calls.append(1)
+        return len(calls) == n
+
+    return when
+
+
+async def holder(store: Store, key: str) -> str | None:
+    """The token hash the member's presence holds, or None when it has none."""
+    value = await store.get(presence_key(DEFAULT_TENANT, key))
+    return None if value is None else value["token_hash"]
+
+
+async def stale_presence(service: Members, members: MemberRecords):
+    """Two joins of a held name race: the older's presence write lands after the
+    newer join is done, so the record holds the newer token and the presence the
+    older's (#52). ``(older, newer)``."""
+    await service.register(DEFAULT_TENANT, join())
+    out: dict[str, Joined] = {}
+
+    async def newer() -> None:
+        out["j"] = await service.register(DEFAULT_TENANT, join())
+
+    around(members, "set_presence", newer)
+    older = await service.register(DEFAULT_TENANT, join())
+    return older, out["j"]
+
+
+async def test_racing_joins_can_leave_the_older_tokens_presence(
+    service, members, store
+) -> None:
+    older, newer = await stale_presence(service, members)
+    record = await members.get(DEFAULT_TENANT, newer.member_key)
+    assert record is not None and token_matches(record, newer.member_token)
+    assert await holder(store, newer.member_key) == hash_token(older.member_token)
+
+
+async def test_a_heartbeat_takes_back_a_stale_presence(service, members, store) -> None:
+    _, newer = await stale_presence(service, members)
+    await service.heartbeat(
+        DEFAULT_TENANT, newer.member_key, newer.member_token, Heartbeat()
+    )
+    assert await holder(store, newer.member_key) == hash_token(newer.member_token)
+
+
+async def test_a_heartbeat_taking_back_a_stale_presence_keeps_a_newer_joins(
+    service, members, store
+) -> None:
+    """Three joins race (#52): the newest lands between the heartbeat's read of the
+    record and its takeover, which must not write over the newest join's presence."""
+    _, newer = await stale_presence(service, members)
+    out: dict[str, Joined] = {}
+
+    async def newest() -> None:
+        out["j"] = await service.register(DEFAULT_TENANT, join())
+
+    around(members, "get", newest, after=True, when=nth(2))  # authorise is the 1st
+    await service.heartbeat(
+        DEFAULT_TENANT, newer.member_key, newer.member_token, Heartbeat()
+    )
+    latest = out["j"]
+    assert await members.present(DEFAULT_TENANT, [latest.member_key]) == [True]
+    assert await holder(store, latest.member_key) == hash_token(latest.member_token)
+    await service.heartbeat(
+        DEFAULT_TENANT, latest.member_key, latest.member_token, Heartbeat()
+    )
+
+
+async def test_a_leave_after_racing_joins_ends_the_presence(service, members) -> None:
+    """The presence holds the older join's hash (#52): the newest token's leave
+    still ends it."""
+    _, newer = await stale_presence(service, members)
+    await service.leave(DEFAULT_TENANT, newer.member_key, newer.member_token)
+    record = await members.get(DEFAULT_TENANT, newer.member_key)
+    assert record is not None and record.left
+    assert await members.present(DEFAULT_TENANT, [newer.member_key]) == [False]
+
+
+@pytest.mark.parametrize("step", ["update", "get"])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_a_join_inside_a_leave_keeps_its_presence(
+    service, members, store, stale: bool, step: str
+) -> None:
+    """A join lands right after the leave's write, or right after its read of the
+    record: its presence is a newer holder's, never one the leave may drop as
+    stale."""
+    if stale:
+        _, first = await stale_presence(service, members)
+    else:
+        first = await service.register(DEFAULT_TENANT, join())
+    out: dict[str, Joined] = {}
+
+    async def second() -> None:
+        out["j"] = await service.register(DEFAULT_TENANT, join())
+
+    # The leave's first get is authorise's; its second reads the record back.
+    around(members, step, second, after=True, when=nth(1 if step == "update" else 2))
+    await service.leave(DEFAULT_TENANT, first.member_key, first.member_token)
+    new = out["j"]
+    record = await members.get(DEFAULT_TENANT, new.member_key)
+    assert record is not None and not record.left
+    assert await holder(store, new.member_key) == hash_token(new.member_token)
 
 
 async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(

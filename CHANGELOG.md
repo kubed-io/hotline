@@ -82,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Streams, sends and MCP's redelivery wait no longer spin while the server stops: a stream ends naming the task to poll, and a send returns the task as it is.
 - A cancelled, failed or stopped task lists no pending inputs.
 - A send cancelled just as it starts a task no longer keeps its conversation busy for 10 seconds.
+- After joins of one name race, the newest member no longer shows offline, and its leave ends its presence and wakes for waiting mail.
 
 ## [0.1.0] - 2026-12-02
 
