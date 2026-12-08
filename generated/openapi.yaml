@@ -16,6 +16,20 @@ paths:
       summary: The default agent's A2A Agent Card.
       tags:
       - a2a
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: The default agent's A2A Agent Card.
@@ -23,12 +37,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
-        '404':
-          description: No default agent.
+        '400':
+          description: The tenant isn't a slug.
           content:
             application/json:
               schema: &id001
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: No default agent.
+          content:
+            application/json:
+              schema: *id001
   /a2a:
     post:
       operationId: default_agent_rpc
@@ -61,6 +80,19 @@ paths:
         in: query
         required: false
         description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
         schema:
           type: string
       requestBody:
@@ -165,6 +197,19 @@ paths:
         required: true
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: An agent's A2A Agent Card, by namespace and name.
@@ -172,6 +217,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '404':
           description: No such agent, or it is disabled.
           content:
@@ -221,6 +271,19 @@ paths:
         description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -257,6 +320,19 @@ paths:
         required: true
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: An agent's A2A Agent Card, in the default namespace.
@@ -264,6 +340,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '404':
           description: No such agent, or it is disabled.
           content:
@@ -306,6 +387,19 @@ paths:
         in: query
         required: false
         description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
         schema:
           type: string
       requestBody:
@@ -911,6 +1005,12 @@ components:
           default: '1.0'
           title: Protocolversion
           type: string
+        tenant:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Tenant
       required:
       - url
       title: AgentInterface

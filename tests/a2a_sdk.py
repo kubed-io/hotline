@@ -26,13 +26,15 @@ from tests.served import BASE
 
 
 async def a2a_client(
-    http: httpx2.AsyncClient, agent: str, **settings: Any
+    http: httpx2.AsyncClient, agent: str, tenant: str | None = None, **settings: Any
 ) -> tuple[AgentCard, A2AClient]:
     """``agent``'s card, as the SDK's resolver reads it, and the SDK's client built
-    from it; non-streaming unless ``settings`` say."""
-    card = await A2ACardResolver(
-        http, f"{BASE}/agents/default/{agent}"
-    ).get_agent_card()
+    from it; non-streaming unless ``settings`` say. With ``tenant`` the card is
+    fetched in that tenant, so the client sends it by itself."""
+    kwargs = {} if tenant is None else {"headers": {"Hotline-Tenant": tenant}}
+    card = await A2ACardResolver(http, f"{BASE}/agents/default/{agent}").get_agent_card(
+        http_kwargs=kwargs
+    )
     settings = {"streaming": False, **settings}
     return card, ClientFactory(ClientConfig(httpx_client=http, **settings)).create(card)
 

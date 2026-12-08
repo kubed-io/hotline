@@ -568,3 +568,35 @@ async def test_a_store_failure_mid_stream_names_the_task(
     }
     assert "user:pw" not in answer.text
     assert "user:pw" not in caplog.text
+
+
+# --- The tenant (TNT-6) ---
+
+
+async def test_a_stream_and_a_subscribe_run_in_the_requests_tenant(
+    app, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [with_artifact()]
+    seen: list[str] = []
+    async with asyncio.timeout(ENDS), client_of(app) as client:
+        params = {**message(), "tenant": "work"}
+        async with opened(client, "SendStreamingMessage", params) as (_, lines):
+            async for line in lines:
+                seen.append(line)
+                scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+        got = events(seen)
+        task_id = got[0]["result"]["task"]["id"]
+        assert state_in(got[-1]) == "TASK_STATE_COMPLETED"
+        assert (await hub.get("work", "a2a", task_id)).tenant == "work"
+        with pytest.raises(TaskNotFound):
+            await hub.get(DEFAULT_TENANT, "a2a", task_id)
+        # The subscribe finds it in work only: here it is settled, so -32004; in
+        # default it is not there at all.
+        for tenant, code in (("work", -32004), ("personal", -32001)):
+            answer = await rpc(
+                client, "SubscribeToTask", {"id": task_id, "tenant": tenant}
+            )
+            assert answer.json()["error"]["code"] == code

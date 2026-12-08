@@ -18,7 +18,6 @@ from pydantic import BaseModel, ValidationError
 from ..caller import Caller
 from ..config import A2ASettings, canonical, display
 from ..domain import (
-    DEFAULT_TENANT,
     EVERY,
     TERMINAL_STATES,
     AgentOffline,
@@ -224,38 +223,32 @@ class A2A:
         self.settings = settings
 
     async def card(
-        self, agent: str, *, base_url: str, scope: Selection = EVERY
+        self, tenant: str, agent: str, *, base_url: str, scope: Selection = EVERY
     ) -> wire.AgentCard:
-        """The card of the agent at the address ``agent``, its interface under
-        ``base_url`` (A2A-5).
+        """The card of the agent at the address ``agent`` in ``tenant``, its interface
+        under ``base_url``; outside ``default`` it declares the tenant (A2A-5).
 
         Raises:
             UnknownAgent: no such agent, or none in ``scope``.
             AgentOffline: the agent is disabled.
         """
-        card = await self._hub.directory.require(
-            DEFAULT_TENANT,
-            agent,
-            scope=scope,  # TENANT-TODO(task 5)
-        )
+        card = await self._hub.directory.require(tenant, agent, scope=scope)
         if card.status == "offline":
             # ``require`` lets an offline member through, to take mail (MAIL-3); its
             # card stays a 404 here (A2A-5).
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )
-        return card_of(card, base_url=base_url, version=package_version())
+        return card_of(
+            card, base_url=base_url, version=package_version(), tenant=tenant
+        )
 
-    async def default_agent(self) -> str | None:
+    async def default_agent(self, tenant: str) -> str | None:
         """The canonical address of ``a2a.default_agent``, or of the sole configured
-        agent whatever its status, or None (A2A-6)."""
+        agent of ``tenant`` whatever its status, or None (A2A-6)."""
         if self.settings.default_agent is not None:
             return canonical(self.settings.default_agent)
-        cards = await self._hub.directory.cards(
-            DEFAULT_TENANT,
-            status="all",
-            members=False,  # TENANT-TODO(task 5)
-        )
+        cards = await self._hub.directory.cards(tenant, status="all", members=False)
         if len(cards) != 1:
             return None
         return canonical(f"{cards[0].namespace}/{cards[0].name}")

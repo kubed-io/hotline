@@ -37,7 +37,7 @@ async def card(
     base_url = (a2a.settings.public_url or "").rstrip("/")
     try:
         found = await a2a.card(
-            f"{namespace}/{name}", base_url=base_url, scope=caller.agents
+            caller.tenant, f"{namespace}/{name}", base_url=base_url, scope=caller.agents
         )
     except (UnknownAgent, AgentOffline) as refusal:
         uri = CARD_URI.format(namespace=namespace, name=name)

@@ -282,7 +282,10 @@ async def test_the_default_agent_still_counts_configured_agents_only(
     service = await app.resolve(Members)
     await join(service, "one")
     await join(service, "two")
-    assert await (await app.resolve(A2A)).default_agent() == "default/assistant"
+    assert (
+        await (await app.resolve(A2A)).default_agent(DEFAULT_TENANT)
+        == "default/assistant"
+    )
 
 
 async def test_a_send_to_a_member_is_mail_not_a_refusal(app, hub: Hub, service) -> None:
