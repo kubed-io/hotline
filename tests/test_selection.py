@@ -13,6 +13,7 @@ from kubed.hotline.domain import (
     InvalidRequest,
     InvalidSelection,
     Selection,
+    accepts_of,
     selection,
 )
 
@@ -21,6 +22,7 @@ SHAPE = (
     "joined with ';'."
 )
 ALIASED = "can't give an alias to a glob, a label or a ';' condition."
+NO_ALIAS = "can't give an alias."
 
 
 def test_no_value_is_every_agent():
@@ -205,3 +207,60 @@ def test_the_slug_is_the_backends():
 def test_the_selector_splits_with_address():
     assert config.address("ns/*") == ("ns", "*")
     assert config.address("a") == ("default", "a")
+
+
+def test_no_accepts_is_every_caller():
+    assert accepts_of(None) is EVERY
+
+
+def test_accepts_match_an_address_or_labels():
+    either = accepts_of("*/cluster-*, label:team=party")
+    assert either.matches("cluster", "cluster-15", {})
+    assert either.matches("ops", "x", {"team": "party"})
+    assert not either.matches("ops", "x", {})
+    both = accepts_of("*/cluster-*;label:team=party")
+    assert both.matches("cluster", "cluster-15", {"team": "party"})
+    assert not both.matches("cluster", "cluster-15", {})
+    assert not both.matches("ops", "x", {"team": "party"})
+
+
+@pytest.mark.parametrize("bad", ["Bad", "a/b/c", "label:k=%zz", "x;", "label:k=a b"])
+def test_a_bad_accepts_item_is_named_by_position_only(bad):
+    with pytest.raises(InvalidSelection) as refused:
+        accepts_of("ok," + bad)
+    assert str(refused.value) == f"accepts item 2 {SHAPE}"
+
+
+@pytest.mark.parametrize("text", ["", " ", " , "])
+def test_accepts_names_no_agent(text):
+    with pytest.raises(InvalidSelection) as refused:
+        accepts_of(text)
+    assert str(refused.value) == "accepts names no agent."
+
+
+@pytest.mark.parametrize("text", ["r=ops/a", "r=x"])
+def test_accepts_take_no_alias(text):
+    with pytest.raises(InvalidSelection) as refused:
+        accepts_of(text)
+    assert str(refused.value) == f"accepts item 1 {NO_ALIAS}"
+    assert NO_ALIAS == selection.NO_ALIAS
+
+
+def test_an_over_long_accepts_is_refused():
+    with pytest.raises(InvalidSelection) as refused:
+        accepts_of("a," * 2049)
+    assert str(refused.value) == "accepts is at most 4096 characters."
+    assert accepts_of("a" * 64).items is not None
+
+
+def test_the_header_texts_are_unchanged():
+    with pytest.raises(InvalidSelection) as refused:
+        Selection.parse("ok,Bad")
+    assert str(refused.value) == f"Hotline-Agents item 2 'Bad' {SHAPE}"
+    with pytest.raises(InvalidSelection) as blank:
+        Selection.parse(" , ")
+    assert str(blank.value) == "Hotline-Agents names no agent."
+
+
+def test_accepts_are_parsed_once():
+    assert accepts_of("ops/a") is accepts_of("ops/a")
