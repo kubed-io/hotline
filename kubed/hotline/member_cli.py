@@ -154,6 +154,7 @@ def _parser() -> argparse.ArgumentParser:
     join.add_argument("--namespace")
     join.add_argument("--name", required=True)
     join.add_argument("--label", action="append", type=_label, default=[])
+    join.add_argument("--accepts", action="append", default=[])
     join.add_argument("--harness")
     join.add_argument("--tenant")
     join.add_argument("--env-file", type=Path)
@@ -566,6 +567,7 @@ async def _execute(
                 name=args.name,
                 harness=args.harness,
                 labels=dict(args.label),
+                accepts=",".join(a for a in args.accepts if a.strip()) or None,
             )
         except ValidationError as error:
             raise _invalid(error) from None

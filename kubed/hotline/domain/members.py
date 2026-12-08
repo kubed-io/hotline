@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from .errors import InvalidSelection
+
 MemberStatus = Literal["online", "busy"]
 
 # ``backends.base.SLUG``: this package imports no backend.
@@ -91,6 +93,7 @@ class MemberRecord(BaseModel):
     title: str = ""
     status: MemberStatus = "online"
     labels: dict[str, str] = Field(default_factory=dict)
+    accepts: str | None = None
     token_hash: str
     created_at: str
     updated_at: str
@@ -135,6 +138,10 @@ class Registration(BaseModel):
     title: str = ""
     status: MemberStatus = "online"
     labels: dict[str, str] = Field(default_factory=dict)
+    accepts: str | None = Field(
+        None,
+        description="Who may send to this member: a selection of senders (TNT-12).",
+    )
 
     _member_id = field_validator("member_id")(staticmethod(_check_member_id))
     _title = field_validator("title")(staticmethod(_check_title))
@@ -163,6 +170,17 @@ class Registration(BaseModel):
                 raise ValueError("a label value is at most 256 characters")
             if has_control(text):
                 raise ValueError("a label value holds no control character")
+        return value
+
+    @field_validator("accepts")
+    @classmethod
+    def _accepts(cls, value: str | None) -> str | None:
+        from .selection import accepts_of  # selection imports this module
+
+        try:
+            accepts_of(value)
+        except InvalidSelection as refused:
+            raise ValueError(str(refused)) from None
         return value
 
     @model_validator(mode="before")

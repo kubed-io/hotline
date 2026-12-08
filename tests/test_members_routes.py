@@ -11,6 +11,9 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.domain.selection import SHAPE
+from kubed.hotline.hub import Members
 from kubed.hotline.hub import members as members_module
 
 pytestmark = pytest.mark.unit
@@ -65,6 +68,27 @@ async def test_register_is_a_join_without_member_id(web) -> None:
     listed = await web.get("/agents", params={"namespace": "selenium-flow"})
     names = [a for a in listed.json()["agents"] if a["status"] == "online"]
     assert len(names) == 1
+
+
+async def test_register_takes_accepts(web, app) -> None:
+    got = await join(web, accepts="label:team=party")
+    members = await app.resolve(Members)
+    found = await members.find(DEFAULT_TENANT, "selenium-flow", "code-245")
+    assert found is not None
+    assert found.record.member_key == got["member_key"]
+    assert found.record.accepts == "label:team=party"
+
+
+async def test_a_bad_accepts_is_400_naming_the_item_by_position(web) -> None:
+    reply = await web.post(
+        "/members/register",
+        json={"namespace": "ops", "name": "a", "accepts": "ok,Bad"},
+    )
+    assert reply.status_code == 400
+    assert reply.json() == {
+        "error": "invalid_request",
+        "detail": f"accepts: Value error, accepts item 2 {SHAPE}",
+    }
 
 
 async def test_register_with_member_id_derives_a_name(web) -> None:

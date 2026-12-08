@@ -74,6 +74,7 @@ class Directory:
                 streaming=False, multi_turn=True, approvals=False
             ),
             labels=dict(record.labels),
+            accepts=record.accepts,
         )
 
     def open_card(self, namespace: str, name: str) -> AgentCard:
