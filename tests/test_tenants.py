@@ -612,3 +612,276 @@ async def test_an_expiry_racing_an_answer_in_a_tenant_ends_it_once(
     assert stored.state in (TaskState.COMPLETED, TaskState.FAILED)
     untouched = await records.get(PERSONAL, other.record.task_id)
     assert untouched is not None and untouched.state == TaskState.SUBMITTED
+
+
+# Configured agents and ``tenants`` (TNT-5, CFG-8).
+
+SHARED = {"name": "assistant", "description": "Anywhere.", "backend": "main"}
+WORKER = {"name": "wk", "description": "Only in work.", "backend": "main"}
+
+
+@pytest.fixture
+def tapp(engine):
+    from kubed.hotline.main import create_app
+    from tests.conftest import BACKENDS
+
+    agents = [SHARED, {**WORKER, "tenants": [WORK]}]
+    return create_app({**engine, "backends": BACKENDS, "agents": agents})
+
+
+@pytest.fixture
+async def thub(tapp, scripted, docket):
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+    from kubed.hotline.hub import Hub
+
+    tapp.override(OpenAIResponsesBackend, scripted)
+    tapp.override(Docket, docket)
+    return await tapp.resolve(Hub)
+
+
+def named(cards: Any) -> list[str]:
+    return [c.name for c in cards]
+
+
+async def test_a_configured_agent_is_in_every_tenant_unless_it_lists_some(
+    tapp, thub
+) -> None:
+    from kubed.hotline.domain import EVERY, Selection
+    from kubed.hotline.hub import Directory
+
+    directory = await tapp.resolve(Directory)
+    for tenant in (WORK, PERSONAL, "anything"):
+        assert "assistant" in named(await directory.cards(tenant, status="all"))
+    assert named(await directory.cards(WORK, status="all")) == ["assistant", "wk"]
+    assert named(await directory.cards(PERSONAL, status="all")) == ["assistant"]
+    assert (await directory.card(WORK, "wk")).name == "wk"
+    assert (await directory.require(WORK, "wk")).name == "wk"
+    selected = await directory.select(WORK, EVERY)
+    assert [t.tool for t in selected] == ["assistant", "wk"]
+    assert [t.tool for t in await directory.select(PERSONAL, EVERY)] == ["assistant"]
+    for call in (directory.card(PERSONAL, "wk"), directory.require(PERSONAL, "wk")):
+        with pytest.raises(UnknownAgent) as refused:
+            await call
+        assert "Available agents: assistant." in str(refused.value)
+        assert WORK not in str(refused.value)
+    from kubed.hotline.domain import SelectionItem
+
+    scoped = Selection(
+        items=[SelectionItem(selector="wk", alias=None, text="wk", position=0)]
+    )
+    assert await directory.select(PERSONAL, scoped) == []
+
+
+async def test_a_send_to_an_agent_outside_the_tenant_is_unknown_over_every_door(
+    tapp, thub, docket
+) -> None:
+    import httpx2
+
+    from tests.a2a_client import rpc
+
+    outside = {"Hotline-Tenant": PERSONAL}
+    asgi = tapp.server.http_app()
+    transport = httpx2.ASGITransport(app=asgi)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as web:
+        # A2A SendMessage and the card.
+        sent = await rpc(
+            web,
+            "SendMessage",
+            {
+                "message": {
+                    "messageId": "m",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "x"}],
+                }
+            },
+            path="/agents/wk/a2a",
+            headers=outside,
+        )
+        ghost = await rpc(
+            web,
+            "SendMessage",
+            {
+                "message": {
+                    "messageId": "m",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "x"}],
+                }
+            },
+            path="/agents/ghost/a2a",
+            headers=outside,
+        )
+        assert sent.status_code == ghost.status_code == 404
+        assert sent.json() == ghost.json()
+        assert "wk" not in sent.text and WORK not in sent.text
+        card = await web.get("/agents/wk/.well-known/agent-card.json", headers=outside)
+        assert (card.status_code, card.json()["error"]) == (404, "not_found")
+        # POST /members/{key}/send
+        joined = (
+            await web.post(
+                "/members/register",
+                json={"namespace": "ops", "name": "a"},
+                headers=outside,
+            )
+        ).json()
+        reply = await web.post(
+            f"/members/{joined['member_key']}/send",
+            json={"to": "wk", "text": "hi"},
+            headers={"Hotline-Member-Token": joined["member_token"], **outside},
+        )
+        assert reply.status_code == 404
+        assert reply.json() == {"error": "unknown_agent", "detail": "no such agent"}
+    # MCP send_message.
+    async with over_http(tapp, outside) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("send_message", {"to": "wk", "message": "hi"})
+    assert "Available agents: assistant." in str(refused.value)
+    assert WORK not in str(refused.value)
+    assert docket.added == []
+    # ... and in work the same send is accepted.
+    async with over_http(tapp, {"Hotline-Tenant": WORK}) as client:
+        ok = await client.call_tool(
+            "send_message", {"to": "wk", "message": "hi", "wait_seconds": 0}
+        )
+    assert ok.structured_content["task_id"]
+
+
+async def test_the_same_agent_has_its_own_tasks_and_contexts_in_each_tenant(
+    thub, records, scripted, docket
+) -> None:
+    scripted.results = [completed("w"), completed("p")]
+    wire(docket, thub)
+    w = await thub.send(WORK, "alice", ask(), wait=ENDS)
+    p = await thub.send(PERSONAL, "alice", ask(), wait=ENDS)
+    assert w.task_id != p.task_id and w.context_id != p.context_id
+    assert (w.tenant, p.tenant) == (WORK, PERSONAL)
+    for tenant, other, mine in ((WORK, PERSONAL, w), (PERSONAL, WORK, p)):
+        page = await thub.list_tasks(tenant, "alice", TaskQuery(agent="assistant"))
+        assert [t.task_id for t in page.tasks] == [mine.task_id]
+        with pytest.raises(TaskNotFound):
+            await thub.get(other, "alice", mine.task_id)
+
+
+async def test_a_name_a_configured_agent_holds_can_be_joined_in_a_tenant_it_isnt_in(
+    tapp, thub
+) -> None:
+    from kubed.hotline.domain import NameTaken
+    from kubed.hotline.hub import Directory
+
+    members = await tapp.resolve(Members)
+    directory = await tapp.resolve(Directory)
+    with pytest.raises(NameTaken):
+        await members.register(WORK, Registration(namespace="default", name="wk"))
+    joined = await members.register(
+        PERSONAL, Registration(namespace="default", name="wk")
+    )
+    assert joined.member_key
+    personal = await directory.cards(PERSONAL, status="all")
+    assert [(c.name, c.kind) for c in personal if c.name == "wk"] == [("wk", "member")]
+    work = await directory.cards(WORK, status="all")
+    assert [(c.name, c.kind) for c in work if c.name == "wk"] == [
+        ("wk", "openai_responses")
+    ]
+    # MAIL-15 holds inside the tenant that has the agent: assistant is in both.
+    for tenant in (WORK, PERSONAL):
+        with pytest.raises(NameTaken):
+            await members.register(
+                tenant, Registration(namespace="default", name="assistant")
+            )
+
+
+async def test_the_default_agent_is_per_tenant(engine) -> None:
+    from kubed.hotline.a2a.service import A2A
+    from kubed.hotline.main import create_app
+    from tests.conftest import BACKENDS
+
+    only = {**WORKER, "tenants": [WORK]}
+    app = create_app({**engine, "backends": BACKENDS, "agents": [only]})
+    service = await app.resolve(A2A)
+    assert await service.default_agent(WORK) == "default/wk"
+    assert await service.default_agent(PERSONAL) is None
+    named_ = create_app(
+        {
+            **engine,
+            "backends": BACKENDS,
+            "agents": [SHARED, only],
+            "a2a": {"default_agent": "wk"},
+        }
+    )
+    service = await named_.resolve(A2A)
+    assert await service.default_agent(WORK) == "default/wk"
+    assert await service.default_agent(PERSONAL) is None
+
+
+async def test_the_default_agent_card_and_endpoint_are_404_outside_its_tenant() -> None:
+    import httpx2
+
+    from kubed.hotline.main import create_app
+    from tests.a2a_client import rpc
+    from tests.conftest import BACKENDS
+
+    app = create_app(
+        {
+            "backends": BACKENDS,
+            "agents": [SHARED, {**WORKER, "tenants": [WORK]}],
+            "a2a": {"default_agent": "wk"},
+        }
+    )
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as web:
+        gone = await web.get(
+            "/.well-known/agent-card.json", headers={"Hotline-Tenant": PERSONAL}
+        )
+        assert (gone.status_code, gone.json()["detail"]) == (404, "No default agent.")
+        ok = await web.get(
+            "/.well-known/agent-card.json", headers={"Hotline-Tenant": WORK}
+        )
+        assert ok.status_code == 200
+        answer = await rpc(
+            web,
+            "GetTask",
+            {"id": "tsk_x"},
+            path="/a2a",
+            headers={"Hotline-Tenant": PERSONAL},
+        )
+        assert answer.status_code == 404
+
+
+async def test_agent_tools_mode_lists_only_the_tenants_agents(tapp, thub) -> None:
+    for tenant, tools in ((WORK, {"assistant", "wk"}), (PERSONAL, {"assistant"})):
+        async with over_http(
+            tapp, {"Hotline-Tenant": tenant, "Hotline-Tools": "agents"}
+        ) as client:
+            listed = {t.name for t in await client.list_tools()}
+        assert tools <= listed
+        assert ("wk" in listed) == (tenant == WORK)
+
+
+async def test_http_agents_lists_the_tenants_agents(tapp, thub) -> None:
+    import httpx2
+
+    transport = httpx2.ASGITransport(app=tapp.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as web:
+        for tenant, want in ((WORK, ["assistant", "wk"]), (PERSONAL, ["assistant"])):
+            got = await web.get(
+                "/agents", params={"status": "all"}, headers={"Hotline-Tenant": tenant}
+            )
+            assert got.status_code == 200
+            body = got.json()
+            rows = body["agents"] if isinstance(body, dict) else body
+            assert [r["name"] for r in rows] == want
+
+
+async def test_health_reports_each_configured_agent_once() -> None:
+    import httpx2
+
+    from kubed.hotline.main import create_app
+    from tests.conftest import BACKENDS
+
+    agents = [SHARED, {**WORKER, "tenants": [WORK, PERSONAL]}]
+    app = create_app({"backends": BACKENDS, "agents": agents})
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as web:
+        body = (await web.get("/health")).json()
+    assert list(body["components"]["agents"]) == ["assistant", "wk"]

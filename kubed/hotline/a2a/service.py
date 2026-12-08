@@ -244,11 +244,13 @@ class A2A:
         )
 
     async def default_agent(self, tenant: str) -> str | None:
-        """The canonical address of ``a2a.default_agent``, or of the sole configured
-        agent of ``tenant`` whatever its status, or None (A2A-6)."""
-        if self.settings.default_agent is not None:
-            return canonical(self.settings.default_agent)
+        """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of
+        the sole configured agent of ``tenant`` whatever its status, or None (A2A-6)."""
         cards = await self._hub.directory.cards(tenant, status="all", members=False)
+        if self.settings.default_agent is not None:
+            chosen = canonical(self.settings.default_agent)
+            held = {canonical(f"{c.namespace}/{c.name}") for c in cards}
+            return chosen if chosen in held else None
         if len(cards) != 1:
             return None
         return canonical(f"{cards[0].namespace}/{cards[0].name}")

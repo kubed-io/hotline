@@ -169,8 +169,13 @@ class BackendRegistry:
         return tuple(entry for entry, _ in self._agents.values())
 
     def agents_in(self, tenant: str) -> tuple[AgentEntry, ...]:
-        """The agents that live in ``tenant``: every one, for now."""
-        return self.agents  # the filter is Task 6
+        """The agents that live in ``tenant`` (TNT-5): those that list it, and those
+        that list none, which are in every tenant."""
+        return tuple(
+            entry
+            for entry in self.agents
+            if entry.tenants is None or tenant in entry.tenants
+        )
 
     def kind(self, name: str, namespace: str = "default") -> type[Backend]:
         """The backend class of the agent at ``namespace``/``name``, unbuilt.
