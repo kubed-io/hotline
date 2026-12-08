@@ -335,18 +335,20 @@ class MemberRecords:
         ttl: int,
         *,
         takeover: bool = False,
+        stale: str | None = None,
     ) -> bool:
         """Starts or refreshes the presence for the holder of ``token_hash``. The
         value carries that hash, and a presence another hash holds is left alone,
         so a superseded token's late call cannot shorten or replace a newer
         holder's. A ``takeover`` (a join or a registration, which just replaced the
-        record's hash) writes over any. True when it wrote."""
+        record's hash) writes over any; ``stale`` names one other hash it may write
+        over, one seen before the record was read. True when it wrote."""
         wrote: list[bool] = []
 
         def write(stored: Any) -> Any:
             wrote.clear()
-            ours = stored is None or stored.get("token_hash") == token_hash
-            wrote.append(takeover or ours)
+            held = None if stored is None else stored.get("token_hash")
+            wrote.append(takeover or stored is None or held in (token_hash, stale))
             if not wrote[0]:
                 return Store.KEEP
             return {"at": utc_now(), "token_hash": token_hash}
@@ -354,15 +356,22 @@ class MemberRecords:
         await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
         return bool(wrote and wrote[0])
 
-    async def drop_presence(self, tenant: str, key: str, token_hash: str) -> None:
-        """Deletes the presence, only while it holds ``token_hash``: a join that took
-        the name over since has a presence of its own."""
+    async def drop_presence(
+        self, tenant: str, key: str, token_hash: str, *, stale: str | None = None
+    ) -> None:
+        """Deletes the presence, only while it holds ``token_hash`` or ``stale``: a
+        join that took the name over since has a presence of its own."""
 
         def write(stored: Any) -> Any:
-            same = stored.get("token_hash") == token_hash
+            same = stored.get("token_hash") in (token_hash, stale)
             return Store.DELETE if same else Store.KEEP
 
         await self._store.update(presence_key(tenant, key), write)
+
+    async def presence_holder(self, tenant: str, key: str) -> str | None:
+        """The token hash the presence holds, or None when there is no presence."""
+        value = await self._store.get(presence_key(tenant, key))
+        return None if value is None else value.get("token_hash")
 
     async def present(self, tenant: str, keys: list[str]) -> list[bool]:
         found = await self._store.get_many(presence_key(tenant, k) for k in keys)

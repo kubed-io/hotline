@@ -508,6 +508,69 @@ async def test_a_heartbeat_racing_a_lapse_never_wakes_a_present_member(
     assert lapse_key(DEFAULT_TENANT, key) in docket.timers
 
 
+def once(obj: Any, method: str, run: Any, *, nth: int = 1, after: bool = False):
+    """The ``nth`` call of ``obj.method`` runs ``run()`` to completion just before it
+    (or, with ``after``, just after it); every other call just goes on."""
+    real = getattr(obj, method)
+    calls: list[int] = []
+
+    async def wrapper(*args: Any, **kw: Any) -> Any:
+        calls.append(1)
+        hit = len(calls) == nth
+        if hit and not after:
+            await run()
+        result = await real(*args, **kw)
+        if hit and after:
+            await run()
+        return result
+
+    setattr(obj, method, wrapper)
+
+
+async def stale_presence(service: Members, members: MemberRecords) -> Any:
+    """Two joins of a held name race, and the older's presence write lands after
+    the newer join is done: the presence holds the older token's hash (#52). The
+    newer join."""
+    await join(service)
+    out: dict[str, Any] = {}
+
+    async def newer() -> None:
+        out["j"] = await join(service)
+
+    once(members, "set_presence", newer)
+    await join(service)
+    return out["j"]
+
+
+async def test_a_leave_after_racing_joins_wakes_once(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    newer = await stale_presence(service, members)
+    await send(hub, "ops/x")
+    assert wakes_on(heard) == []
+    await leave(service, newer)
+    [event] = wakes_on(heard)
+    assert event["member_key"] == newer.member_key and event["waiting"] == 1
+
+
+async def test_a_heartbeat_racing_a_newer_join_sends_no_wake(
+    hub, docket, wakes, service, members: MemberRecords, heard
+) -> None:
+    """Three joins race (#52): the heartbeat taking back the stale presence must not
+    leave the newest join absent, so mail to it wakes nobody."""
+    newer = await stale_presence(service, members)
+    out: dict[str, Any] = {}
+
+    async def newest() -> None:
+        out["j"] = await join(service)
+
+    once(members, "get", newest, nth=2, after=True)  # authorise is the 1st
+    await beat(service, newer)
+    await send(hub, "ops/x")
+    assert wakes_on(heard) == []
+    assert await members.wake(DEFAULT_TENANT, out["j"].member_key) is None
+
+
 async def test_a_wake_written_as_a_presence_begins_is_cleared(
     hub, docket, wakes, service, members: MemberRecords, heard, monkeypatch
 ) -> None:
