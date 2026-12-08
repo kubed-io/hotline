@@ -124,7 +124,10 @@ class Setup:
         async def mail() -> OnLoop:
             return OnLoop(await self.app.resolve(Mail), self.loop)
 
-        return run(argv, env, cwd, members_of=members, mail_of=mail)
+        async def hub() -> OnLoop:
+            return OnLoop(await self.app.resolve(Hub), self.loop)
+
+        return run(argv, env, cwd, members_of=members, mail_of=mail, hub_of=hub)
 
     def agent(self, name: str) -> dict[str, Any] | None:
         with self.client(base_url="http://test") as web:
@@ -709,3 +712,126 @@ def test_take_in_direct_mode_says_nothing_without_a_docket(
     # A warning with no handler of the CLI's own is what reaches stderr.
     assert [r.getMessage() for r in caplog.records if r.levelno >= 30] == []
     assert capsys.readouterr().err == ""
+
+
+# --- send (#15, Decided 7) ------------------------------------------------
+
+NO_AGENT = "no such agent"
+
+
+def joined(setup: Setup, capsys: Any, docket: Any, name: str) -> dict[str, str]:
+    """A member's variables, with the fake Docket in place before any hub exists."""
+    from kubed.mcp.tasks import Docket
+
+    setup.app.override(Docket, docket)
+    return setup.env(**mine(join(setup, capsys, name=name)))
+
+
+def one_line(capsys: Any) -> dict[str, str]:
+    import json
+
+    [line] = capsys.readouterr().out.splitlines()
+    return json.loads(line)
+
+
+def test_send_prints_one_json_line_for_a_new_task(setup: Setup, docket, capsys) -> None:
+    a = joined(setup, capsys, docket, "box-a")
+    join(setup, capsys, name="box-b")
+    assert setup.cli(["send", "selenium-flow/box-b", "hello there"], a) == 0
+    got = one_line(capsys)
+    assert set(got) == {"task_id", "state"} and got["state"] == "submitted"
+
+
+def test_send_reads_stdin_for_a_dash(
+    setup: Setup, docket, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    a = joined(setup, capsys, docket, "box-a")
+    b = setup.env(**mine(join(setup, capsys, name="box-b")))
+    monkeypatch.setattr("sys.stdin", io.StringIO("from stdin\nline two"))
+    assert setup.cli(["send", "selenium-flow/box-b", "-"], a) == 0
+    capsys.readouterr()
+    assert setup.cli(["take"], b) == 0
+    text = one_line(capsys)["text"]
+    assert text == "from stdin\nline two"
+
+
+def test_a_member_answers_by_sending_and_the_task_completes(
+    setup: Setup, docket, capsys
+) -> None:
+    a = joined(setup, capsys, docket, "box-a")
+    b = setup.env(**mine(join(setup, capsys, name="box-b")))
+    assert setup.cli(["send", "selenium-flow/box-b", "question"], a) == 0
+    opened = one_line(capsys)
+    assert setup.cli(["take"], b) == 0
+    capsys.readouterr()
+    assert setup.cli(["send", "selenium-flow/box-a", "answer"], b) == 0
+    assert one_line(capsys) == {"task_id": opened["task_id"], "state": "completed"}
+
+
+def test_send_refusals_are_the_fixed_texts(setup: Setup, docket, capsys) -> None:
+    a = joined(setup, capsys, docket, "box-a")
+    secret = "selenium-flow/nobody-secret"
+    assert setup.cli(["send", secret, "hi"], a) == 1
+    err = capsys.readouterr().err
+    assert "no such agent" in err and "secret" not in err
+    wrong = a | {"HOTLINE_MEMBER_TOKEN": "mtk_wrong"}
+    assert setup.cli(["send", "selenium-flow/box-a", "hi"], wrong) == 1
+    assert capsys.readouterr().err == f"hotline member: {OFF}\n"
+    gone = a | {"HOTLINE_MEMBER_KEY": "mbr_nope"}
+    assert setup.cli(["send", "selenium-flow/box-a", "hi"], gone) == 1
+    assert "no such member" in capsys.readouterr().err
+    assert setup.cli(["send", "selenium-flow/box-a", "hi"], setup.env()) == 2
+
+
+@pytest.mark.parametrize("text", ["", "  "])
+def test_a_blank_send_is_a_usage_error(setup: Setup, docket, capsys, text) -> None:
+    a = joined(setup, capsys, docket, "box-a")
+    assert setup.cli(["send", "selenium-flow/box-a", text], a) == 2
+    assert capsys.readouterr().err == "the message text is blank\n"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
+)
+def test_send_in_direct_mode_over_redis(capsys, own_prefix) -> None:
+    host = os.environ["HOTLINE_TEST_REDIS_HOST"]
+    port = os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379"
+    env = {
+        "STORE_ENGINE": "redis",
+        "REDIS_HOST": host,
+        "REDIS_PORT": port,
+        "STORE_PREFIX": own_prefix,
+    }
+    assert run(["join", "--namespace", "ns", "--name", "a"], env) == 0
+    a = env | mine(lines(capsys.readouterr().out))
+    assert run(["join", "--namespace", "ns", "--name", "b"], env) == 0
+    b = env | mine(lines(capsys.readouterr().out))
+    # A new message arms a timer on Docket, which only a serving server has.
+    assert run(["send", "ns/b", "question"], a) == 1
+    assert "needs Hotline's server" in capsys.readouterr().err
+    app = create_app(
+        {
+            "store": {"engine": "redis", "prefix": own_prefix},
+            "redis": {"host": host, "port": int(port)},
+        }
+    )
+    from kubed.mcp.tasks import Docket
+
+    from tests.fakes import FakeDocket
+
+    app.override(Docket, FakeDocket())
+
+    async def open_task() -> str:
+        hub = await app.resolve(Hub)
+        record = await hub.send("ns/a", SendRequest(to="ns/b", message="q"), wait=0)
+        return record.task_id
+
+    opened = asyncio.run(open_task())
+    assert run(["take"], b) == 0
+    capsys.readouterr()
+    assert run(["send", "ns/a", "answer"], b) == 0
+    assert one_line(capsys) == {"task_id": opened, "state": "completed"}
+    assert run(["send", "ns/nobody", "x"], a) == 1
+    assert "no such agent" in capsys.readouterr().err

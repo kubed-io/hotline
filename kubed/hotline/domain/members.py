@@ -261,3 +261,35 @@ class Acked(BaseModel):
     """How many messages an ack removed."""
 
     acked: int
+
+
+class MemberSend(BaseModel):
+    """A member's send: a message to ``to``, which answers the mail it holds from
+    ``to`` when it has some (#15)."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    to: StrictStr = Field(min_length=1, description="The address to send to.")
+    text: StrictStr = Field(description="The message; not blank.")
+    context_id: StrictStr | None = Field(
+        None, description="Continue this conversation."
+    )
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text is not blank")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known(cls, data: Any) -> Any:
+        return _known_fields_only(cls, data)
+
+
+class Sent(BaseModel):
+    """What a send answers: its task, which an answer has completed."""
+
+    task_id: str
+    state: str = Field(description="The task's state: `completed` for an answer.")

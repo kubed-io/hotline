@@ -585,6 +585,67 @@ paths:
           content:
             application/json:
               schema: *id001
+  /members/{member_key}/send:
+    post:
+      operationId: send
+      summary: Sends a message as the member, whose address is the sender.
+      description: 'A send to an agent whose mail the member holds answers that task: it comes
+
+        back `completed`. Otherwise the message opens a task, or, to a member the
+
+        sender already has one open with, replaces it.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Member-Token
+        in: header
+        required: false
+        description: The member's current token (MBR-22).
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberSend'
+      responses:
+        '200':
+          description: Sends a message as the member, whose address is the sender.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sent'
+        '400':
+          description: The body isn't a send, or its text is blank.
+          content:
+            application/json:
+              schema: *id001
+        '403':
+          description: The token is missing, wrong or superseded, or the member left.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such member, agent or conversation.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The conversation is busy, or the agent is offline.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -1140,6 +1201,33 @@ components:
       - text
       title: MailMessage
       type: object
+    MemberSend:
+      additionalProperties: false
+      description: 'A member''s send: a message to ``to``, which answers the mail it holds from
+
+        ``to`` when it has some (#15).'
+      properties:
+        to:
+          description: The address to send to.
+          minLength: 1
+          title: To
+          type: string
+        text:
+          description: The message; not blank.
+          title: Text
+          type: string
+        context_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: Continue this conversation.
+          title: Context Id
+      required:
+      - to
+      - text
+      title: MemberSend
+      type: object
     Readiness:
       description: 'Whether a component can serve now: ``ok``, ``degraded`` or ``failed``.'
       properties:
@@ -1240,6 +1328,21 @@ components:
       required:
       - namespace
       title: Registration
+      type: object
+    Sent:
+      description: 'What a send answers: its task, which an answer has completed.'
+      properties:
+        task_id:
+          title: Task Id
+          type: string
+        state:
+          description: 'The task''s state: `completed` for an answer.'
+          title: State
+          type: string
+      required:
+      - task_id
+      - state
+      title: Sent
       type: object
     Started:
       description: Whether every component has started.

@@ -24,20 +24,27 @@ from starlette.responses import JSONResponse, Response
 from ..domain import (
     Acked,
     AckRequest,
+    AgentOffline,
+    ContextBusy,
+    ContextNotFound,
     Heartbeat,
     HotlineError,
     InvalidRequest,
     Joined,
     MemberForbidden,
     MemberNotFound,
+    MemberSend,
     NameTaken,
     Registration,
+    SendRequest,
+    Sent,
     Taken,
     TakeRequest,
     TaskNotFound,
     TaskTerminal,
+    UnknownAgent,
 )
-from ..hub import Mail, Members
+from ..hub import Hub, Mail, Members
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -53,6 +60,14 @@ MEMBER_TOKEN = Param(
 )
 BUSY = "Hotline's store is busy; try again."
 
+# The hub's texts for these name what the client sent: the route's are fixed.
+FIXED: tuple[tuple[type[Exception], str], ...] = (
+    (UnknownAgent, "no such agent"),
+    (ContextNotFound, "no such conversation with that agent"),
+    (ContextBusy, "the conversation is busy with an earlier task"),
+    (AgentOffline, "the agent is offline"),
+)
+
 # One table: a refusal's type to its status and error name. The first match wins, so
 # a subclass goes before its parent. A refusal keeps its own text (the hub's are
 # fixed), except the store's, which is the fixed ``BUSY``.
@@ -62,6 +77,10 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (NameTaken, 409, "conflict"),
     (TaskTerminal, 409, "conflict"),
     (TaskNotFound, 404, "task_not_found"),
+    (UnknownAgent, 404, "unknown_agent"),
+    (ContextNotFound, 404, "context_not_found"),
+    (ContextBusy, 409, "context_busy"),
+    (AgentOffline, 409, "agent_offline"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
     (StoreConflict, 503, "unavailable"),
@@ -84,6 +103,9 @@ def _detail(refused: Exception) -> str:
         return "; ".join(parts) or "the request is not valid"
     if isinstance(refused, StoreConflict | StoreUnavailable):
         return BUSY
+    for kind, text in FIXED:
+        if isinstance(refused, kind):
+            return text
     return str(refused)
 
 
@@ -92,6 +114,7 @@ _FIELDS = (
     | set(Heartbeat.model_fields)
     | set(TakeRequest.model_fields)
     | set(AckRequest.model_fields)
+    | set(MemberSend.model_fields)
 )
 
 
@@ -283,4 +306,42 @@ def register(mcp: QuickMCP) -> None:
             key = request.path_params["member_key"]
             count = await mail.ack(key, _token(request), ask.ids)
             out.response = JSONResponse(Acked(acked=count).model_dump())
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/send",
+        body=MemberSend,
+        response=Sent,
+        parameters=[MEMBER_TOKEN],
+        errors={
+            400: "The body isn't a send, or its text is blank.",
+            403: "The token is missing, wrong or superseded, or the member left.",
+            404: "No such member, agent or conversation.",
+            409: "The conversation is busy, or the agent is offline.",
+            503: "Hotline's store is busy; try again.",
+        },
+        tags=["members"],
+    )
+    async def send(request: Request) -> Response:
+        """Sends a message as the member, whose address is the sender.
+
+        A send to an agent whose mail the member holds answers that task: it comes
+        back `completed`. Otherwise the message opens a task, or, to a member the
+        sender already has one open with, replaces it.
+        """
+        with refusals() as out:
+            ask = await _read(request, MemberSend, empty_ok=False)
+            members = await mcp.resolve(Members)
+            hub = await mcp.resolve(Hub)
+            key = request.path_params["member_key"]
+            caller = await members.identify(key, _token(request))
+            record = await hub.send(
+                caller,
+                SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
+                wait=0,
+            )
+            out.response = JSONResponse(
+                Sent(task_id=record.task_id, state=record.state.value).model_dump()
+            )
         return _sealed(out.response)
