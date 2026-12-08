@@ -1,6 +1,14 @@
 # Boxes and Mail Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use skill://superpowers/subagent-driven-development/SKILL.md (recommended) or skill://superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **History.** Built boxes and mail: a message to a member waits in its box, whether it is online
+> or not, from every door. SHIPPED in PR #55 (kubed-io/hotline#15), as amended by
+> `2026-12-08-messages-not-replies.md`. Its requirements are MAIL-1 to MAIL-6, MAIL-15, MAIL-16's
+> `expire:` timer, MBR-3 to MBR-5 and MBR-7 in the wiki spec.
+>
+> **Overtaken:** its Decided 9 and 10, and every `reply` route, verb and `Mail.reply`, by
+> `2026-12-08-messages-not-replies.md` (MAIL-3, MAIL-5, MBR-5): there is no reply, an answer is a
+> send, and `undelivered_ttl` is `members.answer_timeout` for the task and `members.message_ttl` for
+> the message. **Do not execute: this plan is history.**
 
 **Goal:** Close #15, Part 2 of Epic 2 (#9). A message to a member is mail. It waits in the member's box, whether the member is online or not. Every front door (MCP `send_message`, A2A `SendMessage`) can send it. The member takes it, acknowledges it after printing, and replies. Mail nobody takes fails its task after `members.undelivered_ttl`.
 
