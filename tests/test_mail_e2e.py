@@ -47,8 +47,8 @@ async def take(served: Served, joined: dict[str, str]) -> list[dict[str, Any]]:
                 return list(reply.json()["messages"])
 
 
-async def test_an_untaken_mail_expires_on_the_real_worker(engine) -> None:
-    app: QuickMCP = build(engine, {"undelivered_ttl": 1}, task_ttl=60)
+async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
+    app: QuickMCP = build(engine, {"answer_timeout": 1, "message_ttl": 30}, task_ttl=60)
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         joined = await join(served, "default", "idle")
         async with asyncio.timeout(ENDS):
@@ -64,8 +64,8 @@ async def test_an_untaken_mail_expires_on_the_real_worker(engine) -> None:
             await until(failed, timeout=ENDS)
             record = await stored(app, task_id)
             size = await (await app.resolve(Inbox)).size(joined["member_key"])
-    assert record.status_message == "never picked up: idle"
-    assert size == 0
+    assert record.status_message == "no answer from idle"
+    assert size == 1  # the message outlives its task
 
 
 async def test_mail_to_an_open_name_is_taken_after_the_join(engine) -> None:

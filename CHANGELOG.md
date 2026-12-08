@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Hotline-Agents` (or `?agents=`) scopes a session to some agents, with aliases (`reviewer=ns/name`) and whole namespaces (`ns/*`).
 - Agent backends are plugins: a package adds one through the `backends.hotline.kubed.io` entry-point group. `openai_responses` is the first.
 - `hotline check` and `hotline schema` commands; `hotline --help` lists every setting with its env var and flag, the logging, store and telemetry ones included.
-- Mail to a member waits in its box until it takes it, over any door; unread mail fails its task after `members.undelivered_ttl`.
+- Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails, and a message waits in the inbox for `members.message_ttl`.
 - `inbox/take`, `inbox/ack` and `reply` routes, `hotline member take|ack|reply`, and a `check_inbox` MCP tool.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `/started` and `/ready` probes, and the OpenAPI document at `/openapi.json` and `/openapi.yaml` (`--openapi false` turns it off).
@@ -44,11 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
 - `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
 - Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence; `GET /agents` filters by `label=KEY=VALUE`.
-- The `members` config section: `ttl`, `join_ttl`, `undelivered_ttl` and the names of `namespaces`.
+- The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
 
 ### Changed
 
-- A config whose `hub.task_ttl` is at or below `members.undelivered_ttl` (default 43200) no longer loads.
+- A config whose `hub.task_ttl` is at or below `members.answer_timeout` (default 3600) no longer loads.
 - The `hello-world` tool is replaced by `list_agents`, `send_message` and `get_task`.
 - A bad `Hotline-Agent`, `Hotline-Tasks` or `Hotline-Tools` value is refused, naming the header; a bad `Hotline-Agents` fails the request, naming the bad item.
 - `httpx2`'s request lines stay out of the logs at `--log-level debug` and under `logging.levels`: they quote an agent's URL, secrets included.

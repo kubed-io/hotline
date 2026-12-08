@@ -45,7 +45,7 @@ class MemberRecords:
     @property
     def _record_ttl(self) -> int:
         s = self._settings
-        return max(s.ttl, s.join_ttl) + s.undelivered_ttl
+        return max(s.ttl, s.join_ttl) + s.message_ttl
 
     async def get(self, key: str) -> MemberRecord | None:
         value = await self._store.get(member_key_of(key))
@@ -209,7 +209,7 @@ class MemberRecords:
 
     async def claim_open(self, namespace: str, name: str, key: str) -> str:
         """An open name's box: the claim for ``key`` with no record, living
-        ``undelivered_ttl``. Written only while there is no claim; returns the holder
+        ``message_ttl``. Written only while there is no claim; returns the holder
         (``key`` when written), so two racing callers agree on one."""
         seen: list[str] = []
 
@@ -222,12 +222,12 @@ class MemberRecords:
             name_key(namespace, name),
             write,
             create=True,
-            ttl=self._settings.undelivered_ttl,
+            ttl=self._settings.message_ttl,
         )
         return seen[0]
 
     async def touch_open(self, namespace: str, name: str, key: str) -> bool:
-        """Gives the claim ``undelivered_ttl`` more, while it names ``key``, and only
+        """Gives the claim ``message_ttl`` more, while it names ``key``, and only
         while no record carries ``key``: a member's claim keeps its own TTL. False
         when the claim names another key or is gone."""
         claim = name_key(namespace, name)
@@ -240,18 +240,18 @@ class MemberRecords:
             held.append(stored["key"] == key)
             return {"key": key} if held[0] else Store.KEEP
 
-        await self._store.update(claim, write, ttl=self._settings.undelivered_ttl)
+        await self._store.update(claim, write, ttl=self._settings.message_ttl)
         if not (held and held[0]):
             return False
         # A join may adopt the key between the check and the write: the claim then
-        # has undelivered_ttl for a moment, until this renews it.
+        # has message_ttl for a moment, until this renews it.
         if await self.get(key) is not None:
             await self._renew(claim, key)
         return True
 
     async def revert_open(self, namespace: str, name: str, key: str) -> None:
         """Puts a claim an adopting join or registration wrote back to an open
-        name's box (record-less, ``undelivered_ttl``), after that adoption failed.
+        name's box (record-less, ``message_ttl``), after that adoption failed.
         Only while the claim still names ``key`` and no record carries it."""
         await self.touch_open(namespace, name, key)
 

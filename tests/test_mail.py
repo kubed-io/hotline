@@ -1,5 +1,6 @@
 """Posting mail: a send to a member is a task and a message in its box, and a timer
-that fails the task if nobody takes it (MAIL-3 to MAIL-5, MAIL-16's ``expire:``)."""
+that fails the task if nobody answers it (MAIL-3 to MAIL-5, MAIL-16's ``expire:``).
+The task waits ``answer_timeout``, the message ``message_ttl``: two lifetimes."""
 
 from __future__ import annotations
 
@@ -26,14 +27,15 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
-from kubed.hotline.hub.mail import never_picked_up
+from kubed.hotline.hub.mail import no_answer
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.fakes import FakeDocket, Scripted, wire
 
 pytestmark = pytest.mark.unit
 
-TTL = 120
+TTL = 120  # members.message_ttl
+ANSWER = 60  # members.answer_timeout
 ENDS = 5.0
 
 
@@ -42,7 +44,8 @@ def app(state):
     """Mail to ``ops`` needs a joined member; ``open`` is an open namespace."""
     return state(
         members={
-            "undelivered_ttl": TTL,
+            "message_ttl": TTL,
+            "answer_timeout": ANSWER,
             "namespaces": [{"name": "open", "mailbox": "open"}],
         }
     )
@@ -97,13 +100,14 @@ async def test_a_send_to_an_online_member_is_mail(
         }
     ]
     assert [k for k, _ in docket.added] == [f"expire:{record.task_id}"]
-    assert docket.added[0][1] == (record.task_id, key, docket.added[0][1][2])
+    assert docket.added[0][1] == (record.task_id, key)
+    assert docket.replaced == []
     assert not any(k.startswith("turn:") for k, _ in docket.added)
     stored = await records.get(record.task_id)
     assert stored is not None and stored.state == TaskState.SUBMITTED
 
 
-async def test_the_expiry_is_scheduled_at_undelivered_ttl(
+async def test_the_expiry_is_scheduled_at_answer_timeout(
     hub: Hub, docket, service
 ) -> None:
     await join(service)
@@ -112,7 +116,47 @@ async def test_the_expiry_is_scheduled_at_undelivered_ttl(
     after = datetime.now(UTC)
     when = docket.whens[f"expire:{record.task_id}"]
     assert when.tzinfo is not None
-    assert before + timedelta(seconds=TTL) <= when <= after + timedelta(seconds=TTL)
+    assert before + timedelta(seconds=ANSWER) <= when
+    assert when <= after + timedelta(seconds=ANSWER)
+
+
+async def test_the_message_is_sent_with_message_ttl(
+    hub: Hub, service, monkeypatch
+) -> None:
+    await join(service)
+    seen: list[Any] = []
+    real = Inbox.send
+
+    async def spy(self: Inbox, box: str, message: Any, **kw: Any) -> str:
+        seen.append(kw.get("ttl"))
+        return await real(self, box, message, **kw)
+
+    monkeypatch.setattr(Inbox, "send", spy)
+    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    assert seen == [TTL]
+
+
+@pytest.fixture
+def app_brief(state):
+    return state(members={"message_ttl": 1, "answer_timeout": 1})
+
+
+async def test_a_message_leaves_its_box_after_message_ttl(
+    app_brief, scripted, docket
+) -> None:
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app_brief.override(OpenAIResponsesBackend, scripted)
+    app_brief.override(Docket, docket)
+    hub = await app_brief.resolve(Hub)
+    key = await join(await app_brief.resolve(Members))
+    inbox = await app_brief.resolve(Inbox)
+    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    assert await inbox.size(key) == 1
+    await asyncio.sleep(2.5)
+    assert await inbox.size(key) == 0
 
 
 async def test_a_send_to_an_offline_member_is_mail(
@@ -284,12 +328,13 @@ async def test_a2a_send_message_to_a_member_returns_the_submitted_task(
     assert not any(k.startswith("turn:") for k, _ in docket.added)
 
 
-# --- Expiry ---
+# --- Expiry: a task waits answer_timeout, and never takes its message ---
 
 
-async def test_firing_expiry_fails_a_submitted_task_and_empties_the_box(
+async def test_firing_expiry_fails_a_submitted_task_and_keeps_the_message(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
+    # Changed: the expiry used to ack the message and say "never picked up".
     wire(docket, hub, mail)
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
@@ -297,9 +342,9 @@ async def test_firing_expiry_fails_a_submitted_task_and_empties_the_box(
     stored = await records.get(record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "never picked up: ops/x"
-    assert stored.status_message == never_picked_up(record.agent)
-    assert await inbox.size(key) == 0
+    assert stored.status_message == "no answer from ops/x"
+    assert stored.status_message == no_answer(record.agent)
+    assert await inbox.size(key) == 1
 
 
 async def test_the_expiry_names_a_default_namespace_member_bare(
@@ -310,31 +355,46 @@ async def test_the_expiry_names_a_default_namespace_member_bare(
     record = await hub.send("alice", SendRequest(to="x", message="hi"), wait=0)
     await docket.fire(f"expire:{record.task_id}")
     stored = await records.get(record.task_id)
-    assert stored is not None and stored.status_message == "never picked up: x"
+    assert stored is not None and stored.status_message == "no answer from x"
 
 
-async def test_firing_expiry_on_a_working_task_leaves_the_message(
+async def test_firing_expiry_on_a_working_task_fails_it_and_keeps_the_message(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
-    """A taken message is the member's until it acks it: the expiry never removes it
-    (the final review's I1)."""
+    """Changed: a taken, unanswered task used to be left working. Now it fails, and
+    the message stays for its member to ack."""
     wire(docket, hub, mail)
-    key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    await records.update(
-        record.task_id,
-        lambda old: old.model_copy(update={"state": TaskState.WORKING}),
-    )
+    key, token = await enrol(service)
+    record = await mailed(hub)
+    [taken] = await mail.take(key, token)
+    assert (await records.get(record.task_id)).state == TaskState.WORKING
     await docket.fire(f"expire:{record.task_id}")
     stored = await records.get(record.task_id)
-    assert stored is not None and stored.state == TaskState.WORKING
-    assert stored.status_message is None
+    assert stored is not None and stored.state == TaskState.FAILED
+    assert stored.status_message == "no answer from ops/x"
     assert await inbox.size(key) == 1
+    assert await mail.ack(key, token, [taken["id"]]) == 1
 
 
-async def test_firing_expiry_on_a_finished_task_acks(
+async def test_an_expired_task_leaves_its_message_to_be_taken_later(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
+    """The IDE may be closed for hours: the inbox drains after the task failed."""
+    wire(docket, hub, mail)
+    key, token = await enrol(service)
+    record = await mailed(hub, "still here")
+    await docket.fire(f"expire:{record.task_id}")
+    [taken] = await mail.take(key, token)
+    assert taken["task_id"] == record.task_id
+    assert taken["text"] == "still here"
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.FAILED
+
+
+async def test_firing_expiry_on_a_finished_task_changes_nothing(
+    hub: Hub, docket, inbox, mail, records, service
+) -> None:
+    # Changed: it used to ack the message of a finished task.
     wire(docket, hub, mail)
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
@@ -343,14 +403,15 @@ async def test_firing_expiry_on_a_finished_task_acks(
         lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
     )
     await docket.fire(f"expire:{record.task_id}")
-    assert await inbox.size(key) == 0
+    stored = await records.get(record.task_id)
+    assert stored is not None and stored.state == TaskState.CANCELLED
+    assert stored.status_message is None
+    assert await inbox.size(key) == 1
 
 
-async def test_an_expiry_whose_write_fails_keeps_the_message(
+async def test_an_expiry_whose_write_fails_raises_and_keeps_the_message(
     hub: Hub, docket, inbox, mail, records, service, monkeypatch
 ) -> None:
-    """Ack after the compare-and-set: a failed write must not leave a submitted task
-    with no message."""
     wire(docket, hub, mail)
     key = await join(service)
     record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
@@ -364,34 +425,6 @@ async def test_an_expiry_whose_write_fails_keeps_the_message(
     assert await inbox.size(key) == 1
 
 
-async def test_a_take_between_send_and_replace_is_not_undone_by_the_expiry(
-    hub: Hub, docket, inbox, mail, records, service, monkeypatch
-) -> None:
-    """The review's I1 race: a take lands between ``Inbox.send`` and the timer's
-    replace, which then re-arms an expiry carrying the id. Firing it must leave the
-    taken message, so a retake after the idle time still gets it."""
-    wire(docket, hub, mail)
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    key, token = await enrol(service)
-    timers = mail._timers
-    real = timers.replace
-    taken: list[Any] = []
-
-    async def late(*args: Any, **kwargs: Any) -> None:
-        taken.extend(await mail.take(key, token))  # the racing take
-        await real(*args, **kwargs)
-
-    monkeypatch.setattr(timers, "replace", late)
-    record = await mailed(hub)
-    assert len(taken) == 1
-    assert (await records.get(record.task_id)).state == TaskState.WORKING
-    await docket.fire(f"expire:{record.task_id}")  # re-armed, with the id
-    assert (await records.get(record.task_id)).state == TaskState.WORKING
-    assert await inbox.size(key) == 1
-    [again] = await mail.take(key, token)
-    assert again["id"] == taken[0]["id"]
-
-
 async def test_firing_expiry_with_no_task_record_does_nothing(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
@@ -401,7 +434,7 @@ async def test_firing_expiry_with_no_task_record_does_nothing(
     await records._store.delete(f"task:{record.task_id}")
     await docket.fire(f"expire:{record.task_id}")
     assert await records.get(record.task_id) is None
-    assert await inbox.size(key) == 0
+    assert await inbox.size(key) == 1
 
 
 # --- Failures ---
@@ -426,7 +459,7 @@ async def test_a_failed_post_fails_the_task_with_a_fixed_text(
     assert record.state == TaskState.FAILED
     assert record.status_message == "the mail couldn't be posted; send again"
     assert "example.com" not in (record.status_message or "")
-    # The backstop stays armed: with no id it is harmless on a failed task.
+    # The timer stays armed: it finds the task failed and leaves it be.
     assert docket.cancelled == []
     assert list(docket.timers) == [f"expire:{record.task_id}"]
 
@@ -444,25 +477,6 @@ async def test_a_failed_arm_makes_no_task_and_no_message(
         await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     assert await inbox.size(key) == 0
     assert (await hub.list_tasks("alice", _query("ops/x"))).tasks == []
-
-
-async def test_a_failed_replace_fails_the_task_and_the_timer_still_ends_it(
-    hub: Hub, docket, inbox, mail, records, service, monkeypatch
-) -> None:
-    wire(docket, hub, mail)
-    key = await join(service)
-
-    def broken(*args: Any, **kwargs: Any):
-        raise ConnectionError("down")
-
-    monkeypatch.setattr(docket, "replace", broken)
-    with pytest.raises(ConnectionError):
-        await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
-    assert record.state == TaskState.FAILED
-    assert await inbox.size(key) == 1  # a take skips it: its task is terminal
-    await docket.fire(f"expire:{record.task_id}")
-    assert (await records.get(record.task_id)).state == TaskState.FAILED
 
 
 class Crash(BaseException):
@@ -488,11 +502,11 @@ async def test_a_crash_after_the_record_still_ends_by_the_expiry(
     assert await inbox.size(key) == 0
     [(armed, args)] = docket.added
     assert armed == f"expire:{record.task_id}"
-    assert args == (record.task_id, key, None)
+    assert args == (record.task_id, key)
     await docket.fire(armed)
     stored = await records.get(record.task_id)
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "never picked up: ops/x"
+    assert stored.status_message == "no answer from ops/x"
 
 
 async def test_a_crash_after_the_send_still_ends_by_the_expiry(
@@ -500,11 +514,13 @@ async def test_a_crash_after_the_send_still_ends_by_the_expiry(
 ) -> None:
     wire(docket, hub, mail)
     key = await join(service)
+    real = Inbox.send
 
-    def die(*args: Any, **kwargs: Any):
+    async def send_then_die(self: Inbox, box: str, message: Any, **kw: Any) -> str:
+        await real(self, box, message, **kw)
         raise Crash
 
-    monkeypatch.setattr(docket, "replace", die)
+    monkeypatch.setattr(Inbox, "send", send_then_die)
     with pytest.raises(Crash):
         await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
     [record] = (await hub.list_tasks("alice", _query("ops/x"))).tasks
@@ -513,21 +529,35 @@ async def test_a_crash_after_the_send_still_ends_by_the_expiry(
     await docket.fire(f"expire:{record.task_id}")
     stored = await records.get(record.task_id)
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "never picked up: ops/x"
-    # An id-less timer acks nothing: the message stays, for a take to skip.
+    assert stored.status_message == "no answer from ops/x"
+    # The expiry never removes a message: it stays for a take.
     assert await inbox.size(key) == 1
 
 
-async def test_a_posted_message_replaces_the_timer_with_its_id(
-    hub: Hub, docket, service
+async def test_the_timer_is_armed_before_the_record_and_the_send(
+    hub: Hub, docket, records, service, monkeypatch
 ) -> None:
-    key = await join(service)
-    record = await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
-    [(armed, first)] = docket.added
-    assert first == (record.task_id, key, None)
-    [(replaced, second)] = docket.replaced
-    assert replaced == armed
-    assert second[:2] == (record.task_id, key) and second[2] is not None
+    await join(service)
+    order: list[str] = []
+    real_add, real_create, real_send = docket.add, records.create, Inbox.send
+
+    def add(*args: Any, **kwargs: Any):
+        order.append("arm")
+        return real_add(*args, **kwargs)
+
+    async def create(record):
+        order.append("record")
+        return await real_create(record)
+
+    async def send(self: Inbox, box: str, message: Any, **kw: Any) -> str:
+        order.append("send")
+        return await real_send(self, box, message, **kw)
+
+    monkeypatch.setattr(docket, "add", add)
+    monkeypatch.setattr(records, "create", create)
+    monkeypatch.setattr(Inbox, "send", send)
+    await hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=0)
+    assert order == ["arm", "record", "send"]
 
 
 async def test_a_refused_send_cancels_its_armed_expiry(
@@ -696,7 +726,8 @@ async def test_a_take_gives_the_message_and_starts_the_task(
     assert isinstance(one["id"], str)
     stored = await records.get(record.task_id)
     assert stored is not None and stored.state == TaskState.WORKING
-    assert f"expire:{record.task_id}" in docket.cancelled
+    assert f"expire:{record.task_id}" in docket.timers  # taking isn't answering
+    assert docket.cancelled == []
 
 
 async def test_a_second_take_gives_nothing(hub: Hub, mail, service) -> None:
@@ -742,22 +773,25 @@ async def test_an_acked_message_does_not_come_back(
     assert await inbox.size(key) == 0
 
 
-async def test_a_take_acks_and_skips_a_message_whose_task_is_terminal(
+async def test_a_take_delivers_a_message_whose_task_is_terminal(
     hub: Hub, mail, inbox, records, service
 ) -> None:
+    # Changed: a take used to ack and skip a message whose task had ended.
     key, token = await enrol(service)
     done = await mailed(hub, "one")
     await records.update(
         done.task_id,
         lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
     )
-    assert await mail.take(key, token) == []
-    assert await inbox.size(key) == 0
+    [one] = await mail.take(key, token)
+    assert one["task_id"] == done.task_id
+    assert one["text"] == "one"
+    assert await inbox.size(key) == 1  # delivered, not acked
     stored = await records.get(done.task_id)
     assert stored is not None and stored.state == TaskState.CANCELLED
 
 
-async def test_a_take_skips_the_terminal_and_gives_the_rest(
+async def test_a_take_delivers_the_terminal_and_the_rest(
     hub: Hub, mail, inbox, records, service
 ) -> None:
     key, token = await enrol(service)
@@ -768,18 +802,21 @@ async def test_a_take_skips_the_terminal_and_gives_the_rest(
     )
     other = await hub.send("bob", SendRequest(to="ops/x", message="alive"), wait=0)
     taken = await mail.take(key, token)
-    assert [t["task_id"] for t in taken] == [other.task_id]
-    assert await inbox.size(key) == 1
+    assert sorted(t["task_id"] for t in taken) == sorted([dead.task_id, other.task_id])
+    assert (await records.get(other.task_id)).state == TaskState.WORKING
+    assert (await records.get(dead.task_id)).state == TaskState.FAILED
+    assert await inbox.size(key) == 2
 
 
-async def test_a_take_skips_a_message_whose_task_is_gone(
+async def test_a_take_delivers_a_message_whose_task_is_gone(
     hub: Hub, mail, inbox, records, service
 ) -> None:
     key, token = await enrol(service)
     record = await mailed(hub)
     await records._store.delete(f"task:{record.task_id}")
-    assert await mail.take(key, token) == []
-    assert await inbox.size(key) == 0
+    [one] = await mail.take(key, token)
+    assert one["task_id"] == record.task_id
+    assert await inbox.size(key) == 1
 
 
 async def test_a_take_waits_no_longer_than_max_wait(
@@ -793,7 +830,7 @@ async def test_a_take_waits_no_longer_than_max_wait(
 
 @pytest.fixture
 def app_short(state):
-    return state(members={"undelivered_ttl": TTL}, default_wait=0.05, max_wait=0.2)
+    return state(members={"message_ttl": TTL}, default_wait=0.05, max_wait=0.2)
 
 
 @pytest.fixture
@@ -844,33 +881,19 @@ async def test_a_take_with_bad_arguments_is_invalid_before_any_store_call(
         await mail.take(key, token, **arguments)
 
 
-async def test_a_retake_cancels_the_expiry_a_first_take_failed_to(
+async def test_a_retake_does_not_cancel_the_timer_either(
     hub: Hub, docket, mail, service, monkeypatch
 ) -> None:
+    # Changed: a retake used to retry the cancel a first take failed to make.
     wire(docket, hub, mail)
     monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
     key, token = await enrol(service)
     record = await mailed(hub)
-    timers = mail._timers
-    real = timers.cancel
-    calls = 0
-
-    async def flaky(task_id: str) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("docket down")
-        await real(task_id)
-
-    monkeypatch.setattr(timers, "cancel", flaky)
     [first] = await mail.take(key, token)
-    assert f"expire:{record.task_id}" in docket.timers  # the cancel failed
     [again] = await mail.take(key, token)
     assert again["id"] == first["id"]
-    assert calls == 2
-    assert f"expire:{record.task_id}" not in docket.timers
-    with pytest.raises(KeyError):
-        await docket.fire(f"expire:{record.task_id}")
+    assert docket.cancelled == []
+    assert f"expire:{record.task_id}" in docket.timers
 
 
 async def test_a_failure_mid_batch_loses_nothing(
@@ -904,9 +927,10 @@ async def test_a_failure_mid_batch_loses_nothing(
     assert await inbox.size(key) == 3
 
 
-async def test_skipped_messages_do_not_extend_the_wait(
+async def test_a_take_delivers_messages_whose_tasks_are_gone_at_once(
     app_short, service_short, mail_short
 ) -> None:
+    # Changed: such messages used to be skipped, and the take looked again.
     key, token = await enrol(service_short)
     inbox = await app_short.resolve(Inbox)
     for n in range(3):
@@ -917,8 +941,9 @@ async def test_skipped_messages_do_not_extend_the_wait(
     loop = asyncio.get_running_loop()
     started = loop.time()
     taken = await mail_short.take(key, token, wait=3600)
-    assert taken == []
+    assert [t["task_id"] for t in taken] == ["tsk_gone0", "tsk_gone1", "tsk_gone2"]
     assert loop.time() - started < 5
+    assert await inbox.size(key) == 3
 
 
 # --- Authorisation ---
@@ -1019,10 +1044,11 @@ async def test_a_take_and_an_expiry_end_in_one_state(
     )
     stored = await records.get(record.task_id)
     assert stored is not None
-    if stored.state == TaskState.FAILED:
-        assert stored.status_message == never_picked_up("ops/x")
-    else:
-        assert stored.state == TaskState.WORKING
+    # Either order leaves a failed task: the take's move to working loses a race
+    # to the expiry, or the expiry then fails the working task.
+    assert stored.state == TaskState.FAILED
+    assert stored.status_message == no_answer("ops/x")
+    assert await inbox.size(key) == 1
     assert not any(isinstance(r, BaseException) for r in results)
 
 

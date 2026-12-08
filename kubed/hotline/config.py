@@ -153,13 +153,20 @@ class MembersSettings(BaseModel):
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )
-    undelivered_ttl: int = Item(
+    answer_timeout: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a mail task waits for an answer before it fails; less than "
+        "hub.task_ttl.",
+        env="MEMBERS_ANSWER_TIMEOUT",
+        arg="--members-answer-timeout",
+    )
+    message_ttl: int = Item(
         43200,
         gt=0,
-        doc="Seconds a record to an unreachable member is kept; less than "
-        "hub.task_ttl.",
-        env="MEMBERS_UNDELIVERED_TTL",
-        arg="--members-undelivered-ttl",
+        doc="Seconds a message waits in a member's inbox, whatever became of its task.",
+        env="MEMBERS_MESSAGE_TTL",
+        arg="--members-message-ttl",
     )
     namespaces: list[NamespaceEntry] = Item(
         default_factory=list,
@@ -249,14 +256,15 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _undelivered_ttl_is_under_task_ttl(self) -> HotlineConfig:
-        """CFG-13: both sections are fields only on the composed config."""
+    def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-13: both sections are fields only on the composed config. A task must
+        outlive the wait for its answer."""
         members = getattr(self, "members", None)
         hub = getattr(self, "hub", None)
         if (
             members is not None
             and hub is not None
-            and members.undelivered_ttl >= hub.task_ttl
+            and hub.task_ttl <= members.answer_timeout
         ):
-            raise ValueError("members.undelivered_ttl must be less than hub.task_ttl")
+            raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
         return self

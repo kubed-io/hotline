@@ -2,8 +2,9 @@
 
 ``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by the
 member's ``member_key`` (MAIL-6), which ``Members.box_for`` hands out. A mail task
-runs no turn: it is ``submitted`` while its message waits, and a failed or an
-undelivered post ends it here.
+runs no turn: it waits ``members.answer_timeout`` for an answer and fails when none
+comes. Its message lives apart, ``members.message_ttl`` in the box, and the task's
+end never removes it.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ from kubed.mcp.tasks import Docket
 
 from ..config import HubSettings, MembersSettings, address, display
 from ..domain import (
-    TERMINAL_STATES,
     InvalidRequest,
     MemberForbidden,
     TaskRecord,
@@ -66,9 +66,9 @@ def expire_key(task_id: str) -> str:
     return f"expire:{task_id}"
 
 
-def never_picked_up(agent: str) -> str:
-    """The reason of a mail task nobody took (MAIL-5): ``agent`` is the record's."""
-    return f"never picked up: {display(*address(agent))}"
+def no_answer(agent: str) -> str:
+    """The reason of a mail task nobody answered (MAIL-5): ``agent`` is the record's."""
+    return f"no answer from {display(*address(agent))}"
 
 
 class MailTimers:
@@ -78,26 +78,14 @@ class MailTimers:
     def __init__(self, docket: Callable[[], Awaitable[Docket]]) -> None:
         self._docket = docket
 
-    async def schedule(
-        self, task_id: str, box: str, message_id: str | None, when: datetime
-    ) -> None:
+    async def schedule(self, task_id: str, box: str, when: datetime) -> None:
         """Queues ``work.expire_mail`` for ``when`` under ``expire:<task_id>``. A
         timer under the key already is kept."""
         from . import work
 
         await (await self._docket()).add(
             work.expire_mail, when=when, key=expire_key(task_id)
-        )(task_id, box, message_id)
-
-    async def replace(
-        self, task_id: str, box: str, message_id: str | None, when: datetime
-    ) -> None:
-        """Puts the timer under ``expire:<task_id>`` in place of the one there."""
-        from . import work
-
-        await (await self._docket()).replace(
-            work.expire_mail, when, expire_key(task_id)
-        )(task_id, box, message_id)
+        )(task_id, box)
 
     async def cancel(self, task_id: str) -> None:
         """Cancels the timer, best effort: one already fired finds nothing to do.
@@ -133,13 +121,13 @@ class Mail:
         return await self._members.box_for(namespace, name)
 
     def _due(self) -> datetime:
-        return datetime.now(UTC) + timedelta(seconds=self._settings.undelivered_ttl)
+        return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
 
     async def arm(self, task_id: str, box: str) -> None:
-        """Schedules ``expire:<task_id>`` before the task exists, with no message id
-        yet, so a crash at any later point is ended by it (MAIL-5): it fails a task
-        still ``submitted`` and acks nothing."""
-        await self._timers.schedule(task_id, box, None, self._due())
+        """Schedules ``expire:<task_id>`` at ``answer_timeout``, before the task
+        exists, so a crash at any later point is ended by it (MAIL-5): it fails a task
+        still unanswered and touches no message."""
+        await self._timers.schedule(task_id, box, self._due())
 
     async def disarm(self, task_id: str) -> None:
         """Cancels ``arm``'s timer when no task was made, best effort."""
@@ -153,15 +141,13 @@ class Mail:
             )
 
     async def post(self, record: TaskRecord) -> None:
-        """Puts the mail task ``record`` in its box (``arm`` came first) and
-        replaces its timer with one that carries the message's id (MAIL-3, MAIL-5).
-        The message is ``{task_id, context_id, from, text}``.
+        """Puts the mail task ``record`` in its box, living ``message_ttl`` there
+        (``arm`` came first, then the record) (MAIL-3). The message is
+        ``{task_id, context_id, from, text}``.
 
         Raises whatever the box or the queue raised. A send that fails leaves no
-        message, and its id-less timer is left armed: the caller fails the task at
-        once (``NOT_POSTED``), and the timer finds it ended. A replace that fails
-        leaves the message and the id-less timer too: the caller fails the task, and
-        a take skips the message once the task is terminal.
+        message, and its timer is left armed: the caller fails the task at once
+        (``NOT_POSTED``), and the timer finds it ended.
         """
         assert record.box is not None  # a caller posts mail tasks only
         text = "\n".join(
@@ -171,7 +157,7 @@ class Mail:
             for part in message.parts
             if isinstance(part, TextPart)
         )
-        message_id = await self._inbox.send(
+        await self._inbox.send(
             record.box,
             {
                 "task_id": record.task_id,
@@ -179,36 +165,35 @@ class Mail:
                 "from": record.caller,
                 "text": text,
             },
+            ttl=self._settings.message_ttl,
         )
-        await self._timers.replace(record.task_id, record.box, message_id, self._due())
 
-    async def expire(self, task_id: str, box: str, message_id: str | None) -> None:
-        """The ``expire:`` timer fired (MAIL-5). A task still ``submitted`` fails with
-        ``never picked up``; a taken, a finished or a missing one is left as it is.
+    async def expire(self, task_id: str, box: str) -> None:
+        """The ``expire:`` timer fired (MAIL-5): the task waited ``answer_timeout``
+        for an answer. A task still ``submitted`` or ``working`` fails with ``no
+        answer from <agent>``, by compare-and-set; a finished or a missing one is left
+        as it is.
 
-        The compare-and-set comes first, and the message leaves the box only once the
-        task is no longer waiting for it: ``submitted`` (now failed), finished or
-        missing. A task ``working`` has had its message taken and not acknowledged,
-        and that message stays for its member (MBR-4), whatever raced this timer.
+        The message is not this timer's: it lives ``message_ttl`` in the box, taken
+        or not, and nothing here acks or removes it.
         """
-        taken = False
 
         def fail(old: TaskRecord) -> TaskRecord | None:
-            nonlocal taken
-            taken = old.box == box and old.state == TaskState.WORKING
-            if old.state != TaskState.SUBMITTED or old.box != box:
+            if old.box != box or old.state not in (
+                TaskState.SUBMITTED,
+                TaskState.WORKING,
+            ):
                 return None
+            # Task 4 clears the pair key in this same update.
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
-                    "status_message": never_picked_up(old.agent),
+                    "status_message": no_answer(old.agent),
                     "pending_inputs": [],
                 }
             )
 
         await self._records.update(task_id, fail)
-        if message_id is not None and not taken:
-            await self._inbox.ack(box, [message_id])
 
     # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
 
@@ -220,10 +205,10 @@ class Mail:
         ``hub.max_wait``) when there is none.
 
         Mail a taker held for ``RETAKE_IDLE`` seconds without acknowledging comes
-        first (MBR-4). Each message starts its task (``submitted`` to ``working``,
-        its ``expire:`` timer cancelled); a message whose task is gone or ended is
-        acknowledged and skipped. The member's record is read first, so a key whose
-        record is gone takes nothing and recreates no box.
+        first (MBR-4). Every message is delivered, whatever became of its task; one
+        whose task is ``submitted`` starts it (``working``). Taking isn't answering,
+        so the ``expire:`` timer runs on. The member's record is read first, so a key
+        whose record is gone takes nothing and recreates no box.
 
         Raises:
             MemberNotFound, MemberForbidden: the key or the token, or the member
@@ -238,20 +223,14 @@ class Mail:
         await self._active(key, token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(wait, self._hub.max_wait)
-        while True:
-            # Retake before take, so a dead hook's mail isn't left behind a queue.
-            given = await self._inbox.retake(
-                key, reader=key, idle=RETAKE_IDLE, count=count
+        # Retake before take, so a dead hook's mail isn't left behind a queue.
+        given = await self._inbox.retake(key, reader=key, idle=RETAKE_IDLE, count=count)
+        if len(given) < count:
+            owed = 0 if given else max(deadline - loop.time(), 0)
+            given += await self._inbox.take(
+                key, reader=key, count=count - len(given), wait=owed
             )
-            if len(given) < count:
-                owed = 0 if given else max(deadline - loop.time(), 0)
-                given += await self._inbox.take(
-                    key, reader=key, count=count - len(given), wait=owed
-                )
-            taken = [one for one in [await self._start(key, *m) for m in given] if one]
-            if taken or not given:
-                return taken
-            # Every message was skipped: look again, within the one deadline.
+        return [await self._start(key, *m) for m in given]
 
     async def _active(self, key: str, token: str | None) -> None:
         """``Members.authorise``, and a member that has left is refused as
@@ -259,13 +238,11 @@ class Mail:
         if (await self._members.authorise(key, token)).left:
             raise MemberForbidden(LEFT)
 
-    async def _start(
-        self, key: str, message_id: str, body: Any
-    ) -> dict[str, Any] | None:
-        """The wire message for ``body`` once its task is working, or None after
-        acknowledging a message that has none to start."""
+    async def _start(self, key: str, message_id: str, body: Any) -> dict[str, Any]:
+        """The wire message for ``body``. Its task moves from ``submitted`` to
+        ``working``; one in any other state, or gone, is left as it is, and the
+        message is delivered all the same."""
         task_id = body.get("task_id") if isinstance(body, dict) else None
-        record = None
 
         def start(old: TaskRecord) -> TaskRecord | None:
             if old.box != key or old.state != TaskState.SUBMITTED:
@@ -273,13 +250,8 @@ class Mail:
             return old.model_copy(update={"state": TaskState.WORKING})
 
         if isinstance(task_id, str) and is_key_safe(task_id):
-            record = await self._records.update(task_id, start)
-        if record is None or record.box != key or record.state in TERMINAL_STATES:
-            await self._inbox.ack(key, [message_id])
-            return None
-        # Every message, not only a start: the cancel is idempotent, and a retake
-        # retries one that failed, so the expiry never acks a taken message.
-        await self._cancel_expiry(task_id)
+            await self._records.update(task_id, start)
+        body = body if isinstance(body, dict) else {}
         return {
             "id": message_id,
             "from": body.get("from"),
@@ -287,14 +259,6 @@ class Mail:
             "context_id": body.get("context_id"),
             "text": body.get("text", ""),
         }
-
-    async def _cancel_expiry(self, task_id: str) -> None:
-        try:
-            await self._timers.cancel(task_id)
-        except Exception as exc:  # noqa: BLE001 - a timer left finds the task working
-            log.warning(
-                "task %s: its expiry wasn't cancelled (%s)", task_id, type(exc).__name__
-            )
 
     async def ack(self, key: str, token: str | None, ids: list[str]) -> int:
         """Removes the messages ``ids`` from the member's own box; how many went.

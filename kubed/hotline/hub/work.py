@@ -22,11 +22,9 @@ async def turn(task_id: str, number: int, hub: Inject[Hub]) -> None:
     await hub.run_turn(task_id, number, runner=turn_key(task_id, number))
 
 
-async def expire_mail(
-    task_id: str, box: str, message_id: str | None, mail: Inject[Mail]
-) -> None:
+async def expire_mail(task_id: str, box: str, mail: Inject[Mail]) -> None:
     """A mail's ``expire:`` timer (MAIL-5, MAIL-16): ``Mail.expire``."""
-    await mail.expire(task_id, box, message_id)
+    await mail.expire(task_id, box)
 
 
 async def stop_hub(hub: Inject[Hub]) -> None:

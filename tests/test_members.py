@@ -213,7 +213,7 @@ async def test_a_configured_agents_name_is_taken(service) -> None:
 
 
 async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 60})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 60})
     service = await app.resolve(Members)
     got = await service.register(join())
     await service.heartbeat(
@@ -239,7 +239,7 @@ async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
 async def test_heartbeat_on_an_expired_record_is_not_found(
     state, members: MemberRecords
 ) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     got = await service.register(join())
@@ -313,7 +313,7 @@ async def test_leave(service, members) -> None:
 
 
 async def test_roster_is_newest_first_and_skips_expired_records(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     old = await service.register(join("old"))
     async with asyncio.timeout(ENDS):
@@ -721,7 +721,7 @@ async def test_an_explicit_configured_alias_is_refused_before_any_write(
 
 
 async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     dead = await service.register(join("dead"))
@@ -854,7 +854,7 @@ async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
 
 # -- boxes (MAIL-4, MAIL-6, MAIL-15) -------------------------------------------
 
-OPEN = {"namespaces": [{"name": "ops", "mailbox": "open"}], "undelivered_ttl": 60}
+OPEN = {"namespaces": [{"name": "ops", "mailbox": "open"}], "message_ttl": 60}
 
 
 async def test_registered_box_is_a_members_key_online_or_not(service: Members) -> None:
@@ -874,7 +874,7 @@ async def test_registered_box_is_none_without_a_member(service: Members) -> None
 
 
 async def test_open_box_gives_one_key_until_it_expires(state) -> None:
-    app = state(members={**OPEN, "undelivered_ttl": 1})
+    app = state(members={**OPEN, "message_ttl": 1})
     service = await app.resolve(Members)
     key = await service.box_for("ops", "future")
     assert key is not None and key.startswith("mbr_")
@@ -885,7 +885,7 @@ async def test_open_box_gives_one_key_until_it_expires(state) -> None:
 
 
 async def test_open_box_is_refreshed_by_each_call(state, store: Store) -> None:
-    app = state(members={**OPEN, "undelivered_ttl": 2})
+    app = state(members={**OPEN, "message_ttl": 2})
     service = await app.resolve(Members)
     key = await service.box_for("ops", "future")
     await asyncio.sleep(1.2)
@@ -1004,7 +1004,7 @@ def _name_ttls(store: Store) -> list[Any]:
 async def test_a_join_failing_after_adopting_keeps_the_open_box(
     state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = state(members={**OPEN, "undelivered_ttl": 60})
+    app = state(members={**OPEN, "message_ttl": 60})
     store = await app.resolve(Store)
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
@@ -1029,7 +1029,7 @@ async def test_a_join_failing_after_adopting_keeps_the_open_box(
 async def test_a_registration_failing_after_adopting_keeps_the_open_box(
     state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = state(members={**OPEN, "undelivered_ttl": 60})
+    app = state(members={**OPEN, "message_ttl": 60})
     store = await app.resolve(Store)
     service = await app.resolve(Members)
     key = await service.box_for("ops", "future")

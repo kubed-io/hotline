@@ -517,7 +517,7 @@ class Members:
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
         online or not. In an ``open`` namespace a well-formed name no configured
         agent holds and no member has gets a key with no record, living
-        ``undelivered_ttl`` and renewed by each call; a later join adopts it."""
+        ``message_ttl`` and renewed by each call; a later join adopts it."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return None  # no key is built from what is not a slug
         opened = any(
