@@ -28,9 +28,12 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import no_answer
+from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.fakes import FakeDocket, Scripted, wire
+from tests.mock_backends import OpenAIMock
+from tests.served import config, serving
 
 pytestmark = pytest.mark.unit
 
@@ -564,19 +567,17 @@ async def test_a_refused_send_cancels_its_armed_expiry(
     hub: Hub, docket, service
 ) -> None:
     await join(service)
-    await hub.send("alice", SendRequest(to="ops/x", message="one"), wait=0)
-    context = (await hub.list_tasks("alice", _query("ops/x"))).tasks[0].context_id
-    from kubed.hotline.domain import ContextBusy
+    from kubed.hotline.domain import ContextNotFound
 
-    with pytest.raises(ContextBusy):
+    with pytest.raises(ContextNotFound):
         await hub.send(
             "alice",
-            SendRequest(to="ops/x", message="two", context_id=context),
+            SendRequest(to="ops/x", message="two", context_id="ctx_nobody"),
             wait=0,
         )
     armed = [k for k, _ in docket.added]
-    assert len(armed) == 2
-    assert docket.cancelled == [armed[1]]
+    assert len(armed) == 1
+    assert docket.cancelled == armed
 
 
 # --- Reads write nothing ---
@@ -1115,3 +1116,338 @@ async def test_mail_timers_cancel_says_nothing_without_a_docket(app) -> None:
 
     with pytest.raises(ConnectionError):
         await MailTimers(broken).cancel("tsk_x")
+
+
+# --- Answers: a send to the sender of an open task ends that task (#15, Decided 3) ---
+
+
+def said(record) -> list[str]:
+    return [m.parts[0].text for m in record.messages if m.role == "agent"]
+
+
+async def test_an_answer_completes_the_open_task_and_posts_nothing(
+    hub: Hub, docket, inbox, records, service
+) -> None:
+    key, _ = await enrol(service)
+    other, _ = await enrol(service, "y")
+    asked = await mailed(hub, "q")
+    answer = await hub.send("ops/x", SendRequest(to="alice", message="done"), wait=0)
+    assert answer.task_id == asked.task_id
+    assert answer.state == TaskState.COMPLETED
+    assert said(answer) == ["done"]
+    assert answer.pending_inputs == []
+    assert f"expire:{asked.task_id}" in docket.cancelled
+    stored = await records.get(asked.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert await records.pair("alice", "ops/x") is None
+    # Nothing was posted for it, and no task was made for the answer.
+    assert [m["task_id"] for m in await waiting(inbox, key)] == [asked.task_id]
+    assert await inbox.size(other) == 0
+    assert [k for k, _ in docket.added] == [f"expire:{asked.task_id}"]
+
+
+async def test_an_answer_needs_no_matching_context(hub: Hub, service) -> None:
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    answer = await hub.send(
+        "ops/x",
+        SendRequest(to="alice", message="a", context_id="ctx_unrelated"),
+        wait=0,
+    )
+    assert answer.task_id == asked.task_id
+    assert answer.state == TaskState.COMPLETED
+
+
+async def test_an_answer_from_the_wrong_member_does_nothing(
+    hub: Hub, docket, records, service
+) -> None:
+    await enrol(service)
+    await enrol(service, "y")
+    asked = await mailed(hub, "q")
+    with pytest.raises(UnknownAgent):
+        await hub.send("ops/y", SendRequest(to="alice", message="mine"), wait=0)
+    stored = await records.get(asked.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+    assert said(stored) == []
+    assert docket.cancelled == []
+
+
+async def test_an_answer_to_a_backend_task_does_nothing(
+    hub: Hub, docket, records, scripted: Scripted, service
+) -> None:
+    from tests.fakes import completed
+
+    wire(docket, hub)
+    scripted.results = [completed("hi")]
+    backend = await hub.send("alice", SendRequest(to="assistant", message="x"), wait=5)
+    # Even a pair that names it is no mail: it is left as it is.
+    await records.claim_pair("alice", "ops/x", backend.task_id)
+    with pytest.raises(UnknownAgent):
+        await hub.send("ops/x", SendRequest(to="alice", message="mine"), wait=0)
+    stored = await records.get(backend.task_id)
+    assert stored is not None and stored.version == backend.version
+
+
+async def test_a_send_with_nothing_open_to_a_non_agent_is_unknown(
+    hub: Hub, service
+) -> None:
+    await enrol(service)
+    with pytest.raises(UnknownAgent):
+        await hub.send("ops/x", SendRequest(to="alice", message="hello"), wait=0)
+
+
+async def test_a_by_the_way_send_with_nothing_open_is_a_new_message(
+    hub: Hub, inbox, service
+) -> None:
+    x, _ = await enrol(service)
+    await enrol(service, "y")
+    first = await hub.send("ops/x", SendRequest(to="ops/y", message="q"), wait=0)
+    answer = await hub.send("ops/y", SendRequest(to="ops/x", message="a"), wait=0)
+    assert answer.task_id == first.task_id and answer.state == TaskState.COMPLETED
+    btw = await hub.send("ops/y", SendRequest(to="ops/x", message="btw"), wait=0)
+    assert btw.task_id != first.task_id
+    assert btw.state == TaskState.SUBMITTED
+    assert btw.box == x
+    assert [m["text"] for m in await waiting(inbox, x)] == ["btw"]
+
+
+async def test_a_self_asserted_caller_answers_like_a_member(hub: Hub, service) -> None:
+    # No member headers: the caller is whatever it says it is (Dr K accepts it).
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    answer = await hub.send("ops/x", SendRequest(to="alice", message="ok"), wait=0)
+    assert (answer.task_id, answer.state) == (asked.task_id, TaskState.COMPLETED)
+
+
+async def test_a_bare_name_answers_as_default_namespace(hub: Hub, service) -> None:
+    await enrol(service, "z", "default")
+    asked = await mailed(hub, "q", "z")
+    answer = await hub.send("default/z", SendRequest(to="alice", message="ok"), wait=0)
+    assert answer.task_id == asked.task_id
+
+
+# --- Supersede (#15, Decided 4) ---
+
+
+async def test_a_new_send_supersedes_the_open_one_and_keeps_its_message(
+    hub: Hub, docket, inbox, records, service
+) -> None:
+    key, _ = await enrol(service)
+    old = await mailed(hub, "first")
+    new = await mailed(hub, "second")
+    assert new.task_id != old.task_id and new.state == TaskState.SUBMITTED
+    ended = await records.get(old.task_id)
+    assert ended is not None
+    assert ended.state == TaskState.CANCELLED
+    assert ended.status_message == "superseded by a newer message"
+    assert f"expire:{old.task_id}" in docket.cancelled
+    assert await records.pair("alice", "ops/x") == new.task_id
+    assert [m["text"] for m in await waiting(inbox, key)] == ["first", "second"]
+
+
+async def test_a_supersede_settles_the_context_for_the_new_send(
+    hub: Hub, records, service
+) -> None:
+    await enrol(service)
+    old = await mailed(hub, "first")
+    new = await hub.send(
+        "alice",
+        SendRequest(to="ops/x", message="second", context_id=old.context_id),
+        wait=0,
+    )
+    assert new.context_id == old.context_id
+    ended = await records.get(old.task_id)
+    assert ended is not None and ended.state == TaskState.CANCELLED
+
+
+async def test_a_send_that_answers_never_also_supersedes(
+    hub: Hub, records, service
+) -> None:
+    await enrol(service)
+    await enrol(service, "y")
+    mine = await hub.send("ops/x", SendRequest(to="ops/y", message="q"), wait=0)
+    theirs = await hub.send("ops/y", SendRequest(to="ops/x", message="q2"), wait=0)
+    assert theirs.task_id == mine.task_id
+    assert theirs.state == TaskState.COMPLETED
+    assert await records.pair("ops/y", "ops/x") is None
+
+
+async def test_a_redelivered_send_does_not_supersede_itself(
+    hub: Hub, records, service
+) -> None:
+    await enrol(service)
+    request = SendRequest(to="ops/x", message="once")
+    first = await hub.accept("alice", request, task_id="tsk_aa")
+    again = await hub.accept("alice", request, task_id="tsk_aa")
+    assert again.record.task_id == first.record.task_id
+    stored = await records.get("tsk_aa")
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+
+
+async def test_a_cancel_clears_the_pair(hub: Hub, records, service) -> None:
+    await enrol(service)
+    asked = await mailed(hub)
+    assert await records.pair("alice", "ops/x") == asked.task_id
+    await hub.cancel("alice", asked.task_id)
+    assert await records.pair("alice", "ops/x") is None
+
+
+async def test_an_expiry_clears_the_pair(
+    hub: Hub, docket, mail, records, service
+) -> None:
+    wire(docket, hub, mail)
+    await enrol(service)
+    asked = await mailed(hub)
+    await docket.fire(f"expire:{asked.task_id}")
+    assert await records.pair("alice", "ops/x") is None
+
+
+# --- Answers shown to the sender ---
+
+
+async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
+    app, hub: Hub, service
+) -> None:
+    await enrol(service)
+    sent = await app.server.call_tool(
+        "send_message", {"to": "ops/x", "message": "q", "wait_seconds": 0.05}
+    )
+    task_id = sent.structured_content["task_id"]
+    await hub.send("ops/x", SendRequest(to="anonymous", message="the answer"), wait=0)
+    result = await app.server.call_tool("get_task", {"task_id": task_id})
+    assert result.structured_content["state"] == "completed"
+    assert result.structured_content["reply"] == "the answer"
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
+        message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "q2"}]}
+        a2a = await rpc(
+            http,
+            "SendMessage",
+            {"message": message, "configuration": {"returnImmediately": True}},
+            path="/agents/ops/x/a2a",
+        )
+        a2a_id = a2a.json()["result"]["task"]["id"]
+        await hub.send("ops/x", SendRequest(to="a2a", message="a2a answer"), wait=0)
+        got = await rpc(http, "GetTask", {"id": a2a_id}, path="/agents/ops/x/a2a")
+    task = got.json()["result"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert "a2a answer" in str(task)
+
+
+async def test_an_answer_wakes_a_waiting_sender(hub: Hub, records, service) -> None:
+    await enrol(service)
+    waiter = asyncio.ensure_future(
+        hub.send("alice", SendRequest(to="ops/x", message="hi"), wait=ENDS)
+    )
+    async with asyncio.timeout(ENDS):
+        while not await records.pair("alice", "ops/x"):
+            await asyncio.sleep(0.001)
+    await hub.send("ops/x", SendRequest(to="alice", message="ok"), wait=0)
+    async with asyncio.timeout(ENDS):
+        record = await waiter
+    assert record.state == TaskState.COMPLETED
+
+
+async def test_an_a2a_sender_waits_for_the_members_answer(engine) -> None:
+    app = create_app(config(engine) | {"members": {"message_ttl": TTL}})
+    service = await app.resolve(Members)
+    mail = await app.resolve(Mail)
+    hub = await app.resolve(Hub)
+    key, token = await enrol(service)
+    async with serving(app, OpenAIMock()) as served:
+        sent = asyncio.ensure_future(
+            rpc(
+                served.http,
+                "SendMessage",
+                {
+                    "message": {
+                        "messageId": "m1",
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "ping"}],
+                    }
+                },
+                path="/agents/ops/x/a2a",
+            )
+        )
+        async with asyncio.timeout(ENDS):
+            while not (taken := await mail.take(key, token)):
+                await asyncio.sleep(0.001)
+        [one] = taken
+        assert one["text"] == "ping"
+        await mail.ack(key, token, [one["id"]])
+        await hub.send("ops/x", SendRequest(to="a2a", message="pong"), wait=0)
+        async with asyncio.timeout(ENDS):
+            answer = await sent
+    task = answer.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert "pong" in str(task)
+
+
+# --- Races ---
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_answers_race_to_one_completion(
+    hub: Hub, records, service, racy, round_
+) -> None:
+    await enrol(service)
+    asked = await mailed(hub)
+    results = await asyncio.gather(
+        hub.send("ops/x", SendRequest(to="alice", message="a"), wait=0),
+        hub.send("ops/x", SendRequest(to="alice", message="b"), wait=0),
+        return_exceptions=True,
+    )
+    stored = await records.get(asked.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert len(said(stored)) == 1
+    # The loser found nothing open: alice is no agent, so it is unknown.
+    assert sorted(type(r).__name__ for r in results) == ["TaskRecord", "UnknownAgent"]
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_a_take_an_answer_and_an_expiry_end_in_one_state(
+    hub: Hub, docket, mail, records, service, racy, round_
+) -> None:
+    wire(docket, hub, mail)
+    key, token = await enrol(service)
+    asked = await mailed(hub)
+    results = await asyncio.gather(
+        mail.take(key, token),
+        hub.send("ops/x", SendRequest(to="alice", message="r"), wait=0),
+        docket.fire(f"expire:{asked.task_id}"),
+        return_exceptions=True,
+    )
+    stored = await records.get(asked.task_id)
+    assert stored is not None
+    assert stored.state in (TaskState.COMPLETED, TaskState.FAILED)
+    if stored.state == TaskState.COMPLETED:
+        assert said(stored) == ["r"]
+        assert stored.status_message is None
+    else:
+        assert said(stored) == []
+        assert isinstance(results[1], UnknownAgent)
+    assert not isinstance(results[0], BaseException)
+    assert results[2] is None
+    assert await records.pair("alice", "ops/x") is None
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_an_answer_and_a_supersede_end_in_one_state(
+    hub: Hub, records, service, racy, round_
+) -> None:
+    await enrol(service)
+    old = await mailed(hub, "first")
+    results = await asyncio.gather(
+        hub.send("ops/x", SendRequest(to="alice", message="ans"), wait=0),
+        mailed(hub, "second"),
+        return_exceptions=True,
+    )
+    stored = await records.get(old.task_id)
+    assert stored is not None
+    assert stored.state in (TaskState.COMPLETED, TaskState.CANCELLED)
+    if stored.state == TaskState.COMPLETED:
+        assert said(stored) == ["ans"]
+    else:
+        assert said(stored) == []
+        assert stored.status_message == "superseded by a newer message"
+    assert not any(isinstance(r, BaseException) for r in results[1:])

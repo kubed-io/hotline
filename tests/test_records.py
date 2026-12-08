@@ -652,14 +652,19 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.entrypoints import Implementations
     from kubed.mcp.store import Engine
 
-    from kubed.hotline.config import HubSettings
+    from kubed.hotline.config import HubSettings, MembersSettings
     from kubed.hotline.hub import TaskRecords
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
     async with Bus(shared, prefix=engine["store"]["prefix"]) as bus:
         pass
-    records = TaskRecords(store, bus, await app.resolve(HubSettings))
+    records = TaskRecords(
+        store,
+        bus,
+        await app.resolve(HubSettings),
+        await app.resolve(MembersSettings),
+    )
     t = task()
     await records.create(t)
     async with asyncio.timeout(ENDS):

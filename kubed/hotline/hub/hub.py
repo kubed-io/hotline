@@ -63,6 +63,7 @@ from ..domain import (
     TaskState,
     TaskTerminal,
     TextPart,
+    UnknownAgent,
     WatchStopped,
     new_id,
     utc_now,
@@ -87,12 +88,16 @@ _BUSY_STATES = frozenset(
     {TaskState.SUBMITTED, TaskState.WORKING, TaskState.INPUT_REQUIRED}
 )
 
+# The states of a mail task nobody has answered, taken or not.
+_UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
 CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 NOT_POSTED = "the mail couldn't be posted; send again"
+SUPERSEDED = "superseded by a newer message"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -304,14 +309,37 @@ class Hub:
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
         """
-        card = await self.directory.require(request.to, scope=scope)
+        message_id = message_id_for(task_id)
+        # A send to the sender of an open mail task answers it, before anything else:
+        # the sender needn't be an agent at all. A configured agent never sent mail,
+        # so a send to one asks the store nothing for it.
+        answers = (
+            request.task_id is None
+            and request.decision is None
+            and bool(request.message)
+        )
+        try:
+            card = await self.directory.require(request.to, scope=scope)
+        except UnknownAgent:
+            if answers:
+                answered = await self._answered(
+                    caller, request.to, request.message or "", message_id
+                )
+                if answered is not None:
+                    return answered
+            raise
+        if answers and card.kind == "member":
+            answered = await self._answered(
+                caller, request.to, request.message or "", message_id
+            )
+            if answered is not None:
+                return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.decision is not None and request.task_id is None:
             raise InvalidRequest.worded(DECISION_NEEDS_TASK)
-        message_id = message_id_for(task_id)
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
         box = None
@@ -324,8 +352,11 @@ class Hub:
                 caller, agent, shown, request, message_id, task_id
             )
             return opened
-        # The expiry first, so every later crash is ended by it (MAIL-5).
         new = task_id or new_id("tsk")
+        # A new message ends the open one to the same member, before the conversation
+        # is claimed (the redelivery of this very task is not an older one).
+        await self._supersede(caller, agent, keep=new)
+        # The expiry first, so every later crash is ended by it (MAIL-5).
         await self._mail.arm(new, box)
         try:
             opened, fresh = await self._open(
@@ -354,6 +385,11 @@ class Hub:
         fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
         else would end a task that holds its conversation."""
         try:
+            displaced = await self._records.claim_pair(
+                record.caller, record.agent, record.task_id
+            )
+            if displaced is not None:  # another send to it got in since ``accept``
+                await self._end_superseded(record.caller, record.agent, displaced)
             await self._mail.post(record)
         except Exception:
             await self._end_unrun(
@@ -363,6 +399,85 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
+
+    async def _answered(
+        self, caller: str, to: str, text: str, message_id: str
+    ) -> Accepted | None:
+        """The open mail task from ``to`` to ``caller``, completed with ``text`` as
+        its answer, or None when there is none. Compare-and-set: of two answers one
+        wins and the other finds nothing open. Nothing is posted and no task is made.
+        Only mail is ever answered: a backend's task is left as it is."""
+        sender, asker = canonical(caller), canonical(to)
+        held = await self._records.pair(asker, sender)
+        if held is None or not is_key_safe(held):
+            return None
+        wrote = False
+
+        def complete(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = (
+                old.box is not None
+                and canonical(old.caller) == asker
+                and canonical(old.agent) == sender
+                and old.state in _UNANSWERED
+            )
+            if not wrote:
+                return None
+            answer = Message(
+                message_id=message_id,
+                role="agent",
+                parts=[TextPart(text=text)],
+                created_at=utc_now(),
+            )
+            done = finished(
+                old, TurnResult(state=TaskState.COMPLETED, message=answer), None
+            )
+            return done.model_copy(update={"pending_inputs": []})
+
+        record = await self._records.update(held, complete)
+        if record is None or not wrote:
+            await self._records.release_pair(asker, sender, held)  # a stale pair
+            return None
+        await self._mail.disarm(held)
+        return Accepted(record, 1)
+
+    async def _supersede(self, caller: str, agent: str, *, keep: str) -> None:
+        """Ends the open mail task from ``caller`` to ``agent`` as superseded, unless
+        it is ``keep``, the task being sent."""
+        held = await self._records.pair(caller, agent)
+        if held is not None and held != keep:
+            await self._end_superseded(caller, agent, held)
+
+    async def _end_superseded(self, caller: str, agent: str, task_id: str) -> None:
+        """Cancels ``task_id`` with ``SUPERSEDED`` while it is an unanswered mail task
+        from ``caller`` to ``agent``; its message stays in the box. Its timer is
+        cancelled and its pair cleared (a task that has ended cleared it already)."""
+        if not is_key_safe(task_id):
+            return
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = (
+                old.box is not None
+                and canonical(old.caller) == canonical(caller)
+                and canonical(old.agent) == canonical(agent)
+                and old.state in _UNANSWERED
+            )
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.CANCELLED,
+                    "status_message": SUPERSEDED,
+                    "pending_inputs": [],
+                }
+            )
+
+        await self._records.update(task_id, end)
+        await self._records.release_pair(caller, agent, task_id)
+        if wrote:
+            await self._mail.disarm(task_id)
 
     async def _answer(
         self, caller: str, agent: str, request: SendRequest, message_id: str

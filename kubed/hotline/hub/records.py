@@ -17,7 +17,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from ..backends.base import TurnResult
-from ..config import HubSettings, canonical
+from ..config import HubSettings, MembersSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -37,6 +37,10 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 # How many entries an index keeps (STA-1).
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
+
+# Seconds a pair key outlives ``members.answer_timeout``, so a crash can't leave it
+# for good while the timer, which ends the task and clears it, has room to fire.
+PAIR_MARGIN = 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -80,6 +84,11 @@ def task_key(task_id: str) -> str:
 
 def context_key(caller: str, agent: str, context_id: str) -> str:
     return f"ctx:{caller}:{agent}:{context_id}"
+
+
+def pair_key(caller: str, agent: str) -> str:
+    """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
+    return f"pair:{canonical(caller)}:{canonical(agent)}"
 
 
 def caller_index_key(caller: str) -> str:
@@ -131,10 +140,17 @@ class TaskRecords:
     Task writes notify, and only ``update`` raises ``version``: ``create`` keeps the
     version it is given (STA-2, STA-5). No method lists keys (STA-4)."""
 
-    def __init__(self, store: Store, bus: Bus, settings: HubSettings) -> None:
+    def __init__(
+        self,
+        store: Store,
+        bus: Bus,
+        settings: HubSettings,
+        members: MembersSettings,
+    ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
+        self._members = members
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -220,7 +236,49 @@ class TaskRecords:
         result = await self._store.update(
             task_key(task_id), write, ttl=self._settings.task_ttl, notify=True
         )
-        return None if result is None else seen[0]
+        if result is None:
+            return None
+        new = seen[0]
+        # A mail task that ends frees its pair, whoever ended it: an answer, a
+        # supersede, the timer, a cancel. Idempotent, and a pair held by another
+        # task is left alone.
+        if new.box is not None and new.state in TERMINAL_STATES:
+            await self.release_pair(new.caller, new.agent, new.task_id)
+        return new
+
+    async def pair(self, caller: str, agent: str) -> str | None:
+        """The id of the open mail task from ``caller`` to ``agent``, if one is
+        named. The task may have ended: the caller checks its state."""
+        value = await self._store.get(pair_key(caller, agent))
+        return value if isinstance(value, str) else None
+
+    async def claim_pair(self, caller: str, agent: str, task_id: str) -> str | None:
+        """Makes ``task_id`` the open mail task from ``caller`` to ``agent``, by
+        compare-and-set. Returns the other task it displaced, which the caller
+        ends, or None."""
+        displaced: list[str] = []
+
+        def write(old: Any) -> Any:
+            displaced.clear()
+            if isinstance(old, str) and old != task_id:
+                displaced.append(old)
+            return task_id
+
+        await self._store.update(
+            pair_key(caller, agent),
+            write,
+            create=True,
+            ttl=self._members.answer_timeout + PAIR_MARGIN,
+        )
+        return displaced[0] if displaced else None
+
+    async def release_pair(self, caller: str, agent: str, task_id: str) -> None:
+        """Clears the pair, only while it still names ``task_id``."""
+
+        def clear(old: Any) -> Any:
+            return Store.DELETE if old == task_id else Store.KEEP
+
+        await self._store.update(pair_key(caller, agent), clear)
 
     async def wait(
         self, task_id: str, *, after: int, timeout: float
