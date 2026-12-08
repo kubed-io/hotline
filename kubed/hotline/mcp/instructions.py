@@ -9,15 +9,22 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from ..caller import Caller, caller_of
+from ..caller import Caller, caller_of, member_of
 from ..domain import InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
 
 
-def _directory(caller: Caller) -> str:
+def _who(caller: Caller, named: bool) -> str:
+    """Who the caller is, said only when nothing resolves it later: a connection with
+    member headers is a member, whom a tool call resolves (the handshake can't), so
+    it is told nothing rather than something wrong."""
+    return f" You are '{caller.agent}'." if named else ""
+
+
+def _directory(caller: Caller, named: bool = True) -> str:
     return (
-        f"Hotline lets you message other agents. You are '{caller.agent}'.\n"
+        f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Call list_agents to see who you can reach, then "
         "send_message(to=<name>, message=...): the agent's reply comes back in the "
         "result.\n"
@@ -31,9 +38,9 @@ def _directory(caller: Caller) -> str:
     )
 
 
-def _agents(caller: Caller) -> str:
+def _agents(caller: Caller, named: bool = True) -> str:
     return (
-        f"Hotline lets you message other agents. You are '{caller.agent}'.\n"
+        f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Each tool except get_task sends to one agent.\n"
         "- context_id: pass the one a reply returned to continue that conversation; "
         "omit it to start a new one.\n"
@@ -45,12 +52,12 @@ def _agents(caller: Caller) -> str:
     )
 
 
-def _off(caller: Caller) -> str:
+def _off(caller: Caller, named: bool = True) -> str:
     return OFF
 
 
 # The instructions for each ``Hotline-Tools`` mode, each under 800 characters.
-INSTRUCTIONS: dict[str, Callable[[Caller], str]] = {
+INSTRUCTIONS: dict[str, Callable[..., str]] = {
     "directory": _directory,
     "agents": _agents,
     "off": _off,
@@ -65,4 +72,7 @@ def instructions(_delivery: Any) -> str | None:
         caller = caller_of()
     except InvalidRequest:
         return None
-    return INSTRUCTIONS[caller.tools](caller)
+    # No middleware hook has run in a handshake, so a member's address isn't known
+    # here: a connection with a key or a token is not named, whoever it claims to be.
+    named = member_of() == (None, None)
+    return INSTRUCTIONS[caller.tools](caller, named)

@@ -33,6 +33,10 @@ MEMBER_TOKEN = "hotline-member-token"
 # The member address ``HotlineVisibility`` resolved on the live request from the key
 # and token, and wrote on every MCP call (a worker's snapshot too): never the token.
 CARRIED_MEMBER = "hotline-carried-member"
+# Where ``HotlineVisibility`` notes, on the live request's ASGI scope, the member it
+# resolved. A scope is the server's own: a client's header can't write it, which is why
+# ``caller_of`` reads the member from here and never from the client's headers.
+BOUND_MEMBER = "hotline.member"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
@@ -102,6 +106,10 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     never quoted. On a worker the agent, the tools mode and the selection are the ones
     the carry snapshotted (the query is lost there); on a live request
     ``hotline-carried-*`` is ignored. Off HTTP every value is its default.
+
+    A member's address is the caller only where it was resolved from a key and a token:
+    on a worker from the carry, on a live call from what ``HotlineVisibility`` bound to
+    it. Never from a raw ``Hotline-Carried-Member`` header, which is the client's own.
     """
     from kubed.mcp.request import request_values
 
@@ -120,10 +128,14 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     agent = _agent(agent, default)
     if request is None:
         # A member's own address, resolved from its key and token by
-        # ``HotlineVisibility`` on every MCP call, which also strips whatever the
-        # client sent under this name. Only the current MCP call reads it: a route's
-        # request is the client's, and its header is never trusted.
-        agent = _read({}, headers, (CARRIED_MEMBER, "")) or agent
+        # ``HotlineVisibility`` on every MCP call. On a worker it is in the carry,
+        # whose snapshot that middleware wrote; on a live call it is what the
+        # middleware bound, and none where no hook ran (the handshake): the client's
+        # own header there is never trusted. A route's request is the client's too.
+        found = (
+            _read({}, headers, (CARRIED_MEMBER, "")) if on_worker() else bound_member()
+        )
+        agent = found or agent
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -136,6 +148,18 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tools=tools,  # type: ignore[arg-type]
         agents=Selection.parse(agents),
     )
+
+
+def bound_member() -> str | None:
+    """The member address ``HotlineVisibility`` bound to the live MCP call, or None:
+    no member, no hook yet (the handshake), or no live request."""
+    from kubed.mcp.request import get_http_request
+
+    try:
+        found = get_http_request().scope.get(BOUND_MEMBER)
+    except RuntimeError:  # no live HTTP request
+        return None
+    return found if isinstance(found, str) and found else None
 
 
 def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
