@@ -24,6 +24,7 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
+from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Directory, Hub, MemberRecords, Members, TaskRecords
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
@@ -486,3 +487,105 @@ async def test_card_require_and_select_are_per_tenant(directory, service) -> Non
         await directory.card("personal", "ops/w")
     tools = await directory.select("personal", Selection.parse(None))
     assert [t.tool for t in tools] == ["assistant", "reviewer"]
+
+
+# --- GET /agents takes the selection (HTTP-2, MCP-23) ---
+
+
+async def listed(client, query: str = "", **kw) -> list[str]:
+    response = await client.get(f"/agents?{query}", **kw)
+    assert response.status_code == 200, response.text
+    return [f"{a['namespace']}/{a['name']}" for a in response.json()["agents"]]
+
+
+async def test_get_agents_takes_a_selection(client, service) -> None:
+    await join(service, "cluster-a", "ops")
+    await join(service, "cluster-b", "dev")
+    await join(service, "other", "ops")
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="ops", name="party", labels={"team": "party"}),
+    )
+    assert sorted(await listed(client, "agents=*/cluster-*")) == [
+        "dev/cluster-b",
+        "ops/cluster-a",
+    ]
+    assert await listed(client, "agents=label:team=party") == ["ops/party"]
+
+
+async def test_get_agents_repeats_are_or(client, service) -> None:
+    await join(service)
+    assert sorted(await listed(client, "agents=assistant&agents=ops/x")) == [
+        "default/assistant",
+        "ops/x",
+    ]
+
+
+async def test_get_agents_reads_the_header_first(client, service) -> None:
+    await join(service)
+    found = await listed(
+        client, "agents=assistant", headers={"Hotline-Agents": "ops/x"}
+    )
+    assert found == ["ops/x"]
+
+
+async def test_get_agents_ands_label_with_the_selection(client, service) -> None:
+    await join(service, "a", "ops")
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="ops", name="b", labels={"team": "party"}),
+    )
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="dev", name="c", labels={"team": "party"}),
+    )
+    assert sorted(await listed(client, "agents=*/*&label=team=party")) == [
+        "dev/c",
+        "ops/b",
+    ]
+    assert await listed(client, "agents=*/*&label=team=party&namespace=dev") == [
+        "dev/c"
+    ]
+    assert await listed(client, "agents=*/*&label=team=party&status=offline") == []
+
+
+async def test_get_agents_decodes_a_label_value(client, service) -> None:
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="ops", name="t", labels={"topic": "a,b"}),
+    )
+    assert await listed(client, "agents=label:topic=a%252Cb") == ["ops/t"]
+    found = await listed(client, headers={"Hotline-Agents": "label:topic=a%2Cb"})
+    assert found == ["ops/t"]
+
+
+@pytest.mark.parametrize(
+    ("query", "detail"),
+    [
+        ("agents=Bad", "Hotline-Agents item 1 'Bad' " + SHAPE),
+        ("agents=x=assistant,ops/x", None),
+        ("agents=label:k=%25zz", None),
+    ],
+)
+async def test_a_bad_selection_is_a_400_with_mcp_23s_text(
+    client, service, query, detail
+) -> None:
+    await join(service)
+    response = await client.get(f"/agents?{query}")
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    if detail:
+        assert body["detail"] == detail
+    else:
+        assert body["detail"].startswith("Hotline-Agents")
+
+
+async def test_get_agents_selection_is_the_tenants(client, service) -> None:
+    await service.register("work", Registration(namespace="ops", name="w"))
+    await service.register("personal", Registration(namespace="ops", name="p"))
+    assert sorted(await listed(client, "agents=*/*&tenant=work")) == [
+        "default/assistant",
+        "default/reviewer",
+        "ops/w",
+    ]
