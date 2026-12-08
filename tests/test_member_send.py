@@ -17,6 +17,7 @@ from kubed.hotline.caller import (
     carried,
 )
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     MemberForbidden,
     MemberNotFound,
     Registration,
@@ -40,7 +41,9 @@ def app(state):
 
 async def join(app, name: str = "x") -> Any:
     members = await app.resolve(Members)
-    return await members.register(Registration(namespace="ops", name=name))
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name=name)
+    )
 
 
 def creds(joined: Any, **more: str) -> dict[str, str]:
@@ -72,18 +75,21 @@ async def every_caller(app) -> list[str]:
 async def test_identify_gives_the_address_and_refuses_the_rest(app) -> None:
     members = await app.resolve(Members)
     joined = await join(app)
-    assert await members.identify(joined.member_key, joined.member_token) == "ops/x"
+    assert (
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
+        == "ops/x"
+    )
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, "wrong")
+        await members.identify(DEFAULT_TENANT, joined.member_key, "wrong")
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, None)
+        await members.identify(DEFAULT_TENANT, joined.member_key, None)
     with pytest.raises(MemberNotFound):
-        await members.identify("not-a-key", joined.member_token)
+        await members.identify(DEFAULT_TENANT, "not-a-key", joined.member_token)
     with pytest.raises(MemberNotFound):
-        await members.identify(None, joined.member_token)
-    await members.leave(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, None, joined.member_token)
+    await members.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     with pytest.raises(MemberForbidden, match=LEFT):
-        await members.identify(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
 
 
 # A plain call.
@@ -126,7 +132,7 @@ async def test_a_bad_member_is_refused_and_no_task_is_made(app, fault: str) -> N
         expect = "no such member"
     else:
         members = await app.resolve(Members)
-        await members.leave(sender.member_key, sender.member_token)
+        await members.leave(DEFAULT_TENANT, sender.member_key, sender.member_token)
         expect = LEFT
     async with over_http(app, headers) as client:
         with pytest.raises(ToolError) as refused:

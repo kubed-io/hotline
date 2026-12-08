@@ -23,7 +23,6 @@ from kubed.mcp.store import StoreConflict
 from ..backends import BackendRegistry
 from ..config import MembersSettings
 from ..domain import (
-    DEFAULT_TENANT,
     Heartbeat,
     InvalidRequest,
     Joined,
@@ -92,7 +91,7 @@ class Members:
 
     # -- register and join --------------------------------------------------
 
-    async def register(self, reg: Registration) -> Joined:
+    async def register(self, tenant: str, reg: Registration) -> Joined:
         """A join without a ``member_id``, a session registering itself with one."""
         token = new_token()
         once = self._join_once if reg.member_id is None else self._register_once
@@ -106,7 +105,7 @@ class Members:
             try:
                 if "rename" in memo:
                     return await self._finish_rename(memo, token)
-                got = await once(reg, token, hash_token(token), memo)
+                got = await once(tenant, reg, token, hash_token(token), memo)
             except StoreConflict as lost:
                 conflict = lost
                 continue
@@ -114,29 +113,24 @@ class Members:
                 return got
         raise conflict or StoreConflict("the directory is busy; try again")
 
-    def _configured(self, namespace: str, name: str) -> bool:
+    def _configured(self, tenant: str, namespace: str, name: str) -> bool:
         return any(
-            a.namespace == namespace and a.name == name for a in self._backends.agents
+            a.namespace == namespace and a.name == name
+            for a in self._backends.agents_in(tenant)
         )
 
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
         """Where a presence starts: #16's wake and ``lapse:`` timer hang here
         (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
         await self._records.set_presence(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            record.member_key,
-            record.token_hash,
-            ttl,
-            takeover=True,
+            record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
-        await self._records.index(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            record.member_key,
-        )
+        await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
 
     async def _update_if(
         self,
+        tenant: str,
         key: str,
         allowed: Callable[[MemberRecord], bool],
         change: Callable[[MemberRecord], MemberRecord],
@@ -151,19 +145,20 @@ class Members:
             applied.append(allowed(old))
             return change(old) if applied[0] else None
 
-        record = await self._records.update(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-            run,
-        )
+        record = await self._records.update(tenant, key, run)
         return record, bool(applied and applied[0])
 
     async def _join_once(
-        self, reg: Registration, token: str, token_hash: str, memo: Any = None
+        self,
+        tenant: str,
+        reg: Registration,
+        token: str,
+        token_hash: str,
+        memo: Any = None,
     ) -> Joined | None:
         namespace, name = reg.namespace, reg.name
         assert name is not None  # a join's name is required by Registration
-        if self._configured(namespace, name):
+        if self._configured(tenant, namespace, name):
             raise NameTaken("that name belongs to a configured agent")
 
         def replace(old: MemberRecord) -> MemberRecord:
@@ -182,23 +177,15 @@ class Members:
                 }
             )
 
-        holder_key = await self._records.key_of(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            namespace,
-            name,
-        )
+        holder_key = await self._records.key_of(tenant, namespace, name)
         holder = (
-            None
-            if holder_key is None
-            else await self._records.get(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                holder_key,
-            )
+            None if holder_key is None else await self._records.get(tenant, holder_key)
         )
         if holder is not None:
             # A live holder: no candidate is made, so nothing is left behind. It is
             # only taken over while it still has the name this pass read.
             updated, applied = await self._update_if(
+                tenant,
                 holder.member_key,
                 lambda old: old.namespace == namespace and old.name == name,
                 replace,
@@ -207,9 +194,7 @@ class Members:
                 return None  # it expired or was renamed under us: look again
             if holder.member_id is not None:
                 await self._records.release_member_id(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    holder.member_id,
-                    holder.member_key,
+                    tenant, holder.member_id, holder.member_key
                 )
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
@@ -219,7 +204,7 @@ class Members:
         key = holder_key if holder_key is not None else new_id("mbr")
         now = utc_now()
         candidate = MemberRecord(
-            tenant=DEFAULT_TENANT,  # TENANT-TODO(task 3)
+            tenant=tenant,
             member_key=key,
             namespace=namespace,
             name=name,
@@ -238,45 +223,19 @@ class Members:
         else:
             await self._records.write(candidate)  # before the claim
         try:
-            won = (
-                await self._records.claim_name(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    name,
-                    key,
-                )
-                == key
-            )
+            won = await self._records.claim_name(tenant, namespace, name, key) == key
         except Exception:
-            await self._records.discard(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                key,
-                token_hash,
-            )
+            await self._records.discard(tenant, key, token_hash)
             if adopting:
-                await self._records.revert_open(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    name,
-                    key,
-                )
+                await self._records.revert_open(tenant, namespace, name, key)
             raise
         if won:
             await self._begin(candidate, self._settings.join_ttl)
             return _joined_of(candidate, token)
         # Lost the race: the winner's record is live (it was written first).
-        await self._records.discard(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-            token_hash,
-        )
+        await self._records.discard(tenant, key, token_hash)
         if adopting:
-            await self._records.revert_open(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                namespace,
-                name,
-                key,
-            )
+            await self._records.revert_open(tenant, namespace, name, key)
         return None
 
     def _derived(self, reg: Registration, key: str) -> Iterator[str]:
@@ -295,6 +254,7 @@ class Members:
 
     async def _register_once(
         self,
+        tenant: str,
         reg: Registration,
         token: str,
         token_hash: str,
@@ -303,30 +263,16 @@ class Members:
         member_id = reg.member_id
         assert member_id is not None and reg.harness is not None
         namespace = reg.namespace
-        if reg.alias is not None and self._configured(namespace, reg.alias):
+        if reg.alias is not None and self._configured(tenant, namespace, reg.alias):
             raise NameTaken("that name belongs to a configured agent")
-        held = await self._records.key_of_member_id(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            member_id,
-        )
-        old = (
-            None
-            if held is None
-            else await self._records.get(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                held,
-            )
-        )
+        held = await self._records.key_of_member_id(tenant, member_id)
+        old = None if held is None else await self._records.get(tenant, held)
         if old is not None and old.joined:
             if old.member_id == member_id:
                 # A joined member keeps its name and its token (MBR-1, MBR-16).
                 raise NameTaken(BOUND)
             # The claim is a stale bind (a join took the member since): let it go.
-            await self._records.release_member_id(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                member_id,
-                old.member_key,
-            )
+            await self._records.release_member_id(tenant, member_id, old.member_key)
             old = None
         adopted = None
         first_name = None
@@ -334,12 +280,8 @@ class Members:
             # An open name's box has a key already: the registration takes it (MAIL-6).
             # Only the first name tried can: later derived names hang off the key.
             first_name = reg.alias or slug_of(reg.title)
-            if first_name and not self._configured(namespace, first_name):
-                adopted = await self._records.adoptable(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    first_name,
-                )
+            if first_name and not self._configured(tenant, namespace, first_name):
+                adopted = await self._records.adoptable(tenant, namespace, first_name)
         key = old.member_key if old is not None else adopted or new_id("mbr")
         adopted_name = first_name if adopted is not None else None
         if reg.alias is not None:
@@ -353,7 +295,7 @@ class Members:
             names = _chain([first], names)
             now = utc_now()
             record = MemberRecord(
-                tenant=DEFAULT_TENANT,  # TENANT-TODO(task 3)
+                tenant=tenant,
                 member_key=key,
                 namespace=namespace,
                 name=first,  # tentative: set for good once the claim is won
@@ -374,25 +316,16 @@ class Members:
         try:
             if (
                 old is None
-                and await self._records.claim_member_id(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    member_id,
-                    key,
-                )
-                != key
+                and await self._records.claim_member_id(tenant, member_id, key) != key
             ):
                 # Another registration of this session won: join its record.
-                await self._records.discard(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    key,
-                    token_hash,
-                )
+                await self._records.discard(tenant, key, token_hash)
                 return None
-            got = await self._claim_a_name(reg, key, names, retry=old is None)
+            got = await self._claim_a_name(tenant, reg, key, names, retry=old is None)
             if got is None:
                 # An alias a box holds, made since the pass began: look again.
                 await self._abandon(
-                    key, token_hash, member_id, namespace, None, adopted_name
+                    tenant, key, token_hash, member_id, namespace, None, adopted_name
                 )
                 return None
             won = chosen = got
@@ -413,12 +346,15 @@ class Members:
                 )
 
             updated, applied = await self._update_if(
-                key, lambda rec: rec.member_id == member_id and not rec.joined, replace
+                tenant,
+                key,
+                lambda rec: rec.member_id == member_id and not rec.joined,
+                replace,
             )
         except Exception:
             if old is None:
                 await self._abandon(
-                    key, token_hash, member_id, namespace, won, adopted_name
+                    tenant, key, token_hash, member_id, namespace, won, adopted_name
                 )
             raise
         if updated is None or not applied:
@@ -428,12 +364,7 @@ class Members:
                 namespace,
                 won,
             ):
-                await self._records.release_name(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    won,
-                    key,
-                )
+                await self._records.release_name(tenant, namespace, won, key)
             return None
         if old is not None and (old.namespace, old.name) != (namespace, won):
             # A crash between the record write above and this release leaves the old
@@ -451,43 +382,38 @@ class Members:
         told a rename succeeded while the old name is still held."""
         record, namespace, name = memo["rename"]
         await self._records.release_name(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            namespace,
-            name,
-            record.member_key,
+            record.tenant, namespace, name, record.member_key
         )
         del memo["rename"]
         await self._begin(record, self._settings.ttl)
         return _joined_of(record, token)
 
     async def _claim_a_name(
-        self, reg: Registration, key: str, names: Iterator[str], *, retry: bool
+        self,
+        tenant: str,
+        reg: Registration,
+        key: str,
+        names: Iterator[str],
+        *,
+        retry: bool,
     ) -> str | None:
         """The first name that is free; None when an alias is held by an open box a
         new registration could adopt, so the caller looks again."""
         for name in names:
-            if self._configured(reg.namespace, name):
+            if self._configured(tenant, reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
-            holder = await self._records.claim_name(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                reg.namespace,
-                name,
-                key,
-            )
+            holder = await self._records.claim_name(tenant, reg.namespace, name, key)
             if holder == key:
                 return name
             if reg.alias is not None:
-                if retry and await self._records.adoptable(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    reg.namespace,
-                    name,
-                ):
+                if retry and await self._records.adoptable(tenant, reg.namespace, name):
                     return None
                 raise NameTaken("that name is taken")
         raise NameTaken("no free name; give an alias")
 
     async def _abandon(
         self,
+        tenant: str,
         key: str,
         token_hash: str,
         member_id: str,
@@ -499,67 +425,48 @@ class Members:
         no name claim. A record another registration adopted meanwhile (its hash is no
         longer ours) is theirs. A name it adopted from an open box goes back to being
         one (``revert_open``), so the mail waiting in it stays reachable."""
-        if await self._records.discard(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-            token_hash,
-        ):
-            await self._records.release_member_id(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                member_id,
-                key,
-            )
+        if await self._records.discard(tenant, key, token_hash):
+            await self._records.release_member_id(tenant, member_id, key)
             if adopted_name is not None:
-                await self._records.revert_open(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    adopted_name,
-                    key,
-                )
+                await self._records.revert_open(tenant, namespace, adopted_name, key)
             if name is not None and name != adopted_name:
-                await self._records.release_name(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    name,
-                    key,
-                )
+                await self._records.release_name(tenant, namespace, name, key)
 
     # -- heartbeat, bind, leave ---------------------------------------------
 
-    async def authorise(self, key: str, token: str | None) -> MemberRecord:
+    async def authorise(self, tenant: str, key: str, token: str | None) -> MemberRecord:
         """The record of ``key`` when ``token`` is its current one. A key that isn't
         one, or whose record is gone, is ``MemberNotFound``; a wrong or superseded
         token is ``MemberForbidden``."""
         if not MEMBER_KEY.fullmatch(key):
             raise MemberNotFound("no such member")
-        record = await self._records.get(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-        )
+        record = await self._records.get(tenant, key)
         if record is None:
             raise MemberNotFound("no such member")
         if not token_matches(record, token):
             raise MemberForbidden("the member token is missing, wrong or superseded")
         return record
 
-    async def identify(self, key: str | None, token: str | None) -> str:
+    async def identify(self, tenant: str, key: str | None, token: str | None) -> str:
         """The address (``<namespace>/<name>``) of the member that ``key`` and ``token``
         prove, for a send: ``authorise``, and a member that has left is refused as
         ``heartbeat`` refuses it. No key is ``MemberNotFound``, so a token alone never
         falls back to a self-asserted caller."""
         if key is None:
             raise MemberNotFound("no such member")
-        record = await self.authorise(key, token)
+        record = await self.authorise(tenant, key, token)
         if record.left:
             raise MemberForbidden(LEFT)
         return f"{record.namespace}/{record.name}"
 
-    async def heartbeat(self, key: str, token: str | None, change: Heartbeat) -> None:
+    async def heartbeat(
+        self, tenant: str, key: str, token: str | None, change: Heartbeat
+    ) -> None:
         """Refreshes the presence (it revives a lapsed one while the record lives),
         and changes the title, status or binding given. An expired record is not
         found: nothing here writes one back. The write re-checks the token and
         ``left`` it was authorised on, as another call may land in between."""
-        record = await self.authorise(key, token)
+        record = await self.authorise(tenant, key, token)
         if record.left:
             raise MemberForbidden(LEFT)
         bound = change.member_id
@@ -568,14 +475,7 @@ class Members:
                 if bound != record.member_id:
                     raise InvalidRequest("a registered member's member_id is its own")
                 bound = None
-            elif (
-                await self._records.claim_member_id(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    bound,
-                    key,
-                )
-                != key
-            ):
+            elif await self._records.claim_member_id(tenant, bound, key) != key:
                 raise NameTaken("that member_id is bound to another member")
 
         def apply(old: MemberRecord) -> MemberRecord:
@@ -589,6 +489,7 @@ class Members:
             return old.model_copy(update=fields)
 
         updated, applied = await self._update_if(
+            tenant,
             key,
             lambda old: old.token_hash == record.token_hash and not old.left,
             apply,
@@ -597,66 +498,40 @@ class Members:
             # Only while the claim names this key; a record that doesn't carry the id
             # leaves it a stale bind that would lock the session out.
             if bound is not None and (updated is None or updated.member_id != bound):
-                await self._records.release_member_id(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    bound,
-                    key,
-                )
+                await self._records.release_member_id(tenant, bound, key)
             if updated is None:
                 raise MemberNotFound("no such member")
             raise MemberForbidden("the member token is superseded, or it has left")
         if bound is not None and record.member_id not in (None, bound):
-            await self._records.release_member_id(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                record.member_id,
-                key,
-            )
+            await self._records.release_member_id(tenant, record.member_id, key)
         ttl = self._settings.ttl
-        if not await self._records.set_presence(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-            record.token_hash,
-            ttl,
-        ):
+        if not await self._records.set_presence(tenant, key, record.token_hash, ttl):
             # Another token's presence is there: a join took the name over since the
             # write above (leave it be), or a stale write left its own over ours.
-            now = await self._records.get(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                key,
-            )
+            now = await self._records.get(tenant, key)
             if now is None or now.token_hash != record.token_hash or now.left:
                 return
             await self._records.set_presence(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                key,
-                record.token_hash,
-                ttl,
-                takeover=True,
+                tenant, key, record.token_hash, ttl, takeover=True
             )
         # A leave or a join may have landed since the write: this token's presence
         # must not stay beside a record that is left or another's.
-        now = await self._records.get(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-        )
+        now = await self._records.get(tenant, key)
         if now is None or now.left or now.token_hash != record.token_hash:
-            await self._records.drop_presence(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                key,
-                record.token_hash,
-            )
+            await self._records.drop_presence(tenant, key, record.token_hash)
             return
         await self._records.refresh(updated)
 
-    async def leave(self, key: str, token: str | None) -> None:
+    async def leave(self, tenant: str, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
         nothing. The token stays good for this alone, and only while it is current."""
-        record = await self.authorise(key, token)
+        record = await self.authorise(tenant, key, token)
         if record.left:
             return
         # Where a presence ends: #16's wake and ``lapse:`` timer hang here
         # (MAIL-7, MAIL-16).
         updated, applied = await self._update_if(
+            tenant,
             key,
             lambda old: old.token_hash == record.token_hash,
             lambda old: old.model_copy(update={"left": True}),
@@ -665,36 +540,22 @@ class Members:
             return
         if not applied:
             raise MemberForbidden("the member token is superseded")
-        await self._records.drop_presence(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-            record.token_hash,
-        )
+        await self._records.drop_presence(tenant, key, record.token_hash)
         await self._records.refresh(updated)
 
     # -- read ---------------------------------------------------------------
 
-    async def find(self, namespace: str, name: str) -> Member | None:
-        key = await self._records.key_of(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            namespace,
-            name,
-        )
+    async def find(self, tenant: str, namespace: str, name: str) -> Member | None:
+        key = await self._records.key_of(tenant, namespace, name)
         if key is None:
             return None
-        record = await self._records.get(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            key,
-        )
+        record = await self._records.get(tenant, key)
         if record is None:
             return None
-        (online,) = await self._records.present(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            [key],
-        )
+        (online,) = await self._records.present(tenant, [key])
         return Member(record, online)
 
-    async def box_for(self, namespace: str, name: str) -> str | None:
+    async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The member key whose box takes mail for ``namespace/name``, or None when
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
         online or not. In an ``open`` namespace a well-formed name no configured
@@ -707,84 +568,44 @@ class Members:
             for e in self._settings.namespaces
         )
         for _ in range(ATTEMPTS):
-            key = await self._records.key_of(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                namespace,
-                name,
-            )
+            key = await self._records.key_of(tenant, namespace, name)
             if key is not None:
-                if (
-                    await self._records.get(
-                        DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                        key,
-                    )
-                    is not None
-                ):
+                if await self._records.get(tenant, key) is not None:
                     return key
                 if not opened:
                     return None
-                if await self._records.touch_open(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    name,
-                    key,
-                ):
+                if await self._records.touch_open(tenant, namespace, name, key):
                     return key
                 continue
-            if not opened or self._configured(namespace, name):
+            if not opened or self._configured(tenant, namespace, name):
                 return None
             fresh = new_id("mbr")
-            if (
-                await self._records.claim_open(
-                    DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                    namespace,
-                    name,
-                    fresh,
-                )
-                == fresh
-            ):
+            if await self._records.claim_open(tenant, namespace, name, fresh) == fresh:
                 return fresh
         raise StoreConflict("the directory is busy; try again")
 
-    async def would_box(self, namespace: str, name: str) -> bool:
+    async def would_box(self, tenant: str, namespace: str, name: str) -> bool:
         """Whether ``box_for`` would give the name a box, by reading only: it claims
         nothing, so a card read leaves the store as it was."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return False
-        key = await self._records.key_of(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            namespace,
-            name,
-        )
-        if (
-            key is not None
-            and await self._records.get(
-                DEFAULT_TENANT,  # TENANT-TODO(task 3)
-                key,
-            )
-            is not None
-        ):
+        key = await self._records.key_of(tenant, namespace, name)
+        if key is not None and await self._records.get(tenant, key) is not None:
             return True
         opened = any(
             e.name == namespace and e.mailbox == "open"
             for e in self._settings.namespaces
         )
-        return opened and (key is not None or not self._configured(namespace, name))
+        return opened and (
+            key is not None or not self._configured(tenant, namespace, name)
+        )
 
-    async def roster(self) -> list[Member]:
+    async def roster(self, tenant: str) -> list[Member]:
         """Every member whose record lives, newest first."""
-        keys = await self._records.listing(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-        )
-        found = await self._records.get_many(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            keys,
-        )
+        keys = await self._records.listing(tenant)
+        found = await self._records.get_many(tenant, keys)
         live = [r for r in found if r is not None]
-        present = await self._records.present(
-            DEFAULT_TENANT,  # TENANT-TODO(task 3)
-            [r.member_key for r in live],
-        )
+        present = await self._records.present(tenant, [r.member_key for r in live])
         return [Member(r, p) for r, p in zip(live, present, strict=True)]
 
 

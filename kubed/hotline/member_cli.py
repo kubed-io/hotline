@@ -27,6 +27,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from pydantic import ValidationError
 
 from .domain import (
+    DEFAULT_TENANT,
     AgentOffline,
     ContextBusy,
     ContextNotFound,
@@ -40,6 +41,7 @@ from .domain import (
     NoScheduler,
     Registration,
     UnknownAgent,
+    tenant_slug,
 )
 from .workspace import workspace_namespace
 
@@ -47,6 +49,8 @@ TIMEOUT = 10.0
 MEMBER_TOKEN = "Hotline-Member-Token"
 KEY_VAR = "HOTLINE_MEMBER_KEY"
 TOKEN_VAR = "HOTLINE_MEMBER_TOKEN"
+TENANT_VAR = "HOTLINE_TENANT"
+TENANT_HEADER = "Hotline-Tenant"
 
 # One text per cause, whatever the transport: the status is the cause.
 REFUSED: dict[int, str] = {
@@ -79,7 +83,7 @@ BAD_HEADER = "HOTLINE_MEMBER_TOKEN or HOTLINE_TOKEN is not a valid header value"
 
 USAGE = (
     "hotline member join --name NAME [--namespace NS] [--label KEY=VALUE]... "
-    "[--harness H] [--env-file PATH]\n"
+    "[--harness H] [--tenant T] [--env-file PATH]\n"
     "hotline member heartbeat [--title T] [--status online|busy]\n"
     "hotline member leave\n"
     "hotline member take [--count N] [--wait SECONDS]\n"
@@ -150,6 +154,7 @@ def _parser() -> argparse.ArgumentParser:
     join.add_argument("--name", required=True)
     join.add_argument("--label", action="append", type=_label, default=[])
     join.add_argument("--harness")
+    join.add_argument("--tenant")
     join.add_argument("--env-file", type=Path)
     beat = commands.add_parser("heartbeat", help="refresh the member's presence")
     beat.add_argument("--title")
@@ -189,7 +194,14 @@ class HttpTransport:
     """The member routes over HTTP. Its methods are ``async`` to match the direct
     transport; the client is synchronous."""
 
-    def __init__(self, url: str, token: str | None, factory: ClientFactory) -> None:
+    def __init__(
+        self,
+        url: str,
+        token: str | None,
+        factory: ClientFactory,
+        tenant: str | None = None,
+    ) -> None:
+        self._tenant = tenant
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._client = factory(
             base_url=url, headers=headers, timeout=TIMEOUT, follow_redirects=False
@@ -206,6 +218,8 @@ class HttpTransport:
         **kw: Any,
     ) -> Any:
         headers = {MEMBER_TOKEN: token} if token else {}
+        if self._tenant is not None:
+            headers[TENANT_HEADER] = self._tenant
         try:
             reply = self._client.request(method, path, headers=headers, **kw)
         except UnicodeEncodeError:
@@ -325,7 +339,9 @@ class DirectTransport:
         members_of: MembersOf | None,
         mail_of: MailOf | None = None,
         hub_of: MailOf | None = None,
+        tenant: str = DEFAULT_TENANT,
     ) -> None:
+        self._tenant = tenant
         self._hub_of = hub_of
         self._environ = environ
         self._members_of = members_of
@@ -373,23 +389,24 @@ class DirectTransport:
             raise Refused("the store is unreachable") from None
 
     async def register(self, reg: Registration) -> Joined:
-        return await self._do(lambda m: m.register(reg))
+        return await self._do(lambda m: m.register(self._tenant, reg))
 
     async def heartbeat(self, key: str, token: str, change: Heartbeat) -> None:
-        await self._do(lambda m: m.heartbeat(key, token, change))
+        await self._do(lambda m: m.heartbeat(self._tenant, key, token, change))
 
     async def leave(self, key: str, token: str) -> None:
-        await self._do(lambda m: m.leave(key, token))
+        await self._do(lambda m: m.leave(self._tenant, key, token))
 
     async def take(
         self, key: str, token: str, count: int, wait: float
     ) -> list[dict[str, Any]]:
         return await self._do(
-            lambda m: m.take(key, token, count=count, wait=wait), mail=True
+            lambda m: m.take(self._tenant, key, token, count=count, wait=wait),
+            mail=True,
         )
 
     async def ack(self, key: str, token: str, ids: list[str]) -> int:
-        return await self._do(lambda m: m.ack(key, token, ids), mail=True)
+        return await self._do(lambda m: m.ack(self._tenant, key, token, ids), mail=True)
 
     async def send(
         self, key: str, token: str, to: str, text: str, context_id: str | None
@@ -397,7 +414,7 @@ class DirectTransport:
         from .domain import SendRequest
 
         async def act(members: Any) -> dict[str, str]:
-            caller = await members.identify(key, token)
+            caller = await members.identify(self._tenant, key, token)
             hub = await self._hub()
             request = SendRequest(to=to, message=text, context_id=context_id)
             record = await hub.send(caller, request, wait=0)
@@ -417,12 +434,16 @@ def _transport(
     members_of: MembersOf | None,
     mail_of: MailOf | None = None,
     hub_of: MailOf | None = None,
+    tenant: str | None = None,
 ) -> Transport:
     url = environ.get("HOTLINE_URL")
     if url:
         try:
             return HttpTransport(
-                url, environ.get("HOTLINE_TOKEN") or None, factory or httpx2.Client
+                url,
+                environ.get("HOTLINE_TOKEN") or None,
+                factory or httpx2.Client,
+                tenant,
             )
         except UnicodeEncodeError:
             raise Refused(BAD_HEADER) from None
@@ -434,7 +455,9 @@ def _transport(
         or hub_of is not None
         or environ.get("STORE_ENGINE") == "redis"
     ):
-        return DirectTransport(environ, members_of, mail_of, hub_of)
+        return DirectTransport(
+            environ, members_of, mail_of, hub_of, tenant or DEFAULT_TENANT
+        )
     raise Refused(NO_TRANSPORT)
 
 
@@ -445,6 +468,21 @@ def _invalid(error: ValidationError) -> Usage:
         where = ".".join(str(p) for p in found["loc"])
         parts.append(f"{where}: {found['msg']}" if where else found["msg"])
     return Usage("; ".join(parts) or "the arguments are not valid")
+
+
+def _tenant(named: str | None, source: str) -> str | None:
+    """The tenant a command acts in: the slug ``named`` (``--tenant`` or the
+    environment's), None when blank. A bad one is a usage error naming ``source``,
+    never quoting the value."""
+    if named is None or not named.strip():
+        return None
+    try:
+        return tenant_slug(named.strip())
+    except InvalidRequest:
+        raise Usage(
+            f"{source} must be a slug: lowercase letters, digits and hyphens, "
+            "at most 64 characters."
+        ) from None
 
 
 def _credentials(environ: Mapping[str, str]) -> tuple[str, str]:
@@ -475,10 +513,12 @@ def _open_env(path: Path) -> int:
     return fd
 
 
-def _append_env(fd: int, joined: Joined) -> None:
-    """Appends the three lines through ``fd``, which this closes."""
+def _append_env(fd: int, joined: Joined, tenant: str | None) -> None:
+    """Appends the member's lines through ``fd``, which this closes: the tenant's
+    too when the join named one, so the next command acts in it."""
+    named = f"{TENANT_VAR}={tenant}\n" if tenant else ""
     text = (
-        f"HOTLINE_MEMBER={joined.address}\n{KEY_VAR}={joined.member_key}\n"
+        f"HOTLINE_MEMBER={joined.address}\n{named}{KEY_VAR}={joined.member_key}\n"
         f"{TOKEN_VAR}={joined.member_token}\n"
     )
     try:
@@ -518,6 +558,7 @@ async def _execute(
     environ: Mapping[str, str],
     cwd: Path,
     transport: Transport,
+    tenant: str | None,
 ) -> None:
     if args.command == "join":
         try:
@@ -537,8 +578,10 @@ async def _execute(
                 os.close(fd)
             raise
         print(f"HOTLINE_MEMBER={joined.address}")
+        if tenant and fd is None:
+            print(f"{TENANT_VAR}={tenant}")
         if fd is not None:
-            _append_env(fd, joined)
+            _append_env(fd, joined, tenant)
         else:
             print(f"{KEY_VAR}={joined.member_key}")
             print(f"{TOKEN_VAR}={joined.member_token}")
@@ -588,9 +631,15 @@ def run(
         args = _parser().parse_args(list(argv))
         if args.command != "join":
             _credentials(environ)
-        transport = _transport(environ, client_factory, members_of, mail_of, hub_of)
+        # ``--tenant`` beats the environment, and only a join has the flag.
+        tenant = _tenant(getattr(args, "tenant", None), "--tenant") or _tenant(
+            environ.get(TENANT_VAR), TENANT_VAR
+        )
+        transport = _transport(
+            environ, client_factory, members_of, mail_of, hub_of, tenant
+        )
         try:
-            asyncio.run(_execute(args, environ, cwd or Path.cwd(), transport))
+            asyncio.run(_execute(args, environ, cwd or Path.cwd(), transport, tenant))
         finally:
             if isinstance(transport, HttpTransport):
                 transport.close()

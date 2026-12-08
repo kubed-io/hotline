@@ -22,6 +22,7 @@ from kubed.mcp.protocol import INVALID_PARAMS, MCPError, types
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     AgentCard,
     AgentSkill,
     Selection,
@@ -166,7 +167,7 @@ def test_describe_cuts_the_description_first() -> None:
 async def test_an_agent_tool_is_send_message_without_to(app) -> None:
     send = await app.get_tool("send_message")
     hub = await app.resolve(Hub)
-    chosen = (await hub.directory.select(Selection.parse("a")))[0]
+    chosen = (await hub.directory.select(DEFAULT_TENANT, Selection.parse("a")))[0]
     tool = agent_tool(send, chosen)
     assert (tool.name, tool.title) == ("a", "Agent A")
     assert tool.description == describe(chosen.card)

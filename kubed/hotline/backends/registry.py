@@ -168,6 +168,10 @@ class BackendRegistry:
         """Every agent's entry, in config order."""
         return tuple(entry for entry, _ in self._agents.values())
 
+    def agents_in(self, tenant: str) -> tuple[AgentEntry, ...]:
+        """The agents that live in ``tenant``: every one, for now."""
+        return self.agents  # the filter is Task 6
+
     def kind(self, name: str, namespace: str = "default") -> type[Backend]:
         """The backend class of the agent at ``namespace``/``name``, unbuilt.
         ``KeyError``."""

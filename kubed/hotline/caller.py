@@ -7,6 +7,7 @@ it from its own request, so no tool has an identity argument.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from typing import Literal
@@ -110,12 +111,21 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
     return _agent(_read(query, headers, AGENT), default)
 
 
+def _process_tenant() -> str:
+    """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``
+    when it is a slug, else ``default``. Never read where a request exists."""
+    try:
+        return tenant_slug((os.environ.get("HOTLINE_TENANT") or "").strip())
+    except InvalidRequest:
+        return DEFAULT_TENANT
+
+
 def tenant_of(
     request: Request | None = None, *, params: Mapping[str, object] | None = None
 ) -> str:
     """The request's tenant: ``Hotline-Tenant``, then ``?tenant=``, else ``default``;
-    on a worker the carried one, and ``default`` off HTTP. A bad value is refused
-    naming the header, never quoted.
+    on a worker the carried one, and off HTTP the process's ``HOTLINE_TENANT``, else
+    ``default``. A bad value is refused naming the header, never quoted.
 
     ``params`` is an A2A request's own: a ``tenant`` in it must be a string, blank
     is unset, and one that differs from the header or query is refused.
@@ -124,7 +134,9 @@ def tenant_of(
 
     named: str | None = None
     values = request_values(request)
-    if values is not None:
+    if values is None:
+        named = _process_tenant() if request is None else None
+    else:
         query, headers = values
         if request is None and on_worker():
             found = _read({}, headers, (CARRIED_TENANT, ""))
@@ -167,7 +179,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
 
     values = request_values(request)
     if values is None:
-        return Caller(agent=default)
+        return Caller(agent=default, tenant=tenant_of(request))
     query, headers = values
 
     agent = _read(query, headers, AGENT)

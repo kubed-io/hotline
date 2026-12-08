@@ -122,6 +122,19 @@ paths:
         description: KEY=VALUE, repeatable; every pair must match, a key once (else 400).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: Every agent's card, filtered by namespace, status and label.
@@ -130,7 +143,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgentList'
         '400':
-          description: A filter's value isn't one this route takes.
+          description: A filter's value or the tenant isn't one this route takes.
           content:
             application/json:
               schema: *id001
@@ -356,6 +369,20 @@ paths:
         `harness` is required and `alias` optional.'
       tags:
       - members
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -370,7 +397,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Joined'
         '400':
-          description: The body isn't a join or a registration.
+          description: The body isn't a join or a registration, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -402,9 +429,27 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '204':
           description: The member has left; a second leave is the same.
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '403':
           description: The token is missing, wrong or superseded.
           content:
@@ -439,6 +484,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -449,7 +507,7 @@ paths:
         '204':
           description: The presence is refreshed.
         '400':
-          description: The body isn't a heartbeat.
+          description: The body isn't a heartbeat, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -492,6 +550,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -506,7 +577,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Acked'
         '400':
-          description: The body isn't valid for this call.
+          description: The body isn't valid for this call, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -550,6 +621,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -566,7 +650,7 @@ paths:
         '204':
           description: There is no mail.
         '400':
-          description: The body isn't valid for this call.
+          description: The body isn't valid for this call, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -608,6 +692,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -622,7 +719,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sent'
         '400':
-          description: The body isn't a send, or its text is blank.
+          description: The body isn't a send, its text is blank, or the tenant is no slug.
           content:
             application/json:
               schema: *id001

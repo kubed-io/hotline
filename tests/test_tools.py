@@ -335,7 +335,7 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
         await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
     assert str(refused.value) == "Hotline's store can't be reached; try again."
 
-    async def cards(**kwargs: Any) -> Any:
+    async def cards(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionError("Error connecting to store.example.com:6379.")
 
     monkeypatch.setattr(hub.directory, "cards", cards)

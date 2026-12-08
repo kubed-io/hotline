@@ -295,7 +295,7 @@ async def via_of(hub: Hub, caller: Caller, to: str) -> str:
     if caller.tools != "agents":
         return "send_message"
     wanted = address(to)
-    for chosen in await hub.directory.select(caller.agents):
+    for chosen in await hub.directory.select(caller.tenant, caller.agents):
         if (chosen.card.namespace, chosen.card.name) == wanted:
             return chosen.tool
     return "send_message"
@@ -316,7 +316,9 @@ async def list_agents(
     """List the agents you can send a message to, each with its name, what it is for
     and whether it is online. Pass a name as `to` in send_message."""
     with refusals():
-        cards = await hub.directory.cards(status=status, kind=kind, scope=caller.agents)
+        cards = await hub.directory.cards(
+            caller.tenant, status=status, kind=kind, scope=caller.agents
+        )
     return AgentList(agents=[AgentView.of(card) for card in cards])
 
 
@@ -425,6 +427,7 @@ async def get_task(
 
 async def check_inbox(
     mail: Inject[Mail],
+    caller: Inject[Caller],
     count: Annotated[
         int, Field(ge=1, le=100, description="At most this many messages.")
     ] = 10,
@@ -447,12 +450,14 @@ async def check_inbox(
     if key is None or token is None:
         raise ToolError(NEEDS_MEMBER)
     with refusals():
-        got = await mail.take(key, token, count=count, wait=wait_seconds)
+        got = await mail.take(caller.tenant, key, token, count=count, wait=wait_seconds)
         # By alias, as the take route answers: a message's sender is `from`. Built
         # before the ack, so a failure here leaves the mail for a retake.
         taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
         if got:
-            await mail.ack(key, token, [message["id"] for message in got])
+            await mail.ack(
+                caller.tenant, key, token, [message["id"] for message in got]
+            )
     return ToolResult(structured_content=taken)  # type: ignore[return-value]
 
 

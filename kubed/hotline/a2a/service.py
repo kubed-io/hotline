@@ -18,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from ..caller import Caller
 from ..config import A2ASettings, canonical, display
 from ..domain import (
+    DEFAULT_TENANT,
     EVERY,
     TERMINAL_STATES,
     AgentOffline,
@@ -231,7 +232,11 @@ class A2A:
             UnknownAgent: no such agent, or none in ``scope``.
             AgentOffline: the agent is disabled.
         """
-        card = await self._hub.directory.require(agent, scope=scope)
+        card = await self._hub.directory.require(
+            DEFAULT_TENANT,
+            agent,
+            scope=scope,  # TENANT-TODO(task 5)
+        )
         if card.status == "offline":
             # ``require`` lets an offline member through, to take mail (MAIL-3); its
             # card stays a 404 here (A2A-5).
@@ -245,7 +250,11 @@ class A2A:
         agent whatever its status, or None (A2A-6)."""
         if self.settings.default_agent is not None:
             return canonical(self.settings.default_agent)
-        cards = await self._hub.directory.cards(status="all", members=False)
+        cards = await self._hub.directory.cards(
+            DEFAULT_TENANT,
+            status="all",
+            members=False,  # TENANT-TODO(task 5)
+        )
         if len(cards) != 1:
             return None
         return canonical(f"{cards[0].namespace}/{cards[0].name}")

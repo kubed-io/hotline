@@ -30,7 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from ..caller import A2A_ANONYMOUS, Caller, agent_of
-from ..domain import UnknownAgent
+from ..domain import DEFAULT_TENANT, UnknownAgent
 from ..hub import Directory
 from .errors import (
     INVALID_PARAMS,
@@ -148,7 +148,10 @@ async def _exists(mcp: QuickMCP, agent: str) -> bool:
     """Whether the directory has the agent at any status: a disabled agent's
     endpoint still reads its tasks."""
     try:
-        await (await mcp.resolve(Directory)).card(agent)
+        await (await mcp.resolve(Directory)).card(
+            DEFAULT_TENANT,
+            agent,  # TENANT-TODO(task 5)
+        )
     except UnknownAgent:
         return False
     return True

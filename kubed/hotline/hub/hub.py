@@ -342,7 +342,11 @@ class Hub:
             and bool(request.message)
         )
         try:
-            card = await self.directory.require(request.to, scope=scope)
+            card = await self.directory.require(
+                DEFAULT_TENANT,
+                request.to,
+                scope=scope,  # TENANT-TODO(task 4)
+            )
         except UnknownAgent:
             if answers:
                 answered = await self._answered(
@@ -369,9 +373,17 @@ class Hub:
             return await self._answer(caller, agent, request, message_id)
         box = None
         if card.kind == "member":
-            box = await self._mail.box_for(card.namespace, card.name)
+            box = await self._mail.box_for(
+                DEFAULT_TENANT,
+                card.namespace,
+                card.name,  # TENANT-TODO(task 4)
+            )
             if box is None:
-                raise await self.directory.unknown(request.to, scope)
+                raise await self.directory.unknown(
+                    DEFAULT_TENANT,
+                    request.to,
+                    scope,  # TENANT-TODO(task 4)
+                )
         if box is None:
             opened, _ = await self._open(
                 caller, agent, shown, request, message_id, task_id
@@ -400,7 +412,7 @@ class Hub:
             )
         # The expiry first, so every later crash is ended by it (MAIL-5), and a send
         # refused for it destroys nothing.
-        await self._mail.arm(new, box)
+        await self._mail.arm(DEFAULT_TENANT, new, box)  # TENANT-TODO(task 4)
         try:
             if supersedes:
                 await self._supersede(caller, agent, keep=new)
@@ -419,7 +431,9 @@ class Hub:
                         )
                         is None
                     ):
-                        await self._mail.disarm(new)
+                        await self._mail.disarm(
+                            DEFAULT_TENANT, new
+                        )  # TENANT-TODO(task 4)
                 except Exception as exc:  # noqa: BLE001 - the original is raised
                     log.warning(
                         "task %s: an unused expiry wasn't cleaned up (%s)",
@@ -545,7 +559,7 @@ class Hub:
                 "its answer wasn't remembered for a redelivery",
                 exc,
             )
-        await self._mail.disarm(held)
+        await self._mail.disarm(DEFAULT_TENANT, held)  # TENANT-TODO(task 4)
         return Accepted(record, 1)
 
     async def _supersede(self, caller: str, agent: str, *, keep: str) -> None:
@@ -597,7 +611,7 @@ class Hub:
             task_id,
         )
         if wrote:
-            await self._mail.disarm(task_id)
+            await self._mail.disarm(DEFAULT_TENANT, task_id)  # TENANT-TODO(task 4)
 
     async def _answer(
         self, caller: str, agent: str, request: SendRequest, message_id: str

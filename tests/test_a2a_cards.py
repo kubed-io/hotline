@@ -16,6 +16,7 @@ from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 
 from kubed.hotline.config import address
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
@@ -150,7 +151,7 @@ async def test_the_root_card_is_the_default_agent() -> None:
 
 async def test_the_card_has_no_metadata() -> None:
     app = app_of()
-    domain = await (await app.resolve(Directory)).card("assistant")
+    domain = await (await app.resolve(Directory)).card(DEFAULT_TENANT, "assistant")
     assert "backend_streaming" in domain.metadata
     answer = await get_card(app, card_path("assistant"))
     assert "metadata" not in answer.json()

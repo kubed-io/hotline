@@ -17,6 +17,7 @@ from kubed.hotline.backends import (
 )
 from kubed.hotline.config import AgentEntry
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     AgentCapabilities,
     AgentOffline,
     AgentSkill,
@@ -83,24 +84,29 @@ async def never(kind):
 
 async def test_cards_are_in_config_order_and_filtered() -> None:
     d = await directory(ROSTER)
-    assert addresses(await d.cards()) == ["default/assistant", "ops/assistant"]
-    assert addresses(await d.cards(status="all")) == [
+    assert addresses(await d.cards(DEFAULT_TENANT)) == [
+        "default/assistant",
+        "ops/assistant",
+    ]
+    assert addresses(await d.cards(DEFAULT_TENANT, status="all")) == [
         "default/assistant",
         "default/reviewer",
         "ops/assistant",
     ]
-    assert addresses(await d.cards(status="offline")) == ["default/reviewer"]
-    assert await d.cards(status="busy") == []
-    assert addresses(await d.cards(kind="openai_responses")) == [
+    assert addresses(await d.cards(DEFAULT_TENANT, status="offline")) == [
+        "default/reviewer"
+    ]
+    assert await d.cards(DEFAULT_TENANT, status="busy") == []
+    assert addresses(await d.cards(DEFAULT_TENANT, kind="openai_responses")) == [
         "default/assistant",
         "ops/assistant",
     ]
-    assert await d.cards(kind="nope") == []
+    assert await d.cards(DEFAULT_TENANT, kind="nope") == []
 
 
 async def test_a_card_is_dom_1s() -> None:
     d = await directory([agent("assistant")], {**BACKEND, "stream": True})
-    card = await d.card("assistant")
+    card = await d.card(DEFAULT_TENANT, "assistant")
     assert card.title == "assistant"
     assert card.namespace == "default"
     assert card.kind == "openai_responses"
@@ -117,7 +123,7 @@ async def test_a_card_is_dom_1s() -> None:
 async def test_configured_skills_replace_the_default() -> None:
     skill = {"id": "review", "name": "Review", "description": "Reviews."}
     d = await directory([agent("assistant", title="Helper", skills=[skill])])
-    card = await d.card("assistant")
+    card = await d.card(DEFAULT_TENANT, "assistant")
     assert card.title == "Helper"
     assert card.skills == [AgentSkill(**skill)]
 
@@ -131,7 +137,7 @@ async def test_streaming_is_offered_whatever_the_kind_does() -> None:
             discover(),
             build=never,
         )
-        card = await Directory(registry, members).card("a")
+        card = await Directory(registry, members).card(DEFAULT_TENANT, "a")
     assert card.capabilities.streaming is True
     assert card.capabilities.approvals is False
     assert card.metadata == {}
@@ -145,7 +151,9 @@ async def test_a_backend_that_does_not_stream_still_offers_streaming(
     """DOM-3: the card offers streaming whatever the backend does; whether it does
     is ``metadata.backend_streaming``."""
     backend = BACKEND if backend_streams is None else {**BACKEND, "stream": False}
-    card = await (await directory([agent("assistant")], backend)).card("assistant")
+    card = await (await directory([agent("assistant")], backend)).card(
+        DEFAULT_TENANT, "assistant"
+    )
     assert card.capabilities.streaming is True
     assert card.metadata == {"backend_streaming": False}
 
@@ -159,7 +167,7 @@ async def test_a_backend_that_does_not_stream_still_offers_streaming(
     ],
 )
 async def test_card_takes_an_address(asked: str, namespace: str) -> None:
-    card = await (await directory(ROSTER)).card(asked)
+    card = await (await directory(ROSTER)).card(DEFAULT_TENANT, asked)
     assert (card.namespace, card.name) == (namespace, "assistant")
 
 
@@ -167,7 +175,7 @@ async def test_card_takes_an_address(asked: str, namespace: str) -> None:
 async def test_an_unknown_agent_names_the_available_ones(asked: str) -> None:
     d = await directory(ROSTER)
     with pytest.raises(UnknownAgent) as caught:
-        await d.card(asked)
+        await d.card(DEFAULT_TENANT, asked)
     assert str(caught.value) == (
         f"Unknown agent '{asked}'. Available agents: assistant, ops/assistant. "
         "Call list_agents to inspect."
@@ -177,7 +185,7 @@ async def test_an_unknown_agent_names_the_available_ones(asked: str) -> None:
 async def test_with_no_agent_online_none_is_available() -> None:
     d = await directory([agent("x", enabled=False)])
     with pytest.raises(UnknownAgent) as caught:
-        await d.card("y")
+        await d.card(DEFAULT_TENANT, "y")
     assert str(caught.value).endswith(
         "Available agents: none. Call list_agents to inspect."
     )
@@ -186,10 +194,10 @@ async def test_with_no_agent_online_none_is_available() -> None:
 async def test_require_refuses_an_offline_agent() -> None:
     d = await directory(ROSTER)
     with pytest.raises(AgentOffline) as caught:
-        await d.require("reviewer")
+        await d.require(DEFAULT_TENANT, "reviewer")
     assert str(caught.value) == "Agent 'reviewer' is currently offline."
-    assert (await d.card("reviewer")).status == "offline"
-    assert (await d.require("ops/assistant")).namespace == "ops"
+    assert (await d.card(DEFAULT_TENANT, "reviewer")).status == "offline"
+    assert (await d.require(DEFAULT_TENANT, "ops/assistant")).namespace == "ops"
 
 
 async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
@@ -204,7 +212,7 @@ async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
 
 
 async def tools(d: Directory, header: str | None = None) -> list[tuple[str, str]]:
-    chosen = await d.select(Selection.parse(header))
+    chosen = await d.select(DEFAULT_TENANT, Selection.parse(header))
     return [(t.tool, f"{t.card.namespace}/{t.card.name}") for t in chosen]
 
 
@@ -248,7 +256,7 @@ async def test_an_alias_beats_a_wildcard() -> None:
 async def test_two_aliases_for_one_agent_are_refused() -> None:
     d = await directory([agent("a")])
     with pytest.raises(InvalidSelection) as caught:
-        await d.select(Selection.parse("r=a, s=a"))
+        await d.select(DEFAULT_TENANT, Selection.parse("r=a, s=a"))
     assert str(caught.value) == (
         "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
     )
@@ -263,7 +271,7 @@ async def test_shared_names_become_namespace_name() -> None:
 async def test_a_clash_with_an_alias_is_refused() -> None:
     d = await directory([agent("a", "x"), agent("b")])
     with pytest.raises(InvalidSelection) as caught:
-        await d.select(Selection.parse("b=x/a, b"))
+        await d.select(DEFAULT_TENANT, Selection.parse("b=x/a, b"))
     assert str(caught.value) == (
         "Hotline-Agents item 2 'b' gives the tool name 'b', "
         "which item 1 'b=x/a' gives too."
@@ -285,31 +293,35 @@ async def test_a_long_namespace_name_is_left_out_and_logged(caplog) -> None:
 
 
 async def test_cards_filters_by_namespace() -> None:
-    cards = await (await directory(ROSTER)).cards(status="all", namespace="ops")
+    cards = await (await directory(ROSTER)).cards(
+        DEFAULT_TENANT, status="all", namespace="ops"
+    )
     assert [(c.namespace, c.name) for c in cards] == [("ops", "assistant")]
-    none = await (await directory(ROSTER)).cards(status="all", namespace="nobody")
+    none = await (await directory(ROSTER)).cards(
+        DEFAULT_TENANT, status="all", namespace="nobody"
+    )
     assert none == []
 
 
 async def test_cards_and_require_are_scoped() -> None:
     d = await directory([agent("a"), agent("b")])
     scope = Selection.parse("a")
-    assert addresses(await d.cards(scope=scope)) == ["default/a"]
-    assert (await d.require("a", scope=scope)).name == "a"
+    assert addresses(await d.cards(DEFAULT_TENANT, scope=scope)) == ["default/a"]
+    assert (await d.require(DEFAULT_TENANT, "a", scope=scope)).name == "a"
     with pytest.raises(UnknownAgent) as caught:
-        await d.require("b", scope=scope)
+        await d.require(DEFAULT_TENANT, "b", scope=scope)
     assert str(caught.value) == (
         "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
         "selection: a. Call list_agents to inspect."
     )
     with pytest.raises(UnknownAgent):
-        await d.card("b", scope=scope)
+        await d.card(DEFAULT_TENANT, "b", scope=scope)
 
 
 async def test_an_empty_match_selects_nothing() -> None:
     d = await directory([agent("a")])
     scope = Selection.parse("nobody")
-    assert await d.select(scope) == []
+    assert await d.select(DEFAULT_TENANT, scope) == []
     with pytest.raises(UnknownAgent) as caught:
-        await d.require("a", scope=scope)
+        await d.require(DEFAULT_TENANT, "a", scope=scope)
     assert str(caught.value).endswith("selection: none. Call list_agents to inspect.")
