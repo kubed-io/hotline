@@ -776,7 +776,7 @@ def path_a_send(hub: Hub, **request: Any) -> asyncio.Future[Any]:
     return asyncio.ensure_future(
         deliver(
             hub,
-            Caller(agent="alice"),
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
             Background(),  # type: ignore[arg-type]
             SendRequest(to="assistant", **request),
             wait_seconds=None,

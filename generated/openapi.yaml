@@ -85,14 +85,16 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
         schema:
           type: string
       - name: tenant
         in: query
         required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:
@@ -274,14 +276,16 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
         schema:
           type: string
       - name: tenant
         in: query
         required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:
@@ -392,14 +396,16 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
         schema:
           type: string
       - name: tenant
         in: query
         required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:

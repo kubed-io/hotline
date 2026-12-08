@@ -284,11 +284,7 @@ def register(mcp: QuickMCP) -> None:
             mail = await mcp.resolve(Mail)
             key = request.path_params["member_key"]
             got = await mail.take(
-                tenant,
-                key,
-                _token(request),
-                count=ask.count,
-                wait=ask.wait,
+                tenant, key, _token(request), count=ask.count, wait=ask.wait
             )
             if got:
                 out.response = JSONResponse(

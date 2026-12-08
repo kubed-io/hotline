@@ -22,6 +22,7 @@ from .domain import (
     InvalidRequest,
     Selection,
     new_id,
+    slug_refusal,
     tenant_slug,
 )
 
@@ -66,7 +67,7 @@ class Caller(BaseModel):
     tasks: Literal["auto", "off"] = "auto"
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
-    tenant: str = DEFAULT_TENANT
+    tenant: str
 
 
 def _read(
@@ -91,10 +92,7 @@ def _agent(value: str | None, default: str) -> str:
     """MCP-1's rule for the caller: a slug, or ``default`` when none is given. The
     refusal names the header and never quotes the value."""
     if value is not None and not re.fullmatch(SLUG, value):
-        raise InvalidRequest(
-            "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-            "at most 64 characters."
-        )
+        raise InvalidRequest(slug_refusal("Hotline-Agent"))
     return value or default
 
 
@@ -115,17 +113,19 @@ def _process_tenant() -> str:
     """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``,
     else ``default`` when it is unset or blank. One that is set and no slug is
     refused, naming the variable and never quoting it: a mistyped tenant must not
-    quietly be ``default``. Never read where a request exists."""
+    quietly be ``default``. Never read where a request exists.
+
+    "No request" means stdio today and nothing else: in an HTTP server a path B job
+    (``work.turn``, ``work.expire_mail``) never calls ``tenant_of``, a path A worker
+    has the carry, and the handshake's instructions run on the live request. A new
+    request-less caller in an HTTP server must not rely on this."""
     named = (os.environ.get("HOTLINE_TENANT") or "").strip()
     if not named:
         return DEFAULT_TENANT
     try:
         return tenant_slug(named)
     except InvalidRequest:
-        raise InvalidRequest(
-            "HOTLINE_TENANT must be a slug: lowercase letters, digits and hyphens, "
-            "at most 64 characters."
-        ) from None
+        raise InvalidRequest(slug_refusal("HOTLINE_TENANT")) from None
 
 
 def tenant_of(
@@ -159,10 +159,7 @@ def tenant_of(
             try:
                 own = tenant_slug(given.strip())
             except InvalidRequest:
-                raise InvalidRequest(
-                    "tenant must be a slug: lowercase letters, digits and hyphens, "
-                    "at most 64 characters."
-                ) from None
+                raise InvalidRequest(slug_refusal("tenant")) from None
             if named is not None and named != own:
                 raise InvalidRequest(
                     "params.tenant and Hotline-Tenant name different tenants."

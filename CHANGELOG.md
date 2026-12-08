@@ -47,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
 - `Hotline-Tenant` (or `?tenant=`, or `params.tenant` on A2A) names a tenant: its own agents, mail, tasks and cards, and nothing crosses.
 - An agent's `tenants` lists where it is served; a member joins one tenant with `--tenant` or `HOTLINE_TENANT`.
-- Each tenant's Agent Card declares its `tenant`.
+- An Agent Card served in a tenant other than `default` declares its `tenant`, so A2A clients send it back; the default's declares none.
 
 ### Changed
 

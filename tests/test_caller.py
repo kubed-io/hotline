@@ -18,7 +18,13 @@ from kubed.hotline.caller import (
     carried_task,
     tenant_of,
 )
-from kubed.hotline.domain import EVERY, InvalidRequest, InvalidSelection, Selection
+from kubed.hotline.domain import (
+    DEFAULT_TENANT,
+    EVERY,
+    InvalidRequest,
+    InvalidSelection,
+    Selection,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -37,7 +43,9 @@ def _request(headers: dict[str, str] | None = None, query: str = "") -> Request:
 
 
 def test_defaults() -> None:
-    assert Caller() == Caller(agent="anonymous", tasks="auto", tools="directory")
+    assert Caller(tenant=DEFAULT_TENANT) == Caller(
+        agent="anonymous", tasks="auto", tools="directory", tenant=DEFAULT_TENANT
+    )
 
 
 def test_a_header_beats_the_query() -> None:
@@ -141,7 +149,10 @@ def test_the_selection_header_beats_the_query() -> None:
 def test_the_query_form() -> None:
     request = _request(query="tools=agents&agents=x&agent=foo")
     assert caller_of(request) == Caller(
-        agent="foo", tools="agents", agents=Selection.parse("x")
+        agent="foo",
+        tools="agents",
+        agents=Selection.parse("x"),
+        tenant=DEFAULT_TENANT,
     )
 
 

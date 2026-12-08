@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse, Response
 from ..caller import tenant_of
 from ..config import A2ASettings
 from ..domain import AgentOffline, InvalidRequest, UnknownAgent
-from ..http.params import TENANT, TENANT_QUERY
+from ..http.params import A2A_TENANT, A2A_TENANT_QUERY, TENANT, TENANT_QUERY
 from . import rpc, wire
 from .rpc import NO_DEFAULT, not_found
 from .service import A2A
@@ -134,7 +134,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: rpc.NO_RPC_AGENT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY, TENANT, TENANT_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def namespaced_agent_rpc(request: Request) -> Response:
@@ -153,7 +160,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: rpc.NO_RPC_AGENT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY, TENANT, TENANT_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def agent_rpc(request: Request) -> Response:
@@ -171,7 +185,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: NO_DEFAULT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY, TENANT, TENANT_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def default_agent_rpc(request: Request) -> Response:

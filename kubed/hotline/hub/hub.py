@@ -343,11 +343,7 @@ class Hub:
             and bool(request.message)
         )
         try:
-            card = await self.directory.require(
-                tenant,
-                request.to,
-                scope=scope,
-            )
+            card = await self.directory.require(tenant, request.to, scope=scope)
         except UnknownAgent:
             if answers:
                 answered = await self._answered(
@@ -374,17 +370,9 @@ class Hub:
             return await self._answer(tenant, caller, agent, request, message_id)
         box = None
         if card.kind == "member":
-            box = await self._mail.box_for(
-                tenant,
-                card.namespace,
-                card.name,
-            )
+            box = await self._mail.box_for(tenant, card.namespace, card.name)
             if box is None:
-                raise await self.directory.unknown(
-                    tenant,
-                    request.to,
-                    scope,
-                )
+                raise await self.directory.unknown(tenant, request.to, scope)
         if box is None:
             opened, _ = await self._open(
                 tenant, caller, agent, shown, request, message_id, task_id
@@ -393,21 +381,10 @@ class Hub:
         new = task_id or new_id("tsk")
         # A new message ends the open one to the same member, but only once its own
         # expiry is armed (the redelivery of this very task is not an older one).
-        supersedes = (
-            task_id is None
-            or await self._records.get(
-                tenant,
-                task_id,
-            )
-            is None
-        )
+        supersedes = task_id is None or await self._records.get(tenant, task_id) is None
         if supersedes and request.context_id is not None:
             # What ``_open`` would refuse, read only, before anything is armed or ended.
-            held = await self._records.pair(
-                tenant,
-                caller,
-                agent,
-            )
+            held = await self._records.pair(tenant, caller, agent)
             await self._free_context(
                 tenant, caller, agent, shown, request.context_id, own=new, ignore=held
             )
@@ -425,13 +402,7 @@ class Hub:
                 # A cleanup that fails must not replace what is propagating (a
                 # cancellation, above all): log it and let the original go on.
                 try:
-                    if (
-                        await self._records.get(
-                            tenant,
-                            new,
-                        )
-                        is None
-                    ):
+                    if await self._records.get(tenant, new) is None:
                         await self._mail.disarm(tenant, new)
                 except Exception as exc:  # noqa: BLE001 - the original is raised
                     log.warning(
@@ -492,22 +463,12 @@ class Hub:
         wins and the other finds nothing open. Nothing is posted and no task is made.
         Only mail is ever answered: a backend's task is left as it is."""
         sender, asker = canonical(caller), canonical(to)
-        done = await self._records.answered(
-            tenant,
-            message_id,
-        )
+        done = await self._records.answered(tenant, message_id)
         if done is not None and is_key_safe(done):
-            again = await self._records.get(
-                tenant,
-                done,
-            )
+            again = await self._records.get(tenant, done)
             if again is not None and canonical(again.caller) == asker:
                 return Accepted(again, 1)  # a redelivery of an answer made
-        held = await self._records.pair(
-            tenant,
-            asker,
-            sender,
-        )
+        held = await self._records.pair(tenant, asker, sender)
         if held is None or not is_key_safe(held):
             return None
         wrote = False
@@ -533,27 +494,16 @@ class Hub:
             )
             return done.model_copy(update={"pending_inputs": []})
 
-        record = await self._records.update(
-            tenant,
-            held,
-            complete,
-        )
+        record = await self._records.update(tenant, held, complete)
         if record is None or not wrote:
             await self._records.release_pair(
-                tenant,
-                asker,
-                sender,
-                held,
+                tenant, asker, sender, held
             )  # a stale pair
             return None
         # The answer stands: a store that fails to note it, for a redelivery, is
         # logged and no more (``disarm`` does the same for its own).
         try:
-            await self._records.remember_answer(
-                tenant,
-                message_id,
-                held,
-            )
+            await self._records.remember_answer(tenant, message_id, held)
         except Exception as exc:  # noqa: BLE001 - the answer was written
             _log_failure(
                 logging.WARNING,
@@ -569,11 +519,7 @@ class Hub:
     ) -> None:
         """Ends the open mail task from ``caller`` to ``agent`` as superseded, unless
         it is ``keep``, the task being sent."""
-        held = await self._records.pair(
-            tenant,
-            caller,
-            agent,
-        )
+        held = await self._records.pair(tenant, caller, agent)
         if held is not None and held != keep:
             await self._end_superseded(tenant, caller, agent, held)
 
@@ -605,17 +551,8 @@ class Hub:
                 }
             )
 
-        await self._records.update(
-            tenant,
-            task_id,
-            end,
-        )
-        await self._records.release_pair(
-            tenant,
-            caller,
-            agent,
-            task_id,
-        )
+        await self._records.update(tenant, task_id, end)
+        await self._records.release_pair(tenant, caller, agent, task_id)
         if wrote:
             await self._mail.disarm(tenant, task_id)
 
@@ -630,12 +567,7 @@ class Hub:
         """A request naming a task: the answer to one of its pending inputs."""
         task_id = request.task_id or ""
         record = (
-            await self._records.get(
-                tenant,
-                task_id,
-            )
-            if is_key_safe(task_id)
-            else None
+            await self._records.get(tenant, task_id) if is_key_safe(task_id) else None
         )
         if record is None or record.caller != caller or record.agent != agent:
             raise TaskNotFound(f"Task '{task_id}' not found.")
@@ -678,11 +610,7 @@ class Hub:
                 }
             )
 
-        updated = await self._records.update(
-            tenant,
-            task_id,
-            take,
-        )
+        updated = await self._records.update(tenant, task_id, take)
         if updated is None:
             raise TaskNotFound(f"Task '{task_id}' not found.")
         turn = turn_of(updated, message_id)
@@ -707,10 +635,7 @@ class Hub:
         ``box`` is the member key of mail (MAIL-3). Also says whether this call
         made the task: a redelivery finds it already made."""
         if task_id is not None:
-            found = await self._records.get(
-                tenant,
-                task_id,
-            )
+            found = await self._records.get(tenant, task_id)
             if found is not None:
                 if found.caller != caller or found.agent != agent:
                     raise TaskNotFound(f"Task '{task_id}' not found.")
@@ -791,12 +716,7 @@ class Hub:
             ContextBusy: its latest task is in the way (``_busy``).
         """
         ctx = (
-            await self._records.context(
-                tenant,
-                caller,
-                agent,
-                context_id,
-            )
+            await self._records.context(tenant, caller, agent, context_id)
             if is_key_safe(context_id)
             else None
         )
@@ -820,10 +740,7 @@ class Hub:
         """
         if ctx.latest_task_id in (own, ignore):
             return None
-        latest = await self._records.get(
-            tenant,
-            ctx.latest_task_id,
-        )
+        latest = await self._records.get(tenant, ctx.latest_task_id)
         if latest is not None:
             if latest.state in _BUSY_STATES:
                 return latest.task_id, latest.state
@@ -869,12 +786,7 @@ class Hub:
             )
         # Open before the claim: a cancel published once the task names this runner
         # is always heard.
-        async with self._bus.listen(
-            cancel_topic(
-                tenant,
-                task_id,
-            )
-        ) as cancels:
+        async with self._bus.listen(cancel_topic(tenant, task_id)) as cancels:
             return await self._claim_and_run(
                 tenant, task_id, number, runner, progress, cancels
             )
@@ -907,11 +819,7 @@ class Hub:
 
         record = self._found(
             task_id,
-            await self._records.update(
-                tenant,
-                task_id,
-                claim,
-            ),
+            await self._records.update(tenant, task_id, claim),
         )
         if not (_holds(record, runner) and record.turn == number):
             return record
@@ -1374,11 +1282,7 @@ class Hub:
             return old.model_copy(update={**ending, "pending_inputs": []})
 
         try:
-            stored = await self._records.update(
-                tenant,
-                task_id,
-                end,
-            )
+            stored = await self._records.update(tenant, task_id, end)
         except Exception as exc:  # noqa: BLE001 - the caller's error is raised instead
             _log_failure(logging.WARNING, task_id, what, exc)
             return None
@@ -1397,10 +1301,7 @@ class Hub:
         """
         if not is_key_safe(task_id):
             raise TaskNotFound(f"Task '{task_id}' not found.")
-        record = await self._records.get(
-            tenant,
-            task_id,
-        )
+        record = await self._records.get(tenant, task_id)
         if (
             record is None
             or record.caller != caller
@@ -1472,11 +1373,7 @@ class Hub:
 
         record = self._found(
             task_id,
-            await self._records.update(
-                tenant,
-                task_id,
-                cancel,
-            ),
+            await self._records.update(tenant, task_id, cancel),
         )
         if not wrote:
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
@@ -1509,11 +1406,7 @@ class Hub:
                 return None
             return old.model_copy(update={**self._ended(), "runner_key": None})
 
-        stored = await self._records.update(
-            tenant,
-            task_id,
-            end,
-        )
+        stored = await self._records.update(tenant, task_id, end)
         return stored if wrote else None
 
     async def _reach_runner(self, record: TaskRecord) -> None:
@@ -1554,11 +1447,7 @@ class Hub:
 
     async def list_tasks(self, tenant: str, caller: str, query: TaskQuery) -> TaskPage:
         """The caller's tasks for one agent (A2A-13)."""
-        return await self._records.list(
-            tenant,
-            caller,
-            query,
-        )
+        return await self._records.list(tenant, caller, query)
 
     async def stop(self) -> None:
         """Fails every turn this replica can't finish before it stops (STA-14).
@@ -1590,11 +1479,7 @@ class Hub:
                 )
 
             try:
-                record = await self._records.update(
-                    tenant,
-                    task_id,
-                    fail,
-                )
+                record = await self._records.update(tenant, task_id, fail)
             except Exception as exc:  # noqa: BLE001 - stop never raises (STA-14)
                 _log_failure(logging.WARNING, task_id, "it wasn't failed at stop", exc)
                 continue

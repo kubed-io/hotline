@@ -27,7 +27,7 @@ _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()
 
 
 def card_of(
-    card: AgentCard, *, base_url: str, version: str, tenant: str = DEFAULT_TENANT
+    card: AgentCard, *, base_url: str, version: str, tenant: str
 ) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the

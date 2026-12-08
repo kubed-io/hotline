@@ -41,6 +41,7 @@ from .domain import (
     NoScheduler,
     Registration,
     UnknownAgent,
+    slug_refusal,
     tenant_slug,
 )
 from .workspace import workspace_namespace
@@ -339,7 +340,8 @@ class DirectTransport:
         members_of: MembersOf | None,
         mail_of: MailOf | None = None,
         hub_of: MailOf | None = None,
-        tenant: str = DEFAULT_TENANT,
+        *,
+        tenant: str,
     ) -> None:
         self._tenant = tenant
         self._hub_of = hub_of
@@ -456,7 +458,7 @@ def _transport(
         or environ.get("STORE_ENGINE") == "redis"
     ):
         return DirectTransport(
-            environ, members_of, mail_of, hub_of, tenant or DEFAULT_TENANT
+            environ, members_of, mail_of, hub_of, tenant=tenant or DEFAULT_TENANT
         )
     raise Refused(NO_TRANSPORT)
 
@@ -479,10 +481,7 @@ def _tenant(named: str | None, source: str) -> str | None:
     try:
         return tenant_slug(named.strip())
     except InvalidRequest:
-        raise Usage(
-            f"{source} must be a slug: lowercase letters, digits and hyphens, "
-            "at most 64 characters."
-        ) from None
+        raise Usage(slug_refusal(source)) from None
 
 
 def _credentials(environ: Mapping[str, str]) -> tuple[str, str]:

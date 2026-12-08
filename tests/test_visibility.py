@@ -292,8 +292,16 @@ async def test_instructions_per_mode(mcp) -> None:
     assert OFF == (
         "Hotline is driven by a plugin in this session; it calls its tools itself."
     )
-    assert INSTRUCTIONS["directory"](Caller(agent="bob")).count("'bob'") == 1
-    assert len(INSTRUCTIONS["directory"](Caller(agent="a" * 64))) < 800
+    assert (
+        INSTRUCTIONS["directory"](Caller(agent="bob", tenant=DEFAULT_TENANT)).count(
+            "'bob'"
+        )
+        == 1
+    )
+    assert (
+        len(INSTRUCTIONS["directory"](Caller(agent="a" * 64, tenant=DEFAULT_TENANT)))
+        < 800
+    )
 
 
 @pytest.mark.parametrize(
@@ -344,7 +352,9 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
     monkeypatch.setattr(
         "kubed.hotline.mcp.instructions.caller_of", lambda: real(_request(headers))
     )
-    assert instructions(None) == INSTRUCTIONS["agents"](Caller(tools="agents"))
+    assert instructions(None) == INSTRUCTIONS["agents"](
+        Caller(tools="agents", tenant=DEFAULT_TENANT)
+    )
 
 
 # task:// (MCP-19).

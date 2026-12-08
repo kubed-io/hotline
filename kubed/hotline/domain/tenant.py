@@ -9,12 +9,18 @@ from .members import SLUG
 
 DEFAULT_TENANT = "default"
 
-# One text for every door that reads the header or query: it names the header and has
-# no place a value could have gone.
-BAD_TENANT = (
-    "Hotline-Tenant must be a slug: lowercase letters, digits and hyphens, "
-    "at most 64 characters."
-)
+
+def slug_refusal(name: str) -> str:
+    """The one refusal text for a value that is no slug. It names ``name`` and has no
+    place a value could have gone."""
+    return (
+        f"{name} must be a slug: lowercase letters, digits and hyphens, "
+        "at most 64 characters."
+    )
+
+
+# One text for every door that reads the header or query.
+BAD_TENANT = slug_refusal("Hotline-Tenant")
 
 
 def tenant_slug(value: str) -> str:

@@ -306,7 +306,7 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
     with pytest.raises(ToolError) as refused:
         await deliver(
             hub,
-            Caller(agent="alice"),
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
             Beats(),  # type: ignore[arg-type]
             SendRequest(to="assistant", message="hi"),
             wait_seconds=None,
@@ -471,7 +471,7 @@ async def test_path_a_backend_steps_never_beat(hub, scripted, monkeypatch) -> No
     ctx = Beats()
     view = await deliver(
         hub,
-        Caller(agent="alice"),
+        Caller(agent="alice", tenant=DEFAULT_TENANT),
         ctx,  # type: ignore[arg-type]
         SendRequest(to="assistant", message="hi"),
         wait_seconds=None,
@@ -1079,14 +1079,21 @@ async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:
 
     _, hub = mcp_hub
     chosen = Selection.parse("assistant")
-    agents = Caller(tools="agents", agents=chosen)
+    agents = Caller(tools="agents", agents=chosen, tenant=DEFAULT_TENANT)
     assert await via_of(hub, agents, "assistant") == "assistant"
     assert await via_of(hub, agents, "default/assistant") == "assistant"
     assert await via_of(hub, agents, "reviewer") == "send_message"
-    directory = Caller(tools="directory", agents=chosen)
+    directory = Caller(tools="directory", agents=chosen, tenant=DEFAULT_TENANT)
     assert await via_of(hub, directory, "assistant") == "send_message"
-    assert await via_of(hub, Caller(tools="agents"), "assistant") == "assistant"
-    aliased = Caller(tools="agents", agents=Selection.parse("helper=assistant"))
+    assert (
+        await via_of(hub, Caller(tools="agents", tenant=DEFAULT_TENANT), "assistant")
+        == "assistant"
+    )
+    aliased = Caller(
+        tools="agents",
+        agents=Selection.parse("helper=assistant"),
+        tenant=DEFAULT_TENANT,
+    )
     assert await via_of(hub, aliased, "assistant") == "helper"
 
 
