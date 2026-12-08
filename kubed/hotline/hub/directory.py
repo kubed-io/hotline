@@ -116,82 +116,157 @@ class Directory:
             ),
         )
 
+    async def _chosen(
+        self, tenant: str, scope: Selection, *, members: bool = True
+    ) -> list[tuple[AgentCard, list[SelectionItem]]]:
+        """The candidates ``scope`` selects, each with the items that select it, in
+        item order (MCP-23, MCP-24). With no selection, only the configured agents,
+        and no item. With items: the configured agents in config order, then the
+        members newest first, whatever their presence; then the open card of each
+        exact item that is neither and takes mail (MAIL-4). A glob or a label never
+        selects an open name nobody holds."""
+        configured = list(self._backends.agents_in(tenant))
+        cards = list(map(self._card, configured))
+        if scope.items is None:
+            return [(card, []) for card in cards]
+        held = {(a.namespace, a.name) for a in configured}
+        roster: list[Member] = await self._members.roster(tenant) if members else []
+        # A configured agent holds its address: a member record under it (written by
+        # a direct-mode join that did not load the server's config) is hidden.
+        cards += [
+            self.member_card(m)
+            for m in roster
+            if (m.record.namespace, m.record.name) not in held
+        ]
+        chosen = []
+        for card in cards:
+            given = [
+                item
+                for item in scope.items
+                if item.matches(card.namespace, card.name, card.labels)
+            ]
+            if given:
+                chosen.append((card, given))
+        known = {(c.namespace, c.name) for c in cards}
+        known |= {(m.record.namespace, m.record.name) for m in roster}
+        opened: dict[tuple[str, str], list[SelectionItem]] = {}
+        for item in scope.items:
+            if item.exact is None:
+                continue
+            where = address(item.exact)
+            if where not in known and await self._members.would_box(tenant, *where):
+                opened.setdefault(where, []).append(item)
+        chosen += [(self.open_card(*where), given) for where, given in opened.items()]
+        return chosen
+
+    async def _candidates(
+        self, tenant: str, scope: Selection, *, members: bool = True
+    ) -> list[AgentCard]:
+        """The cards ``scope`` selects (``_chosen``), without their items. Under a
+        selection, an agent ``select`` leaves out of the listing (its renamed tool is
+        over 64 characters) is out here too (MCP-25). A clash is not refused: only
+        ``select`` does that, so ``card://`` stays lenient."""
+        chosen = await self._chosen(tenant, scope, members=members)
+        if scope.items is None:
+            return [card for card, _ in chosen]
+        listed = {i for i, _, _ in self._named(chosen, strict=False)}
+        return [card for i, (card, _) in enumerate(chosen) if i in listed]
+
     async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
-        """The agents ``scope`` selects, each as a tool, in config order (MCP-23 to
-        MCP-25). Every configured agent counts, whatever its status.
+        """The agents ``scope`` selects, each as a tool, configured agents first
+        (MCP-23 to MCP-25). Whatever their status counts. With no selection, the
+        configured agents only; any item reaches the members too.
+
+        A tool is its alias, else its name. A non-aliased tool another shares a name
+        with, or that an alias takes, is ``<namespace>__<name>`` when a glob or label
+        gives it, so a member joining never breaks a selection.
 
         Raises:
-            InvalidSelection: two items name one agent's tool differently, or give
-                two agents one tool name.
+            InvalidSelection: two items name one agent's tool differently, or two
+                exact items give two agents one tool name.
         """
-        entries = list(self._backends.agents_in(tenant))
-        if scope.items is None:
-            matched = {i: [] for i in range(len(entries))}
-        else:
-            matched = {}
-            for item in scope.items:
-                namespace, name = address(item.selector)
-                for i, entry in enumerate(entries):
-                    if entry.namespace == namespace and name in ("*", entry.name):
-                        matched.setdefault(i, []).append(item)
+        chosen = await self._chosen(tenant, scope)
+        return [
+            AgentTool(tool=tool, card=chosen[i][0])
+            for i, tool, _ in self._named(chosen, strict=True)
+        ]
+
+    @staticmethod
+    def _named(
+        chosen: list[tuple[AgentCard, list[SelectionItem]]], *, strict: bool
+    ) -> list[tuple[int, str, SelectionItem | None]]:
+        """Each listed agent's index in ``chosen``, tool name and giving item. An
+        agent whose renamed tool is over 64 characters is left out. ``strict``
+        refuses the clashes ``select`` documents; otherwise the first alias and
+        first giver stand."""
         aliases: dict[int, SelectionItem] = {}
-        for item in scope.items or ():
-            for i, entry in enumerate(entries):
-                if item.alias is None or item not in matched.get(i, ()):
+        for i, (card, given) in enumerate(chosen):
+            for item in given:
+                if item.alias is None:
                     continue
                 other = aliases.get(i)
-                if other is not None and other.alias != item.alias:
-                    shown = display(entry.namespace, entry.name)
+                if strict and other is not None and other.alias != item.alias:
+                    shown = display(card.namespace, card.name)
                     raise InvalidSelection(
                         f"Hotline-Agents {item.named()} names '{shown}' again as "
                         f"'{item.alias}'; it is '{other.alias}' already."
                     )
                 aliases.setdefault(i, item)
-        chosen = sorted(matched) if scope.items is not None else range(len(entries))
-        shared = Counter(entries[i].name for i in chosen if i not in aliases)
-        # Each tool name, with the item that gives it (None for every agent).
+        taken = {item.alias for item in aliases.values()}
+        shared = Counter(
+            card.name for i, (card, _) in enumerate(chosen) if i not in aliases
+        )
+        # Each tool name, with the item that gives it (None for every agent). An
+        # exact item gives its agent's name whatever else shares it.
         tools: list[tuple[int, str, SelectionItem | None]] = []
-        for i in chosen:
-            entry = entries[i]
-            giver = aliases.get(i) or (matched[i][0] if matched[i] else None)
+        for i, (card, given) in enumerate(chosen):
+            giver = aliases.get(i) or next(
+                (g for g in given if g.exact), given[0] if given else None
+            )
             if i in aliases:
-                tool = aliases[i].alias or entry.name
-            elif shared[entry.name] > 1:
-                tool = f"{entry.namespace}__{entry.name}"
+                tool = aliases[i].alias or card.name
+            elif (shared[card.name] > 1 or card.name in taken) and (
+                giver is None or giver.exact is None
+            ):
+                tool = f"{card.namespace}__{card.name}"
                 if len(tool) > MAX_TOOL:
-                    logger.warning(
-                        "agent %s shares its name with another selected agent, and "
-                        "%s is over 64 characters: give it an alias in Hotline-Agents",
-                        display(entry.namespace, entry.name),
-                        tool,
-                    )
+                    if strict:
+                        logger.warning(
+                            "agent %s shares its name with another selected agent, "
+                            "and %s is over 64 characters: give it an alias in "
+                            "Hotline-Agents",
+                            display(card.namespace, card.name),
+                            tool,
+                        )
                     continue
             else:
-                tool = entry.name
+                tool = card.name
             tools.append((i, tool, giver))
-        given: dict[str, SelectionItem | None] = {}
-        for _, tool, giver in sorted(
-            tools, key=lambda t: (t[2].position if t[2] else 0, t[0])
-        ):
-            if tool in given:
-                first = given[tool]
-                if giver is not None and first is not None:
-                    raise InvalidSelection(
-                        f"Hotline-Agents {giver.named()} gives the tool name "
-                        f"'{tool}', which {first.named()} gives too."
-                    )
-            given.setdefault(tool, giver)
-        return [
-            AgentTool(tool=tool, card=self._card(entries[i])) for i, tool, _ in tools
-        ]
+        if strict:
+            given_by: dict[str, SelectionItem | None] = {}
+            for _, tool, giver in sorted(
+                tools, key=lambda t: (t[2].position if t[2] else 0, t[0])
+            ):
+                if tool in given_by:
+                    first = given_by[tool]
+                    if giver is not None and first is not None:
+                        raise InvalidSelection(
+                            f"Hotline-Agents {giver.named()} gives the tool name "
+                            f"'{tool}', which {first.named()} gives too."
+                        )
+                given_by.setdefault(tool, giver)
+        return tools
 
     async def unknown(self, tenant: str, agent: str, scope: Selection) -> UnknownAgent:
         """The refusal for an address outside the directory, or outside ``scope``
         (MCP-9, MCP-24). The one place that writes its text."""
         shown = display(*address(agent))
+        # Under a selection, the selected members are agents too (MCP-24).
         online = [
             display(card.namespace, card.name)
-            for card in await self.cards(tenant, scope=scope, members=False)
+            for card in await self.cards(
+                tenant, scope=scope, members=scope.items is not None
+            )
         ]
         listed = ", ".join(online) or "none"
         if scope.items is None:
@@ -214,14 +289,12 @@ class Directory:
         members: bool = True,
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
-        members newest first. A ``scope`` with items selects configured agents only,
-        and so does ``members=False``. Only ``namespace``'s are kept when it is
+        members newest first. A ``scope`` with items selects among them (an open
+        name too, when an exact item names it); ``members=False`` leaves out the
+        roster's members. Only ``namespace``'s are kept when it is
         given, and only those with every one of ``labels`` (a configured agent has
         none)."""
-        if scope.items is None:
-            cards = list(map(self._card, self._backends.agents_in(tenant)))
-        else:
-            cards = [chosen.card for chosen in await self.select(tenant, scope)]
+        cards = await self._candidates(tenant, scope, members=members)
         if members and scope.items is None and kind in (None, "member"):
             # A configured agent holds its address: a member record under it (written
             # by a direct-mode join that did not load the server's config) is hidden.
@@ -252,7 +325,7 @@ class Directory:
                 address.
         """
         namespace, name = address(agent)
-        for card in await self.cards(tenant, status="all", scope=scope, members=False):
+        for card in await self._candidates(tenant, scope):
             if (card.namespace, card.name) == (namespace, name):
                 return card
         if scope.items is None:

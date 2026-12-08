@@ -11,6 +11,7 @@ import os
 import re
 from collections.abc import Mapping
 from typing import Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import Request
@@ -101,6 +102,28 @@ def _read(
     header, param = names
     found = headers.get(header) or query.get(param)
     return found[0].strip() or None if found else None
+
+
+def _read_all(
+    query: Mapping[str, list[str]],
+    headers: Mapping[str, list[str]],
+    names: tuple[str, str],
+) -> str | None:
+    """Every value of a repeatable setting, a header beating a query parameter whole:
+    each stripped, blanks dropped, joined with ``,`` (a repeat is OR, as a comma is);
+    None when nothing is left."""
+    header, param = names
+    found = headers.get(header) or query.get(param) or []
+    kept = [value.strip() for value in found if value.strip()]
+    return ",".join(kept) or None
+
+
+def _ascii(text: str | None) -> str | None:
+    """``text`` with each non-ASCII character percent-encoded: the carry holds latin-1
+    only. Only a label value can hold one, and the grammar decodes it back."""
+    if text is None:
+        return None
+    return "".join(c if c.isascii() else quote(c, safe="") for c in text)
 
 
 def on_worker() -> bool:
@@ -194,6 +217,22 @@ def tenant_of(
     return named or DEFAULT_TENANT
 
 
+def selection_of(request: Request | None = None) -> Selection:
+    """The request's selection: every ``Hotline-Agents`` header, else every ``?agents=``
+    parameter, repeats joined as OR (MCP-1, MCP-23). On a worker the carried one, and
+    off HTTP every agent. A bad item is refused naming the header. No other header is
+    read, so none is refused."""
+    from kubed.mcp.request import request_values
+
+    values = request_values(request)
+    if values is None:
+        return EVERY
+    query, headers = values
+    if request is None and on_worker():
+        return Selection.parse(_read_all({}, headers, (CARRIED_AGENTS, "")))
+    return Selection.parse(_read_all(query, headers, AGENTS))
+
+
 def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Caller:
     """The caller of ``request``, or of the current MCP call when None.
 
@@ -215,11 +254,9 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
 
     agent = _read(query, headers, AGENT)
     tools = _read(query, headers, TOOLS)
-    agents = _read(query, headers, AGENTS)
     if request is None and on_worker():
         agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
-        agents = _read({}, headers, (CARRIED_AGENTS, ""))
     agent = _agent(agent, default)
     if request is None:
         # A member's own address, resolved from its key and token by
@@ -241,7 +278,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         agent=agent,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
-        agents=Selection.parse(agents),
+        agents=selection_of(request),
         tenant=tenant_of(request),
     )
 
@@ -286,7 +323,7 @@ def carried(request: Request) -> Mapping[str, str | None]:
     return {
         CARRIED_AGENT: caller_of(request).agent,
         CARRIED_TOOLS: _read(query, headers, TOOLS),
-        CARRIED_AGENTS: _read(query, headers, AGENTS),
+        CARRIED_AGENTS: _ascii(_read_all(query, headers, AGENTS)),
         CARRIED_TENANT: caller_of(request).tenant,
         CARRIED_TASK: new_id("tsk"),
     }

@@ -25,11 +25,12 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     AgentCard,
     AgentSkill,
+    Registration,
     Selection,
     TaskQuery,
     TaskState,
 )
-from kubed.hotline.hub import Hub, Turns
+from kubed.hotline.hub import Hub, Members, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.agent_tools import agent_tool, describe
 from tests.conftest import BACKENDS
@@ -57,8 +58,8 @@ AGENTS: list[dict[str, Any]] = [
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
 EVERY = ["get_task", "list_agents", "send_message"]
 BAD = (
-    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name "
-    "or namespace/*."
+    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
+    "a glob or label:KEY[=VALUE], joined with ';'."
 )
 CONFLICT = "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
 SENDS_A = (
@@ -149,6 +150,22 @@ def test_describe() -> None:
     )
 
 
+def test_a_members_tool_names_no_skill() -> None:
+    """A member's ``mail`` skill says nothing a tool does not (MCP-26)."""
+    member = card(
+        namespace="ops",
+        name="x",
+        kind="member",
+        description="A live session.",
+        skills=[AgentSkill(id="mail", name="x", description="A live session.")],
+    )
+    text = describe(member)
+    assert "Skills:" not in text
+    assert text.endswith(
+        "Sends a message to ops/x through Hotline; pass context_id to continue a conversation."
+    )
+
+
 def test_describe_cuts_the_description_first() -> None:
     skills = [AgentSkill(**skill) for skill in SKILLS]
     text = describe(card(namespace="default", description="d" * 2000, skills=skills))
@@ -201,6 +218,81 @@ async def test_agents_mode_lists_the_selected_tools(app) -> None:
         "Sends a message to ns/b through Hotline; pass context_id to continue a "
         "conversation."
     )
+
+
+async def test_repeated_query_selections_are_or_when_served(app) -> None:
+    """MCP-1, MCP-23: two ``agents=`` parameters, a comma in the second, select as
+    one list."""
+    url = "http://test/mcp?tools=agents&agents=a&agents=ns/b,ns/c"
+    async with over_http(app, url=url) as client:
+        names = sorted(tool.name for tool in await client.list_tools())
+    assert names == ["a", "b", "c"]
+
+
+async def test_a_selection_lists_members_as_tools(app) -> None:
+    """MCP-23, MCP-25: a glob or label reaches a member; no selection does not."""
+    await (await app.resolve(Members)).register(
+        DEFAULT_TENANT,
+        Registration(namespace="ops", name="x", labels={"team": "party"}),
+    )
+    for agents, listed in (
+        ("ops/*", ["x"]),
+        ("label:team=party, a", ["a", "x"]),
+        ("*/*", ["a", "b", "c", "x"]),
+        (None, ["a", "b", "c"]),
+    ):
+        headers = {"Hotline-Tools": "agents"}
+        if agents:
+            headers["Hotline-Agents"] = agents
+        async with over_http(app, headers) as client:
+            tools = {tool.name: tool for tool in await client.list_tools()}
+        assert sorted(tools) == listed
+    assert tools["a"].description.endswith("conversation.")
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": "ops/*"}
+    async with over_http(app, headers) as client:
+        (member,) = await client.list_tools()
+    assert "Skills:" not in member.description
+    assert member.description == (
+        "A live session.\nSends a message to ops/x through Hotline; pass "
+        "context_id to continue a conversation."
+    )
+
+
+async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
+    app, scripted
+) -> None:
+    members = await app.resolve(Members)
+    for name in ("x", "cluster-15"):
+        await members.register(
+            DEFAULT_TENANT,
+            Registration(namespace="cluster" if "-" in name else "ops", name=name),
+        )
+    headers = {"Hotline-Agents": "*/cluster-*"}
+    async with over_http(app, headers) as client:
+        texts = []
+        for to in ("ops/x", "ops/ghost"):
+            with pytest.raises(ToolError) as refused:
+                await client.call_tool("send_message", {"to": to, "message": "hi"})
+            texts.append(str(refused.value).replace(to, "<to>"))
+        # A selected member takes the mail.
+        sent = await client.call_tool(
+            "send_message", {"to": "cluster/cluster-15", "message": "hi"}
+        )
+    assert texts[0] == texts[1]
+    assert texts[0].endswith(
+        "selection: cluster/cluster-15. Call list_agents to inspect."
+    )
+    assert not sent.is_error
+    assert scripted.sent == []
+
+
+async def test_list_agents_under_a_selection_shows_members(app) -> None:
+    await (await app.resolve(Members)).register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
+    async with over_http(app, {"Hotline-Agents": "ops/*"}) as client:
+        result = await client.call_tool("list_agents", {})
+    assert [a["name"] for a in result.structured_content["agents"]] == ["x"]
 
 
 async def test_agents_mode_hides_get_task_from_a_tasks_client(app) -> None:

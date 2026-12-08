@@ -21,6 +21,7 @@ from kubed.hotline.caller import (
     caller_of,
     carried,
     carried_task,
+    selection_of,
     tenant_of,
 )
 from kubed.hotline.domain import (
@@ -34,8 +35,12 @@ from kubed.hotline.domain import (
 pytestmark = pytest.mark.unit
 
 
-def _request(headers: dict[str, str] | None = None, query: str = "") -> Request:
-    raw = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+def _request(
+    headers: dict[str, str] | list[tuple[str, str]] | None = None, query: str = ""
+) -> Request:
+    """``headers`` is a dict, or a list of pairs where a test repeats one name."""
+    pairs = headers.items() if isinstance(headers, dict) else (headers or [])
+    raw = [(k.lower().encode(), v.encode()) for k, v in pairs]
     return Request(
         {
             "type": "http",
@@ -122,6 +127,13 @@ def test_carried_overwrites_and_mints() -> None:
     assert first[CARRIED_TASK] != second[CARRIED_TASK]
 
 
+def test_the_carried_selection_is_ascii_whatever_the_label() -> None:
+    request = _request(query="agents=label:team=%E2%82%AC&agents=x")
+    text = carried(request)[CARRIED_AGENTS]
+    assert text == "label:team=%E2%82%AC,x"
+    assert text.isascii()
+
+
 def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker is simulated by setting ``WORKER`` and the snapshot kubed-mcp's
     ``request_values()`` reads, so the real ``caller_of`` path runs."""
@@ -160,6 +172,92 @@ def test_the_query_form() -> None:
         agents=Selection.parse("x"),
         tenant=DEFAULT_TENANT,
     )
+
+
+def _items(selection: Selection) -> list[tuple[int, str]]:
+    assert selection.items is not None
+    return [(item.position, item.text) for item in selection.items]
+
+
+TWO = [("Hotline-Agents", "ops/a"), ("Hotline-Agents", "ops/b")]
+A_AND_B = [(1, "ops/a"), (2, "ops/b")]
+
+
+def test_repeated_selection_headers_are_or() -> None:
+    request = _request(TWO)
+    assert _items(caller_of(request).agents) == A_AND_B
+    assert _items(selection_of(request)) == A_AND_B
+
+
+def test_repeated_selection_params_are_or() -> None:
+    request = _request(query="agents=ops/a&agents=ops/b,ops/c")
+    expected = [(1, "ops/a"), (2, "ops/b"), (3, "ops/c")]
+    assert _items(caller_of(request).agents) == expected
+    assert _items(selection_of(request)) == expected
+
+
+def test_a_merged_header_is_the_same_selection() -> None:
+    merged = _request({"Hotline-Agents": "ops/a, ops/b"})
+    assert selection_of(merged) == selection_of(_request(TWO))
+    assert caller_of(merged).agents == caller_of(_request(TWO)).agents
+
+
+def test_the_header_still_beats_the_query() -> None:
+    request = _request({"Hotline-Agents": "ops/a"}, "agents=ops/b")
+    assert _items(selection_of(request)) == [(1, "ops/a")]
+    assert _items(caller_of(request).agents) == [(1, "ops/a")]
+
+
+def test_a_query_comma_may_be_encoded() -> None:
+    both = selection_of(_request(query="agents=ops/a%2Cops/b"))
+    assert _items(both) == A_AND_B
+    label = selection_of(_request(query="agents=label:k=a%252Cb"))
+    assert label.items is not None and len(label.items) == 1
+    assert label.matches("x", "y", {"k": "a,b"})
+    assert not label.matches("x", "y", {"k": "a"})
+
+
+def test_blank_repeats_are_no_selection() -> None:
+    blank = _request([("Hotline-Agents", ""), ("Hotline-Agents", "  ")])
+    assert selection_of(blank) == EVERY
+    assert caller_of(blank).agents == EVERY
+    assert selection_of(_request(query="agents=&agents=")) == EVERY
+
+
+def test_the_carry_keeps_every_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kubed.mcp import request as request_module
+    from kubed.mcp.container import WORKER
+
+    held = carried(_request(TWO))
+    assert held[CARRIED_AGENTS] == "ops/a,ops/b"
+    assert carried(_request(query="agents=ops/a&agents=ops/b"))[CARRIED_AGENTS] == (
+        "ops/a,ops/b"
+    )
+    headers = {CARRIED_AGENTS: held[CARRIED_AGENTS]}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        assert _items(selection_of()) == A_AND_B
+        assert _items(caller_of().agents) == A_AND_B
+    finally:
+        WORKER.reset(token)
+
+
+def test_selection_of_off_http_is_every() -> None:
+    assert selection_of() == EVERY
+
+
+def test_selection_of_reads_nothing_else() -> None:
+    request = _request(
+        [
+            ("Hotline-Agents", "ops/a"),
+            ("Hotline-Tools", "bad"),
+            ("Hotline-Agent", "a/b/c"),
+        ]
+    )
+    assert _items(selection_of(request)) == [(1, "ops/a")]
+    with pytest.raises(InvalidRequest):
+        caller_of(request)
 
 
 def test_a_bad_selection_is_refused() -> None:

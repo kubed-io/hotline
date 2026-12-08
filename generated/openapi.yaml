@@ -126,15 +126,36 @@ paths:
   /agents:
     get:
       operationId: agents
-      summary: Every agent's card, filtered by namespace, status and label.
+      summary: Every agent's card, filtered by selection, namespace, status and label.
       description: 'Whatever its status, unless `status` says otherwise: what `list_agents`
 
         returns. Members follow the configured agents; `label` keeps the members with
 
-        every pair.'
+        every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
+
+        names, members included; `label`, `namespace` and `status` filter them
+
+        further. The query is decoded once, so in a URL a literal comma in a label value
+
+        is `%252C` and a literal space `%2520` (`%20` and `+` decode to a raw space,
+
+        which is refused); in the header they are `%2C` and `%20`.'
       tags:
       - agents
       parameters:
+      - name: Hotline-Agents
+        in: header
+        required: false
+        description: 'A selection in MCP-23''s grammar: [alias=]address, globs and label:KEY[=VALUE] items,
+          '';'' for AND, '','' or a repeat for OR.'
+        schema:
+          type: string
+      - name: agents
+        in: query
+        required: false
+        description: The selection, where a header can't be sent; repeatable (OR).
+        schema:
+          type: string
       - name: namespace
         in: query
         required: false
@@ -173,13 +194,13 @@ paths:
           type: string
       responses:
         '200':
-          description: Every agent's card, filtered by namespace, status and label.
+          description: Every agent's card, filtered by selection, namespace, status and label.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentList'
         '400':
-          description: A filter's value or the tenant isn't one this route takes.
+          description: A filter's value, the selection or the tenant isn't one this route takes.
           content:
             application/json:
               schema: *id001

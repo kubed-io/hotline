@@ -12,7 +12,7 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import tenant_of
+from ..caller import selection_of, tenant_of
 from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
@@ -28,6 +28,19 @@ LABEL = Param(
     in_="query",
     description="KEY=VALUE, repeatable; every pair must match, a key once (else 400).",
 )
+AGENTS = Param(
+    "Hotline-Agents",
+    in_="header",
+    description=(
+        "A selection in MCP-23's grammar: [alias=]address, globs and label:KEY[=VALUE] "
+        "items, ';' for AND, ',' or a repeat for OR."
+    ),
+)
+AGENTS_QUERY = Param(
+    "agents",
+    in_="query",
+    description="The selection, where a header can't be sent; repeatable (OR).",
+)
 STATUS = Param(
     "status",
     in_="query",
@@ -41,20 +54,38 @@ def register(mcp: QuickMCP) -> None:
         "GET",
         "/agents",
         response=AgentList,
-        parameters=[NAMESPACE, STATUS, LABEL, TENANT, TENANT_QUERY],
-        errors={400: "A filter's value or the tenant isn't one this route takes."},
+        parameters=[
+            AGENTS,
+            AGENTS_QUERY,
+            NAMESPACE,
+            STATUS,
+            LABEL,
+            TENANT,
+            TENANT_QUERY,
+        ],
+        errors={
+            400: (
+                "A filter's value, the selection or the tenant isn't one this route "
+                "takes."
+            )
+        },
         tags=["agents"],
         public=True,
     )
     async def agents(request: Request) -> Response:
-        """Every agent's card, filtered by namespace, status and label.
+        """Every agent's card, filtered by selection, namespace, status and label.
 
         Whatever its status, unless `status` says otherwise: what `list_agents`
         returns. Members follow the configured agents; `label` keeps the members with
-        every pair.
+        every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
+        names, members included; `label`, `namespace` and `status` filter them
+        further. The query is decoded once, so in a URL a literal comma in a label value
+        is `%252C` and a literal space `%2520` (`%20` and `+` decode to a raw space,
+        which is refused); in the header they are `%2C` and `%20`.
         """
         try:
             tenant = tenant_of(request)
+            scope = selection_of(request)
         except InvalidRequest as refused:
             return JSONResponse(
                 {"error": "invalid_request", "detail": str(refused)}, status_code=400
@@ -78,9 +109,19 @@ def register(mcp: QuickMCP) -> None:
                 )
             labels[key] = value
         hub = await mcp.resolve(Hub)
+        if scope.items is not None:
+            # The tool names the selection would give are checked as MCP-23 does.
+            try:
+                await hub.directory.select(tenant, scope)
+            except InvalidRequest as refused:
+                return JSONResponse(
+                    {"error": "invalid_request", "detail": str(refused)},
+                    status_code=400,
+                )
         cards = await hub.directory.cards(
             tenant,
             status=status,
+            scope=scope,
             namespace=request.query_params.get("namespace"),
             labels=labels,
         )
