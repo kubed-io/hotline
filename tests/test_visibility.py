@@ -28,7 +28,7 @@ from kubed.mcp.protocol import (
     types,
 )
 
-from kubed.hotline.caller import Caller, caller_of
+from kubed.hotline.caller import BAD_AGENT, Caller, caller_of
 from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
@@ -44,10 +44,6 @@ EVERY = ["get_task", "list_agents", "send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
-BAD_AGENT = (
-    "Hotline-Agent must be a slug: lowercase letters, digits and hyphens, "
-    "at most 64 characters."
-)
 
 
 @asynccontextmanager
@@ -304,6 +300,21 @@ async def test_instructions_per_mode(mcp) -> None:
     )
 
 
+def test_the_instructions_show_the_caller_as_displayed() -> None:
+    default = INSTRUCTIONS["directory"](
+        Caller(agent="default/bob", tenant=DEFAULT_TENANT)
+    )
+    assert "You are 'bob'." in default
+    other = INSTRUCTIONS["directory"](Caller(agent="ops/bob", tenant=DEFAULT_TENANT))
+    assert "You are 'ops/bob'." in other
+
+
+def test_the_instructions_fit_with_the_longest_address() -> None:
+    caller = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
+    for mode, write in INSTRUCTIONS.items():
+        assert len(write(caller)) < 800, mode
+
+
 @pytest.mark.parametrize(
     "headers", [{"Hotline-Agents": "a, ns/b"}, {"Hotline-Agents": "nobody"}, {}]
 )
@@ -363,7 +374,7 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
 async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+        DEFAULT_TENANT, "default/anonymous", SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
     await records.update(
@@ -376,7 +387,7 @@ async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> N
     body = json.loads(read[0].text)
     assert (body["task_id"], body["caller"], body["state"]) == (
         task_id,
-        ANONYMOUS,
+        "default/anonymous",
         "submitted",
     )
     assert "backend_state" not in body

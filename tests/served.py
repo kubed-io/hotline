@@ -202,7 +202,7 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
 async def stored(
     app: QuickMCP,
     task_id: str,
-    caller: str = ANONYMOUS,
+    caller: str = f"default/{ANONYMOUS}",
     *,
     tenant: str = DEFAULT_TENANT,
 ) -> TaskRecord:

@@ -18,7 +18,7 @@
 - 🧩 **Pluggable backends.** n8n Agents and OpenAI-style Responses endpoints today, all normalised to A2A tasks.
 - 📬 **Async by default.** A long turn returns a handle, then the answer; MCP-task clients never see the polling.
 - 🏢 **Tenants.** `Hotline-Tenant` is a hard boundary: its own agents, mail, tasks and cards.
-- 🪪 **Readable names.** Agents are `namespace/name`; callers name themselves with `Hotline-Agent`.
+- 🪪 **Readable names.** Agents are `namespace/name`; callers name themselves with `Hotline-Agent` (`name` or `namespace/name`).
 - 🧑‍💻 **Sessions join the pool.** A coding session or a CI job becomes an agent others can message.
 - 🔭 **Cluster-ready.** Non-root image, `/started` `/health` `/ready` probes, Redis for several replicas, OpenAPI.
 

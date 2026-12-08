@@ -29,12 +29,18 @@ VERSION_QUERY = Param("A2A-Version", in_="query", description=_VERSION_DOC)
 CALLER = Param(
     "Hotline-Agent",
     in_="header",
-    description="The caller. Defaults to a2a (A2A-8).",
+    description=(
+        "The caller: a name, or namespace/name; a bare name is in default. "
+        "Defaults to a2a (A2A-8)."
+    ),
 )
 CALLER_QUERY = Param(
     "agent",
     in_="query",
-    description="The caller, where a header can't be sent. Defaults to a2a (A2A-8).",
+    description=(
+        "The caller, where a header can't be sent: a name, or namespace/name; a bare "
+        "name is in default. Defaults to a2a (A2A-8)."
+    ),
 )
 
 # A card route's 404. An RPC route's is ``rpc.NO_RPC_AGENT``.

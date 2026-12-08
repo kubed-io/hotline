@@ -12,10 +12,11 @@ import re
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import Request
 
 from .backends.base import SLUG
+from .config import address, canonical
 from .domain import (
     DEFAULT_TENANT,
     EVERY,
@@ -29,6 +30,13 @@ from .domain import (
 ANONYMOUS = "anonymous"
 # The caller of an A2A request that names none (A2A-8).
 A2A_ANONYMOUS = "a2a"
+
+# MCP-1's refusal of a bad ``Hotline-Agent`` or ``?agent=``: it names the header and has
+# no place a value could have gone.
+BAD_AGENT = (
+    "Hotline-Agent must be a name or namespace/name, each a slug: lowercase letters, "
+    "digits and hyphens, at most 64 characters."
+)
 
 # (header, query parameter), headers lowercased as request_values() returns them.
 AGENT = ("hotline-agent", "agent")
@@ -63,11 +71,25 @@ class Caller(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    agent: str = ANONYMOUS
+    agent: str = Field(default=ANONYMOUS, validate_default=True)
     tasks: Literal["auto", "off"] = "auto"
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
     tenant: str
+
+    @field_validator("agent")
+    @classmethod
+    def _an_address(cls, value: str) -> str:
+        """The caller as ``namespace/name``, a bare name in ``default``. A door has
+        refused anything else, so a part that is no slug is a programming error."""
+        if not _is_address(value):
+            raise ValueError("a caller is an address")
+        return canonical(value)
+
+
+def _is_address(value: str) -> bool:
+    """True when every part of ``value`` is a slug: a name, or ``namespace/name``."""
+    return all(re.fullmatch(SLUG, part) for part in address(value))
 
 
 def _read(
@@ -89,22 +111,26 @@ def on_worker() -> bool:
 
 
 def _agent(value: str | None, default: str) -> str:
-    """MCP-1's rule for the caller: a slug, or ``default`` when none is given. The
-    refusal names the header and never quotes the value."""
-    if value is not None and not re.fullmatch(SLUG, value):
-        raise InvalidRequest(slug_refusal("Hotline-Agent"))
-    return value or default
+    """MCP-1's rule for the caller: a name or ``namespace/name``, each a slug, read as
+    ``<namespace>/<name>`` (a bare name is in ``default``); ``default`` when none is
+    given. The one parser of the header and the query. The refusal names the header and
+    never quotes the value."""
+    if value is None:
+        return canonical(default)
+    if not _is_address(value):
+        raise InvalidRequest(BAD_AGENT)
+    return canonical(value)
 
 
 def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
-    """The caller's agent alone: ``Hotline-Agent``, then ``?agent=``, then
-    ``default``. No other header is read, so none is refused: what A2A, which routes
-    by its URL, takes (A2A-8)."""
+    """The caller's agent alone, as ``<namespace>/<name>``: ``Hotline-Agent``, then
+    ``?agent=``, then ``default``. No other header is read, so none is refused: what
+    A2A, which routes by its URL, takes (A2A-8)."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)
     if values is None:
-        return default
+        return canonical(default)
     query, headers = values
     return _agent(_read(query, headers, AGENT), default)
 

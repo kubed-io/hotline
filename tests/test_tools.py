@@ -41,7 +41,7 @@ from tests.fakes import Scripted, closed, completed, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
-ANONYMOUS = "anonymous"  # every in-process call's caller
+ANONYMOUS = "default/anonymous"  # every in-process call's caller
 ENDS = 5.0
 
 
@@ -312,7 +312,9 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
             wait_seconds=None,
             via="send_message",
         )
-    page = await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/alice", TaskQuery(agent="assistant")
+    )
     [stored] = page.tasks
     assert str(refused.value) == (
         f"Hotline's store can't be reached; poll get_task(task_id='{stored.task_id}')."
@@ -718,9 +720,9 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "alice", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "default/alice", out["task_id"])
     assert out["message"] == "hi alice"
-    assert mine.caller == "alice"
+    assert mine.caller == "default/alice"
     assert mine.messages[0].message_id == "msg_" + out["task_id"].removeprefix("tsk_")
     assert enqueued == []
 

@@ -38,7 +38,7 @@ from tests.fakes import Scripted, completed, pending
 pytestmark = pytest.mark.unit
 
 ENDS = 5.0
-ANONYMOUS = "anonymous"
+ANONYMOUS = "default/anonymous"
 SKILLS = [
     {"id": "review", "name": "Review", "description": "Reviews a change."},
     {"id": "test", "name": "Test", "description": "Tests a change."},
@@ -335,14 +335,14 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
         task = await call_tool_task(client, "r", {"message": "deploy"})
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "foo", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "default/foo", out["task_id"])
     assert names == ["r"]
     assert out["state"] == "input_required"
     assert out["status_message"] == (
         f"Waiting for approval: call r(task_id='{out['task_id']}', "
         "decision='approve'|'reject')."
     )
-    assert mine.caller == "foo"
+    assert mine.caller == "default/foo"
     assert mine.agent == "default/a"
 
 

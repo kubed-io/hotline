@@ -20,10 +20,10 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub
 
 
-async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
+async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
     accepted = await hub.accept(
-        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message=text)
+        DEFAULT_TENANT, caller, SendRequest(to="assistant", message=text)
     )
     return accepted.record
 

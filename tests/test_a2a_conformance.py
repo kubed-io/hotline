@@ -306,9 +306,9 @@ async def test_the_sdk_client_echoes_the_tenant_a_card_declares(
     in_work = await client_of(http, "work")
     in_default = await client_of(http)
     task_id = task_in(await send(in_work, user())).id
-    assert (await hub.get("work", "a2a", task_id)).tenant == "work"
+    assert (await hub.get("work", "default/a2a", task_id)).tenant == "work"
     with pytest.raises(TaskNotFound):
-        await hub.get(DEFAULT_TENANT, "a2a", task_id)
+        await hub.get(DEFAULT_TENANT, "default/a2a", task_id)
 
     async with asyncio.timeout(ENDS):
         got = await in_work.get_task(GetTaskRequest(id=task_id))
@@ -323,9 +323,11 @@ async def test_the_sdk_client_echoes_the_tenant_a_card_declares(
 
     # A client of the default card sends no tenant: its task is the default's.
     other = task_in(await send(in_default, user())).id
-    assert (await hub.get(DEFAULT_TENANT, "a2a", other)).tenant == DEFAULT_TENANT
+    assert (
+        await hub.get(DEFAULT_TENANT, "default/a2a", other)
+    ).tenant == DEFAULT_TENANT
     with pytest.raises(TaskNotFound):
-        await hub.get("work", "a2a", other)
+        await hub.get("work", "default/a2a", other)
 
 
 async def test_the_sdk_cancels_and_streams_in_the_cards_tenant(
@@ -352,7 +354,7 @@ async def test_the_sdk_cancels_and_streams_in_the_cards_tenant(
                 scripted.gate.set()
         await asyncio.gather(*docket.tasks.values(), return_exceptions=True)
         assert watched[0].task.id == task_id
-        assert (await hub.get("work", "a2a", task_id)).tenant == "work"
+        assert (await hub.get("work", "default/a2a", task_id)).tenant == "work"
         with pytest.raises(Exception, match="not found"):
             other = await client_of(http, streaming=True)
             await other.subscribe(SubscribeToTaskRequest(id=task_id)).__anext__()

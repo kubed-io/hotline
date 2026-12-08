@@ -1925,3 +1925,28 @@ async def test_the_timer_fires_in_its_tenant_only(hub, mail, records, service) -
     personal = await records.get("personal", record.task_id)
     assert work is not None and work.state == TaskState.FAILED
     assert personal is not None and personal.state == TaskState.SUBMITTED
+
+
+# --- The sender as displayed (MBR-7, MAIL-2) ---
+
+
+async def test_a_message_from_a_caller_in_default_is_from_its_bare_name(
+    hub: Hub, inbox, service
+) -> None:
+    key = await join(service)
+    await hub.send(
+        DEFAULT_TENANT, "default/alice", SendRequest(to="ops/x", message="hi"), wait=0
+    )
+    [sent] = await waiting(inbox, key)
+    assert sent["from"] == "alice"
+
+
+async def test_a_message_from_another_namespace_keeps_it(
+    hub: Hub, inbox, service
+) -> None:
+    key = await join(service)
+    await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="ops/x", message="hi"), wait=0
+    )
+    [sent] = await waiting(inbox, key)
+    assert sent["from"] == "ops/x"

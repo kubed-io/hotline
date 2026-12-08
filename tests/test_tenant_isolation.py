@@ -133,7 +133,7 @@ AGENTS_SEEN = (
 
 
 async def tasks_of(
-    records: TaskRecords, tenant: str, caller: str = "alice"
+    records: TaskRecords, tenant: str, caller: str = "default/alice"
 ) -> list[Any]:
     """Every task ``caller`` has in ``tenant``, whichever agent it is to."""
     found: list[Any] = []
@@ -281,7 +281,7 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     for name in MEMBERS[theirs]:
         member = world[theirs][name]
         assert await inbox.size(box_name(theirs, member.member_key)) == 0
-    for caller in ("alice", "repo/workonly", "repo/homeonly"):
+    for caller in ("default/alice", "repo/workonly", "repo/homeonly"):
         assert await tasks_of(records, theirs, caller) == []
     assert await records.get(theirs, task_id) is None
     mine = await records.get(sender, task_id)
@@ -785,9 +785,11 @@ async def test_every_key_is_in_a_tenant_after_a_full_flow(
     rest = await keys_of(store)
     assert rest and not any(f"t:{WORK}:" in k for k in rest)
     for task in personal_tasks:
-        assert (await hub.get(PERSONAL, "alice", task.task_id)).task_id == task.task_id
+        assert (
+            await hub.get(PERSONAL, "default/alice", task.task_id)
+        ).task_id == task.task_id
     with pytest.raises(TaskNotFound):
-        await hub.get(WORK, "alice", personal_tasks[0].task_id)
+        await hub.get(WORK, "default/alice", personal_tasks[0].task_id)
 
 
 async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
@@ -803,7 +805,7 @@ async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
     assert joined[0].member_key != joined[1].member_key
     ask = SendRequest(to="repo/same", message="q")
     sent = await asyncio.gather(
-        *[hub.send(t, "alice", ask, wait=0) for t in TENANTS for _ in range(3)]
+        *[hub.send(t, "default/alice", ask, wait=0) for t in TENANTS for _ in range(3)]
     )
     for tenant in TENANTS:
         page = await tasks_of(records, tenant)
