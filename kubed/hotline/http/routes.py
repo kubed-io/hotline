@@ -12,8 +12,11 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ..caller import tenant_of
+from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
+from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -38,8 +41,8 @@ def register(mcp: QuickMCP) -> None:
         "GET",
         "/agents",
         response=AgentList,
-        parameters=[NAMESPACE, STATUS, LABEL],
-        errors={400: "A filter's value isn't one this route takes."},
+        parameters=[NAMESPACE, STATUS, LABEL, TENANT, TENANT_QUERY],
+        errors={400: "A filter's value or the tenant isn't one this route takes."},
         tags=["agents"],
         public=True,
     )
@@ -50,6 +53,12 @@ def register(mcp: QuickMCP) -> None:
         returns. Members follow the configured agents; `label` keeps the members with
         every pair.
         """
+        try:
+            tenant = tenant_of(request)
+        except InvalidRequest as refused:
+            return JSONResponse(
+                {"error": "invalid_request", "detail": str(refused)}, status_code=400
+            )
         status = request.query_params.get("status", "all")
         if status not in get_args(STATUS.schema):
             return JSONResponse(
@@ -70,6 +79,7 @@ def register(mcp: QuickMCP) -> None:
             labels[key] = value
         hub = await mcp.resolve(Hub)
         cards = await hub.directory.cards(
+            tenant,
             status=status,
             namespace=request.query_params.get("namespace"),
             labels=labels,

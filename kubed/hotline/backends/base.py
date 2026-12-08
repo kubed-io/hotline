@@ -242,6 +242,13 @@ class AgentEntry(BaseModel):
     backend: str = Field(
         pattern=SLUG, description="The name of the backends entry that carries it."
     )
+    tenants: list[Annotated[str, Field(pattern=SLUG)]] | None = Field(
+        None,
+        min_length=1,
+        description="The tenants the agent is in (TNT-5); in every tenant when unset. "
+        "Elsewhere it is unknown. Each is its own agent there, with its own tasks "
+        "and contexts.",
+    )
     params: dict[str, str | SecretStr | EnvRef] = Field(
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16). A "

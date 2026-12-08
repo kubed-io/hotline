@@ -23,6 +23,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     DataPart,
     Message,
     SendRequest,
@@ -47,6 +48,7 @@ ENDS = 5.0
 def record(**overrides: Any) -> TaskRecord:
     now = utc_now()
     fields: dict[str, Any] = {
+        "tenant": DEFAULT_TENANT,
         "task_id": "tsk_1",
         "context_id": "ctx_1",
         "agent": "default/assistant",
@@ -144,7 +146,7 @@ async def test_send_message_path_b_returns_the_message(
     assert out["status_message"] is None
     assert "backend_state" not in out
     assert scripted.sent == ["hi"]
-    assert [key for key, _ in docket.added] == [f"turn:{out['task_id']}:1"]
+    assert [key for key, _ in docket.added] == [f"t:default:turn:{out['task_id']}:1"]
 
 
 async def test_send_message_path_b_still_working(mcp_hub, scripted, docket) -> None:
@@ -275,7 +277,7 @@ async def test_a_store_error_after_the_start_names_the_task_to_poll(
     names the task to poll, never "send again", which would start a second one."""
     app, _ = mcp_hub
 
-    async def wait(task_id: str, *, after: int, timeout: float) -> Any:
+    async def wait(tenant: str, task_id: str, *, after: int, timeout: float) -> Any:
         raise error
 
     monkeypatch.setattr(records, "wait", wait)
@@ -297,20 +299,20 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
     from kubed.hotline.caller import Caller
     from kubed.hotline.mcp.tools import deliver
 
-    async def update(task_id: str, change: Any) -> Any:
+    async def update(tenant: str, task_id: str, change: Any) -> Any:
         raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
 
     monkeypatch.setattr(records, "update", update)
     with pytest.raises(ToolError) as refused:
         await deliver(
             hub,
-            Caller(agent="alice"),
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
             Beats(),  # type: ignore[arg-type]
             SendRequest(to="assistant", message="hi"),
             wait_seconds=None,
             via="send_message",
         )
-    page = await hub.list_tasks("alice", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
     [stored] = page.tasks
     assert str(refused.value) == (
         f"Hotline's store can't be reached; poll get_task(task_id='{stored.task_id}')."
@@ -323,9 +325,11 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
     """#35 1: get_task and list_agents never created a task; neither did a send
     refused before ``accept`` wrote one."""
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
 
-    async def get(task_id: str) -> Any:
+    async def get(tenant: str, task_id: str) -> Any:
         raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
 
     monkeypatch.setattr(records, "get", get)
@@ -333,7 +337,7 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
         await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
     assert str(refused.value) == "Hotline's store can't be reached; try again."
 
-    async def cards(**kwargs: Any) -> Any:
+    async def cards(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionError("Error connecting to store.example.com:6379.")
 
     monkeypatch.setattr(hub.directory, "cards", cards)
@@ -380,7 +384,7 @@ def served(app, scripted: Scripted, monkeypatch):
     app.override(OpenAIResponsesBackend, scripted)
     enqueued: list[tuple[str, int]] = []
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         enqueued.append((task_id, number))
         raise AssertionError("path A never enqueues (QUE-10)")
 
@@ -390,7 +394,7 @@ def served(app, scripted: Scripted, monkeypatch):
 
 async def only_task(app) -> TaskRecord:
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks(ANONYMOUS, TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent="assistant"))
     assert len(page.tasks) == 1
     return page.tasks[0]
 
@@ -467,7 +471,7 @@ async def test_path_a_backend_steps_never_beat(hub, scripted, monkeypatch) -> No
     ctx = Beats()
     view = await deliver(
         hub,
-        Caller(agent="alice"),
+        Caller(agent="alice", tenant=DEFAULT_TENANT),
         ctx,  # type: ignore[arg-type]
         SendRequest(to="assistant", message="hi"),
         wait_seconds=None,
@@ -567,12 +571,12 @@ async def test_tasks_cancel_cancels_a_path_a_turn(served, scripted) -> None:
         await task.cancel()
 
         async def cancelled() -> bool:
-            now = await records.get(stored.task_id)
+            now = await records.get(DEFAULT_TENANT, stored.task_id)
             return now is not None and now.state == TaskState.CANCELLED
 
         await until(cancelled, timeout=ENDS)
         await until(lambda: scripted.cancelled, timeout=ENDS)
-        after = await records.get(stored.task_id)
+        after = await records.get(DEFAULT_TENANT, stored.task_id)
     assert after is not None
     assert after.runner_key is None
     assert after.status_message == "cancelled by the caller", "#35 3: it says why"
@@ -589,10 +593,14 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
     hub = await app.resolve(Hub)
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
-        ANONYMOUS, SendRequest(to="assistant", message="hi"), task_id="tsk_" + "a" * 32
+        DEFAULT_TENANT,
+        ANONYMOUS,
+        SendRequest(to="assistant", message="hi"),
+        task_id="tsk_" + "a" * 32,
     )
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": "elsewhere"}
@@ -625,7 +633,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
         await asyncio.wait_for(waiting.wait(), ENDS)
-        await records.update(task_id, finish)
+        await records.update(DEFAULT_TENANT, task_id, finish)
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     assert waiting.is_set(), "it waited on the other runner"
     assert (out["task_id"], out["state"], out["message"]) == (
@@ -646,10 +654,14 @@ async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
     hub = await app.resolve(Hub)
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
-        ANONYMOUS, SendRequest(to="assistant", message="hi"), task_id="tsk_" + "b" * 32
+        DEFAULT_TENANT,
+        ANONYMOUS,
+        SendRequest(to="assistant", message="hi"),
+        task_id="tsk_" + "b" * 32,
     )
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(
             update={"state": TaskState.WORKING, "turn": 1, "runner_key": "elsewhere"}
@@ -706,7 +718,7 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get("alice", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "alice", out["task_id"])
     assert out["message"] == "hi alice"
     assert mine.caller == "alice"
     assert mine.messages[0].message_id == "msg_" + out["task_id"].removeprefix("tsk_")
@@ -718,7 +730,9 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
 
 async def test_get_task_reads_a_task(mcp_hub) -> None:
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     result = await app.server.call_tool(
         "get_task", {"task_id": accepted.record.task_id}
     )
@@ -732,7 +746,9 @@ async def test_get_task_on_a_closed_bus_returns_the_task_as_it_read_it(
     """The bus closed under get_task's wait: the task as it read it, as a wait that
     ran out returns, never a tool error."""
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
 
     monkeypatch.setattr(Bus, "wait_for", closed)
     async with asyncio.timeout(ENDS):
@@ -745,7 +761,9 @@ async def test_get_task_on_a_closed_bus_returns_the_task_as_it_read_it(
 
 async def test_get_task_refuses_another_callers_task(mcp_hub) -> None:
     app, hub = mcp_hub
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
         await app.server.call_tool("get_task", {"task_id": task_id})
@@ -874,9 +892,12 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
 async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> None:
     """MCP-18: it returns on the first write after its read, well before the wait."""
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     working = await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 1}),
     )
@@ -885,6 +906,7 @@ async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> Non
     async def write_later() -> None:
         await asyncio.sleep(0.1)
         await records.update(
+            DEFAULT_TENANT,
             task_id,
             lambda old: old.model_copy(update={"status_message": "halfway"}),
         )
@@ -903,7 +925,9 @@ async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> Non
 
 async def test_get_task_without_a_wait_returns_at_once(mcp_hub, records) -> None:
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     started = time.monotonic()
     await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
     assert time.monotonic() - started < 0.5
@@ -911,7 +935,9 @@ async def test_get_task_without_a_wait_returns_at_once(mcp_hub, records) -> None
 
 async def test_get_task_cancel(mcp_hub, scripted) -> None:
     app, hub = mcp_hub
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     result = await app.server.call_tool(
         "get_task", {"task_id": task_id, "cancel": True}
@@ -1041,7 +1067,9 @@ async def test_send_message_outside_the_selection_is_unknown(
         "Hotline-Agents selection: assistant. Call list_agents to inspect."
     )
     assert scripted.sent == []
-    assert (await records.list(ANONYMOUS, TaskQuery(agent="assistant"))).tasks == []
+    assert (
+        await records.list(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent="assistant"))
+    ).tasks == []
 
 
 async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:
@@ -1051,14 +1079,21 @@ async def test_via_is_the_agent_tool_in_the_agents_mode(mcp_hub) -> None:
 
     _, hub = mcp_hub
     chosen = Selection.parse("assistant")
-    agents = Caller(tools="agents", agents=chosen)
+    agents = Caller(tools="agents", agents=chosen, tenant=DEFAULT_TENANT)
     assert await via_of(hub, agents, "assistant") == "assistant"
     assert await via_of(hub, agents, "default/assistant") == "assistant"
     assert await via_of(hub, agents, "reviewer") == "send_message"
-    directory = Caller(tools="directory", agents=chosen)
+    directory = Caller(tools="directory", agents=chosen, tenant=DEFAULT_TENANT)
     assert await via_of(hub, directory, "assistant") == "send_message"
-    assert await via_of(hub, Caller(tools="agents"), "assistant") == "assistant"
-    aliased = Caller(tools="agents", agents=Selection.parse("helper=assistant"))
+    assert (
+        await via_of(hub, Caller(tools="agents", tenant=DEFAULT_TENANT), "assistant")
+        == "assistant"
+    )
+    aliased = Caller(
+        tools="agents",
+        agents=Selection.parse("helper=assistant"),
+        tenant=DEFAULT_TENANT,
+    )
     assert await via_of(hub, aliased, "assistant") == "helper"
 
 

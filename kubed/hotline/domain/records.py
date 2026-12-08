@@ -17,6 +17,7 @@ class TaskRecord(BaseModel):
 
     model_config = STRICT
 
+    tenant: str = Field(description="The tenant it lives in (TNT-4).")
     task_id: str
     context_id: str
     agent: str

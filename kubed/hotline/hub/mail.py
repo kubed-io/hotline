@@ -26,7 +26,9 @@ from ..domain import (
     TaskRecord,
     TaskState,
     TextPart,
+    tenant_key,
 )
+from .member_records import box_name
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
@@ -62,9 +64,9 @@ def _is_wait(value: Any) -> bool:
         return False
 
 
-def expire_key(task_id: str) -> str:
-    """The Docket key of a task's ``expire:`` timer (MAIL-16)."""
-    return f"expire:{task_id}"
+def expire_key(tenant: str, task_id: str) -> str:
+    """The Docket key of a task's ``expire:`` timer, under its tenant (MAIL-16)."""
+    return tenant_key(tenant, f"expire:{task_id}")
 
 
 def no_answer(agent: str) -> str:
@@ -79,16 +81,18 @@ class MailTimers:
     def __init__(self, docket: Callable[[], Awaitable[Docket]]) -> None:
         self._docket = docket
 
-    async def schedule(self, task_id: str, box: str, when: datetime) -> None:
-        """Queues ``work.expire_mail`` for ``when`` under ``expire:<task_id>``. A
-        timer under the key already is kept."""
+    async def schedule(
+        self, tenant: str, task_id: str, box: str, when: datetime
+    ) -> None:
+        """Queues ``work.expire_mail`` for ``when`` under the tenant's
+        ``expire:<task_id>``. A timer under the key already is kept."""
         from . import work
 
         await (await resolved(self._docket)).add(
-            work.expire_mail, when=when, key=expire_key(task_id)
-        )(task_id, box)
+            work.expire_mail, when=when, key=expire_key(tenant, task_id)
+        )(tenant, task_id, box)
 
-    async def cancel(self, task_id: str) -> None:
+    async def cancel(self, tenant: str, task_id: str) -> None:
         """Cancels the timer, best effort: one already fired finds nothing to do.
         Outside a serving app (``hotline member`` on the store) there is no Docket
         and so no timer: nothing is cancelled, and nothing is said."""
@@ -97,7 +101,7 @@ class MailTimers:
         except NoScheduler:
             log.debug("task %s: no Docket here, so no expiry to cancel", task_id)
             return
-        await docket.cancel(expire_key(task_id))
+        await docket.cancel(expire_key(tenant, task_id))
 
 
 class Mail:
@@ -117,23 +121,23 @@ class Mail:
         self._hub = hub
         self._timers = timers
 
-    async def box_for(self, namespace: str, name: str) -> str | None:
-        """The box that takes mail for the address, or None (MAIL-4)."""
-        return await self._members.box_for(namespace, name)
+    async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
+        """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
+        return await self._members.box_for(tenant, namespace, name)
 
     def _due(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
 
-    async def arm(self, task_id: str, box: str) -> None:
+    async def arm(self, tenant: str, task_id: str, box: str) -> None:
         """Schedules ``expire:<task_id>`` at ``answer_timeout``, before the task
         exists, so a crash at any later point is ended by it (MAIL-5): it fails a task
         still unanswered and touches no message."""
-        await self._timers.schedule(task_id, box, self._due())
+        await self._timers.schedule(tenant, task_id, box, self._due())
 
-    async def disarm(self, task_id: str) -> None:
+    async def disarm(self, tenant: str, task_id: str) -> None:
         """Cancels ``arm``'s timer when no task was made, best effort."""
         try:
-            await self._timers.cancel(task_id)
+            await self._timers.cancel(tenant, task_id)
         except Exception as exc:  # noqa: BLE001 - the caller's error is raised
             log.warning(
                 "task %s: an unused expiry wasn't cancelled (%s)",
@@ -159,7 +163,7 @@ class Mail:
             if isinstance(part, TextPart)
         )
         await self._inbox.send(
-            record.box,
+            box_name(record.tenant, record.box),
             {
                 "task_id": record.task_id,
                 "context_id": record.context_id,
@@ -169,7 +173,7 @@ class Mail:
             ttl=self._settings.message_ttl,
         )
 
-    async def expire(self, task_id: str, box: str) -> None:
+    async def expire(self, tenant: str, task_id: str, box: str) -> None:
         """The ``expire:`` timer fired (MAIL-5): the task waited ``answer_timeout``
         for an answer. A task still ``submitted`` or ``working`` fails with ``no
         answer from <agent>``, by compare-and-set; a finished or a missing one is left
@@ -194,12 +198,18 @@ class Mail:
                 }
             )
 
-        await self._records.update(task_id, fail)
+        await self._records.update(tenant, task_id, fail)
 
     # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
 
     async def take(
-        self, key: str, token: str | None, *, count: int = 10, wait: float = 0
+        self,
+        tenant: str,
+        key: str,
+        token: str | None,
+        *,
+        count: int = 10,
+        wait: float = 0,
     ) -> list[dict[str, Any]]:
         """Up to ``count`` messages for the member, each ``{id, from, task_id,
         context_id, text}``, waiting up to ``wait`` seconds (capped at
@@ -221,24 +231,27 @@ class Mail:
             raise InvalidRequest(BAD_COUNT)
         if not _is_wait(wait):
             raise InvalidRequest(BAD_WAIT)
-        await self._active(key, token)
+        await self._active(tenant, key, token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(wait, self._hub.max_wait)
         # Retake before take, so a dead hook's mail isn't left behind a queue.
-        given = await self._inbox.retake(key, reader=key, idle=RETAKE_IDLE, count=count)
+        box = box_name(tenant, key)
+        given = await self._inbox.retake(box, reader=key, idle=RETAKE_IDLE, count=count)
         if len(given) < count:
             owed = 0 if given else max(deadline - loop.time(), 0)
             given += await self._inbox.take(
-                key, reader=key, count=count - len(given), wait=owed
+                box, reader=key, count=count - len(given), wait=owed
             )
-        return [await self._start(key, *m) for m in given]
+        return [await self._start(tenant, key, *m) for m in given]
 
-    async def _active(self, key: str, token: str | None) -> None:
+    async def _active(self, tenant: str, key: str, token: str | None) -> None:
         """``Members.authorise``, and a member that has left is refused as
         ``heartbeat`` refuses it: the mail waits for a later join."""
-        await self._members.identify(key, token)
+        await self._members.identify(tenant, key, token)
 
-    async def _start(self, key: str, message_id: str, body: Any) -> dict[str, Any]:
+    async def _start(
+        self, tenant: str, key: str, message_id: str, body: Any
+    ) -> dict[str, Any]:
         """The wire message for ``body``. Its task moves from ``submitted`` to
         ``working``; one in any other state, or gone, is left as it is, and the
         message is delivered all the same."""
@@ -250,7 +263,7 @@ class Mail:
             return old.model_copy(update={"state": TaskState.WORKING})
 
         if isinstance(task_id, str) and is_key_safe(task_id):
-            await self._records.update(task_id, start)
+            await self._records.update(tenant, task_id, start)
         body = body if isinstance(body, dict) else {}
         return {
             "id": message_id,
@@ -260,15 +273,17 @@ class Mail:
             "text": body.get("text", ""),
         }
 
-    async def ack(self, key: str, token: str | None, ids: list[str]) -> int:
+    async def ack(
+        self, tenant: str, key: str, token: str | None, ids: list[str]
+    ) -> int:
         """Removes the messages ``ids`` from the member's own box; how many went.
 
         Raises:
             MemberNotFound, MemberForbidden: the key or the token.
             InvalidRequest: an id isn't one a take returns.
         """
-        await self._active(key, token)
+        await self._active(tenant, key, token)
         try:
-            return await self._inbox.ack(key, ids)
+            return await self._inbox.ack(box_name(tenant, key), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None

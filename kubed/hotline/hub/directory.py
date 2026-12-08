@@ -116,7 +116,7 @@ class Directory:
             ),
         )
 
-    async def select(self, scope: Selection) -> list[AgentTool]:
+    async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
         """The agents ``scope`` selects, each as a tool, in config order (MCP-23 to
         MCP-25). Every configured agent counts, whatever its status.
 
@@ -124,7 +124,7 @@ class Directory:
             InvalidSelection: two items name one agent's tool differently, or give
                 two agents one tool name.
         """
-        entries = list(self._backends.agents)
+        entries = list(self._backends.agents_in(tenant))
         if scope.items is None:
             matched = {i: [] for i in range(len(entries))}
         else:
@@ -185,13 +185,13 @@ class Directory:
             AgentTool(tool=tool, card=self._card(entries[i])) for i, tool, _ in tools
         ]
 
-    async def unknown(self, agent: str, scope: Selection) -> UnknownAgent:
+    async def unknown(self, tenant: str, agent: str, scope: Selection) -> UnknownAgent:
         """The refusal for an address outside the directory, or outside ``scope``
         (MCP-9, MCP-24). The one place that writes its text."""
         shown = display(*address(agent))
         online = [
             display(card.namespace, card.name)
-            for card in await self.cards(scope=scope, members=False)
+            for card in await self.cards(tenant, scope=scope, members=False)
         ]
         listed = ", ".join(online) or "none"
         if scope.items is None:
@@ -204,6 +204,7 @@ class Directory:
 
     async def cards(
         self,
+        tenant: str,
         *,
         status: AgentStatus | Literal["all"] = "online",
         kind: str | None = None,
@@ -218,16 +219,16 @@ class Directory:
         given, and only those with every one of ``labels`` (a configured agent has
         none)."""
         if scope.items is None:
-            cards = list(map(self._card, self._backends.agents))
+            cards = list(map(self._card, self._backends.agents_in(tenant)))
         else:
-            cards = [chosen.card for chosen in await self.select(scope)]
+            cards = [chosen.card for chosen in await self.select(tenant, scope)]
         if members and scope.items is None and kind in (None, "member"):
             # A configured agent holds its address: a member record under it (written
             # by a direct-mode join that did not load the server's config) is hidden.
-            held = {(a.namespace, a.name) for a in self._backends.agents}
+            held = {(a.namespace, a.name) for a in self._backends.agents_in(tenant)}
             cards += [
                 self.member_card(m)
-                for m in await self._members.roster()
+                for m in await self._members.roster(tenant)
                 if (m.record.namespace, m.record.name) not in held
             ]
         wanted = labels or {}
@@ -240,7 +241,9 @@ class Directory:
             and wanted.items() <= card.labels.items()
         ]
 
-    async def card(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:
+    async def card(
+        self, tenant: str, agent: str, *, scope: Selection = EVERY
+    ) -> AgentCard:
         """The card of the agent at the address ``agent``; a bare name is in
         ``default``.
 
@@ -249,21 +252,23 @@ class Directory:
                 address.
         """
         namespace, name = address(agent)
-        for card in await self.cards(status="all", scope=scope, members=False):
+        for card in await self.cards(tenant, status="all", scope=scope, members=False):
             if (card.namespace, card.name) == (namespace, name):
                 return card
         if scope.items is None:
-            found = await self._members.find(namespace, name)
+            found = await self._members.find(tenant, namespace, name)
             if found is not None and (found.record.namespace, found.record.name) == (
                 namespace,
                 name,
             ):
                 return self.member_card(found)
-            if found is None and await self._members.would_box(namespace, name):
+            if found is None and await self._members.would_box(tenant, namespace, name):
                 return self.open_card(namespace, name)
-        raise await self.unknown(agent, scope)
+        raise await self.unknown(tenant, agent, scope)
 
-    async def require(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:
+    async def require(
+        self, tenant: str, agent: str, *, scope: Selection = EVERY
+    ) -> AgentCard:
         """``card(agent)``, for an agent that must take a message now (MCP-9). A
         member takes mail whether or not it is online (MAIL-3), so only a configured
         agent can be offline here.
@@ -272,7 +277,7 @@ class Directory:
             UnknownAgent: as ``card``; its text lists the agents there are.
             AgentOffline: a configured agent is disabled.
         """
-        card = await self.card(agent, scope=scope)
+        card = await self.card(tenant, agent, scope=scope)
         if card.status == "offline" and card.kind != "member":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."

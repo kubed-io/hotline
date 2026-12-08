@@ -11,8 +11,10 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ..caller import tenant_of
 from ..config import A2ASettings
-from ..domain import AgentOffline, UnknownAgent
+from ..domain import AgentOffline, InvalidRequest, UnknownAgent
+from ..http.params import A2A_TENANT, A2A_TENANT_QUERY, TENANT, TENANT_QUERY
 from . import rpc, wire
 from .rpc import NO_DEFAULT, not_found
 from .service import A2A
@@ -37,6 +39,7 @@ CALLER_QUERY = Param(
 
 # A card route's 404. An RPC route's is ``rpc.NO_RPC_AGENT``.
 NO_AGENT = "No such agent, or it is disabled."
+BAD_TENANT_CARD = "The tenant isn't a slug."
 BAD_RPC = (
     "The body isn't JSON, or isn't a JSON-RPC 2.0 request.",
     wire.JsonRpcResponse,
@@ -51,10 +54,20 @@ def base_url(request: Request, settings: A2ASettings) -> str:
 
 
 def register(mcp: QuickMCP) -> None:
-    async def serve_card(request: Request, agent: str) -> Response:
+    def tenant_or_400(request: Request) -> str | Response:
+        """The request's tenant, or the 400 a bad one is (TNT-11)."""
+        try:
+            return tenant_of(request)
+        except InvalidRequest as refused:
+            body = {"error": "invalid_request", "detail": str(refused)}
+            return JSONResponse(body, status_code=400)
+
+    async def serve_card(request: Request, agent: str, tenant: str) -> Response:
         a2a = await mcp.resolve(A2A)
         try:
-            card = await a2a.card(agent, base_url=base_url(request, a2a.settings))
+            card = await a2a.card(
+                tenant, agent, base_url=base_url(request, a2a.settings)
+            )
         except (UnknownAgent, AgentOffline):
             return not_found(NO_AGENT)
         return JSONResponse(
@@ -65,42 +78,54 @@ def register(mcp: QuickMCP) -> None:
         "GET",
         f"/agents/{{namespace}}/{{name}}{CARD}",
         response=wire.AgentCard,
-        errors={404: NO_AGENT},
+        errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
+        parameters=[TENANT, TENANT_QUERY],
         mcp_resource="card://{namespace}/{name}",
         tags=["a2a"],
         public=True,
     )
     async def namespaced_agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, by namespace and name."""
+        tenant = tenant_or_400(request)
+        if isinstance(tenant, Response):
+            return tenant
         path = request.path_params
-        return await serve_card(request, f"{path['namespace']}/{path['name']}")
+        return await serve_card(request, f"{path['namespace']}/{path['name']}", tenant)
 
     @mcp.route(
         "GET",
         f"/agents/{{name}}{CARD}",
         response=wire.AgentCard,
-        errors={404: NO_AGENT},
+        errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
+        parameters=[TENANT, TENANT_QUERY],
         tags=["a2a"],
         public=True,
     )
     async def agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, in the default namespace."""
-        return await serve_card(request, request.path_params["name"])
+        tenant = tenant_or_400(request)
+        if isinstance(tenant, Response):
+            return tenant
+        return await serve_card(request, request.path_params["name"], tenant)
 
     @mcp.route(
         "GET",
         CARD,
         response=wire.AgentCard,
-        errors={404: NO_DEFAULT},
+        errors={400: BAD_TENANT_CARD, 404: NO_DEFAULT},
+        parameters=[TENANT, TENANT_QUERY],
         tags=["a2a"],
         public=True,
     )
     async def default_agent_card(request: Request) -> Response:
         """The default agent's A2A Agent Card."""
-        agent = await (await mcp.resolve(A2A)).default_agent()
+        tenant = tenant_or_400(request)
+        if isinstance(tenant, Response):
+            return tenant
+        agent = await (await mcp.resolve(A2A)).default_agent(tenant)
         if agent is None:
             return not_found(NO_DEFAULT)
-        return await serve_card(request, agent)
+        return await serve_card(request, agent, tenant)
 
     @mcp.route(
         "POST",
@@ -109,7 +134,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: rpc.NO_RPC_AGENT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def namespaced_agent_rpc(request: Request) -> Response:
@@ -128,7 +160,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: rpc.NO_RPC_AGENT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def agent_rpc(request: Request) -> Response:
@@ -146,7 +185,14 @@ def register(mcp: QuickMCP) -> None:
         response=wire.JsonRpcResponse,
         responses={400: BAD_RPC},
         errors={404: NO_DEFAULT},
-        parameters=[VERSION, VERSION_QUERY, CALLER, CALLER_QUERY],
+        parameters=[
+            VERSION,
+            VERSION_QUERY,
+            CALLER,
+            CALLER_QUERY,
+            A2A_TENANT,
+            A2A_TENANT_QUERY,
+        ],
         tags=["a2a"],
     )
     async def default_agent_rpc(request: Request) -> Response:
@@ -155,5 +201,4 @@ def register(mcp: QuickMCP) -> None:
         SendStreamingMessage and SubscribeToTask answer `text/event-stream`, each
         event's data one JSON-RPC response whose result is a StreamResponse.
         """
-        agent = await (await mcp.resolve(A2A)).default_agent()
-        return await rpc.serve(mcp, request, agent)
+        return await rpc.serve(mcp, request, default=True)

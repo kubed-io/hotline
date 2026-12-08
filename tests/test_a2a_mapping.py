@@ -9,6 +9,8 @@ import pytest
 from kubed.hotline.a2a import mapping, wire
 from kubed.hotline.domain import (
     A2A_STATE,
+    DEFAULT_TENANT,
+    AgentCard,
     Artifact,
     DataPart,
     Message,
@@ -28,6 +30,7 @@ IDS = {"contextId": "ctx_1", "taskId": "tsk_1"}
 def record_of(**fields: Any) -> TaskRecord:
     return TaskRecord(
         **{
+            "tenant": DEFAULT_TENANT,
             "task_id": "tsk_1",
             "context_id": "ctx_1",
             "agent": "default/assistant",
@@ -208,3 +211,36 @@ def test_only_completed_shows_the_agent_s_message(state: TaskState) -> None:
 @pytest.mark.parametrize("name", ["TASK_STATE_REJECTED", "TASK_STATE_AUTH_REQUIRED"])
 def test_states_hotline_never_writes_map_to_none(name: wire.TaskStateName) -> None:
     assert mapping.state_of(name) is None
+
+
+def directory_card(**fields: Any) -> AgentCard:
+    return AgentCard(
+        **{
+            "namespace": "default",
+            "name": "assistant",
+            "title": "assistant",
+            "description": "A general assistant.",
+            "kind": "configured",
+            "status": "online",
+            "skills": [],
+            **fields,
+        }
+    )
+
+
+def test_a_card_in_default_declares_no_tenant() -> None:
+    card = mapping.card_of(
+        directory_card(), base_url="http://x", version="1", tenant=DEFAULT_TENANT
+    )
+    assert "tenant" not in str(dumped(card))
+    assert card.supported_interfaces[0].tenant is None
+
+
+def test_a_card_in_a_tenant_declares_it_on_every_interface() -> None:
+    card = mapping.card_of(
+        directory_card(), base_url="http://x", version="1", tenant="work"
+    )
+    assert [i.tenant for i in card.supported_interfaces] == ["work"]
+    [interface] = dumped(card)["supportedInterfaces"]
+    assert interface["tenant"] == "work"
+    assert interface["url"] == "http://x/agents/default/assistant/a2a"

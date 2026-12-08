@@ -80,6 +80,7 @@ class MemberRecord(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tenant: str = Field(description="The tenant it lives in (TNT-7).")
     member_key: str
     namespace: str
     name: str

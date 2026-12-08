@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ..domain import (
     A2A_STATE,
+    DEFAULT_TENANT,
     AgentCard,
     Artifact,
     Message,
@@ -25,11 +26,14 @@ MAIL_EXTENSION = "https://github.com/kubed-io/hotline/wiki/Mail"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
 
 
-def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
+def card_of(
+    card: AgentCard, *, base_url: str, version: str, tenant: str
+) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
     wire. A member's card declares the Mail extension with its labels and presence
-    (A2A-19); a configured agent's declares none."""
+    (A2A-19); a configured agent's declares none. Outside ``default`` every interface
+    declares ``tenant``, so an A2A client sends it by itself (TNT-10)."""
     extensions = None
     if card.kind == "member":
         extensions = [
@@ -47,7 +51,8 @@ def card_of(card: AgentCard, *, base_url: str, version: str) -> wire.AgentCard:
         version=version,
         supported_interfaces=[
             wire.AgentInterface(
-                url=f"{base_url}/agents/{card.namespace}/{card.name}/a2a"
+                url=f"{base_url}/agents/{card.namespace}/{card.name}/a2a",
+                tenant=None if tenant == DEFAULT_TENANT else tenant,
             )
         ],
         capabilities=wire.AgentCapabilities(

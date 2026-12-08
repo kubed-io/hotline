@@ -10,6 +10,7 @@ from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     PendingInput,
     SendRequest,
     TaskRecord,
@@ -21,7 +22,9 @@ from kubed.hotline.hub import Hub
 
 async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message=text))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message=text)
+    )
     return accepted.record
 
 
@@ -142,8 +145,8 @@ def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
     gets the ``hub`` and the ``mail`` its function takes by those names."""
     docket.provided.update(hub=hub, **({} if mail is None else {"mail": mail}))
 
-    async def turn(task_id: str, number: int, key: str) -> None:
-        await hub.run_turn(task_id, number, runner=key)
+    async def turn(tenant: str, task_id: str, number: int, key: str) -> None:
+        await hub.run_turn(tenant, task_id, number, runner=key)
 
     docket._run = turn
 

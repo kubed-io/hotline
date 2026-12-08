@@ -67,9 +67,12 @@ from .states import (
     TERMINAL_STATES,
     TaskState,
 )
+from .tenant import BAD_TENANT, DEFAULT_TENANT, slug_refusal, tenant_key, tenant_slug
 
 __all__ = [
     "A2A_STATE",
+    "BAD_TENANT",
+    "DEFAULT_TENANT",
     "EVERY",
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
@@ -131,6 +134,9 @@ __all__ = [
     "new_id",
     "new_token",
     "slug_of",
+    "slug_refusal",
+    "tenant_key",
+    "tenant_slug",
     "token_matches",
     "utc_now",
 ]

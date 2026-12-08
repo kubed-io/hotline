@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
 - Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence.
 - The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
+- `Hotline-Tenant` (or `?tenant=`, or `params.tenant` on A2A) names a tenant: its own agents, mail, tasks and cards, and nothing crosses.
+- An agent's `tenants` lists where it is served; a member joins one tenant with `--tenant` or `HOTLINE_TENANT`.
+- An Agent Card served in a tenant other than `default` declares its `tenant`, so A2A clients send it back; the default's declares none.
 
 ### Changed
 
@@ -59,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A backend that times out reading or writing fails its task with "the agent took too long to answer", not "lost the connection to the agent".
 - A store or queue failure tells the caller to poll the task it already created (`get_task(task_id=...)`), and reads "try again" when no task was made.
 - A cancelled task says it was cancelled by the caller, and a turn cut off by a shutdown says the server stopped.
+- Records are kept under `t:<tenant>:` keys; nothing from before is read.
 
 ### Fixed
 

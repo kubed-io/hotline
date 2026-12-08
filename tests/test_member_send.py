@@ -17,6 +17,7 @@ from kubed.hotline.caller import (
     carried,
 )
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     MemberForbidden,
     MemberNotFound,
     Registration,
@@ -40,7 +41,9 @@ def app(state):
 
 async def join(app, name: str = "x") -> Any:
     members = await app.resolve(Members)
-    return await members.register(Registration(namespace="ops", name=name))
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name=name)
+    )
 
 
 def creds(joined: Any, **more: str) -> dict[str, str]:
@@ -53,7 +56,7 @@ def creds(joined: Any, **more: str) -> dict[str, str]:
 
 async def callers(app, to: str = "ops/y") -> list[str]:
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks("ops/x", TaskQuery(agent=to))
+    page = await hub.list_tasks(DEFAULT_TENANT, "ops/x", TaskQuery(agent=to))
     return [t.caller for t in page.tasks]
 
 
@@ -61,7 +64,7 @@ async def every_caller(app) -> list[str]:
     store = await app.resolve(Hub)
     seen: list[str] = []
     for who in ("ops/x", "anonymous", "someone-else"):
-        page = await store.list_tasks(who, TaskQuery(agent="ops/y"))
+        page = await store.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         seen += [t.caller for t in page.tasks]
     return seen
 
@@ -72,18 +75,21 @@ async def every_caller(app) -> list[str]:
 async def test_identify_gives_the_address_and_refuses_the_rest(app) -> None:
     members = await app.resolve(Members)
     joined = await join(app)
-    assert await members.identify(joined.member_key, joined.member_token) == "ops/x"
+    assert (
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
+        == "ops/x"
+    )
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, "wrong")
+        await members.identify(DEFAULT_TENANT, joined.member_key, "wrong")
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, None)
+        await members.identify(DEFAULT_TENANT, joined.member_key, None)
     with pytest.raises(MemberNotFound):
-        await members.identify("not-a-key", joined.member_token)
+        await members.identify(DEFAULT_TENANT, "not-a-key", joined.member_token)
     with pytest.raises(MemberNotFound):
-        await members.identify(None, joined.member_token)
-    await members.leave(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, None, joined.member_token)
+    await members.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     with pytest.raises(MemberForbidden, match=LEFT):
-        await members.identify(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
 
 
 # A plain call.
@@ -126,7 +132,7 @@ async def test_a_bad_member_is_refused_and_no_task_is_made(app, fault: str) -> N
         expect = "no such member"
     else:
         members = await app.resolve(Members)
-        await members.leave(sender.member_key, sender.member_token)
+        await members.leave(DEFAULT_TENANT, sender.member_key, sender.member_token)
         expect = LEFT
     async with over_http(app, headers) as client:
         with pytest.raises(ToolError) as refused:
@@ -207,7 +213,9 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
             out = (await client.call_tool("send_message", args)).structured_content
     hub = await app.resolve(Hub)
     for who in ("ops/x", "anonymous", "someone-else"):
-        for t in (await hub.list_tasks(who, TaskQuery(agent="ops/y"))).tasks:
+        for t in (
+            await hub.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
+        ).tasks:
             if t.task_id == out["task_id"]:
                 return t.caller
     raise AssertionError("no such task")

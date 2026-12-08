@@ -29,7 +29,7 @@ from kubed.mcp.protocol import (
 )
 
 from kubed.hotline.caller import Caller, caller_of
-from kubed.hotline.domain import InvalidRequest, SendRequest
+from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
@@ -191,9 +191,9 @@ async def test_tasks_off_runs_path_b(served, scripted, monkeypatch) -> None:
     queued: list[tuple[str, int]] = []
     real = Turns.enqueue
 
-    async def enqueue(self: Turns, task_id: str, number: int) -> str:
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
         queued.append((task_id, number))
-        return await real(self, task_id, number)
+        return await real(self, tenant, task_id, number)
 
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     scripted.results = [completed("first"), completed("second")]
@@ -292,8 +292,16 @@ async def test_instructions_per_mode(mcp) -> None:
     assert OFF == (
         "Hotline is driven by a plugin in this session; it calls its tools itself."
     )
-    assert INSTRUCTIONS["directory"](Caller(agent="bob")).count("'bob'") == 1
-    assert len(INSTRUCTIONS["directory"](Caller(agent="a" * 64))) < 800
+    assert (
+        INSTRUCTIONS["directory"](Caller(agent="bob", tenant=DEFAULT_TENANT)).count(
+            "'bob'"
+        )
+        == 1
+    )
+    assert (
+        len(INSTRUCTIONS["directory"](Caller(agent="a" * 64, tenant=DEFAULT_TENANT)))
+        < 800
+    )
 
 
 @pytest.mark.parametrize(
@@ -344,7 +352,9 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
     monkeypatch.setattr(
         "kubed.hotline.mcp.instructions.caller_of", lambda: real(_request(headers))
     )
-    assert instructions(None) == INSTRUCTIONS["agents"](Caller(tools="agents"))
+    assert instructions(None) == INSTRUCTIONS["agents"](
+        Caller(tools="agents", tenant=DEFAULT_TENANT)
+    )
 
 
 # task:// (MCP-19).
@@ -352,9 +362,12 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
 
 async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
     hub = await app.resolve(Hub)
-    accepted = await hub.accept(ANONYMOUS, SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     await records.update(
+        DEFAULT_TENANT,
         task_id,
         lambda old: old.model_copy(update={"backend_state": {"secret": "s3cr3t"}}),
     )
@@ -387,7 +400,9 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 
 async def test_task_resource_is_not_found_for_another_caller(app) -> None:
     hub = await app.resolve(Hub)
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message="hi"))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
+    )
     task_id = accepted.record.task_id
     uri = f"task://{task_id}"
     async with Client(app.server) as client:
@@ -437,7 +452,9 @@ async def joined_member(mcp: QuickMCP) -> Any:
     from kubed.hotline.hub import Members
 
     members = await mcp.resolve(Members)
-    return await members.register(Registration(namespace="ops", name="x"))
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
 
 
 async def test_check_inbox_is_listed_only_with_the_key_header(mcp) -> None:
@@ -573,3 +590,74 @@ async def test_check_inbox_is_callable_by_name_in_the_agents_mode(mcp) -> None:
         async with over_http(mcp, headers) as client:
             result = await client.call_tool("check_inbox", {})
     assert [m["text"] for m in result.structured_content["messages"]] == ["hi"]
+
+
+# Tenants (TNT-7, MCP-1): the member and the directory are the request's tenant's.
+
+TENANT = "Hotline-Tenant"
+
+
+async def member_in(mcp: QuickMCP, tenant: str, name: str = "x") -> Any:
+    from kubed.hotline.domain import Registration
+    from kubed.hotline.hub import Members
+
+    members = await mcp.resolve(Members)
+    return await members.register(tenant, Registration(namespace="ops", name=name))
+
+
+async def test_list_agents_and_check_inbox_are_in_the_callers_tenant(mcp) -> None:
+    from kubed.mcp.queue import Inbox
+
+    from kubed.hotline.hub.member_records import box_name
+
+    work = await member_in(mcp, "work", "w")
+    await member_in(mcp, "personal", "p")
+    inbox = await mcp.resolve(Inbox)
+    await inbox.send(
+        box_name("work", work.member_key), {"task_id": "tsk_gone", "text": "hi"}
+    )
+
+    async def agents(headers: dict[str, str]) -> list[str]:
+        async with over_http(mcp, headers) as client:
+            got = await client.call_tool("list_agents", {"status": "all"})
+        return [a["name"] for a in got.structured_content["agents"]]
+
+    assert "w" in await agents({TENANT: "work"})
+    assert "p" not in await agents({TENANT: "work"})
+    assert "w" not in await agents({TENANT: "personal"})
+    assert "w" not in await agents({})
+
+    creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
+    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
+        got = await client.call_tool("check_inbox", {})
+    assert [m["text"] for m in got.structured_content["messages"]] == ["hi"]
+    for headers in ({**creds}, {**creds, TENANT: "personal"}):
+        async with over_http(mcp, headers) as client:
+            with pytest.raises(ToolError, match="no such member"):
+                await client.call_tool("check_inbox", {})
+    assert await inbox.size(box_name("work", work.member_key)) == 0
+
+
+async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
+    work = await member_in(mcp, "work")
+    creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
+    # tools/call is strict: another tenant's member is refused, by the same text.
+    async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
+        with pytest.raises(ToolError, match="no such member"):
+            await client.call_tool("list_agents", {})
+    async with over_http(mcp, creds) as client:
+        with pytest.raises(ToolError, match="no such member"):
+            await client.call_tool("list_agents", {})
+    # tools/list only shapes: it is simply no member there.
+    async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
+        assert await listed(client) == ["check_inbox", "list_agents", "send_message"]
+    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
+        await client.call_tool("list_agents", {})
+
+
+async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:
+    async with over_http(mcp, {TENANT: "Work"}) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("list_agents", {})
+    assert str(refused.value).startswith("Hotline-Tenant must be a slug")
+    assert "Work" not in str(refused.value).split("slug", 1)[1]

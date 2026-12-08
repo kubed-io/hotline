@@ -9,14 +9,22 @@ from kubed.hotline.caller import (
     CARRIED_AGENT,
     CARRIED_AGENTS,
     CARRIED_TASK,
+    CARRIED_TENANT,
     CARRIED_TOOLS,
     Caller,
     agent_of,
     caller_of,
     carried,
     carried_task,
+    tenant_of,
 )
-from kubed.hotline.domain import EVERY, InvalidRequest, InvalidSelection, Selection
+from kubed.hotline.domain import (
+    DEFAULT_TENANT,
+    EVERY,
+    InvalidRequest,
+    InvalidSelection,
+    Selection,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -35,7 +43,9 @@ def _request(headers: dict[str, str] | None = None, query: str = "") -> Request:
 
 
 def test_defaults() -> None:
-    assert Caller() == Caller(agent="anonymous", tasks="auto", tools="directory")
+    assert Caller(tenant=DEFAULT_TENANT) == Caller(
+        agent="anonymous", tasks="auto", tools="directory", tenant=DEFAULT_TENANT
+    )
 
 
 def test_a_header_beats_the_query() -> None:
@@ -139,7 +149,10 @@ def test_the_selection_header_beats_the_query() -> None:
 def test_the_query_form() -> None:
     request = _request(query="tools=agents&agents=x&agent=foo")
     assert caller_of(request) == Caller(
-        agent="foo", tools="agents", agents=Selection.parse("x")
+        agent="foo",
+        tools="agents",
+        agents=Selection.parse("x"),
+        tenant=DEFAULT_TENANT,
     )
 
 
@@ -195,3 +208,124 @@ def test_a_live_request_ignores_carried_mode_and_selection() -> None:
     request = _request({CARRIED_TOOLS: "agents", CARRIED_AGENTS: "x"})
     caller = caller_of(request)
     assert (caller.tools, caller.agents) == ("directory", EVERY)
+
+
+def test_a_request_without_a_tenant_is_default() -> None:
+    assert caller_of(_request()).tenant == "default"
+    assert tenant_of(_request()) == "default"
+
+
+def test_hotline_tenant_header_names_it() -> None:
+    assert caller_of(_request({"Hotline-Tenant": " work "})).tenant == "work"
+
+
+def test_the_query_names_it_when_there_is_no_header() -> None:
+    assert caller_of(_request(query="tenant=acme")).tenant == "acme"
+
+
+def test_the_tenant_header_beats_the_query() -> None:
+    request = _request({"Hotline-Tenant": "work"}, "tenant=acme")
+    assert caller_of(request).tenant == "work"
+
+
+def test_default_named_is_default() -> None:
+    assert caller_of(_request({"Hotline-Tenant": "default"})).tenant == "default"
+
+
+@pytest.mark.parametrize("value", ["a:b", "a b", "A", "-a", "a" * 65])
+def test_a_bad_tenant_is_refused_naming_the_header(value: str) -> None:
+    text = (
+        "Hotline-Tenant must be a slug: lowercase letters, digits and hyphens, "
+        "at most 64 characters."
+    )
+    with pytest.raises(InvalidRequest) as refused:
+        caller_of(_request({"Hotline-Tenant": value}))
+    assert str(refused.value) == text
+    with pytest.raises(InvalidRequest) as refused:
+        caller_of(_request(query=f"tenant={value.replace(' ', '%20')}"))
+    assert str(refused.value) == text
+
+
+def test_off_http_the_tenant_is_default() -> None:
+    assert caller_of().tenant == "default"
+    assert tenant_of() == "default"
+
+
+def test_the_carry_writes_the_validated_tenant() -> None:
+    request = _request({"Hotline-Tenant": "work", CARRIED_TENANT: "mallory"})
+    assert carried(request)[CARRIED_TENANT] == "work"
+    assert carried(_request(query="tenant=acme"))[CARRIED_TENANT] == "acme"
+    assert carried(_request())[CARRIED_TENANT] == "default"
+    with pytest.raises(InvalidRequest):
+        carried(_request({"Hotline-Tenant": "a:b"}))
+
+
+def test_a_worker_reads_the_carried_tenant_and_a_live_request_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kubed.mcp import request as request_module
+    from kubed.mcp.container import WORKER
+
+    headers = {CARRIED_TENANT: "work", "hotline-tenant": "mallory"}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
+    # Not on a worker: the carry is the client's own, ignored.
+    assert caller_of().tenant == "mallory"
+    assert caller_of(_request({CARRIED_TENANT: "work"})).tenant == "default"
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        assert caller_of().tenant == "work"
+        assert tenant_of() == "work"
+    finally:
+        WORKER.reset(token)
+    # A worker with none is default; the plain header is the request's, ignored.
+    plain = {"hotline-tenant": "mallory"}
+    monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
+    token = WORKER.set(object())  # type: ignore[arg-type]
+    try:
+        assert caller_of().tenant == "default"
+    finally:
+        WORKER.reset(token)
+
+
+def test_the_tenant_does_not_change_the_agent() -> None:
+    request = _request(
+        {
+            "Hotline-Tenant": "work",
+            "Hotline-Agent": "alice",
+            "Hotline-Tasks": "off",
+            "Hotline-Tools": "agents",
+            "Hotline-Agents": "x",
+        }
+    )
+    caller = caller_of(request)
+    assert (caller.agent, caller.tasks, caller.tools) == ("alice", "off", "agents")
+    assert caller.agents == Selection.parse("x")
+    assert caller.tenant == "work"
+
+
+def test_params_tenant_is_the_a2a_requests_own() -> None:
+    assert tenant_of(_request(), params={"tenant": "work"}) == "work"
+    # Blank is unset.
+    assert tenant_of(_request({"Hotline-Tenant": "acme"}), params={"tenant": " "}) == (
+        "acme"
+    )
+    assert tenant_of(_request(), params={}) == "default"
+    # Agreeing with the header, or the query, is fine.
+    request = _request({"Hotline-Tenant": "work"})
+    assert tenant_of(request, params={"tenant": "work"}) == "work"
+    assert tenant_of(_request(query="tenant=work"), params={"tenant": "work"}) == "work"
+
+
+def test_params_tenant_refusals() -> None:
+    with pytest.raises(InvalidRequest, match=r"tenant must be a string\."):
+        tenant_of(_request(), params={"tenant": 3})
+    with pytest.raises(InvalidRequest) as refused:
+        tenant_of(_request(), params={"tenant": "a:b"})
+    assert "a:b" not in str(refused.value)
+    with pytest.raises(InvalidRequest) as refused:
+        tenant_of(_request({"Hotline-Tenant": "acme"}), params={"tenant": "work"})
+    assert str(refused.value) == (
+        "params.tenant and Hotline-Tenant name different tenants."
+    )
+    with pytest.raises(InvalidRequest):
+        tenant_of(_request(query="tenant=acme"), params={"tenant": "work"})

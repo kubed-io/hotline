@@ -40,6 +40,7 @@ from ..caller import (
     Caller,
     caller_of,
     member_of,
+    tenant_of,
 )
 from ..config import canonical
 from ..domain import AgentTool, InvalidSelection, Selection
@@ -128,10 +129,12 @@ def _caller(refusing: Callable[[], AbstractContextManager[None]]) -> Caller:
             raise
 
 
-async def _validated(directory: Directory, scope: Selection) -> list[AgentTool]:
+async def _validated(
+    directory: Directory, tenant: str, scope: Selection
+) -> list[AgentTool]:
     """``directory.select(scope)``, two items that clash refused as invalid params."""
     try:
-        return await directory.select(scope)
+        return await directory.select(tenant, scope)
     except InvalidSelection as refused:
         raise _invalid_params(refused) from None
 
@@ -161,11 +164,16 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
         return context
     with refusals():
         found = next(
-            (s for s in await directory.select(caller.agents) if s.tool == name), None
+            (
+                s
+                for s in await directory.select(caller.tenant, caller.agents)
+                if s.tool == name
+            ),
+            None,
         )
         if found is None:
             if caller.tools == "agents":
-                raise await directory.unknown(name, caller.agents)
+                raise await directory.unknown(caller.tenant, name, caller.agents)
             return context
     arguments = dict(message.arguments or {})
     if "to" in arguments:
@@ -228,7 +236,7 @@ class HotlineVisibility(Middleware):
         # the agents mode lists it: with no selection, that is every agent.
         selected: list[AgentTool] = []
         if caller.agents.items is not None or caller.tools == "agents":
-            selected = await _validated(directory, caller.agents)
+            selected = await _validated(directory, caller.tenant, caller.agents)
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
@@ -263,7 +271,7 @@ class HotlineVisibility(Middleware):
             # dependency failing to resolve.
             caller = _caller(_mcp_refusals)
             if caller.agents.items is not None:
-                await _validated(await self._directory(), caller.agents)
+                await _validated(await self._directory(), caller.tenant, caller.agents)
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
@@ -277,7 +285,7 @@ class HotlineVisibility(Middleware):
         if caller.agents.items is not None:
             # The whole selection, before anything runs: a clash is the same refusal
             # on every call, never a tool error from inside send_message.
-            await _validated(directory, caller.agents)
+            await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
@@ -303,7 +311,9 @@ class HotlineVisibility(Middleware):
             if key is not None or token is not None:
                 try:
                     with refusals():
-                        address = await (await self._members()).identify(key, token)
+                        address = await (await self._members()).identify(
+                            tenant_of(), key, token
+                        )
                 except ToolError:
                     if strict:
                         raise

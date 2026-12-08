@@ -80,6 +80,8 @@ async def test_every_route_is_in_the_openapi_document(http) -> None:
             ("A2A-Version", "query"),
             ("Hotline-Agent", "header"),
             ("agent", "query"),
+            ("Hotline-Tenant", "header"),
+            ("tenant", "query"),
         }
         assert "text/event-stream" in op["description"]
     card = paths["/agents/{namespace}/{name}/.well-known/agent-card.json"]["get"]
@@ -187,3 +189,31 @@ async def test_agents_refuses_an_unknown_status(http) -> None:
         "error": "invalid_request",
         "detail": "status must be online, busy, offline or all.",
     }
+
+
+async def test_the_tenant_is_a_parameter_of_the_agents_and_member_routes(http) -> None:
+    """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on each."""
+    paths = (await http.get("/openapi.json")).json()["paths"]
+    members = [p for p in paths if p.startswith("/members/")]
+    assert len(members) == 6
+    for path in ["/agents", *members]:
+        for method, op in paths[path].items():
+            if method not in HTTP_METHODS:
+                continue
+            given = {(p["name"], p["in"]) for p in op["parameters"]}
+            assert ("Hotline-Tenant", "header") in given, (method, path)
+            assert ("tenant", "query") in given, (method, path)
+
+
+async def test_the_tenant_is_a_parameter_of_every_a2a_route(http) -> None:
+    """TNT-6, TNT-10: the three cards and the three JSON-RPC endpoints."""
+    paths = (await http.get("/openapi.json")).json()["paths"]
+    a2a = [p for p in paths if p.endswith(("agent-card.json", "/a2a"))]
+    assert len(a2a) == 6, a2a
+    for path in a2a:
+        for method, op in paths[path].items():
+            if method not in HTTP_METHODS:
+                continue
+            given = {(p["name"], p["in"]) for p in op["parameters"]}
+            assert ("Hotline-Tenant", "header") in given, (method, path)
+            assert ("tenant", "query") in given, (method, path)

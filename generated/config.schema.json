@@ -135,6 +135,24 @@
           "title": "Backend",
           "type": "string"
         },
+        "tenants": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The tenants the agent is in (TNT-5); in every tenant when unset. Elsewhere it is unknown. Each is its own agent there, with its own tasks and contexts.",
+          "title": "Tenants"
+        },
         "params": {
           "additionalProperties": {
             "anyOf": [

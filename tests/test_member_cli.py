@@ -21,7 +21,7 @@ import httpx2
 import pytest
 
 from kubed.hotline import member_cli
-from kubed.hotline.domain import SendRequest
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import cli, create_app
 from kubed.hotline.member_cli import run
@@ -372,7 +372,7 @@ def test_direct_mode_over_redis(capsys, own_prefix) -> None:
         }
     )
     members = asyncio.run(app.resolve(Members))
-    found = asyncio.run(members.find("ns", "a"))
+    found = asyncio.run(members.find(DEFAULT_TENANT, "ns", "a"))
     assert found is not None
     assert found.record.member_key == got["HOTLINE_MEMBER_KEY"]
     assert found.record.labels == {"role": "code"}
@@ -542,7 +542,9 @@ def send(setup: Setup, docket: Any, to: str, text: str) -> str:
     async def go() -> str:
         setup.app.override(Docket, docket)
         hub = await setup.app.resolve(Hub)
-        record = await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+        record = await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to=to, message=text), wait=0
+        )
         return record.task_id
 
     return setup.loop.call(go())
@@ -593,7 +595,7 @@ def test_take_acks_only_after_printing(capsys) -> None:
 
     args = member_cli._parser().parse_args(["take"])
     env = {"HOTLINE_MEMBER_KEY": "k", "HOTLINE_MEMBER_TOKEN": "t"}
-    asyncio.run(member_cli._execute(args, env, Path(), Spy()))
+    asyncio.run(member_cli._execute(args, env, Path(), Spy(), None))
     assert len(seen) == 1 and seen[0].count("\n") == 1
 
 
@@ -665,7 +667,11 @@ def test_take_and_ack_in_direct_mode_over_redis(capsys, own_prefix) -> None:
     async def send_two() -> list[str]:
         hub = await app.resolve(Hub)
         return [
-            (await hub.send("alice", SendRequest(to="ns/a", message=t), wait=0)).task_id
+            (
+                await hub.send(
+                    DEFAULT_TENANT, "alice", SendRequest(to="ns/a", message=t), wait=0
+                )
+            ).task_id
             for t in ("one", "two")
         ]
 
@@ -796,7 +802,9 @@ def open_context(setup: Setup, sender: str, task_id: str) -> str:
     """The conversation ``sender``'s task ``task_id`` is in."""
 
     async def go() -> str:
-        record = await (await setup.app.resolve(Hub)).get(sender, task_id)
+        record = await (await setup.app.resolve(Hub)).get(
+            DEFAULT_TENANT, sender, task_id
+        )
         return record.context_id
 
     return setup.loop.call(go())
@@ -846,7 +854,9 @@ def tasks_of(setup: Setup, caller: str, agent: str) -> list[Any]:
 
     async def go() -> list[Any]:
         hub = await setup.app.resolve(Hub)
-        return (await hub.list_tasks(caller, TaskQuery(agent=agent))).tasks
+        return (
+            await hub.list_tasks(DEFAULT_TENANT, caller, TaskQuery(agent=agent))
+        ).tasks
 
     return setup.loop.call(go())
 
@@ -968,7 +978,9 @@ def test_send_in_direct_mode_over_redis(capsys, own_prefix) -> None:
 
     async def open_task() -> str:
         hub = await app.resolve(Hub)
-        record = await hub.send("ns/a", SendRequest(to="ns/b", message="q"), wait=0)
+        record = await hub.send(
+            DEFAULT_TENANT, "ns/a", SendRequest(to="ns/b", message="q"), wait=0
+        )
         return record.task_id
 
     opened = asyncio.run(open_task())
@@ -978,3 +990,174 @@ def test_send_in_direct_mode_over_redis(capsys, own_prefix) -> None:
     assert one_line(capsys) == {"task_id": opened, "state": "completed"}
     assert run(["send", "ns/nobody", "x"], a) == 1
     assert "no such agent" in capsys.readouterr().err
+
+
+# --- Tenants (TNT-7, MBR-15, MBR-19) ---
+
+
+def roster_of(setup: Setup, tenant: str) -> list[str]:
+    async def read() -> list[str]:
+        members = await setup.app.resolve(Members)
+        return [m.record.name for m in await members.roster(tenant)]
+
+    return setup.loop.call(read())
+
+
+def test_hotline_member_takes_its_tenant_from_the_flag_and_the_environment(
+    setup: Setup, capsys
+) -> None:
+    flag = ["join", "--namespace", "ns", "--tenant", "work"]
+    assert setup.cli([*flag, "--name", "a"], setup.env()) == 0
+    out = capsys.readouterr().out
+    assert [line.split("=")[0] for line in out.splitlines()] == [
+        "HOTLINE_MEMBER",
+        "HOTLINE_TENANT",
+        "HOTLINE_MEMBER_KEY",
+        "HOTLINE_MEMBER_TOKEN",
+    ]
+    assert lines(out)["HOTLINE_TENANT"] == "work"
+    envs = ["join", "--namespace", "ns", "--name", "b"]
+    assert setup.cli(envs, setup.env(HOTLINE_TENANT="work")) == 0
+    capsys.readouterr()
+    beats = ["join", "--namespace", "ns", "--name", "c", "--tenant", "personal"]
+    assert setup.cli(beats, setup.env(HOTLINE_TENANT="work")) == 0
+    assert lines(capsys.readouterr().out)["HOTLINE_TENANT"] == "personal"
+    assert sorted(roster_of(setup, "work")) == ["a", "b"]
+    assert roster_of(setup, "personal") == ["c"]
+    assert roster_of(setup, DEFAULT_TENANT) == []
+
+
+def test_a_join_without_a_tenant_prints_none_and_joins_default(
+    setup: Setup, capsys
+) -> None:
+    got = join(setup, capsys)
+    assert "HOTLINE_TENANT" not in got
+    assert roster_of(setup, DEFAULT_TENANT) == ["code-245"]
+
+
+def test_the_env_file_carries_the_tenant(setup: Setup, tmp_path: Path, capsys) -> None:
+    path = tmp_path / "job.env"
+    argv = ["join", "--namespace", "ns", "--name", "a", "--tenant", "work"]
+    assert setup.cli([*argv, "--env-file", str(path)], setup.env()) == 0
+    assert capsys.readouterr().out == "HOTLINE_MEMBER=ns/a\n"
+    assert [x.split("=")[0] for x in path.read_text().splitlines()] == [
+        "HOTLINE_MEMBER",
+        "HOTLINE_TENANT",
+        "HOTLINE_MEMBER_KEY",
+        "HOTLINE_MEMBER_TOKEN",
+    ]
+
+
+def test_the_other_verbs_act_in_the_environments_tenant(setup: Setup, capsys) -> None:
+    flag = ["join", "--namespace", "ns", "--name", "a", "--tenant", "work"]
+    assert setup.cli(flag, setup.env()) == 0
+    got = lines(capsys.readouterr().out)
+    mine = setup.env(
+        HOTLINE_MEMBER_KEY=got["HOTLINE_MEMBER_KEY"],
+        HOTLINE_MEMBER_TOKEN=got["HOTLINE_MEMBER_TOKEN"],
+    )
+    # In no tenant, or another, the key is no member's (a 1 and the 404's text).
+    for wrong in (mine, {**mine, "HOTLINE_TENANT": "personal"}):
+        for argv in (["heartbeat"], ["take"], ["ack", "x"], ["leave"]):
+            assert setup.cli(argv, wrong) == 1, argv
+            assert "no such member" in capsys.readouterr().err
+    right = {**mine, "HOTLINE_TENANT": "work"}
+    assert setup.cli(["heartbeat"], right) == 0
+    assert setup.cli(["take"], right) == 0
+    assert setup.cli(["leave"], right) == 0
+
+
+@pytest.mark.parametrize(
+    "argv,env,named",
+    [
+        (["join", "--name", "a", "--tenant", "Work"], {}, "--tenant"),
+        (["join", "--name", "a"], {"HOTLINE_TENANT": "a:b"}, "HOTLINE_TENANT"),
+        (["heartbeat"], {"HOTLINE_TENANT": "Bad Tenant"}, "HOTLINE_TENANT"),
+    ],
+)
+def test_a_bad_tenant_is_exit_2_and_quotes_nothing(
+    setup: Setup, argv: list[str], env: dict[str, str], named: str, capsys
+) -> None:
+    both = setup.env(HOTLINE_MEMBER_KEY="mbr_k", HOTLINE_MEMBER_TOKEN="mtk_t", **env)
+    assert setup.cli(argv, both) == 2
+    err = capsys.readouterr().err
+    assert f"{named} must be a slug" in err
+    for secret in ("Work", "a:b", "Bad Tenant"):
+        assert secret not in err.replace(f"{named} must be a slug", "")
+
+
+def test_every_http_verb_sends_the_tenant_header(capsys) -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        seen.append((request.url.path, request.headers.get("Hotline-Tenant")))
+        if request.url.path.endswith("/take"):
+            return httpx2.Response(204)
+        if request.url.path.endswith("/ack"):
+            return httpx2.Response(200, json={"acked": 0})
+        if request.url.path.endswith("/send"):
+            return httpx2.Response(200, json={"task_id": "t", "state": "submitted"})
+        if request.url.path.endswith("/register"):
+            return httpx2.Response(
+                200,
+                json={
+                    "member_key": "mbr_k",
+                    "member_token": "mtk_t",
+                    "address": "ns/a",
+                },
+            )
+        return httpx2.Response(204)
+
+    def factory(**kw: Any) -> httpx2.Client:
+        return httpx2.Client(transport=httpx2.MockTransport(handle), **kw)
+
+    base = {"HOTLINE_URL": "http://test", "HOTLINE_MEMBER_KEY": "mbr_k"}
+    base["HOTLINE_MEMBER_TOKEN"] = "mtk_t"
+    for tenant in ("work", None):
+        env = {**base, **({"HOTLINE_TENANT": tenant} if tenant else {})}
+        seen.clear()
+        for argv in (
+            ["join", "--namespace", "ns", "--name", "a"],
+            ["heartbeat"],
+            ["take"],
+            ["ack", "x"],
+            ["send", "ns/b", "hi"],
+            ["leave"],
+        ):
+            assert run(argv, env, client_factory=factory) == 0, argv
+        assert len(seen) == 6 and {h for _, h in seen} == {tenant}
+    capsys.readouterr()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HOTLINE_TEST_REDIS_HOST"), reason="no Redis to hand"
+)
+def test_the_real_direct_transport_acts_in_its_tenant(capsys, own_prefix) -> None:
+    env = {
+        "STORE_ENGINE": "redis",
+        "REDIS_HOST": os.environ["HOTLINE_TEST_REDIS_HOST"],
+        "REDIS_PORT": os.environ.get("HOTLINE_TEST_REDIS_PORT") or "6379",
+        "STORE_PREFIX": own_prefix,
+    }
+    argv = ["join", "--namespace", "ns", "--name", "a", "--tenant", "work"]
+    assert run(argv, env) == 0
+    got = lines(capsys.readouterr().out)
+    mine = env | {
+        "HOTLINE_MEMBER_KEY": got["HOTLINE_MEMBER_KEY"],
+        "HOTLINE_MEMBER_TOKEN": got["HOTLINE_MEMBER_TOKEN"],
+    }
+    app = create_app(
+        {
+            "store": {"engine": "redis", "prefix": own_prefix},
+            "redis": {"host": env["REDIS_HOST"], "port": int(env["REDIS_PORT"])},
+        }
+    )
+    members = asyncio.run(app.resolve(Members))
+    assert asyncio.run(members.find("work", "ns", "a")) is not None
+    assert asyncio.run(members.find(DEFAULT_TENANT, "ns", "a")) is None
+    assert run(["heartbeat"], mine) == 1  # no tenant: the key is no member's here
+    assert "no such member" in capsys.readouterr().err
+    mine["HOTLINE_TENANT"] = "work"
+    assert run(["heartbeat"], mine) == 0
+    assert run(["take"], mine) == 0
+    assert run(["leave"], mine) == 0

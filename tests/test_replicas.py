@@ -43,7 +43,7 @@ from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import TaskQuery, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
 from kubed.hotline.hub import Hub
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
@@ -85,9 +85,9 @@ def ran_on(monkeypatch: pytest.MonkeyPatch) -> list[Hub]:
     seen: list[Hub] = []
     real = Hub.run_turn
 
-    async def run_turn(self: Hub, task_id: str, number: int, **options: Any) -> Any:
+    async def run_turn(self: Hub, *args: Any, **options: Any) -> Any:
         seen.append(self)
-        return await real(self, task_id, number, **options)
+        return await real(self, *args, **options)
 
     monkeypatch.setattr(Hub, "run_turn", run_turn)
     return seen
@@ -301,7 +301,7 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
                 subscribed = start(subscribe())
 
                 async def both_wait() -> bool:
-                    return await listeners(changed_topic(task_id)) == 2
+                    return await listeners(changed_topic(DEFAULT_TENANT, task_id)) == 2
 
                 # Both wait on B: B's get_task and B's subscription each listen.
                 await until(both_wait, timeout=ENDS)
@@ -366,10 +366,12 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
             )
             await until(lambda: ran_on and polled(mock), timeout=ENDS)
             _, other = split(pair, ran_on[0])
-            page = await other.hub.list_tasks(CALLER, TaskQuery(agent="worker"))
+            page = await other.hub.list_tasks(
+                DEFAULT_TENANT, CALLER, TaskQuery(agent="worker")
+            )
             [running] = page.tasks
             # The runner, path A's execution, listens on the task's cancel topic.
-            heard = await listeners(cancel_topic(running.task_id))
+            heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
             _, there = await a2a_client(other.http, "worker")
             cancelled = await there.cancel_task(CancelTaskRequest(id=running.task_id))
             # It ends only if its runner heard: its stuck poll never would.
@@ -559,7 +561,7 @@ async def test_one_subscriber_per_running_path_a_turn(
         return int((await redis_client.info("clients"))["connected_clients"])
 
     async def numsub(task_ids: list[str]) -> list[int]:
-        channels = [f"{prefix}:bus:{cancel_topic(t)}" for t in task_ids]
+        channels = [f"{prefix}:bus:{cancel_topic(DEFAULT_TENANT, t)}" for t in task_ids]
         return [n for _, n in await redis_client.pubsub_numsub(*channels)]
 
     try:
@@ -575,7 +577,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 before = await clients()
                 [warmed] = (
                     await (await served.app.resolve(Hub)).list_tasks(
-                        CALLER, TaskQuery(agent="assistant")
+                        DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                     )
                 ).tasks
                 started = await asyncio.gather(
@@ -590,7 +592,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 )
                 await until(lambda: mock.waiting == turns, timeout=ENDS)
                 page = await (await served.app.resolve(Hub)).list_tasks(
-                    CALLER, TaskQuery(agent="assistant")
+                    DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                 )
                 ids = [t.task_id for t in page.tasks if t.task_id != warmed.task_id]
                 during_subscribers = await numsub(ids)

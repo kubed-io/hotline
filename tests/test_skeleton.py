@@ -18,6 +18,7 @@ from kubed.hotline.a2a import wire
 from kubed.hotline.a2a.service import A2A, METHODS, NO_PUSH, UNSUPPORTED
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.caller import Caller
+from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
@@ -238,7 +239,9 @@ async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
 def test_the_caller_defaults_off_http() -> None:
     from kubed.hotline.caller import caller_of
 
-    assert caller_of() == Caller(agent="anonymous", tasks="auto", tools="directory")
+    assert caller_of() == Caller(
+        agent="anonymous", tasks="auto", tools="directory", tenant=DEFAULT_TENANT
+    )
 
 
 def test_every_blank_names_its_rows_and_its_issue() -> None:

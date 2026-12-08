@@ -20,6 +20,7 @@ from kubed.mcp.store import StoreUnavailable
 from kubed.hotline.a2a import errors, service
 from kubed.hotline.backends import Progress, TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     Artifact,
     SendRequest,
     TaskNotFound,
@@ -135,13 +136,13 @@ def asking(*ids: str) -> TurnResult:
 
 
 async def only_task(hub: Hub) -> str:
-    page = await hub.list_tasks("a2a", TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, "a2a", TaskQuery(agent="assistant"))
     [record] = page.tasks
     return record.task_id
 
 
 async def state_of(hub: Hub, task_id: str, caller: str = "a2a") -> TaskState:
-    return (await hub.get(caller, task_id)).state
+    return (await hub.get(DEFAULT_TENANT, caller, task_id)).state
 
 
 # --- SendStreamingMessage ---
@@ -386,7 +387,9 @@ async def test_a_closed_bus_ends_the_stream(
 async def test_a_closed_bus_ends_a_subscription(
     app, hub, docket, scripted, monkeypatch, caplog
 ) -> None:
-    sent = await hub.send("a2a", SendRequest(to="assistant", message="hi"), wait=0)
+    sent = await hub.send(
+        DEFAULT_TENANT, "a2a", SendRequest(to="assistant", message="hi"), wait=0
+    )
     assert sent.state == TaskState.SUBMITTED
     monkeypatch.setattr(Bus, "wait_for", closed)
     with caplog.at_level(logging.WARNING):
@@ -431,9 +434,11 @@ async def test_subscribe_starts_from_the_current_state(
     wire(docket, hub)
     scripted.gate = asyncio.Event()
     scripted.results = [with_artifact()]
-    sent = await hub.send("a2a", SendRequest(to="assistant", message="hi"), wait=0)
+    sent = await hub.send(
+        DEFAULT_TENANT, "a2a", SendRequest(to="assistant", message="hi"), wait=0
+    )
     await until(lambda: scripted.sent, timeout=ENDS)
-    stored = await hub.get("a2a", sent.task_id)
+    stored = await hub.get(DEFAULT_TENANT, "a2a", sent.task_id)
     assert stored.state == TaskState.WORKING
 
     seen: list[str] = []
@@ -464,7 +469,9 @@ async def test_subscribe_to_a_terminal_task_is_32004(
 ) -> None:
     wire(docket, hub)
     scripted.results = [completed()]
-    sent = await hub.send("a2a", SendRequest(to="assistant", message="hi"), wait=5)
+    sent = await hub.send(
+        DEFAULT_TENANT, "a2a", SendRequest(to="assistant", message="hi"), wait=5
+    )
     assert sent.state == TaskState.COMPLETED
     async with asyncio.timeout(ENDS), client_of(app) as client:
         answer = await rpc(client, "SubscribeToTask", {"id": sent.task_id})
@@ -480,7 +487,9 @@ async def test_subscribe_to_another_callers_task_is_not_found(
 ) -> None:
     """Review Focus 3: another caller's task, or one on another agent's endpoint,
     is missing, and nothing is streamed. No turn runs: ``docket`` isn't wired."""
-    theirs = await hub.send("alice", SendRequest(to="assistant", message="hi"), wait=0)
+    theirs = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=0
+    )
     async with asyncio.timeout(ENDS), client_of(app) as client:
         answer = await rpc(client, "SubscribeToTask", {"id": theirs.task_id})
         elsewhere = await rpc(
@@ -507,7 +516,9 @@ async def test_a_task_gone_mid_stream_ends_with_an_error_event(
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
 
-    async def wait(self: Hub, caller: str, task_id: str, **kwargs: Any) -> Any:
+    async def wait(
+        self: Hub, tenant: str, caller: str, task_id: str, **kwargs: Any
+    ) -> Any:
         raise TaskNotFound(f"Task '{task_id}' not found.")
 
     monkeypatch.setattr(Hub, "wait", wait)
@@ -536,7 +547,9 @@ async def test_a_store_failure_mid_stream_names_the_task(
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
 
-    async def wait(self: Hub, caller: str, task_id: str, **kwargs: Any) -> Any:
+    async def wait(
+        self: Hub, tenant: str, caller: str, task_id: str, **kwargs: Any
+    ) -> Any:
         raise StoreUnavailable("redis://user:pw@host.example.com")
 
     monkeypatch.setattr(Hub, "wait", wait)
@@ -555,3 +568,35 @@ async def test_a_store_failure_mid_stream_names_the_task(
     }
     assert "user:pw" not in answer.text
     assert "user:pw" not in caplog.text
+
+
+# --- The tenant (TNT-6) ---
+
+
+async def test_a_stream_and_a_subscribe_run_in_the_requests_tenant(
+    app, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [with_artifact()]
+    seen: list[str] = []
+    async with asyncio.timeout(ENDS), client_of(app) as client:
+        params = {**message(), "tenant": "work"}
+        async with opened(client, "SendStreamingMessage", params) as (_, lines):
+            async for line in lines:
+                seen.append(line)
+                scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+        got = events(seen)
+        task_id = got[0]["result"]["task"]["id"]
+        assert state_in(got[-1]) == "TASK_STATE_COMPLETED"
+        assert (await hub.get("work", "a2a", task_id)).tenant == "work"
+        with pytest.raises(TaskNotFound):
+            await hub.get(DEFAULT_TENANT, "a2a", task_id)
+        # The subscribe finds it in work only: here it is settled, so -32004; in
+        # default it is not there at all.
+        for tenant, code in (("work", -32004), ("personal", -32001)):
+            answer = await rpc(
+                client, "SubscribeToTask", {"id": task_id, "tenant": tenant}
+            )
+            assert answer.json()["error"]["code"] == code

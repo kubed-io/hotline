@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ..caller import tenant_of
 from ..domain import (
     Acked,
     AckRequest,
@@ -43,6 +44,7 @@ from ..domain import (
     UnknownAgent,
 )
 from ..hub import Hub, Mail, Members
+from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -167,8 +169,9 @@ def register(mcp: QuickMCP) -> None:
         "/members/register",
         body=Registration,
         response=Joined,
+        parameters=[TENANT, TENANT_QUERY],
         errors={
-            400: "The body isn't a join or a registration.",
+            400: "The body isn't a join or a registration, or the tenant isn't a slug.",
             409: "The name is taken, or the member_id is a joined member's.",
             503: "Hotline's store is busy; try again.",
         },
@@ -183,9 +186,10 @@ def register(mcp: QuickMCP) -> None:
         `harness` is required and `alias` optional.
         """
         with refusals() as out:
+            tenant = tenant_of(request)
             reg = await _read(request, Registration, empty_ok=False)
             members = await mcp.resolve(Members)
-            joined = await members.register(reg)
+            joined = await members.register(tenant, reg)
             out.response = JSONResponse(
                 joined.model_dump(mode="json"), headers={"Cache-Control": "no-store"}
             )
@@ -197,9 +201,9 @@ def register(mcp: QuickMCP) -> None:
         "/members/{member_key}/heartbeat",
         body=Heartbeat,
         responses={204: ("The presence is refreshed.", None)},
-        parameters=[MEMBER_TOKEN],
+        parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors={
-            400: "The body isn't a heartbeat.",
+            400: "The body isn't a heartbeat, or the tenant isn't a slug.",
             403: "The token is missing, wrong or superseded, or the member left.",
             404: "No such member, or its record expired.",
             409: "That member_id is bound to another member.",
@@ -213,10 +217,11 @@ def register(mcp: QuickMCP) -> None:
         The body may be empty. A lapsed presence is revived while the record lives.
         """
         with refusals() as out:
+            tenant = tenant_of(request)
             change = await _read(request, Heartbeat, empty_ok=True)
             members = await mcp.resolve(Members)
             key = request.path_params["member_key"]
-            await members.heartbeat(key, _token(request), change)
+            await members.heartbeat(tenant, key, _token(request), change)
             out.response = Response(status_code=204)
         assert out.response is not None
         return out.response
@@ -225,8 +230,9 @@ def register(mcp: QuickMCP) -> None:
         "DELETE",
         "/members/{member_key}",
         responses={204: ("The member has left; a second leave is the same.", None)},
-        parameters=[MEMBER_TOKEN],
+        parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors={
+            400: "The tenant isn't a slug.",
             403: "The token is missing, wrong or superseded.",
             404: "No such member, or its record expired.",
             503: "Hotline's store is busy; try again.",
@@ -236,14 +242,17 @@ def register(mcp: QuickMCP) -> None:
     async def leave(request: Request) -> Response:
         """Ends a member's presence. Idempotent: leaving again is a 204."""
         with refusals() as out:
+            tenant = tenant_of(request)
             members = await mcp.resolve(Members)
-            await members.leave(request.path_params["member_key"], _token(request))
+            await members.leave(
+                tenant, request.path_params["member_key"], _token(request)
+            )
             out.response = Response(status_code=204)
         assert out.response is not None
         return out.response
 
     mail_errors = {
-        400: "The body isn't valid for this call.",
+        400: "The body isn't valid for this call, or the tenant isn't a slug.",
         403: "The token is missing, wrong or superseded, or the member left.",
         404: "No such member, or its record expired.",
         503: "Hotline's store is busy; try again.",
@@ -257,7 +266,7 @@ def register(mcp: QuickMCP) -> None:
             200: ("The messages taken.", Taken),
             204: ("There is no mail.", None),
         },
-        parameters=[MEMBER_TOKEN],
+        parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors=mail_errors,
         tags=["members"],
     )
@@ -270,10 +279,13 @@ def register(mcp: QuickMCP) -> None:
         message's task.
         """
         with refusals() as out:
+            tenant = tenant_of(request)
             ask = await _read(request, TakeRequest, empty_ok=True)
             mail = await mcp.resolve(Mail)
             key = request.path_params["member_key"]
-            got = await mail.take(key, _token(request), count=ask.count, wait=ask.wait)
+            got = await mail.take(
+                tenant, key, _token(request), count=ask.count, wait=ask.wait
+            )
             if got:
                 out.response = JSONResponse(
                     Taken(messages=got).model_dump(mode="json", by_alias=True)
@@ -287,7 +299,7 @@ def register(mcp: QuickMCP) -> None:
         "/members/{member_key}/inbox/ack",
         body=AckRequest,
         response=Acked,
-        parameters=[MEMBER_TOKEN],
+        parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors=mail_errors,
         tags=["members"],
     )
@@ -297,10 +309,11 @@ def register(mcp: QuickMCP) -> None:
         An id already acknowledged is not counted.
         """
         with refusals() as out:
+            tenant = tenant_of(request)
             ask = await _read(request, AckRequest, empty_ok=False)
             mail = await mcp.resolve(Mail)
             key = request.path_params["member_key"]
-            count = await mail.ack(key, _token(request), ask.ids)
+            count = await mail.ack(tenant, key, _token(request), ask.ids)
             out.response = JSONResponse(Acked(acked=count).model_dump())
         return _sealed(out.response)
 
@@ -309,9 +322,9 @@ def register(mcp: QuickMCP) -> None:
         "/members/{member_key}/send",
         body=MemberSend,
         response=Sent,
-        parameters=[MEMBER_TOKEN],
+        parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors={
-            400: "The body isn't a send, or its text is blank.",
+            400: "The body isn't a send, its text is blank, or the tenant is no slug.",
             403: "The token is missing, wrong or superseded, or the member left.",
             404: "No such member, agent or conversation.",
             409: "The conversation is busy, or the agent is offline.",
@@ -327,12 +340,14 @@ def register(mcp: QuickMCP) -> None:
         sender already has one open with, replaces it.
         """
         with refusals() as out:
+            tenant = tenant_of(request)
             ask = await _read(request, MemberSend, empty_ok=False)
             members = await mcp.resolve(Members)
             hub = await mcp.resolve(Hub)
             key = request.path_params["member_key"]
-            caller = await members.identify(key, _token(request))
+            caller = await members.identify(tenant, key, _token(request))
             record = await hub.send(
+                tenant,
                 caller,
                 SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
                 wait=0,
