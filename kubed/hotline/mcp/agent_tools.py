@@ -25,7 +25,9 @@ def describe(card: AgentCard) -> str:
     """The agent tool's description: the card's, its configured skills, and what the
     tool does. Over ``MAX_DESCRIPTION``, the card's description is cut first, so the
     last lines survive; when they alone are too long, the whole text is cut."""
-    skills = [skill.name for skill in card.skills if skill.id != "default"]
+    # A member's ``mail`` skill, like ``default``, says nothing the tool does not.
+    plain = ("default", "mail") if card.kind == "member" else ("default",)
+    skills = [skill.name for skill in card.skills if skill.id not in plain]
     tail = [f"Skills: {', '.join(skills)}."] if skills else []
     tail.append(
         f"Sends a message to {display(card.namespace, card.name)} through Hotline; "

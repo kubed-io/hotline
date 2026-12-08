@@ -9,8 +9,10 @@ import pytest
 from kubed.hotline.a2a.service import A2A
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
+    EVERY,
     AgentOffline,
     Heartbeat,
+    InvalidSelection,
     Joined,
     MemberRecord,
     Registration,
@@ -263,16 +265,146 @@ async def test_an_open_name_nobody_holds_has_a_synthesized_card(state) -> None:
         await directory.require(DEFAULT_TENANT, "ops/ghost")
 
 
-async def test_a_scope_with_items_reaches_configured_agents_only(
+async def test_a_scope_with_items_reaches_members(directory, service) -> None:
+    await join(service)
+    scope = Selection.parse("ops/*")
+    assert names(await directory.cards(DEFAULT_TENANT, status="all", scope=scope)) == [
+        "ops/x"
+    ]
+    assert [t.tool for t in await directory.select(DEFAULT_TENANT, scope)] == ["x"]
+    assert (await directory.card(DEFAULT_TENANT, "ops/x", scope=scope)).kind == "member"
+
+
+def tool_pairs(chosen) -> list[tuple[str, str]]:
+    return [(t.tool, f"{t.card.namespace}/{t.card.name}") for t in chosen]
+
+
+async def test_a_glob_selects_members_after_the_configured_agents(
+    directory, service
+) -> None:
+    await join(service, "cluster-15", "cluster")
+    await join(service, "cluster-16", "cluster")
+    await join(service, "x", "ops")
+    chosen = await directory.select(DEFAULT_TENANT, Selection.parse("*/cluster-*"))
+    assert [t.tool for t in chosen] == ["cluster-16", "cluster-15"]
+    mixed = await directory.select(
+        DEFAULT_TENANT, Selection.parse("assistant, */cluster-*")
+    )
+    assert [t.tool for t in mixed] == ["assistant", "cluster-16", "cluster-15"]
+
+
+async def test_a_label_item_selects_members(directory, service) -> None:
+    for name, namespace, team in (
+        ("cluster-15", "cluster", "party"),
+        ("x", "ops", "party"),
+        ("y", "ops", "ops"),
+    ):
+        await service.register(
+            DEFAULT_TENANT,
+            Registration(namespace=namespace, name=name, labels={"team": team}),
+        )
+
+    async def picked(text: str) -> list[str]:
+        scope = Selection.parse(text)
+        return sorted(t.tool for t in await directory.select(DEFAULT_TENANT, scope))
+
+    assert await picked("label:team=party") == ["cluster-15", "x"]
+    assert await picked("label:team") == ["cluster-15", "x", "y"]
+    assert await picked("*/cluster-*;label:team=party") == ["cluster-15"]
+    # A configured agent has no labels.
+    assert "assistant" not in await picked("label:team")
+
+
+async def test_a_member_is_selected_whatever_its_presence(directory, service) -> None:
+    joined = await join(service)
+    await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
+    scope = Selection.parse("ops/x")
+    (chosen,) = await directory.select(DEFAULT_TENANT, scope)
+    assert (chosen.tool, chosen.card.status) == ("x", "offline")
+    assert await directory.cards(DEFAULT_TENANT, scope=scope) == []
+    assert names(await directory.cards(DEFAULT_TENANT, status="all", scope=scope)) == [
+        "ops/x"
+    ]
+    assert (await directory.require(DEFAULT_TENANT, "ops/x", scope=scope)).kind == (
+        "member"
+    )
+
+
+async def test_an_exact_item_selects_an_open_name(state) -> None:
+    app = state(members={"namespaces": [{"name": "open", "mailbox": "open"}]})
+    directory = await app.resolve(Directory)
+    scope = Selection.parse("open/future")
+    (chosen,) = await directory.select(DEFAULT_TENANT, scope)
+    assert (chosen.tool, chosen.card.kind, chosen.card.status) == (
+        "future",
+        "member",
+        "offline",
+    )
+    for text in ("open/*", "label:team", "*/*"):
+        wide = Selection.parse(text)
+        assert "open/future" not in names(
+            await directory.cards(DEFAULT_TENANT, status="all", scope=wide)
+        )
+    assert (
+        await directory.require(DEFAULT_TENANT, "open/future", scope=scope)
+    ).name == "future"
+
+
+async def test_with_no_selection_no_member_is_a_tool(directory, service) -> None:
+    await join(service)
+    assert [t.tool for t in await directory.select(DEFAULT_TENANT, EVERY)] == [
+        "assistant",
+        "reviewer",
+    ]
+    # *every* agent, written out, does reach the members.
+    chosen = await directory.select(DEFAULT_TENANT, Selection.parse("*/*"))
+    assert [t.tool for t in chosen] == ["assistant", "reviewer", "x"]
+
+
+async def test_a_glob_clash_renames_the_member_not_refuses(directory, service) -> None:
+    await join(service)
+    for text in ("x=assistant, ops/*", "x=assistant, label:role=code"):
+        chosen = await directory.select(DEFAULT_TENANT, Selection.parse(text))
+        assert tool_pairs(chosen) == [
+            ("x", "default/assistant"),
+            ("ops__x", "ops/x"),
+        ]
+
+
+async def test_two_exact_items_that_clash_are_still_refused(directory, service) -> None:
+    await join(service)
+    with pytest.raises(InvalidSelection) as refused:
+        await directory.select(DEFAULT_TENANT, Selection.parse("x=assistant, ops/x"))
+    assert str(refused.value) == (
+        "Hotline-Agents item 2 'ops/x' gives the tool name 'x', which item 1 "
+        "'x=assistant' gives too."
+    )
+
+
+async def test_an_agent_outside_the_selection_reads_as_a_ghost(
     directory, service
 ) -> None:
     await join(service)
-    scope = Selection.parse("ops/*")
-    assert await directory.cards(DEFAULT_TENANT, status="all", scope=scope) == []
-    assert await directory.select(DEFAULT_TENANT, scope) == []
+    await join(service, "cluster-15", "cluster")
+    scope = Selection.parse("*/cluster-*")
+    texts = []
+    for asked in ("ops/x", "ops/ghost"):
+        with pytest.raises(UnknownAgent) as refused:
+            await directory.require(DEFAULT_TENANT, asked, scope=scope)
+        texts.append(str(refused.value).replace(asked, "<to>"))
+    assert texts[0] == texts[1]
+    assert texts[0].endswith(
+        "selection: cluster/cluster-15. Call list_agents to inspect."
+    )
+
+
+async def test_a_selection_is_per_tenant_for_members(directory, service) -> None:
+    await service.register("work", Registration(namespace="ops", name="w"))
+    scope = Selection.parse("*/*")
+    assert [t.tool for t in await directory.select("work", scope)][-1] == "w"
+    assert "w" not in [t.tool for t in await directory.select(DEFAULT_TENANT, scope)]
     with pytest.raises(UnknownAgent):
-        await directory.card(DEFAULT_TENANT, "ops/x", scope=scope)
-    assert (await directory.card(DEFAULT_TENANT, "ops/x")).kind == "member"
+        await directory.card(DEFAULT_TENANT, "ops/w", scope=scope)
 
 
 async def test_the_default_agent_still_counts_configured_agents_only(

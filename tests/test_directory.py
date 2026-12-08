@@ -22,6 +22,7 @@ from kubed.hotline.domain import (
     AgentOffline,
     AgentSkill,
     InvalidSelection,
+    Registration,
     Selection,
     TaskState,
     UnknownAgent,
@@ -332,3 +333,15 @@ async def test_an_empty_match_selects_nothing() -> None:
     with pytest.raises(UnknownAgent) as caught:
         await d.require(DEFAULT_TENANT, "a", scope=scope)
     assert str(caught.value).endswith("selection: none. Call list_agents to inspect.")
+
+
+async def test_members_false_keeps_configured_agents_under_a_selection() -> None:
+    app = create_app({"backends": [BACKEND], "agents": ROSTER})
+    d = await app.resolve(Directory)
+    service = await app.resolve(Members)
+    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    scope = Selection.parse("*/*")
+    wide = await d.cards(DEFAULT_TENANT, status="all", scope=scope)
+    assert "member" in {c.kind for c in wide}
+    narrow = await d.cards(DEFAULT_TENANT, status="all", scope=scope, members=False)
+    assert narrow and "member" not in {c.kind for c in narrow}
