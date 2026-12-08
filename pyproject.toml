@@ -99,6 +99,7 @@ packages = [
   "kubed.hotline.backends",
   "kubed.hotline.domain",
   "kubed.hotline.http",
+  "kubed.hotline.hooks",
   "kubed.hotline.hub",
   "kubed.hotline.mcp",
   # The hotline skill's directory is data with no __init__.py; it is listed so
