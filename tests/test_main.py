@@ -123,3 +123,26 @@ def test_help_lists_the_member_command(capsys) -> None:
         line.lstrip().startswith("member")
         for line in capsys.readouterr().out.splitlines()
     )
+
+
+def test_member_take_loads_neither_fastmcp_nor_the_hub() -> None:
+    """``hotline member take`` over HTTP is a light client: it imports neither FastMCP
+    nor the hub (a hook runs it on every prompt). It is the member CLI that runs, not
+    only ``schema``."""
+    code = (
+        "import sys, io, contextlib\n"
+        "from kubed.hotline.main import cli\n"
+        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/',\n"
+        "       'HOTLINE_MEMBER_KEY': 'mbr_' + '0' * 32,\n"
+        "       'HOTLINE_MEMBER_TOKEN': 'mtk_x'}\n"
+        "err = io.StringIO()\n"
+        "with contextlib.redirect_stderr(err):\n"
+        "    code = cli(['member', 'take'], env)\n"
+        "assert code == 1 and 'unreachable' in err.getvalue(), (code, err.getvalue())\n"
+        "bad = [m for m in ('fastmcp', 'kubed.hotline.hub') if m in sys.modules]\n"
+        "sys.exit(f'imported: {bad}' if bad else 0)\n"
+    )
+    ran = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True
+    )
+    assert ran.returncode == 0, ran.stderr

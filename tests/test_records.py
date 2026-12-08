@@ -146,7 +146,7 @@ async def test_records_expire(state) -> None:
     from kubed.hotline.hub import TaskRecords
 
     records = await state(
-        task_ttl=2, context_ttl=1, members={"undelivered_ttl": 1}
+        task_ttl=2, context_ttl=1, members={"answer_timeout": 1}
     ).resolve(TaskRecords)
     t = task()
     await records.create(t)
@@ -164,7 +164,7 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
 
     from kubed.hotline.hub import TaskRecords
 
-    app = state(task_ttl=2, context_ttl=1, members={"undelivered_ttl": 1})
+    app = state(task_ttl=2, context_ttl=1, members={"answer_timeout": 1})
     records = await app.resolve(TaskRecords)
     store = await app.resolve(Store)
     t = task()
@@ -652,14 +652,19 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.entrypoints import Implementations
     from kubed.mcp.store import Engine
 
-    from kubed.hotline.config import HubSettings
+    from kubed.hotline.config import HubSettings, MembersSettings
     from kubed.hotline.hub import TaskRecords
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
     async with Bus(shared, prefix=engine["store"]["prefix"]) as bus:
         pass
-    records = TaskRecords(store, bus, await app.resolve(HubSettings))
+    records = TaskRecords(
+        store,
+        bus,
+        await app.resolve(HubSettings),
+        await app.resolve(MembersSettings),
+    )
     t = task()
     await records.create(t)
     async with asyncio.timeout(ENDS):
@@ -678,3 +683,9 @@ async def test_a_page_token_with_stray_characters_is_refused(records) -> None:
         await records.list(
             "alice", TaskQuery(agent="assistant", page_token=token + "!")
         )
+
+
+def test_a_task_record_round_trips_its_box() -> None:
+    assert task().box is None
+    record = task(box="mbr_abc")
+    assert TaskRecord.model_validate_json(record.model_dump_json()).box == "mbr_abc"

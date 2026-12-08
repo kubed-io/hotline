@@ -1,5 +1,5 @@
-"""``hotline member join|heartbeat|leave``: a job or a session being a member from a
-shell (MBR-15, MBR-17, MBR-19, MBR-21).
+"""``hotline member join|heartbeat|leave|take|ack|send``: a job or a session being a
+member from a shell (MBR-4, MBR-15, MBR-17, MBR-19, MBR-21).
 
 Two transports with one interface: HTTP at ``HOTLINE_URL``, or, with none and a Redis
 store, the store itself through ``Members``. A token is read from the environment only
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import json
 import os
 import stat
 import sys
@@ -26,6 +27,9 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from pydantic import ValidationError
 
 from .domain import (
+    AgentOffline,
+    ContextBusy,
+    ContextNotFound,
     Heartbeat,
     HotlineError,
     InvalidRequest,
@@ -33,7 +37,9 @@ from .domain import (
     MemberForbidden,
     MemberNotFound,
     NameTaken,
+    NoScheduler,
     Registration,
+    UnknownAgent,
 )
 from .workspace import workspace_namespace
 
@@ -46,10 +52,24 @@ TOKEN_VAR = "HOTLINE_MEMBER_TOKEN"
 REFUSED: dict[int, str] = {
     400: "Hotline refused the request as invalid.",
     403: "the member's token is not current: its name may have been taken over",
-    404: "no such member: it may have expired",
+    404: "no such member, agent or conversation: a member may have expired",
     409: "the name is held by a configured agent, or the member id is bound elsewhere",
     503: "Hotline's store is busy; try again.",
 }
+NO_TEXT = "the message text is blank"
+UNREAD = "the message could not be read from stdin"
+# A refusal's ``error`` code, where it says more than its status does.
+REFUSED_CODE: dict[str, str] = {
+    "unknown_agent": "no such agent",
+    "context_not_found": "no such conversation with that agent",
+    "agent_offline": "the agent is offline",
+    "context_busy": "the conversation is busy with an earlier task",
+}
+NO_SERVER = (
+    "this send needs Hotline's server, to time the mail or run the agent: set "
+    "HOTLINE_URL to its address"
+)
+UNWRITABLE = "the mail could not be written to the output"
 NO_TRANSPORT = (
     "no way to reach Hotline: set HOTLINE_URL to its address, or set "
     "STORE_ENGINE=redis (with REDIS_HOST) to act on its store directly"
@@ -61,7 +81,10 @@ USAGE = (
     "hotline member join --name NAME [--namespace NS] [--label KEY=VALUE]... "
     "[--harness H] [--env-file PATH]\n"
     "hotline member heartbeat [--title T] [--status online|busy]\n"
-    "hotline member leave"
+    "hotline member leave\n"
+    "hotline member take [--count N] [--wait SECONDS]\n"
+    "hotline member ack ID...\n"
+    "hotline member send TO TEXT   (TEXT of - reads stdin)"
 )
 
 
@@ -96,6 +119,26 @@ def _status(text: str) -> str:
     return text
 
 
+def _count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number") from None
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="hotline member", usage=USAGE, allow_abbrev=False)
     commands = parser.add_subparsers(
@@ -112,6 +155,15 @@ def _parser() -> argparse.ArgumentParser:
     beat.add_argument("--title")
     beat.add_argument("--status", type=_status)
     commands.add_parser("leave", help="end the member's presence")
+    take = commands.add_parser("take", help="print the member's mail, then ack it")
+    take.add_argument("--count", type=_count, default=10)
+    take.add_argument("--wait", type=_seconds, default=0)
+    ack = commands.add_parser("ack", help="acknowledge messages by id")
+    ack.add_argument("ids", nargs="+", metavar="ID")
+    say = commands.add_parser("send", help="send a message as the member")
+    say.add_argument("to", metavar="TO")
+    say.add_argument("text", metavar="TEXT")
+    say.add_argument("--context-id")
     return parser
 
 
@@ -119,10 +171,18 @@ class Transport(Protocol):
     async def register(self, reg: Registration) -> Joined: ...
     async def heartbeat(self, key: str, token: str, change: Heartbeat) -> None: ...
     async def leave(self, key: str, token: str) -> None: ...
+    async def take(
+        self, key: str, token: str, count: int, wait: float
+    ) -> list[dict[str, Any]]: ...
+    async def ack(self, key: str, token: str, ids: list[str]) -> int: ...
+    async def send(
+        self, key: str, token: str, to: str, text: str, context_id: str | None
+    ) -> dict[str, str]: ...
 
 
 ClientFactory = Callable[..., httpx2.Client]
 MembersOf = Callable[[], Awaitable[Any]]
+MailOf = Callable[[], Awaitable[Any]]
 
 
 class HttpTransport:
@@ -135,22 +195,41 @@ class HttpTransport:
             base_url=url, headers=headers, timeout=TIMEOUT, follow_redirects=False
         )
 
-    def _call(self, method: str, path: str, token: str | None = None, **kw: Any) -> Any:
+    def close(self) -> None:
+        self._client.close()
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        token: str | None = None,
+        **kw: Any,
+    ) -> Any:
         headers = {MEMBER_TOKEN: token} if token else {}
         try:
-            with self._client as client:
-                reply = client.request(method, path, headers=headers, **kw)
+            reply = self._client.request(method, path, headers=headers, **kw)
         except UnicodeEncodeError:
             raise Refused(BAD_HEADER) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise Refused(UNREACHABLE) from None
         if reply.status_code in REFUSED:
-            raise Refused(REFUSED[reply.status_code])
+            raise Refused(self._refusal(reply))
         if reply.status_code not in (200, 204):
             raise Refused(
                 f"Hotline answered with an unexpected status {reply.status_code}"
             )
         return reply
+
+    @staticmethod
+    def _refusal(reply: httpx2.Response) -> str:
+        """The fixed text for the body's ``error`` code, else for the status."""
+        try:
+            code = reply.json()["error"]
+        except (ValueError, KeyError, TypeError):
+            code = None
+        if isinstance(code, str) and code in REFUSED_CODE:
+            return REFUSED_CODE[code]
+        return REFUSED[reply.status_code]
 
     async def register(self, reg: Registration) -> Joined:
         reply = self._call(
@@ -170,6 +249,50 @@ class HttpTransport:
     async def leave(self, key: str, token: str) -> None:
         self._call("DELETE", f"/members/{quote(key, safe='')}", token)
 
+    async def take(
+        self, key: str, token: str, count: int, wait: float
+    ) -> list[dict[str, Any]]:
+        reply = self._call(
+            "POST",
+            f"/members/{quote(key, safe='')}/inbox/take",
+            token,
+            json={"count": count, "wait": wait},
+            timeout=TIMEOUT + wait,  # a long poll outlasts the usual bound
+        )
+        if reply.status_code == 204:
+            return []
+        try:
+            return list(reply.json()["messages"])
+        except (ValueError, KeyError, TypeError):
+            raise Refused("Hotline's answer to the take was not understood") from None
+
+    async def ack(self, key: str, token: str, ids: list[str]) -> int:
+        reply = self._call(
+            "POST",
+            f"/members/{quote(key, safe='')}/inbox/ack",
+            token,
+            json={"ids": ids},
+        )
+        try:
+            return int(reply.json()["acked"])
+        except (ValueError, KeyError, TypeError):
+            raise Refused("Hotline's answer to the ack was not understood") from None
+
+    async def send(
+        self, key: str, token: str, to: str, text: str, context_id: str | None
+    ) -> dict[str, str]:
+        body = {"to": to, "text": text}
+        if context_id is not None:
+            body["context_id"] = context_id
+        reply = self._call(
+            "POST", f"/members/{quote(key, safe='')}/send", token, json=body
+        )
+        try:
+            sent = reply.json()
+            return {"task_id": str(sent["task_id"]), "state": str(sent["state"])}
+        except (ValueError, KeyError, TypeError):
+            raise Refused("Hotline's answer to the send was not understood") from None
+
 
 # A refusal's type to its status: the first match wins.
 _STATUS: tuple[tuple[type[Exception], int], ...] = (
@@ -183,21 +306,46 @@ _STATUS: tuple[tuple[type[Exception], int], ...] = (
 )
 
 
+_DIRECT_TEXT: tuple[tuple[type[Exception], str], ...] = (
+    (UnknownAgent, REFUSED_CODE["unknown_agent"]),
+    (ContextNotFound, REFUSED_CODE["context_not_found"]),
+    (AgentOffline, REFUSED_CODE["agent_offline"]),
+    (ContextBusy, REFUSED_CODE["context_busy"]),
+    (NoScheduler, NO_SERVER),
+)
+
+
 class DirectTransport:
-    """``Members`` on the store, for a deployment with no HTTP server (MBR-19)."""
+    """``Members`` and ``Mail`` on the store, for a deployment with no HTTP server
+    (MBR-19)."""
 
     def __init__(
-        self, environ: Mapping[str, str], members_of: MembersOf | None
+        self,
+        environ: Mapping[str, str],
+        members_of: MembersOf | None,
+        mail_of: MailOf | None = None,
+        hub_of: MailOf | None = None,
     ) -> None:
+        self._hub_of = hub_of
         self._environ = environ
         self._members_of = members_of
+        self._mail_of = mail_of
 
     async def _members(self) -> Any:
-        if self._members_of is not None:
-            return await self._members_of()
+        from .hub import Members
+
+        return await self._service(Members, self._members_of)
+
+    async def _mail(self) -> Any:
+        from .hub import Mail
+
+        return await self._service(Mail, self._mail_of)
+
+    async def _service(self, kind: type, seam: MembersOf | None) -> Any:
+        if seam is not None:
+            return await seam()
         from kubed.mcp import load_config
 
-        from .hub import Members
         from .main import build, components
 
         try:
@@ -206,15 +354,20 @@ class DirectTransport:
             )
         except ValueError:
             raise Refused("the store's configuration does not load") from None
-        return await build(loaded).resolve(Members)
+        return await build(loaded).resolve(kind)
 
-    async def _do(self, act: Callable[[Any], Awaitable[Any]]) -> Any:
+    async def _do(
+        self, act: Callable[[Any], Awaitable[Any]], mail: bool = False
+    ) -> Any:
         try:
-            return await act(await self._members())
+            return await act(await (self._mail() if mail else self._members()))
         except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as e:
             for kind, status in _STATUS:
                 if isinstance(e, kind):
                     raise Refused(REFUSED[status]) from None
+            for kind, text in _DIRECT_TEXT:
+                if isinstance(e, kind):
+                    raise Refused(text) from None
             raise Refused("the store refused the request") from None
         except OSError:
             raise Refused("the store is unreachable") from None
@@ -228,11 +381,42 @@ class DirectTransport:
     async def leave(self, key: str, token: str) -> None:
         await self._do(lambda m: m.leave(key, token))
 
+    async def take(
+        self, key: str, token: str, count: int, wait: float
+    ) -> list[dict[str, Any]]:
+        return await self._do(
+            lambda m: m.take(key, token, count=count, wait=wait), mail=True
+        )
+
+    async def ack(self, key: str, token: str, ids: list[str]) -> int:
+        return await self._do(lambda m: m.ack(key, token, ids), mail=True)
+
+    async def send(
+        self, key: str, token: str, to: str, text: str, context_id: str | None
+    ) -> dict[str, str]:
+        from .domain import SendRequest
+
+        async def act(members: Any) -> dict[str, str]:
+            caller = await members.identify(key, token)
+            hub = await self._hub()
+            request = SendRequest(to=to, message=text, context_id=context_id)
+            record = await hub.send(caller, request, wait=0)
+            return {"task_id": record.task_id, "state": record.state.value}
+
+        return await self._do(act)
+
+    async def _hub(self) -> Any:
+        from .hub import Hub
+
+        return await self._service(Hub, self._hub_of)
+
 
 def _transport(
     environ: Mapping[str, str],
     factory: ClientFactory | None,
     members_of: MembersOf | None,
+    mail_of: MailOf | None = None,
+    hub_of: MailOf | None = None,
 ) -> Transport:
     url = environ.get("HOTLINE_URL")
     if url:
@@ -244,8 +428,13 @@ def _transport(
             raise Refused(BAD_HEADER) from None
         except (httpx2.InvalidURL, ValueError):
             raise Refused(UNREACHABLE) from None
-    if members_of is not None or environ.get("STORE_ENGINE") == "redis":
-        return DirectTransport(environ, members_of)
+    if (
+        members_of is not None
+        or mail_of is not None
+        or hub_of is not None
+        or environ.get("STORE_ENGINE") == "redis"
+    ):
+        return DirectTransport(environ, members_of, mail_of, hub_of)
     raise Refused(NO_TRANSPORT)
 
 
@@ -304,6 +493,26 @@ def _append_env(fd: int, joined: Joined) -> None:
         raise Refused("the env file could not be written") from None
 
 
+def _print_mail(taken: list[dict[str, Any]]) -> None:
+    """One JSON line a message, flushed: it is out before the ack. A write that
+    fails is a ``Refused``, so the ack never runs."""
+    try:
+        for one in taken:
+            shown = {
+                k: one.get(k) for k in ("id", "from", "task_id", "context_id", "text")
+            }
+            print(json.dumps(shown, ensure_ascii=False), flush=True)
+    except OSError:  # a closed pipe, a full disk: the mail stays unacked
+        raise Refused(UNWRITABLE) from None
+
+
+def _stdin_text() -> str:
+    try:
+        return sys.stdin.read()
+    except (OSError, UnicodeDecodeError):
+        raise Refused(UNREAD) from None
+
+
 async def _execute(
     args: argparse.Namespace,
     environ: Mapping[str, str],
@@ -341,8 +550,25 @@ async def _execute(
         except ValidationError as error:
             raise _invalid(error) from None
         await transport.heartbeat(key, token, change)
-    else:
+    elif args.command == "leave":
         await transport.leave(key, token)
+    elif args.command == "take":
+        taken = await transport.take(key, token, args.count, args.wait)
+        _print_mail(taken)
+        # MBR-4: acknowledged only once the messages are out of this process.
+        if taken:
+            await transport.ack(key, token, [str(one["id"]) for one in taken])
+    elif args.command == "send":
+        text = _stdin_text() if args.text == "-" else args.text
+        if not text.strip():
+            raise Usage(NO_TEXT)
+        sent = await transport.send(key, token, args.to, text, args.context_id)
+        try:
+            print(json.dumps(sent), flush=True)
+        except OSError:
+            raise Refused(UNWRITABLE) from None
+    else:
+        await transport.ack(key, token, args.ids)
 
 
 def run(
@@ -352,15 +578,22 @@ def run(
     *,
     client_factory: ClientFactory | None = None,
     members_of: MembersOf | None = None,
+    mail_of: MailOf | None = None,
+    hub_of: MailOf | None = None,
 ) -> int:
-    """The ``member`` subcommands. ``client_factory`` and ``members_of`` are the seams
-    tests use for the two transports; nothing else reads them."""
+    """The ``member`` subcommands. ``client_factory``, ``members_of``, ``mail_of`` and
+    ``hub_of`` are the seams tests use for the two transports; nothing else reads
+    them."""
     try:
         args = _parser().parse_args(list(argv))
         if args.command != "join":
             _credentials(environ)
-        transport = _transport(environ, client_factory, members_of)
-        asyncio.run(_execute(args, environ, cwd or Path.cwd(), transport))
+        transport = _transport(environ, client_factory, members_of, mail_of, hub_of)
+        try:
+            asyncio.run(_execute(args, environ, cwd or Path.cwd(), transport))
+        finally:
+            if isinstance(transport, HttpTransport):
+                transport.close()
     except SystemExit as stop:  # ``--help``
         return int(stop.code or 0)
     except Usage as error:

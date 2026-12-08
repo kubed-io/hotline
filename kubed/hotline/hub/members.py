@@ -38,8 +38,11 @@ from ..domain import (
     token_matches,
     utc_now,
 )
-from ..domain.members import NAME_MAX
+from ..domain.members import NAME_MAX, SLUG
 from .member_records import MemberRecords
+
+# What a left member is told by every call that needs it present (MBR-3).
+LEFT = "the member has left"
 
 # Each pass of a join or a registration sees what the last one lost to, so the passes
 # end; only a store that keeps answering StoreConflict (many writers of one record)
@@ -185,7 +188,10 @@ class Members:
                 )
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
-        key = new_id("mbr")
+        # A claim with no record is an open name's box: its key is adopted, so the
+        # mail waiting in it stays reachable (MAIL-6).
+        adopting = holder_key is not None
+        key = holder_key if holder_key is not None else new_id("mbr")
         now = utc_now()
         candidate = MemberRecord(
             member_key=key,
@@ -200,17 +206,25 @@ class Members:
             created_at=now,
             updated_at=now,
         )
-        await self._records.write(candidate)  # before the claim
+        if adopting:
+            if not await self._records.create(candidate):  # before the claim
+                return None  # another join adopted it first: look again
+        else:
+            await self._records.write(candidate)  # before the claim
         try:
             won = await self._records.claim_name(namespace, name, key) == key
         except Exception:
             await self._records.discard(key, token_hash)
+            if adopting:
+                await self._records.revert_open(namespace, name, key)
             raise
         if won:
             await self._begin(candidate, self._settings.join_ttl)
             return _joined_of(candidate, token)
         # Lost the race: the winner's record is live (it was written first).
         await self._records.discard(key, token_hash)
+        if adopting:
+            await self._records.revert_open(namespace, name, key)
         return None
 
     def _derived(self, reg: Registration, key: str) -> Iterator[str]:
@@ -248,7 +262,16 @@ class Members:
             # The claim is a stale bind (a join took the member since): let it go.
             await self._records.release_member_id(member_id, old.member_key)
             old = None
-        key = new_id("mbr") if old is None else old.member_key
+        adopted = None
+        first_name = None
+        if old is None:
+            # An open name's box has a key already: the registration takes it (MAIL-6).
+            # Only the first name tried can: later derived names hang off the key.
+            first_name = reg.alias or slug_of(reg.title)
+            if first_name and not self._configured(namespace, first_name):
+                adopted = await self._records.adoptable(namespace, first_name)
+        key = old.member_key if old is not None else adopted or new_id("mbr")
+        adopted_name = first_name if adopted is not None else None
         if reg.alias is not None:
             names: Iterator[str] = iter([reg.alias])
         elif old is not None and old.namespace == namespace:
@@ -259,21 +282,23 @@ class Members:
             first = next(names)
             names = _chain([first], names)
             now = utc_now()
-            await self._records.write(  # before any claim
-                MemberRecord(
-                    member_key=key,
-                    namespace=namespace,
-                    name=first,  # tentative: set for good once the claim is won
-                    member_id=member_id,
-                    harness=reg.harness,
-                    title=reg.title,
-                    status=reg.status,
-                    labels=reg.labels,
-                    token_hash=token_hash,
-                    created_at=now,
-                    updated_at=now,
-                )
+            record = MemberRecord(
+                member_key=key,
+                namespace=namespace,
+                name=first,  # tentative: set for good once the claim is won
+                member_id=member_id,
+                harness=reg.harness,
+                title=reg.title,
+                status=reg.status,
+                labels=reg.labels,
+                token_hash=token_hash,
+                created_at=now,
+                updated_at=now,
             )
+            if adopted is None:
+                await self._records.write(record)  # before any claim
+            elif not await self._records.create(record):
+                return None  # another join or registration adopted it first
         won: str | None = None
         try:
             if (
@@ -283,8 +308,14 @@ class Members:
                 # Another registration of this session won: join its record.
                 await self._records.discard(key, token_hash)
                 return None
-            won = await self._claim_a_name(reg, key, names)
-            chosen = won
+            got = await self._claim_a_name(reg, key, names, retry=old is None)
+            if got is None:
+                # An alias a box holds, made since the pass began: look again.
+                await self._abandon(
+                    key, token_hash, member_id, namespace, None, adopted_name
+                )
+                return None
+            won = chosen = got
 
             def replace(rec: MemberRecord) -> MemberRecord:
                 return rec.model_copy(
@@ -306,7 +337,9 @@ class Members:
             )
         except Exception:
             if old is None:
-                await self._abandon(key, token_hash, member_id, namespace, won)
+                await self._abandon(
+                    key, token_hash, member_id, namespace, won, adopted_name
+                )
             raise
         if updated is None or not applied:
             # The record expired, or a join took it: look again. A name claimed for a
@@ -338,14 +371,19 @@ class Members:
         return _joined_of(record, token)
 
     async def _claim_a_name(
-        self, reg: Registration, key: str, names: Iterator[str]
-    ) -> str:
+        self, reg: Registration, key: str, names: Iterator[str], *, retry: bool
+    ) -> str | None:
+        """The first name that is free; None when an alias is held by an open box a
+        new registration could adopt, so the caller looks again."""
         for name in names:
             if self._configured(reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
-            if await self._records.claim_name(reg.namespace, name, key) == key:
+            holder = await self._records.claim_name(reg.namespace, name, key)
+            if holder == key:
                 return name
             if reg.alias is not None:
+                if retry and await self._records.adoptable(reg.namespace, name):
+                    return None
                 raise NameTaken("that name is taken")
         raise NameTaken("no free name; give an alias")
 
@@ -356,18 +394,25 @@ class Members:
         member_id: str,
         namespace: str,
         name: str | None,
+        adopted_name: str | None = None,
     ) -> None:
         """A registration that failed leaves nothing behind: no record, no id claim,
         no name claim. A record another registration adopted meanwhile (its hash is no
-        longer ours) is theirs."""
+        longer ours) is theirs. A name it adopted from an open box goes back to being
+        one (``revert_open``), so the mail waiting in it stays reachable."""
         if await self._records.discard(key, token_hash):
             await self._records.release_member_id(member_id, key)
-            if name is not None:
+            if adopted_name is not None:
+                await self._records.revert_open(namespace, adopted_name, key)
+            if name is not None and name != adopted_name:
                 await self._records.release_name(namespace, name, key)
 
     # -- heartbeat, bind, leave ---------------------------------------------
 
-    async def _authorised(self, key: str, token: str | None) -> MemberRecord:
+    async def authorise(self, key: str, token: str | None) -> MemberRecord:
+        """The record of ``key`` when ``token`` is its current one. A key that isn't
+        one, or whose record is gone, is ``MemberNotFound``; a wrong or superseded
+        token is ``MemberForbidden``."""
         if not MEMBER_KEY.fullmatch(key):
             raise MemberNotFound("no such member")
         record = await self._records.get(key)
@@ -377,14 +422,26 @@ class Members:
             raise MemberForbidden("the member token is missing, wrong or superseded")
         return record
 
+    async def identify(self, key: str | None, token: str | None) -> str:
+        """The address (``<namespace>/<name>``) of the member that ``key`` and ``token``
+        prove, for a send: ``authorise``, and a member that has left is refused as
+        ``heartbeat`` refuses it. No key is ``MemberNotFound``, so a token alone never
+        falls back to a self-asserted caller."""
+        if key is None:
+            raise MemberNotFound("no such member")
+        record = await self.authorise(key, token)
+        if record.left:
+            raise MemberForbidden(LEFT)
+        return f"{record.namespace}/{record.name}"
+
     async def heartbeat(self, key: str, token: str | None, change: Heartbeat) -> None:
         """Refreshes the presence (it revives a lapsed one while the record lives),
         and changes the title, status or binding given. An expired record is not
         found: nothing here writes one back. The write re-checks the token and
         ``left`` it was authorised on, as another call may land in between."""
-        record = await self._authorised(key, token)
+        record = await self.authorise(key, token)
         if record.left:
-            raise MemberForbidden("the member has left")
+            raise MemberForbidden(LEFT)
         bound = change.member_id
         if bound is not None:
             if not record.joined:
@@ -438,7 +495,7 @@ class Members:
     async def leave(self, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
         nothing. The token stays good for this alone, and only while it is current."""
-        record = await self._authorised(key, token)
+        record = await self.authorise(key, token)
         if record.left:
             return
         # Where a presence ends: #16's wake and ``lapse:`` timer hang here
@@ -466,6 +523,49 @@ class Members:
             return None
         (online,) = await self._records.present([key])
         return Member(record, online)
+
+    async def box_for(self, namespace: str, name: str) -> str | None:
+        """The member key whose box takes mail for ``namespace/name``, or None when
+        the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
+        online or not. In an ``open`` namespace a well-formed name no configured
+        agent holds and no member has gets a key with no record, living
+        ``message_ttl`` and renewed by each call; a later join adopts it."""
+        if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
+            return None  # no key is built from what is not a slug
+        opened = any(
+            e.name == namespace and e.mailbox == "open"
+            for e in self._settings.namespaces
+        )
+        for _ in range(ATTEMPTS):
+            key = await self._records.key_of(namespace, name)
+            if key is not None:
+                if await self._records.get(key) is not None:
+                    return key
+                if not opened:
+                    return None
+                if await self._records.touch_open(namespace, name, key):
+                    return key
+                continue
+            if not opened or self._configured(namespace, name):
+                return None
+            fresh = new_id("mbr")
+            if await self._records.claim_open(namespace, name, fresh) == fresh:
+                return fresh
+        raise StoreConflict("the directory is busy; try again")
+
+    async def would_box(self, namespace: str, name: str) -> bool:
+        """Whether ``box_for`` would give the name a box, by reading only: it claims
+        nothing, so a card read leaves the store as it was."""
+        if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
+            return False
+        key = await self._records.key_of(namespace, name)
+        if key is not None and await self._records.get(key) is not None:
+            return True
+        opened = any(
+            e.name == namespace and e.mailbox == "open"
+            for e in self._settings.namespaces
+        )
+        return opened and (key is not None or not self._configured(namespace, name))
 
     async def roster(self) -> list[Member]:
         """Every member whose record lives, newest first."""

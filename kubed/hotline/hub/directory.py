@@ -76,6 +76,23 @@ class Directory:
             labels=dict(record.labels),
         )
 
+    def open_card(self, namespace: str, name: str) -> AgentCard:
+        """The card of an ``open`` name nobody holds (MAIL-15): a member's, offline
+        and with no labels, as mail to it waits for whoever joins."""
+        description = "Nobody has joined this name yet; mail to it waits."
+        return AgentCard(
+            namespace=namespace,
+            name=name,
+            title=name,
+            description=description,
+            kind="member",
+            status="offline",
+            skills=[AgentSkill(id="mail", name=name, description=description)],
+            capabilities=AgentCapabilities(
+                streaming=False, multi_turn=True, approvals=False
+            ),
+        )
+
     def _card(self, entry: AgentEntry) -> AgentCard:
         """One configured agent's card (DOM-1 to DOM-3). Builds no backend."""
         resolved = self._backends.resolved(entry.name, entry.namespace)
@@ -242,17 +259,21 @@ class Directory:
                 name,
             ):
                 return self.member_card(found)
+            if found is None and await self._members.would_box(namespace, name):
+                return self.open_card(namespace, name)
         raise await self.unknown(agent, scope)
 
     async def require(self, agent: str, *, scope: Selection = EVERY) -> AgentCard:
-        """``card(agent)``, for an agent that must take a message now (MCP-9).
+        """``card(agent)``, for an agent that must take a message now (MCP-9). A
+        member takes mail whether or not it is online (MAIL-3), so only a configured
+        agent can be offline here.
 
         Raises:
             UnknownAgent: as ``card``; its text lists the agents there are.
-            AgentOffline: the agent is disabled or gone.
+            AgentOffline: a configured agent is disabled.
         """
         card = await self.card(agent, scope=scope)
-        if card.status == "offline":
+        if card.status == "offline" and card.kind != "member":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )

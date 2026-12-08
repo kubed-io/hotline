@@ -26,7 +26,7 @@ is the overview.
 | `kubed/hotline/mcp/` | The MCP front door: tools, resources, visibility, instructions |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
-| `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat` and `leave`, over HTTP or straight to the store |
+| `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
 | `kubed/hotline/workspace.py` | The namespace a session takes when it names none: `HOTLINE_NAMESPACE`, else its git remote's repository |
 | `kubed/hotline/hub/members.py`, `hub/member_records.py` | `Members` (join, register, heartbeat, leave, roster) and the member records and claims it keeps |
 | `kubed/hotline/http/members.py` | The `/members` routes |
@@ -126,8 +126,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A2A reads only the caller's agent:** `caller.agent_of(request, default=A2A_ANONYMOUS)`. No other Hotline header is read or refused on A2A, which routes by its URL.
 - **A client's task or context id is checked with `records.is_key_safe` before the store is asked.** One no key can hold is not found, never a store `ValueError`.
 - **On the A2A wire an empty string is unset**, as protobuf's default is: `contextId`, `taskId`, a decision's `message`.
-- **A completed task's A2A `status.message` is its latest agent message** (its last, when the agent wrote it), what a streaming client reads. The reply stays in `history` too.
+- **A completed task's A2A `status.message` is its latest agent message** (its last, when the agent wrote it), what a streaming client reads. The message stays in `history` too.
 - **An agent tool is never registered.** `HotlineVisibility` copies `send_message`'s `Tool` per selected agent, and rewrites the call to `send_message` with `to` set before the tasks extension. Matching, naming and the unknown-agent text are `Directory`'s (`select`, `unknown`).
+- **A member's address is the caller only when resolved from its key and token.** `_bind_member` (`mcp/visibility.py`) sets `BOUND_MEMBER` on the ASGI scope, and `caller.py` reads it; a raw `hotline-carried-member` is never trusted.
 - **A worker has no query string.** The mode and the selection reach it through the carry (`hotline-carried-tools`, `hotline-carried-agents`), as the agent does.
 - **Every directory under `plugin/` that holds a file is in `packages`**, with
   package-data `["*"]`, and still has no `__init__.py`: setuptools' way to ship a data
@@ -150,6 +151,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`Members` refuses a key that isn't `mbr_` plus 32 hex digits** (a `MemberNotFound`, a fixed 404) before any store call. Front doors hold no key rule.
 - **`main.cli` is a dispatcher:** `hotline member …` goes to `member_cli.run`, because a kubed-mcp `Command` cannot take its own arguments (0.10.2). Everything else is the `Cli`. kubed-io/quick-mcp#170 asks upstream for it; when that ships the dispatcher is deleted and `member` becomes a real command.
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(members=False)`.
-- **A send to a member is refused in `Hub._refuse_member`** until #15 serves mail.
-- **Direct-store mode refuses a memory store:** its members would die with the process. It loads the server's own config (`CONFIG_FILE`, or the same environment), or it doesn't know the configured agents or the member TTLs; `Directory` also hides a member under a configured agent's address, so a stray record never shadows it.
+- **A send to a member is mail:** `Hub` arms the `expire:` timer at `members.answer_timeout`, records the task (with its `box`), then calls `Inbox.send(ttl=members.message_ttl)`. `Mail` owns the Inbox and the `expire:` timer; no store key starts with `inbox:`. A mail task never runs a turn.
+- **There is no reply; an answer is a send.** A send from `B` to `A` while `A` holds an open mail task to `B` (found by `pair:<A>:<B>`, in `hub/records.py`) completes that task and posts nothing. One open mail task per ordered pair: a new send ends the old one `CANCELED`, its message stays. The task times out at `answer_timeout` and never touches the message; the box lives `message_ttl` in Redis after its latest message (`pair:` lives `answer_timeout` + 60 s, `ans:` lives `hub.task_ttl`). A take delivers every message and doesn't stop the timer.
+- **Direct-store mode refuses a memory store:** its members would die with the process, and any send that needs Docket (new mail, or a configured backend agent) is `NoScheduler`; an answer works. It loads the server's own config (`CONFIG_FILE`, or the same environment), or it doesn't know the configured agents or the member TTLs; `Directory` also hides a member under a configured agent's address, so a stray record never shadows it.
 - **A presence carries the token hash that set it** (MBR-15). `set_presence` and `drop_presence` act only on a presence holding the caller's hash; only a join or a registration (`takeover=True`) writes over another's.

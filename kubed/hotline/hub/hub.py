@@ -5,7 +5,7 @@ MCP tools, A2A methods and HTTP routes each translate their own wire into a
 that comes back. The rules about who may send what to which task (MCP-9) are written
 here and nowhere else. A refusal is a ``domain.HotlineError``.
 
-How a message becomes a reply::
+How a message becomes a task result::
 
     accept()   validate, then create the task or take the answer        any replica
     start()    queue the turn on Docket                                 any replica
@@ -43,7 +43,6 @@ from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
-    AgentCard,
     ContextBusy,
     ContextNotFound,
     ContextRecord,
@@ -64,12 +63,14 @@ from ..domain import (
     TaskState,
     TaskTerminal,
     TextPart,
+    UnknownAgent,
     WatchStopped,
     new_id,
     utc_now,
 )
 from .directory import Directory
-from .records import SETTLED, TaskRecords, cancel_topic, is_key_safe
+from .mail import Mail
+from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
 
 log = logging.getLogger(__name__)
@@ -87,11 +88,16 @@ _BUSY_STATES = frozenset(
     {TaskState.SUBMITTED, TaskState.WORKING, TaskState.INPUT_REQUIRED}
 )
 
+# The states of a mail task nobody has answered, taken or not.
+_UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
 CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
+NOT_POSTED = "the mail couldn't be posted; send again"
+SUPERSEDED = "superseded by a newer message"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -104,6 +110,11 @@ class Accepted:
 
     record: TaskRecord
     turn: int
+
+    @property
+    def mail(self) -> bool:
+        """The task is mail to a member's box: it runs no turn (MAIL-3)."""
+        return self.record.box is not None
 
 
 def turn_of(record: TaskRecord, message_id: str) -> int | None:
@@ -133,7 +144,6 @@ def _age(timestamp: str) -> float:
 
 
 NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
-MEMBER_MAIL = "'{agent}' is a member, and mail to members isn't served yet."
 DECISION_NEEDS_TASK = (
     "{decision} requires {task_id} for an input_required approval task."
 )
@@ -249,6 +259,7 @@ class Hub:
         records: TaskRecords,
         turns: Turns,
         bus: Bus,
+        mail: Mail,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -256,6 +267,7 @@ class Hub:
         self._records = records
         self._turns = turns
         self._bus = bus
+        self._mail = mail
         # Task id to the runner key of each turn this replica runs, for ``stop``.
         self._running: dict[str, str] = {}
         # Set by ``stop``: a turn ended from now on fails with STA-14's reason.
@@ -275,6 +287,7 @@ class Hub:
         *,
         task_id: str | None = None,
         scope: Selection = EVERY,
+        queued: bool = False,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -286,31 +299,248 @@ class Hub:
         ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
         outside it is unknown, an answer's too.
 
+        ``queued`` says the caller will queue the turn on Docket (``send``, path B):
+        a send that is no answer is then refused with ``NoScheduler`` before anything
+        is written, where there is no Docket (``hotline member`` on the store). Mail
+        needs Docket for its expiry whoever calls, and is refused the same way at its
+        arm. An answer needs none.
+
         A new task on a conversation claims it first (``claim_context``), so of two
         senders on one conversation one is accepted and the other is ``ContextBusy``.
+
+        A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
+        first (``Mail.arm``), then the task is recorded, then its message is posted
+        (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
+        turn: a member takes it (``Mail.take``) and answers it by sending a message.
+
+        The order for mail, so a refused send never destroys the open task: a send
+        to a member that holds an open mail task to the same member first checks
+        what ``_open`` would refuse (the conversation, read only, with the task it
+        is about to end not counted as in the way); the new task's expiry is armed
+        (a Docket that fails there has ended nothing); a new send (no record under
+        ``task_id`` yet) then ends the open one as superseded, so the context claim
+        sees it settled; the new task is created; and ``claim_pair`` makes it the
+        open one, ending any other task it displaced (two racing sends leave one
+        open). A redelivery of a send already recorded supersedes nothing.
+
+        A send that answers an open mail task completes it and returns it; its
+        redelivery (the same ``task_id``) finds the same task for as long as the
+        answered record lives, ``hub.task_ttl`` (``records.answered``), however the
+        pair has moved on and however late Docket redelivers.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
         """
-        card = await self.directory.require(request.to, scope=scope)
-        self._refuse_member(card)
+        message_id = message_id_for(task_id)
+        # A send to the sender of an open mail task answers it, before anything else:
+        # the sender needn't be an agent at all. A configured agent never sent mail,
+        # so a send to one asks the store nothing for it.
+        answers = (
+            request.task_id is None
+            and request.decision is None
+            and bool(request.message)
+        )
+        try:
+            card = await self.directory.require(request.to, scope=scope)
+        except UnknownAgent:
+            if answers:
+                answered = await self._answered(
+                    caller, request.to, request.message or "", message_id
+                )
+                if answered is not None:
+                    return answered
+            raise
+        if answers and card.kind == "member":
+            answered = await self._answered(
+                caller, request.to, request.message or "", message_id
+            )
+            if answered is not None:
+                return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.decision is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.decision is not None and request.task_id is None:
             raise InvalidRequest.worded(DECISION_NEEDS_TASK)
-        message_id = message_id_for(task_id)
+        if queued:
+            await self._turns.ready()
         if request.task_id is not None:
             return await self._answer(caller, agent, request, message_id)
-        return await self._open(caller, agent, shown, request, message_id, task_id)
-
-    def _refuse_member(self, card: AgentCard) -> None:
-        """Mail to a member isn't served yet: #15 replaces this with its delivery."""
+        box = None
         if card.kind == "member":
-            raise InvalidRequest.worded(
-                MEMBER_MAIL, agent=display(card.namespace, card.name)
+            box = await self._mail.box_for(card.namespace, card.name)
+            if box is None:
+                raise await self.directory.unknown(request.to, scope)
+        if box is None:
+            opened, _ = await self._open(
+                caller, agent, shown, request, message_id, task_id
             )
+            return opened
+        new = task_id or new_id("tsk")
+        # A new message ends the open one to the same member, but only once its own
+        # expiry is armed (the redelivery of this very task is not an older one).
+        supersedes = task_id is None or await self._records.get(task_id) is None
+        if supersedes and request.context_id is not None:
+            # What ``_open`` would refuse, read only, before anything is armed or ended.
+            held = await self._records.pair(caller, agent)
+            await self._free_context(
+                caller, agent, shown, request.context_id, own=new, ignore=held
+            )
+        # The expiry first, so every later crash is ended by it (MAIL-5), and a send
+        # refused for it destroys nothing.
+        await self._mail.arm(new, box)
+        try:
+            if supersedes:
+                await self._supersede(caller, agent, keep=new)
+            opened, fresh = await self._open(
+                caller, agent, shown, request, message_id, new, box
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                # A cleanup that fails must not replace what is propagating (a
+                # cancellation, above all): log it and let the original go on.
+                try:
+                    if await self._records.get(new) is None:
+                        await self._mail.disarm(new)
+                except Exception as exc:  # noqa: BLE001 - the original is raised
+                    log.warning(
+                        "task %s: an unused expiry wasn't cleaned up (%s)",
+                        new,
+                        type(exc).__name__,
+                    )
+            raise
+        if fresh:
+            await self._post(opened.record, message_id)
+        return opened
+
+    async def _post(self, record: TaskRecord, message_id: str) -> None:
+        """Puts a new mail task's message in its box (``Mail.post``). A failure
+        fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
+        else would end a task that holds its conversation."""
+        displaced = None
+        try:
+            displaced = await self._records.claim_pair(
+                record.caller, record.agent, record.task_id
+            )
+            await self._mail.post(record)
+        except Exception:
+            await self._end_unrun(
+                record.task_id,
+                message_id,
+                {"state": TaskState.FAILED, "status_message": NOT_POSTED},
+                "it wasn't failed unposted",
+            )
+            raise
+        finally:
+            if displaced is not None:
+                # Another send to the member got in since ``accept`` read the pair. It
+                # is ended whatever becomes of the post: no pair names it now, and
+                # only its timer would. A failure here leaves it to that timer, and
+                # never replaces what is propagating.
+                try:
+                    await self._end_superseded(record.caller, record.agent, displaced)
+                except Exception as exc:  # noqa: BLE001 - its timer ends it
+                    _log_failure(
+                        logging.WARNING,
+                        displaced,
+                        "it wasn't ended as superseded",
+                        exc,
+                    )
+
+    async def _answered(
+        self, caller: str, to: str, text: str, message_id: str
+    ) -> Accepted | None:
+        """The open mail task from ``to`` to ``caller``, completed with ``text`` as
+        its answer, or None when there is none. Compare-and-set: of two answers one
+        wins and the other finds nothing open. Nothing is posted and no task is made.
+        Only mail is ever answered: a backend's task is left as it is."""
+        sender, asker = canonical(caller), canonical(to)
+        done = await self._records.answered(message_id)
+        if done is not None and is_key_safe(done):
+            again = await self._records.get(done)
+            if again is not None and canonical(again.caller) == asker:
+                return Accepted(again, 1)  # a redelivery of an answer made
+        held = await self._records.pair(asker, sender)
+        if held is None or not is_key_safe(held):
+            return None
+        wrote = False
+
+        def complete(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = (
+                old.box is not None
+                and canonical(old.caller) == asker
+                and canonical(old.agent) == sender
+                and old.state in _UNANSWERED
+            )
+            if not wrote:
+                return None
+            answer = Message(
+                message_id=message_id,
+                role="agent",
+                parts=[TextPart(text=text)],
+                created_at=utc_now(),
+            )
+            done = finished(
+                old, TurnResult(state=TaskState.COMPLETED, message=answer), None
+            )
+            return done.model_copy(update={"pending_inputs": []})
+
+        record = await self._records.update(held, complete)
+        if record is None or not wrote:
+            await self._records.release_pair(asker, sender, held)  # a stale pair
+            return None
+        # The answer stands: a store that fails to note it, for a redelivery, is
+        # logged and no more (``disarm`` does the same for its own).
+        try:
+            await self._records.remember_answer(message_id, held)
+        except Exception as exc:  # noqa: BLE001 - the answer was written
+            _log_failure(
+                logging.WARNING,
+                held,
+                "its answer wasn't remembered for a redelivery",
+                exc,
+            )
+        await self._mail.disarm(held)
+        return Accepted(record, 1)
+
+    async def _supersede(self, caller: str, agent: str, *, keep: str) -> None:
+        """Ends the open mail task from ``caller`` to ``agent`` as superseded, unless
+        it is ``keep``, the task being sent."""
+        held = await self._records.pair(caller, agent)
+        if held is not None and held != keep:
+            await self._end_superseded(caller, agent, held)
+
+    async def _end_superseded(self, caller: str, agent: str, task_id: str) -> None:
+        """Cancels ``task_id`` with ``SUPERSEDED`` while it is an unanswered mail task
+        from ``caller`` to ``agent``; its message stays in the box. Its timer is
+        cancelled and its pair cleared (a task that has ended cleared it already)."""
+        if not is_key_safe(task_id):
+            return
+        wrote = False
+
+        def end(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = (
+                old.box is not None
+                and canonical(old.caller) == canonical(caller)
+                and canonical(old.agent) == canonical(agent)
+                and old.state in _UNANSWERED
+            )
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.CANCELLED,
+                    "status_message": SUPERSEDED,
+                    "pending_inputs": [],
+                }
+            )
+
+        await self._records.update(task_id, end)
+        await self._records.release_pair(caller, agent, task_id)
+        if wrote:
+            await self._mail.disarm(task_id)
 
     async def _answer(
         self, caller: str, agent: str, request: SendRequest, message_id: str
@@ -377,14 +607,17 @@ class Hub:
         request: SendRequest,
         message_id: str,
         task_id: str | None,
-    ) -> Accepted:
-        """A request naming no task: a new task, on a new or a given conversation."""
+        box: str | None = None,
+    ) -> tuple[Accepted, bool]:
+        """A request naming no task: a new task, on a new or a given conversation.
+        ``box`` is the member key of mail (MAIL-3). Also says whether this call
+        made the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(task_id)
             if found is not None:
                 if found.caller != caller or found.agent != agent:
                     raise TaskNotFound(f"Task '{task_id}' not found.")
-                return Accepted(found, 1)
+                return Accepted(found, 1), False
         new = task_id or new_id("tsk")
         context_id = new_id("ctx") if request.context_id is None else request.context_id
         ctx: ContextRecord | None = None
@@ -418,6 +651,7 @@ class Hub:
                     created_at=now,
                 )
             ],
+            box=box,
             backend_state=(
                 {"cursor": ctx.backend_cursor}
                 if ctx is not None and ctx.backend_cursor is not None
@@ -429,14 +663,22 @@ class Hub:
         retries = 0
         while True:
             try:
-                return Accepted(await self._records.create(record), 1)
+                created = await self._records.create(record)
+                return Accepted(created, 1), created.created_at == now
             except StoreConflict:
                 retries += 1
                 if retries > CREATE_RETRIES:
                     raise
 
     async def _free_context(
-        self, caller: str, agent: str, shown: str, context_id: str, *, own: str
+        self,
+        caller: str,
+        agent: str,
+        shown: str,
+        context_id: str,
+        *,
+        own: str,
+        ignore: str | None = None,
     ) -> ContextRecord:
         """The conversation ``context_id``, when a new task ``own`` may join it.
 
@@ -451,22 +693,23 @@ class Hub:
         )
         if ctx is None:
             raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        busy = await self._busy(ctx, own=own)
+        busy = await self._busy(ctx, own=own, ignore=ignore)
         if busy is not None:
             raise _context_busy(context_id, *busy)
         return ctx
 
     async def _busy(
-        self, ctx: ContextRecord, *, own: str
+        self, ctx: ContextRecord, *, own: str, ignore: str | None = None
     ) -> tuple[str, TaskState] | None:
         """The task that keeps the conversation busy, with its state, or None.
 
         That is its latest task while it is submitted, working or waiting on an
         input; or, for a latest task with no record, a claim younger than
         ``CLAIM_GRACE``, whose sender is still creating it. ``own``, the task being
-        accepted, is never in its own way.
+        accepted, is never in its own way, nor is ``ignore``, a task about to be
+        ended.
         """
-        if ctx.latest_task_id == own:
+        if ctx.latest_task_id in (own, ignore):
             return None
         latest = await self._records.get(ctx.latest_task_id)
         if latest is not None:
@@ -748,24 +991,11 @@ class Hub:
             if result.status_message is None
             else redact(result.status_message, secrets)
         )
-        backend_state = {
-            k: v for k, v in result.backend_state.items() if k != "sent_turn"
-        }
 
         def apply(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
                 return _released(old, runner)  # a cancel won
-            update = {
-                "state": result.state,
-                "artifacts": [*old.artifacts, *result.artifacts],
-                "pending_inputs": list(result.pending_inputs),
-                "status_message": status,
-                "backend_state": backend_state,
-                "runner_key": None,
-            }
-            if result.message is not None:
-                update["messages"] = [*old.messages, result.message]
-            return old.model_copy(update=update)
+            return finished(old, result, status)
 
         applied = self._found(task_id, await self._records.update(task_id, apply))
 
@@ -839,6 +1069,8 @@ class Hub:
         """Tells the task's backend to stop, best effort: a failure is logged,
         redacted, and never raised."""
         secrets: list[str] = []
+        if record.box is not None:
+            return  # mail has no backend to tell
         try:
             line = await self._line(record.agent)
             secrets = _secrets_of(line)
@@ -887,14 +1119,17 @@ class Hub:
         task_id = request.task_id or request_id
         message_id = message_id_for(request_id)
         try:
-            a = await self.accept(caller, request, task_id=request_id, scope=scope)
+            a = await self.accept(
+                caller, request, task_id=request_id, scope=scope, queued=True
+            )
             if accepted is not None:
                 accepted(a.record)
-            try:
-                await self.start(task_id, a.turn)
-            except Exception:
-                await self._unqueued(task_id, message_id)
-                raise
+            if not a.mail:  # mail runs no turn: a member takes it (MAIL-3)
+                try:
+                    await self.start(task_id, a.turn)
+                except Exception:
+                    await self._unqueued(task_id, message_id)
+                    raise
         except anyio.get_cancelled_exc_class():
             with anyio.CancelScope(shield=True):
                 await self._end_unrun(
@@ -904,8 +1139,14 @@ class Hub:
                     "a hung-up send's task wasn't ended",
                 )
             raise
+        return await self.settle(a.record, wait)
+
+    async def settle(self, record: TaskRecord, wait: float | None) -> TaskRecord:
+        """Waits up to ``wait`` seconds (``clamp_wait``) for ``record``'s task to
+        settle, and returns it as it is then: what ``send`` does after its turn is
+        queued, and what a send of mail does in place of a turn."""
+        task_id = record.task_id
         deadline = monotonic() + self.clamp_wait(wait)
-        record = a.record
         while True:
             # Every write wakes a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.

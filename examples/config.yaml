@@ -21,7 +21,8 @@ a2a:
 members:
   ttl: 300               # seconds a member's presence lasts after its last heartbeat
   join_ttl: 3600         # seconds a joined member's first presence lasts
-  undelivered_ttl: 43200 # seconds a record to an unreachable member is kept (< hub.task_ttl)
+  answer_timeout: 3600   # seconds a mail task waits for an answer (< hub.task_ttl)
+  message_ttl: 43200     # seconds a message waits in the inbox, whatever its task did
   namespaces:
   - name: ops
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
@@ -60,31 +61,86 @@ class FakeDocket:
     ``add(fn, key=...)`` returns a callable that records ``(key, args)``. Given
     ``run``, it also schedules ``run(*args, key)`` as an asyncio task kept by key,
     which ``cancel(key)`` cancels.
+
+    ``add(fn, when=dt, key=...)`` is a timer, kept only when the key has none (as
+    Docket does): the call records ``(key, args)`` and
+    ``when`` (``whens[key]``) and keeps ``(fn, args)`` in ``timers[key]``, running
+    nothing. ``fire(key)`` awaits it once and forgets it; ``cancel(key)`` forgets it.
     """
 
     def __init__(self, run: Callable[..., Awaitable[Any]] | None = None) -> None:
         self.added: list[tuple[str, tuple]] = []
+        self.replaced: list[tuple[str, tuple]] = []
         self.cancelled: list[str] = []
         self.tasks: dict[str, asyncio.Task] = {}
+        self.timers: dict[str, tuple[Callable[..., Any], tuple]] = {}
+        self.whens: dict[str, datetime] = {}
+        # What a timer's function takes by name besides its args, as a worker injects
+        # it (``Inject[Mail]``): ``wire`` fills it.
+        self.provided: dict[str, Any] = {}
         self._run = run
 
-    def add(self, function: Callable[..., Any], *, key: str) -> Callable[..., Any]:
+    def add(
+        self,
+        function: Callable[..., Any],
+        when: datetime | None = None,
+        *,
+        key: str,
+    ) -> Callable[..., Any]:
         async def call(*args: Any) -> None:
             self.added.append((key, args))
-            if self._run is not None and key not in self.tasks:
+            if when is not None:
+                # pydocket 0.33.2: a key that is scheduled already keeps its first
+                # timer (``ALREADY_SCHEDULED``); only ``replace`` puts another.
+                if key not in self.timers:
+                    self.whens[key] = when
+                    self.timers[key] = (function, args)
+            elif self._run is not None and key not in self.tasks:
                 self.tasks[key] = asyncio.ensure_future(self._run(*args, key))
+
+        return call
+
+    async def fire(self, key: str) -> None:
+        """Run the timer scheduled under ``key`` once, awaited, and forget it."""
+        if key not in self.timers:
+            raise KeyError(
+                f"no timer under {key!r}: scheduled are {sorted(self.timers)}"
+            )
+        function, args = self.timers.pop(key)
+        self.whens.pop(key, None)
+        named = inspect.signature(function).parameters
+        result = function(
+            *args, **{k: v for k, v in self.provided.items() if k in named}
+        )
+        if inspect.isawaitable(result):
+            await result
+
+    def replace(
+        self, function: Callable[..., Any], when: datetime, key: str
+    ) -> Callable[..., Any]:
+        """``Docket.replace``: the timer under ``key`` becomes this one. Recorded in
+        ``replaced`` as ``(key, args)``, with the new ``when`` in ``whens``."""
+
+        async def call(*args: Any) -> None:
+            self.replaced.append((key, args))
+            self.whens[key] = when
+            self.timers[key] = (function, args)
 
         return call
 
     async def cancel(self, key: str) -> None:
         self.cancelled.append(key)
+        self.timers.pop(key, None)
+        self.whens.pop(key, None)
         task = self.tasks.get(key)
         if task is not None:
             task.cancel()
 
 
-def wire(docket: FakeDocket, hub: Hub) -> None:
-    """``docket`` runs each queued turn on ``hub``, as a worker does."""
+def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
+    """``docket`` runs each queued turn on ``hub``, as a worker does, and a fired timer
+    gets the ``hub`` and the ``mail`` its function takes by those names."""
+    docket.provided.update(hub=hub, **({} if mail is None else {"mail": mail}))
 
     async def turn(task_id: str, number: int, key: str) -> None:
         await hub.run_turn(task_id, number, runner=key)

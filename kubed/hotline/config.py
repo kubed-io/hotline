@@ -14,7 +14,7 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
@@ -123,14 +123,19 @@ class NamespaceEntry(BaseModel):
     model_config = STRICT
 
     name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
+    mailbox: Literal["registered", "open"] = Field(
+        "registered",
+        description="Whose name has a mailbox: a registered member's only, or any "
+        "well-formed name's (open).",
+    )
 
 
 @config("members")
 class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
 
-    # The rest of CFG-13 (bus_ingress, namespaces[].mailbox and .wake, the wake
-    # webhook) lands in #15, #16 and #17, when they read it.
+    # The rest of CFG-13 (bus_ingress, namespaces[].wake, the wake webhook) lands
+    # in #16 and #17, when they read it.
 
     model_config = STRICT
 
@@ -148,13 +153,20 @@ class MembersSettings(BaseModel):
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )
-    undelivered_ttl: int = Item(
+    answer_timeout: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a mail task waits for an answer before it fails; less than "
+        "hub.task_ttl.",
+        env="MEMBERS_ANSWER_TIMEOUT",
+        arg="--members-answer-timeout",
+    )
+    message_ttl: int = Item(
         43200,
         gt=0,
-        doc="Seconds a record to an unreachable member is kept; less than "
-        "hub.task_ttl.",
-        env="MEMBERS_UNDELIVERED_TTL",
-        arg="--members-undelivered-ttl",
+        doc="Seconds a message waits in a member's inbox, whatever became of its task.",
+        env="MEMBERS_MESSAGE_TTL",
+        arg="--members-message-ttl",
     )
     namespaces: list[NamespaceEntry] = Item(
         default_factory=list,
@@ -244,14 +256,15 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _undelivered_ttl_is_under_task_ttl(self) -> HotlineConfig:
-        """CFG-13: both sections are fields only on the composed config."""
+    def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-13: both sections are fields only on the composed config. A task must
+        outlive the wait for its answer."""
         members = getattr(self, "members", None)
         hub = getattr(self, "hub", None)
         if (
             members is not None
             and hub is not None
-            and members.undelivered_ttl >= hub.task_ttl
+            and hub.task_ttl <= members.answer_timeout
         ):
-            raise ValueError("members.undelivered_ttl must be less than hub.task_ttl")
+            raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
         return self

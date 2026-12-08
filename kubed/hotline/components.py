@@ -106,10 +106,12 @@ class HubComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from kubed.mcp.tasks import Docket
 
-        from .hub import Directory, Hub, TaskRecords, Turns
+        from .hub import Directory, Hub, Mail, MailTimers, TaskRecords, Turns
 
         mcp.singleton(TaskRecords)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
+        mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(Mail)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
 
@@ -125,7 +127,7 @@ class McpComponent(Component):
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .caller import Caller, caller_of
-        from .hub import Directory
+        from .hub import Directory, Members
         from .mcp import resources, tools
         from .mcp.instructions import instructions
         from .mcp.visibility import HotlineVisibility
@@ -136,7 +138,11 @@ class McpComponent(Component):
         resources.register(mcp)
         # The directory resolves on use, as ``Turns``'s Docket does: the container
         # builds nothing at registration.
-        mcp.add_middleware(HotlineVisibility(lambda: mcp.resolve(Directory)))
+        mcp.add_middleware(
+            HotlineVisibility(
+                lambda: mcp.resolve(Directory), lambda: mcp.resolve(Members)
+            )
+        )
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
 

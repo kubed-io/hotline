@@ -462,13 +462,22 @@
           "title": "Join Ttl",
           "type": "integer"
         },
-        "undelivered_ttl": {
-          "arg": "--members-undelivered-ttl",
-          "default": 43200,
-          "description": "Seconds a record to an unreachable member is kept; less than hub.task_ttl.",
-          "env": "MEMBERS_UNDELIVERED_TTL",
+        "answer_timeout": {
+          "arg": "--members-answer-timeout",
+          "default": 3600,
+          "description": "Seconds a mail task waits for an answer before it fails; less than hub.task_ttl.",
+          "env": "MEMBERS_ANSWER_TIMEOUT",
           "exclusiveMinimum": 0,
-          "title": "Undelivered Ttl",
+          "title": "Answer Timeout",
+          "type": "integer"
+        },
+        "message_ttl": {
+          "arg": "--members-message-ttl",
+          "default": 43200,
+          "description": "Seconds a message waits in a member's inbox, whatever became of its task.",
+          "env": "MEMBERS_MESSAGE_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Message Ttl",
           "type": "integer"
         },
         "namespaces": {
@@ -493,6 +502,16 @@
           "description": "The namespace's name, a slug.",
           "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
           "title": "Name",
+          "type": "string"
+        },
+        "mailbox": {
+          "default": "registered",
+          "description": "Whose name has a mailbox: a registered member's only, or any well-formed name's (open).",
+          "enum": [
+            "registered",
+            "open"
+          ],
+          "title": "Mailbox",
           "type": "string"
         }
       },

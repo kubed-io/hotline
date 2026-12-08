@@ -28,7 +28,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
 import httpx2
 import pytest
@@ -67,14 +66,14 @@ WAKE_WAIT = ENDS * 3 / 4
 
 
 @pytest.fixture
-def shared() -> dict[str, Any]:
+def shared(own_prefix: str) -> dict[str, Any]:
     """The store and redis sections both replicas load: one Redis, and a prefix of
     the test's own."""
     if not REDIS_HOST:
         pytest.skip("HOTLINE_TEST_REDIS_HOST is not set")
     port = int(os.environ.get("HOTLINE_TEST_REDIS_PORT") or 6379)
     return {
-        "store": {"engine": "redis", "prefix": f"hotline-test-{uuid4().hex}"},
+        "store": {"engine": "redis", "prefix": own_prefix},
         "redis": {"host": REDIS_HOST, "port": port},
     }
 
@@ -263,7 +262,7 @@ async def test_a_task_started_on_a_is_read_on_b(shared) -> None:
             listed = await a2a_b.list_tasks(ListTasksRequest())
             record = await stored(b.app, task.id, CALLER)
         seen = posts(mock)
-    assert (out["state"], out["reply"]) == ("completed", "turn 1")
+    assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert read.structured_content == out
     assert {t.id for t in listed.tasks} == {out["task_id"], task.id}
     assert (record.state, record.caller) == (TaskState.COMPLETED, CALLER)
@@ -318,7 +317,7 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
                 await subscribed
         seen = posts(mock)
     assert got.structured_content["state"] == "completed"
-    assert got.structured_content["reply"] == "turn 1"
+    assert got.structured_content["message"] == "turn 1"
     assert events[0].WhichOneof("payload") == "task"
     assert status_of(events[-1]).state == COMPLETED
     assert len(seen) == 1
@@ -417,7 +416,7 @@ async def test_each_turn_reaches_the_agent_once(
     # and is recorded.
     turns = {"a": sum(h is a.hub for h in ran_on), "b": sum(h is b.hub for h in ran_on)}
     record_testsuite_property("turns_run_per_replica", turns)
-    assert [(o["state"], o["reply"]) for o in outs] == [("completed", "turn 1")] * 10
+    assert [(o["state"], o["message"]) for o in outs] == [("completed", "turn 1")] * 10
     assert len({o["task_id"] for o in outs}) == 10
     assert len(seen) == 10
     assert sorted(p.json["input"] for p in seen) == sorted(messages)
@@ -494,7 +493,7 @@ async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
             record = await stored(a.app, asked["task_id"], CALLER)
         seen = posts(mock)
     assert asked["state"] == "input_required"
-    assert (done["task_id"], done["state"], done["reply"]) == (
+    assert (done["task_id"], done["state"], done["message"]) == (
         asked["task_id"],
         "completed",
         "deployed",
@@ -531,8 +530,8 @@ async def test_a_conversation_continues_across_replicas(shared) -> None:
             }
             second = (await on_b.call_tool("send_message", again)).structured_content
         seen = posts(mock)
-    assert (first["state"], first["reply"]) == ("completed", "turn 1")
-    assert (second["state"], second["reply"]) == ("completed", "turn 2")
+    assert (first["state"], first["message"]) == ("completed", "turn 1")
+    assert (second["state"], second["message"]) == ("completed", "turn 2")
     assert second["context_id"] == first["context_id"]
     asked_first, asked_again = seen
     assert "previous_response_id" not in asked_first.json

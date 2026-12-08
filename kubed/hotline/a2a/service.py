@@ -16,10 +16,11 @@ from typing import NamedTuple
 from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
-from ..config import A2ASettings, canonical
+from ..config import A2ASettings, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
+    AgentOffline,
     InvalidRequest,
     Selection,
     SendRequest,
@@ -231,6 +232,12 @@ class A2A:
             AgentOffline: the agent is disabled.
         """
         card = await self._hub.directory.require(agent, scope=scope)
+        if card.status == "offline":
+            # ``require`` lets an offline member through, to take mail (MAIL-3); its
+            # card stays a 404 here (A2A-5).
+            raise AgentOffline(
+                f"Agent '{display(card.namespace, card.name)}' is currently offline."
+            )
         return card_of(card, base_url=base_url, version=package_version())
 
     async def default_agent(self) -> str | None:

@@ -37,7 +37,7 @@ A2A 1.0 clients (HTTP/SSE) ──┘   (MCP + A2A) ├── GitHub Actions / CI
 | 🔌 **Dual-protocol front door** | Serves **MCP** (Streamable HTTP & stdio via `kubed-mcp`) alongside **A2A** task endpoints — one deployment, every client |
 | 🧩 **Pluggable agentic backends** | Bridges interactive sessions, Redis/KEDA worker queues, GitHub `repository_dispatch`, OpenAI Responses APIs, webhooks, and native A2A peers behind one uniform model |
 | 🪪 **Human-friendly addressing** | Key state by immutable session or task IDs while letting people and agents address peers by readable names |
-| 📬 **Async tasks & live handoffs** | Long-running work returns a handle immediately, tracks status, and delivers replies back to the caller without hanging tool calls |
+| 📬 **Async tasks & live handoffs** | Long-running work returns a handle immediately, tracks status, and delivers the answer back to the caller without hanging tool calls |
 | 🔭 **Built for production clusters** | Ships as a non-root container image (`kubed/hotline`), exposes `/started`, `/health` and `/ready` probes, and supports optional OpenTelemetry + Pyroscope telemetry via `kubed-mcp[telemetry]` |
 
 ---
@@ -50,10 +50,10 @@ The architecture and roadmap live in the [Architecture](https://github.com/kubed
 
 ### What it serves
 
-- **MCP** at `/mcp`, or on stdio: the tools `list_agents`, `send_message` and `get_task`, and the `task://` and `card://` resources. A client picks a tool mode with `Hotline-Tools`: `directory` (the default), `agents` (a tool per agent) or `off`.
+- **MCP** at `/mcp`, or on stdio: the tools `list_agents`, `send_message` and `get_task` (and `check_inbox`, to a member's connection), and the `task://` and `card://` resources. A client picks a tool mode with `Hotline-Tools`: `directory` (the default), `agents` (a tool per agent) or `off`.
 - **A2A 1.0:** one Agent Card and one JSON-RPC endpoint per agent, at `/agents/{name}/.well-known/agent-card.json` and `/agents/{name}/a2a` for an agent in the `default` namespace, and `/agents/{namespace}/{name}/…` for one in any other. `/.well-known/agent-card.json` and `/a2a` serve the default agent: `a2a.default_agent`, or the sole agent when it's unset. With several agents and no `default_agent`, they answer 404.
 - **HTTP:** `GET /agents` (the roster as JSON), `/health`, and the OpenAPI document at `/openapi.yaml`.
-- **Members:** a session or a runner job joins the pool as `<namespace>/<name>` with `hotline member join`, and appears in `list_agents` and `GET /agents` (filter with `label=KEY=VALUE`) and as an Agent Card. `join` takes `--name`, `--namespace`, `--label KEY=VALUE`, `--harness` and `--env-file`; `heartbeat` and `leave` keep and end it. It reaches Hotline at `HOTLINE_URL` (`HOTLINE_TOKEN` as the gateway's bearer), or a Redis store directly (which needs the server's own config: `CONFIG_FILE`, or the same environment). Details are in the [wiki](https://github.com/kubed-io/hotline/wiki).
+- **Members:** a session or a runner job joins the pool as `<namespace>/<name>` with `hotline member join`, and appears in `list_agents` and `GET /agents` (filter with `label=KEY=VALUE`) and as an Agent Card. `join` takes `--name`, `--namespace`, `--label KEY=VALUE`, `--harness` and `--env-file`; `heartbeat` and `leave` keep and end it; `take` and `ack` read its mail, and `send` answers it (there is no reply: an answer is a message). It reaches Hotline at `HOTLINE_URL` (`HOTLINE_TOKEN` as the gateway's bearer), or a Redis store directly (which needs the server's own config: `CONFIG_FILE`, or the same environment). Details are in the [wiki](https://github.com/kubed-io/hotline/wiki).
 
 ```bash
 HOTLINE_URL=https://hotline.example.com hotline member join --name reviewer --label team=docs

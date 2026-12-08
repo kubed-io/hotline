@@ -22,16 +22,27 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ..domain import (
+    Acked,
+    AckRequest,
+    AgentOffline,
+    ContextBusy,
+    ContextNotFound,
     Heartbeat,
     HotlineError,
     InvalidRequest,
     Joined,
     MemberForbidden,
     MemberNotFound,
+    MemberSend,
     NameTaken,
     Registration,
+    SendRequest,
+    Sent,
+    Taken,
+    TakeRequest,
+    UnknownAgent,
 )
-from ..hub import Members
+from ..hub import Hub, Mail, Members
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -47,6 +58,14 @@ MEMBER_TOKEN = Param(
 )
 BUSY = "Hotline's store is busy; try again."
 
+# The hub's texts for these name what the client sent: the route's are fixed.
+FIXED: tuple[tuple[type[Exception], str], ...] = (
+    (UnknownAgent, "no such agent"),
+    (ContextNotFound, "no such conversation with that agent"),
+    (ContextBusy, "the conversation is busy with an earlier task"),
+    (AgentOffline, "the agent is offline"),
+)
+
 # One table: a refusal's type to its status and error name. The first match wins, so
 # a subclass goes before its parent. A refusal keeps its own text (the hub's are
 # fixed), except the store's, which is the fixed ``BUSY``.
@@ -54,6 +73,10 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (MemberNotFound, 404, "not_found"),
     (MemberForbidden, 403, "forbidden"),
     (NameTaken, 409, "conflict"),
+    (UnknownAgent, 404, "unknown_agent"),
+    (ContextNotFound, 404, "context_not_found"),
+    (ContextBusy, 409, "context_busy"),
+    (AgentOffline, 409, "agent_offline"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
     (StoreConflict, 503, "unavailable"),
@@ -76,10 +99,19 @@ def _detail(refused: Exception) -> str:
         return "; ".join(parts) or "the request is not valid"
     if isinstance(refused, StoreConflict | StoreUnavailable):
         return BUSY
+    for kind, text in FIXED:
+        if isinstance(refused, kind):
+            return text
     return str(refused)
 
 
-_FIELDS = set(Registration.model_fields) | set(Heartbeat.model_fields)
+_FIELDS = (
+    set(Registration.model_fields)
+    | set(Heartbeat.model_fields)
+    | set(TakeRequest.model_fields)
+    | set(AckRequest.model_fields)
+    | set(MemberSend.model_fields)
+)
 
 
 @dataclass
@@ -119,6 +151,14 @@ async def _read(request: Request, model: type[M], empty_ok: bool) -> M:
 
 def _token(request: Request) -> str | None:
     return request.headers.get(MEMBER_TOKEN.name) or None
+
+
+def _sealed(response: Response | None) -> Response:
+    """``response`` marked ``no-store``: mail and its refusals are never cached."""
+    if response is None:
+        raise RuntimeError("a members route ended with no response")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def register(mcp: QuickMCP) -> None:
@@ -201,3 +241,103 @@ def register(mcp: QuickMCP) -> None:
             out.response = Response(status_code=204)
         assert out.response is not None
         return out.response
+
+    mail_errors = {
+        400: "The body isn't valid for this call.",
+        403: "The token is missing, wrong or superseded, or the member left.",
+        404: "No such member, or its record expired.",
+        503: "Hotline's store is busy; try again.",
+    }
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/inbox/take",
+        body=TakeRequest,
+        responses={
+            200: ("The messages taken.", Taken),
+            204: ("There is no mail.", None),
+        },
+        parameters=[MEMBER_TOKEN],
+        errors=mail_errors,
+        tags=["members"],
+    )
+    async def take(request: Request) -> Response:
+        """Takes the member's mail, waiting for some when the box is empty.
+
+        Up to `count` messages come back, and the call waits up to `wait` seconds when
+        the box is empty. The body may be empty. Mail taken and not acknowledged
+        within 30 seconds is handed over again by a later take. Taking starts each
+        message's task.
+        """
+        with refusals() as out:
+            ask = await _read(request, TakeRequest, empty_ok=True)
+            mail = await mcp.resolve(Mail)
+            key = request.path_params["member_key"]
+            got = await mail.take(key, _token(request), count=ask.count, wait=ask.wait)
+            if got:
+                out.response = JSONResponse(
+                    Taken(messages=got).model_dump(mode="json", by_alias=True)
+                )
+            else:
+                out.response = Response(status_code=204)
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/inbox/ack",
+        body=AckRequest,
+        response=Acked,
+        parameters=[MEMBER_TOKEN],
+        errors=mail_errors,
+        tags=["members"],
+    )
+    async def ack(request: Request) -> Response:
+        """Acknowledges messages a take returned, removing them from the member's box.
+
+        An id already acknowledged is not counted.
+        """
+        with refusals() as out:
+            ask = await _read(request, AckRequest, empty_ok=False)
+            mail = await mcp.resolve(Mail)
+            key = request.path_params["member_key"]
+            count = await mail.ack(key, _token(request), ask.ids)
+            out.response = JSONResponse(Acked(acked=count).model_dump())
+        return _sealed(out.response)
+
+    @mcp.route(
+        "POST",
+        "/members/{member_key}/send",
+        body=MemberSend,
+        response=Sent,
+        parameters=[MEMBER_TOKEN],
+        errors={
+            400: "The body isn't a send, or its text is blank.",
+            403: "The token is missing, wrong or superseded, or the member left.",
+            404: "No such member, agent or conversation.",
+            409: "The conversation is busy, or the agent is offline.",
+            503: "Hotline's store is busy; try again.",
+        },
+        tags=["members"],
+    )
+    async def send(request: Request) -> Response:
+        """Sends a message as the member, whose address is the sender.
+
+        A send to an agent whose mail the member holds answers that task: it comes
+        back `completed`. Otherwise the message opens a task, or, to a member the
+        sender already has one open with, replaces it.
+        """
+        with refusals() as out:
+            ask = await _read(request, MemberSend, empty_ok=False)
+            members = await mcp.resolve(Members)
+            hub = await mcp.resolve(Hub)
+            key = request.path_params["member_key"]
+            caller = await members.identify(key, _token(request))
+            record = await hub.send(
+                caller,
+                SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
+                wait=0,
+            )
+            out.response = JSONResponse(
+                Sent(task_id=record.task_id, state=record.state.value).model_dump()
+            )
+        return _sealed(out.response)

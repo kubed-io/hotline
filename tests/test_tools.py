@@ -73,7 +73,7 @@ def message(role: str, *parts: Any) -> Message:
 # The view.
 
 
-def test_the_view_reply_is_the_latest_agent_text() -> None:
+def test_the_view_message_is_the_latest_agent_text() -> None:
     """DOM-10: the latest agent message's text parts, joined; None without one."""
     answered = record(
         messages=[
@@ -89,10 +89,10 @@ def test_the_view_reply_is_the_latest_agent_text() -> None:
         ]
     )
     view = TaskView.of(answered)
-    assert view.reply == "hi back"
+    assert view.message == "hi back"
     assert view.agent == "assistant", "a default-namespace agent shows its bare name"
     assert (
-        TaskView.of(record(messages=[message("user", TextPart(text="hi"))])).reply
+        TaskView.of(record(messages=[message("user", TextPart(text="hi"))])).message
         is None
     )
     assert "backend_state" not in TaskView.model_fields
@@ -128,7 +128,9 @@ def test_the_view_keeps_any_other_status_message() -> None:
 # send_message, path B: a plain call.
 
 
-async def test_send_message_path_b_returns_the_reply(mcp_hub, scripted, docket) -> None:
+async def test_send_message_path_b_returns_the_message(
+    mcp_hub, scripted, docket
+) -> None:
     app, hub = mcp_hub
     wire(docket, hub)
     scripted.results = [completed("hi back")]
@@ -136,7 +138,7 @@ async def test_send_message_path_b_returns_the_reply(mcp_hub, scripted, docket) 
         "send_message", {"to": "assistant", "message": "hi"}
     )
     out = result.structured_content
-    assert out["reply"] == "hi back"
+    assert out["message"] == "hi back"
     assert out["state"] == "completed"
     assert out["agent"] == "assistant"
     assert out["status_message"] is None
@@ -406,7 +408,7 @@ async def test_send_message_path_a_returns_a_task_and_its_result(
         stored = await only_task(app)
     assert task.task_id
     out = result.structured_content
-    assert out["reply"] == "hi back"
+    assert out["message"] == "hi back"
     assert out["state"] == "completed"
     assert out["task_id"] == stored.task_id
     assert out["status_message"] is None
@@ -428,7 +430,7 @@ class Streaming(Scripted):
     ) -> TurnResult:
         self.sent.append(text)
         assert progress is not None
-        await progress("a partial reply")
+        await progress("a partial message")
         self.reported.set()
         return await self._next()
 
@@ -458,7 +460,7 @@ async def test_path_a_backend_steps_never_beat(hub, scripted, monkeypatch) -> No
     async def send(agent: Any, task: Any, text: str, *, progress: Any = None) -> Any:
         scripted.sent.append(text)
         for i in range(200):
-            await progress(f"a partial reply {i}")
+            await progress(f"a partial message {i}")
         return await scripted._next()
 
     monkeypatch.setattr(scripted, "send", send)
@@ -471,12 +473,12 @@ async def test_path_a_backend_steps_never_beat(hub, scripted, monkeypatch) -> No
         wait_seconds=None,
         via="send_message",
     )
-    assert view.reply == "done"
+    assert view.message == "done"
     assert ctx.texts == [f"assistant ({view.task_id}) working..."]
 
 
 async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
-    """A backend's progress report puts the agent's partial reply in the record,
+    """A backend's progress report puts the agent's partial message in the record,
     never in the MCP task's status, which keeps MCP-14's text."""
     from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 
@@ -493,10 +495,10 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
         streaming.gate.set()
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     assert status.status_message == f"assistant ({stored.task_id}) working..."
-    assert stored.status_message == "a partial reply", (
-        "the partial reply is the record's"
+    assert stored.status_message == "a partial message", (
+        "the partial message is the record's"
     )
-    assert out["reply"] == "all done"
+    assert out["message"] == "all done"
     assert enqueued == []
 
 
@@ -544,7 +546,7 @@ async def test_path_a_answers_an_approval_inline(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(second.result(), ENDS)).structured_content
     assert out["task_id"] == asked["task_id"]
-    assert (out["state"], out["reply"]) == ("completed", "deployed")
+    assert (out["state"], out["message"]) == ("completed", "deployed")
     assert scripted.answered == [("in_1", True, None)]
     assert enqueued == []
 
@@ -626,7 +628,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
         await records.update(task_id, finish)
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     assert waiting.is_set(), "it waited on the other runner"
-    assert (out["task_id"], out["state"], out["reply"]) == (
+    assert (out["task_id"], out["state"], out["message"]) == (
         task_id,
         "completed",
         "later",
@@ -705,7 +707,7 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
         mine = await hub.get("alice", out["task_id"])
-    assert out["reply"] == "hi alice"
+    assert out["message"] == "hi alice"
     assert mine.caller == "alice"
     assert mine.messages[0].message_id == "msg_" + out["task_id"].removeprefix("tsk_")
     assert enqueued == []
@@ -953,7 +955,8 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "to": {
-            "description": "The agent's name, from list_agents.",
+            "description": "The agent's name, from list_agents, or the `from` of a "
+            "message you took with check_inbox.",
             "type": "string",
         },
         "message": {
@@ -966,7 +969,7 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
             "description": "Continue this conversation: the context_id an earlier "
-            "reply from the same agent returned. Omit to start a new one.",
+            "message from the same agent returned. Omit to start a new one.",
         },
         "task_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -990,7 +993,7 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "wait_seconds": {
             "anyOf": [{"minimum": 0, "type": "number"}, {"type": "null"}],
             "default": None,
-            "description": "How long to wait for the reply before returning a task "
+            "description": "How long to wait for the agent's message before returning a task "
             "that is still working. Defaults to the server's.",
         },
     },

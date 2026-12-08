@@ -1,4 +1,4 @@
-"""The three tools. Each is its arguments, a call on the hub, and a view of the
+"""The four tools. Each is its arguments, a call on the hub, and a view of the
 answer: no rule lives here.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
@@ -23,28 +23,29 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import anyio
-from kubed.mcp import Context, Inject, ToolError
+from kubed.mcp import Context, Inject, ToolError, ToolResult
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of, carried_task
+from ..caller import Caller, caller_of, carried_task, member_of
 from ..config import HubSettings, address, display
 from ..domain import (
     Decision,
     HotlineError,
     SendRequest,
+    Taken,
     TaskRecord,
     TaskState,
     WatchStopped,
     new_id,
 )
-from ..hub import Hub
+from ..hub import Hub, Mail
 from ..hub.hub import MCP_RUNNER, message_id_for
 from ..views import AgentList, AgentView, TaskView
 
@@ -69,7 +70,7 @@ POLL_FAILED = (
     "Hotline couldn't finish the call ({type}); poll get_task(task_id='{task_id}')."
 )
 
-# MCP-13: a path B reply that took longer than the wait.
+# MCP-13: a path B send that took longer than the wait.
 STILL_WORKING = (
     "Still working; call get_task(task_id='{task_id}') to poll for completion."
 )
@@ -94,7 +95,18 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
         idempotent_hint=True,
         open_world_hint=False,
     ),
+    "check_inbox": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
 }
+
+# MBR-7: the refusal of a call that carries no member headers.
+NEEDS_MEMBER = (
+    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
+)
 
 
 @contextmanager
@@ -156,7 +168,8 @@ async def deliver(
 
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
-    the bus closes under the wait (the server stopping); it never queues one. Called
+    the bus closes under the wait (the server stopping); it never queues one. Mail to
+    a member runs no turn: it waits up to ``wait_seconds``, as path B does. Called
     plainly (path B) it is ``Hub.send``. Either way a turn still working after the
     wait comes back with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
@@ -190,14 +203,17 @@ async def deliver(
             runner = MCP_RUNNER + request_id
             seen = seen or request_id
             # The heartbeat alone reports, with MCP-14's text: a backend's partial
-            # reply is the record's, never the MCP task's status, and adds no report.
+            # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 try:
                     a = await hub.accept(
                         caller.agent, request, task_id=request_id, scope=caller.agents
                     )
                     accepted(a.record)
-                    record = await hub.run_turn(a.record.task_id, a.turn, runner=runner)
+                    if not a.mail:
+                        record = await hub.run_turn(
+                            a.record.task_id, a.turn, runner=runner
+                        )
                 except anyio.get_cancelled_exc_class():
                     # An answer's task is the one it names; a new task's is the
                     # carried id. A cancel after the claim is ``run_turn``'s own, and
@@ -210,6 +226,11 @@ async def deliver(
                             message_id_for(request_id),
                         )
                     raise
+                if a.mail:
+                    # Mail runs no turn, and a worker is never held for an
+                    # unanswered one: the wait is bounded, as path B's is. A
+                    # hang-up ends only the wait: the message stays in its box.
+                    return _answer(await hub.settle(a.record, wait_seconds), via)
                 # Another runner holds the turn (a redelivery): wait for its end.
                 # Not abandoned when cancelled: the turn is that runner's.
                 while record.state == TaskState.WORKING:
@@ -265,7 +286,7 @@ async def _abandon(hub: Hub, task_id: str, runner: str, message_id: str) -> None
 
 
 async def via_of(hub: Hub, caller: Caller, to: str) -> str:
-    """The tool a reply tells the model to answer an approval with (MCP-11).
+    """The tool a task result tells the model to answer an approval with (MCP-11).
 
     In the ``agents`` mode, the tool of the selected agent ``to`` names: the one the
     model sees, even when it sent by name. Otherwise, and for an agent with no tool,
@@ -302,7 +323,13 @@ async def list_agents(
 async def send_message(
     hub: Inject[Hub],
     ctx: Context,
-    to: Annotated[str, Field(description="The agent's name, from list_agents.")],
+    to: Annotated[
+        str,
+        Field(
+            description="The agent's name, from list_agents, or the `from` of a "
+            "message you took with check_inbox."
+        ),
+    ],
     message: Annotated[
         str | None,
         Field(
@@ -313,7 +340,7 @@ async def send_message(
     context_id: Annotated[
         str | None,
         Field(
-            description="Continue this conversation: the context_id an earlier reply "
+            description="Continue this conversation: the context_id an earlier message "
             "from the same agent returned. Omit to start a new one."
         ),
     ] = None,
@@ -336,13 +363,13 @@ async def send_message(
         float | None,
         Field(
             ge=0,
-            description="How long to wait for the reply before returning a task "
-            "that is still working. Defaults to the server's.",
+            description="How long to wait for the agent's message before returning a "
+            "task that is still working. Defaults to the server's.",
         ),
     ] = None,
 ) -> TaskView:
-    """Send a message to an agent and get its reply, or answer an approval it asked
-    for. A reply that takes longer than the wait comes back as a task still working:
+    """Send a message to an agent and get its message, or answer an approval it asked
+    for. A send that takes longer than the wait comes back as a task still working:
     poll it with get_task. A state of input_required lists pending_inputs to answer
     with another send_message carrying task_id and decision."""
     request = SendRequest(
@@ -396,7 +423,40 @@ async def get_task(
     return TaskView.of(record, via=via)
 
 
-TOOLS = (list_agents, send_message, get_task)
+async def check_inbox(
+    mail: Inject[Mail],
+    count: Annotated[
+        int, Field(ge=1, le=100, description="At most this many messages.")
+    ] = 10,
+    wait_seconds: Annotated[
+        float,
+        Field(
+            ge=0,
+            description="Wait up to this long when the inbox is empty; capped by the "
+            "server.",
+        ),
+    ] = 0,
+) -> Taken:
+    """Take the messages waiting in your inbox, and acknowledge them in the same call:
+    a second call returns only newer mail. Answer a message with
+    send_message(to=<its from>, message=...); don't pass task_id. Your member key and
+    token come from the connection's headers, never from arguments."""
+    # The member's own headers, read here and handed straight to Mail: the token is in
+    # no argument, no Caller and no log (MBR-7).
+    key, token = member_of()
+    if key is None or token is None:
+        raise ToolError(NEEDS_MEMBER)
+    with refusals():
+        got = await mail.take(key, token, count=count, wait=wait_seconds)
+        # By alias, as the take route answers: a message's sender is `from`. Built
+        # before the ack, so a failure here leaves the mail for a retake.
+        taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
+        if got:
+            await mail.ack(key, token, [message["id"] for message in got])
+    return ToolResult(structured_content=taken)  # type: ignore[return-value]
+
+
+TOOLS = (list_agents, send_message, get_task, check_inbox)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:
@@ -406,7 +466,7 @@ def _hub_settings(mcp: QuickMCP) -> HubSettings:
 
 
 def register(mcp: QuickMCP) -> None:
-    """The three tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
+    """The tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
     tasks client to poll every ``hub.poll_interval`` seconds."""
     poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:
@@ -415,4 +475,11 @@ def register(mcp: QuickMCP) -> None:
             if tool is send_message
             else None
         )
-        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task)
+        extra: dict[str, Any] = {}
+        if tool is check_inbox:
+            # FastMCP derives a schema by field name (`from_`); the answer carries
+            # the alias, as the take route's does.
+            extra["output_schema"] = Taken.model_json_schema(
+                by_alias=True, mode="serialization"
+            )
+        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task, **extra)

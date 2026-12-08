@@ -121,9 +121,9 @@ def texts_of(message: Message) -> list[str]:
     return [p.text for p in message.parts if p.WhichOneof("content") == "text"]
 
 
-def assert_replied(events: list[StreamResponse]) -> None:
+def assert_answered(events: list[StreamResponse]) -> None:
     """The stream ends as a default client reads the agent's answer: a completed
-    status update whose message is the agent's reply."""
+    status update whose message is the agent's message."""
     last = events[-1]
     assert last.WhichOneof("payload") == "status_update", last
     assert last.status_update.status.state == TaskState.TASK_STATE_COMPLETED
@@ -182,7 +182,7 @@ async def test_the_sdk_streams(app, hub, docket, scripted) -> None:
     task_id = events[0].task.id
     assert set(kinds[1:]) == {"status_update"}, kinds
     assert {e.status_update.task_id for e in events[1:]} == {task_id}
-    assert_replied(events)
+    assert_answered(events)
     assert scripted.sent == ["hello"]
 
 
@@ -208,7 +208,7 @@ async def test_the_sdk_streams_over_classic_httpx(
         await asyncio.gather(*docket.tasks.values())
 
     assert events[0].WhichOneof("payload") == "task"
-    assert_replied(events)
+    assert_answered(events)
     assert scripted.sent == ["hello"]
 
 

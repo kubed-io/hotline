@@ -18,7 +18,9 @@ from kubed.hotline.domain import (
     MemberNotFound,
     NameTaken,
     Registration,
+    new_id,
     slug_of,
+    token_matches,
 )
 from kubed.hotline.hub import MemberRecords, Members
 from kubed.hotline.hub import members as members_module
@@ -211,7 +213,7 @@ async def test_a_configured_agents_name_is_taken(service) -> None:
 
 
 async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 60})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 60})
     service = await app.resolve(Members)
     got = await service.register(join())
     await service.heartbeat(
@@ -237,7 +239,7 @@ async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
 async def test_heartbeat_on_an_expired_record_is_not_found(
     state, members: MemberRecords
 ) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     got = await service.register(join())
@@ -311,7 +313,7 @@ async def test_leave(service, members) -> None:
 
 
 async def test_roster_is_newest_first_and_skips_expired_records(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     old = await service.register(join("old"))
     async with asyncio.timeout(ENDS):
@@ -719,7 +721,7 @@ async def test_an_explicit_configured_alias_is_refused_before_any_write(
 
 
 async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "undelivered_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     dead = await service.register(join("dead"))
@@ -848,3 +850,216 @@ async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
     assert str(lost.value) == "no such member"
     with pytest.raises(MemberNotFound):
         await service.leave(key, "t")
+
+
+# -- boxes (MAIL-4, MAIL-6, MAIL-15) -------------------------------------------
+
+OPEN = {"namespaces": [{"name": "ops", "mailbox": "open"}], "message_ttl": 60}
+
+
+async def test_registered_box_is_a_members_key_online_or_not(service: Members) -> None:
+    got = await service.register(join("code-1"))
+    assert await service.box_for("ops", "code-1") == got.member_key
+    await service.leave(got.member_key, got.member_token)  # left, record lives
+    assert await service.box_for("ops", "code-1") == got.member_key
+    sess = await service.register(session("claude:b1"))
+    name = sess.address.split("/")[1]
+    assert await service.box_for("ops", name) == sess.member_key
+
+
+async def test_registered_box_is_none_without_a_member(service: Members) -> None:
+    assert await service.box_for("ops", "nobody") is None
+    assert await service.box_for("unlisted", "nobody") is None
+    assert await service.box_for("ops", "Not Valid") is None
+
+
+async def test_open_box_gives_one_key_until_it_expires(state) -> None:
+    app = state(members={**OPEN, "message_ttl": 1})
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+    assert key is not None and key.startswith("mbr_")
+    assert await service.box_for("ops", "future") == key
+    assert await service.find("ops", "future") is None  # a box, not a member
+    await asyncio.sleep(1.2)
+    assert await service.box_for("ops", "future") != key
+
+
+async def test_open_box_is_refreshed_by_each_call(state, store: Store) -> None:
+    app = state(members={**OPEN, "message_ttl": 2})
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+    await asyncio.sleep(1.2)
+    assert await service.box_for("ops", "future") == key
+    await asyncio.sleep(1.2)  # 2.4s since the first, 1.2 since the refresh
+    assert await service.box_for("ops", "future") == key
+
+
+async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    assert await service.box_for("ops", "Not Valid") is None
+    assert await service.box_for("ops", "a" * 65) is None
+    assert await service.box_for("other", "future") is None  # unlisted
+    default = await state(
+        members={"namespaces": [{"name": "default", "mailbox": "open"}]}
+    ).resolve(Members)
+    assert await default.box_for("default", "assistant") is None  # configured
+    assert await default.box_for("default", "reviewer") is None  # disabled too
+    assert await default.find("default", "assistant") is None
+
+
+async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    got = await service.register(join("future"))
+    assert got.member_key == key
+    found = await service.find("ops", "future")
+    assert found is not None and found.record.member_key == key and found.online
+    assert await service.box_for("ops", "future") == key
+    assert await service.register(join("future")) is not None  # a rejoin: same key
+    assert (await service.box_for("ops", "future")) == key
+
+
+async def test_a_registration_adopts_an_open_boxs_key(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    got = await service.register(session("claude:o1", alias="future"))
+    assert got.member_key == key
+    other = await service.box_for("ops", "fix-login")
+    got = await service.register(session("claude:o2", title="Fix login"))
+    assert got.address == "ops/fix-login" and got.member_key == other
+
+
+async def test_box_for_never_shortens_a_members_claim(state, store: Store) -> None:
+    app = state(members={**OPEN, "ttl": 5, "join_ttl": 50})
+    service = await app.resolve(Members)
+    got = await service.register(join("code-1"))
+    seen: list[tuple[str, Any]] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        seen.append((key, kw.get("ttl")))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    assert await service.box_for("ops", "code-1") == got.member_key
+    assert seen == []  # nothing written for a member that has a record
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_box_for_calls_of_one_open_name_agree(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            *(service.box_for("ops", "future") for _ in range(8))
+        )
+    assert len(set(got)) == 1 and got[0] is not None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_join_racing_box_for_ends_with_one_key(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    async with asyncio.timeout(ENDS):
+        keys, joined = await asyncio.gather(
+            asyncio.gather(*(service.box_for("ops", "future") for _ in range(4))),
+            service.register(join("future")),
+        )
+    final = await service.box_for("ops", "future")
+    assert final == joined.member_key
+    # A box_for that ran first handed out the key the join adopted, and one that ran
+    # after gives the member's: never a third.
+    assert set(keys) <= {joined.member_key}
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_joins_adopting_one_open_key_leave_one_member(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    key = await service.box_for("ops", "future")
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            *(service.register(join("future")) for _ in range(4)),
+        )
+    assert {g.member_key for g in got} == {key}
+    found = await service.find("ops", "future")
+    assert found is not None
+    tokens = [g.member_token for g in got]
+    assert sum(1 for t in tokens if token_matches(found.record, t)) == 1
+
+
+# -- a failed adoption keeps the box ------------------------------------------
+
+
+def _name_ttls(store: Store) -> list[Any]:
+    seen: list[Any] = []
+    real = store.update
+
+    async def spy(key: str, fn: Any, **kw: Any) -> Any:
+        if key.startswith("name:"):
+            seen.append(kw.get("ttl"))
+        return await real(key, fn, **kw)
+
+    store.update = spy  # type: ignore[method-assign]
+    return seen
+
+
+async def test_a_join_failing_after_adopting_keeps_the_open_box(
+    state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = state(members={**OPEN, "message_ttl": 60})
+    store = await app.resolve(Store)
+    service = await app.resolve(Members)
+    records = await app.resolve(MemberRecords)
+    key = await service.box_for("ops", "future")
+    real = records.claim_name
+
+    async def boom(*args: Any) -> str:
+        await real(*args)  # the claim is rewritten with the record's TTL, then fails
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(records, "claim_name", boom)
+    ttls = _name_ttls(store)
+    with pytest.raises(RuntimeError):
+        await service.register(join("future"))
+    monkeypatch.undo()
+    assert ttls[-1] <= 60
+    assert await service.find("ops", "future") is None
+    assert await service.box_for("ops", "future") == key
+    assert (await service.register(join("future"))).member_key == key
+
+
+async def test_a_registration_failing_after_adopting_keeps_the_open_box(
+    state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = state(members={**OPEN, "message_ttl": 60})
+    store = await app.resolve(Store)
+    service = await app.resolve(Members)
+    key = await service.box_for("ops", "future")
+
+    async def boom(*args: Any, **kw: Any) -> Any:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(service, "_update_if", boom)
+    ttls = _name_ttls(store)
+    with pytest.raises(RuntimeError):
+        await service.register(session("claude:f1", alias="future"))
+    monkeypatch.undo()
+    assert ttls[-1] <= 60
+    assert await service.find("ops", "future") is None
+    assert await service.box_for("ops", "future") == key
+    assert (await service.register(join("future"))).member_key == key
+
+
+async def test_a_crashed_claim_only_join_does_not_block_the_name(
+    service: Members, members: MemberRecords
+) -> None:
+    ghost = new_id("mbr")
+    await members.claim_name("ops", "x", ghost)  # claim written, no record
+    assert await service.box_for("ops", "x") is None  # registered: no box
+    assert (await service.register(join("x"))).member_key == ghost
+
+
+async def test_renaming_a_member_onto_an_open_box_is_name_taken(state) -> None:
+    service = await state(members=OPEN).resolve(Members)
+    await service.register(session("claude:r1", alias="before"))
+    assert await service.box_for("ops", "future") is not None
+    with pytest.raises(NameTaken):
+        await service.register(session("claude:r1", alias="future"))
