@@ -253,6 +253,15 @@ def test_an_over_long_accepts_is_refused():
     assert accepts_of("a" * 64).items is not None
 
 
+def test_the_accepts_cap_is_inclusive():
+    at_the_cap = "a," * 2047 + "ab"
+    assert len(at_the_cap) == 4096
+    assert accepts_of(at_the_cap).items is not None
+    with pytest.raises(InvalidSelection) as refused:
+        accepts_of(at_the_cap + "c")
+    assert str(refused.value) == "accepts is at most 4096 characters."
+
+
 def test_the_header_texts_are_unchanged():
     with pytest.raises(InvalidSelection) as refused:
         Selection.parse("ok,Bad")

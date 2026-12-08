@@ -101,8 +101,8 @@ HOTLINE_URL=https://hotline.example.com hotline member join --name reviewer --la
 ```
 
 A session or job joins as `<namespace>/<name>` and shows up in `list_agents`, `GET /agents` and as
-an Agent Card. `--accepts` says who may send to it (anyone else gets "no such agent"). `take` reads its mail and `ack` clears it. `send` answers: there is no reply, an
-answer is a message. More: [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) and the
+an Agent Card. `--accepts` says who may send to it; anyone else is told it does not exist. `take`
+reads its mail and `ack` clears it. `send` answers: there is no reply, an answer is a message. More: [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) and the
 [Specification](https://github.com/kubed-io/hotline/wiki/Specification).
 
 ---

@@ -24,7 +24,7 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
-from kubed.hotline.hub import Directory, Hub, MemberRecords, Members
+from kubed.hotline.hub import Directory, Hub, Mail, MemberRecords, Members
 from kubed.hotline.main import create_app
 from tests.conftest import BACKENDS
 from tests.fakes import FakeDocket
@@ -220,6 +220,53 @@ async def test_accepts_hold_per_tenant(hub, members) -> None:
         await send(hub, "ops/p", "ops/x", bound=True, tenant=WORK)
     taken = await send(hub, "ops/p", "ops/x", bound=True, tenant=PERSONAL)
     assert taken.record.tenant == PERSONAL
+    # A label read in the request's tenant admits a caller there, not in another.
+    await join(members, "ops/p", labels=PARTY, tenant=WORK)
+    admitted = await send(hub, "ops/p", "ops/x", bound=True, tenant=WORK)
+    assert admitted.record.tenant == WORK
+
+
+async def test_a_member_that_left_lends_no_labels(hub, members) -> None:
+    """A path A worker may carry a member that left after the live call."""
+    await join(members, "ops/x", accepts="label:team=party")
+    joined = await join(members, "ops/p", labels=PARTY)
+    assert (await send(hub, "ops/p", "ops/x", bound=True)).record.agent == "ops/x"
+    await members.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
+    await refused_text(hub, "ops/p", "ops/x", bound=True)
+
+
+async def test_a_bound_members_labels_list_the_agents_that_accept_it(
+    hub, members
+) -> None:
+    """The refusal and the ghost list the agents that accept the caller by label,
+    when a key and token proved the member."""
+    await join(members, "ops/x", accepts="label:team=party")
+    await join(members, "ops/z", accepts="*/cluster-*")
+    await join(members, "ops/p", labels=PARTY)
+    scope = Selection.parse("*/*")
+    refused = await refused_text(hub, "ops/p", "ops/z", bound=True, scope=scope)
+    ghost = await ghost_text(hub, "ops/p", "ops/ghost", bound=True, scope=scope)
+    assert "assistant, ops/p, ops/x." in refused
+    assert refused == ghost_of(ghost, "ops/ghost", "ops/z")
+
+
+async def test_a_boxless_member_reads_as_a_ghost_for_the_caller(
+    hub, members, monkeypatch
+) -> None:
+    """A member whose box is gone reads as an agent that is not there, and lists
+    only the agents that accept the caller."""
+    await join(members, "ops/x", accepts="ops/y")
+
+    async def none(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(Mail, "box_for", none)
+    with pytest.raises(UnknownAgent) as refused:
+        await send(hub, "ops/y", "ops/x")
+    assert str(refused.value) == (
+        "Unknown agent 'ops/x'. Available agents: assistant. "
+        "Call list_agents to inspect."
+    )
 
 
 async def test_a_configured_address_lends_no_labels(app, hub, members) -> None:

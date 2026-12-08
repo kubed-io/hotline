@@ -407,3 +407,18 @@ async def test_member_send_to_a_refusing_agent_reads_as_a_ghost(
     assert refused[0] == ghost[0] == 1
     assert refused[1:] == ghost[1:]
     assert "no such agent" in refused[2]
+
+
+@pytest.mark.parametrize("mode", ["http", "store"])
+async def test_member_send_is_admitted_by_its_label(engine, mode: str, capfd) -> None:
+    """R2 on the CLI: a member that proves itself by key and token lends its labels,
+    whether it goes through the route or the store."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served:
+        async with asyncio.timeout(ENDS):
+            await join(served, "ops/x", accepts="label:team=party")
+            sender = await join(served, "ops/p", labels=PARTY)
+            sent_ = await member_send(served, mode, sender, "ops/x", "hi", capfd)
+    code, out, err = sent_
+    assert (code, err) == (0, "")
+    assert json.loads(out)["state"] == "submitted"
