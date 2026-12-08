@@ -1,4 +1,4 @@
-"""Pins on kubed-mcp 0.10 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
+"""Pins on kubed-mcp 0.11 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
 and the MCP surface rely on, what agent tools need, what the A2A surface needs
 from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
 plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
