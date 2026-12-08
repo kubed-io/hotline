@@ -25,12 +25,14 @@ from a2a.types import (
     CancelTaskRequest,
     GetTaskPushNotificationConfigRequest,
     GetTaskRequest,
+    ListTasksRequest,
     Message,
     Part,
     PushNotificationNotSupportedError,
     Role,
     SendMessageRequest,
     StreamResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskState,
     UnsupportedOperationError,
@@ -40,6 +42,7 @@ from google.protobuf.struct_pb2 import Value
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.backends import TurnResult
+from kubed.hotline.domain import DEFAULT_TENANT, TaskNotFound
 from kubed.hotline.domain import TaskState as HotlineState
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
@@ -71,15 +74,19 @@ async def http(app, hub) -> AsyncIterator[httpx.AsyncClient]:
 HttpClient = httpx.AsyncClient | httpx2.AsyncClient
 
 
-async def card_of(http: HttpClient) -> AgentCard:
-    """The card, as the SDK's resolver reads it from the agent's well-known path."""
-    return await A2ACardResolver(http, AGENT).get_agent_card()
+async def card_of(http: HttpClient, tenant: str | None = None) -> AgentCard:
+    """The card, as the SDK's resolver reads it from the agent's well-known path, in
+    ``tenant`` when given."""
+    kwargs = {} if tenant is None else {"headers": {"Hotline-Tenant": tenant}}
+    return await A2ACardResolver(http, AGENT).get_agent_card(http_kwargs=kwargs)
 
 
-async def client_of(http: HttpClient, **settings: Any) -> Client:
+async def client_of(
+    http: HttpClient, tenant: str | None = None, **settings: Any
+) -> Client:
     """The SDK's client, built from the card; non-streaming unless ``settings`` say."""
     config = ClientConfig(httpx_client=http, **{"streaming": False, **settings})
-    return ClientFactory(config).create(await card_of(http))
+    return ClientFactory(config).create(await card_of(http, tenant))
 
 
 def user(*parts: Part, task_id: str = "") -> Message:
@@ -282,3 +289,72 @@ async def test_the_sdk_answers_an_approval(http, hub, docket, scripted) -> None:
     assert done.id == asked.id
     assert done.status.state == TaskState.TASK_STATE_COMPLETED
     assert scripted.answered == [("call-1", True, None)]
+
+
+# --- The tenant a card declares (TNT-10, TNT-6) ---
+
+
+async def test_the_sdk_client_echoes_the_tenant_a_card_declares(
+    app, http, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed("hi"), completed("again")]
+    work_card = await card_of(http, "work")
+    assert {i.tenant for i in work_card.supported_interfaces} == {"work"}
+    assert {i.tenant for i in (await card_of(http)).supported_interfaces} == {""}
+
+    in_work = await client_of(http, "work")
+    in_default = await client_of(http)
+    task_id = task_in(await send(in_work, user())).id
+    assert (await hub.get("work", "default/a2a", task_id)).tenant == "work"
+    with pytest.raises(TaskNotFound):
+        await hub.get(DEFAULT_TENANT, "default/a2a", task_id)
+
+    async with asyncio.timeout(ENDS):
+        got = await in_work.get_task(GetTaskRequest(id=task_id))
+        listed = await in_work.list_tasks(ListTasksRequest())
+        with pytest.raises(Exception, match="not found"):
+            await in_default.get_task(GetTaskRequest(id=task_id))
+        assert task_id not in [
+            t.id for t in (await in_default.list_tasks(ListTasksRequest())).tasks
+        ]
+    assert got.id == task_id
+    assert task_id in [t.id for t in listed.tasks]
+
+    # A client of the default card sends no tenant: its task is the default's.
+    other = task_in(await send(in_default, user())).id
+    assert (
+        await hub.get(DEFAULT_TENANT, "default/a2a", other)
+    ).tenant == DEFAULT_TENANT
+    with pytest.raises(TaskNotFound):
+        await hub.get("work", "default/a2a", other)
+
+
+async def test_the_sdk_cancels_and_streams_in_the_cards_tenant(
+    app, hub, docket, scripted
+) -> None:
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("late"), completed("hi")]
+    transport = StreamingASGITransport(app.server.http_app())
+    async with (
+        asyncio.timeout(ENDS),
+        httpx2.AsyncClient(transport=transport, base_url=BASE) as http,
+    ):
+        polling = await client_of(http, "work", polling=True)
+        task_id = task_in(await send(polling, user())).id
+        await until(lambda: scripted.sent, timeout=ENDS)
+        watched: list[StreamResponse] = []
+        streaming = await client_of(http, "work", streaming=True)
+        async for event in streaming.subscribe(SubscribeToTaskRequest(id=task_id)):
+            watched.append(event)
+            if len(watched) == 1:
+                cancelled = await polling.cancel_task(CancelTaskRequest(id=task_id))
+                assert TaskState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
+                scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values(), return_exceptions=True)
+        assert watched[0].task.id == task_id
+        assert (await hub.get("work", "default/a2a", task_id)).tenant == "work"
+        with pytest.raises(Exception, match="not found"):
+            other = await client_of(http, streaming=True)
+            await other.subscribe(SubscribeToTaskRequest(id=task_id)).__anext__()

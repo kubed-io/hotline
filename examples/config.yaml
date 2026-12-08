@@ -71,6 +71,7 @@ agents:
 - name: ops
   description: Reads the cluster's state and answers questions about it.
   backend: n8n
+  tenants: [work]             # only in the work tenant; unset, an agent is in every tenant
   params:
     agent_id: def456
 - name: researcher

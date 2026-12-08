@@ -10,12 +10,13 @@ from collections.abc import Awaitable, Callable
 
 from kubed.mcp.tasks import Docket
 
-from ..domain import NoScheduler
+from ..domain import NoScheduler, tenant_key
 
 
-def turn_key(task_id: str, number: int) -> str:
-    """The Docket key of one turn, which is also the task's ``runner_key``."""
-    return f"turn:{task_id}:{number}"
+def turn_key(tenant: str, task_id: str, number: int) -> str:
+    """The Docket key of one turn, which is also the task's ``runner_key``:
+    ``t:<tenant>:turn:<task_id>:<n>``."""
+    return tenant_key(tenant, f"turn:{task_id}:{number}")
 
 
 NO_SCHEDULER = "there is no scheduler here: Docket resolves only while a server serves"
@@ -42,13 +43,16 @@ class Turns:
         written for a send that would queue on it."""
         await resolved(self._docket)
 
-    async def enqueue(self, task_id: str, number: int) -> str:
-        """Queues ``work.turn(task_id, number)`` under ``turn_key``; returns the key.
-        Docket ignores a key that exists already."""
+    async def enqueue(self, tenant: str, task_id: str, number: int) -> str:
+        """Queues ``work.turn(tenant, task_id, number)`` under ``turn_key``; returns
+        the key. The worker runs it in that tenant. Docket ignores a key that exists
+        already."""
         from . import work
 
-        key = turn_key(task_id, number)
-        await (await resolved(self._docket)).add(work.turn, key=key)(task_id, number)
+        key = turn_key(tenant, task_id, number)
+        await (await resolved(self._docket)).add(work.turn, key=key)(
+            tenant, task_id, number
+        )
         return key
 
     async def cancel(self, key: str) -> None:

@@ -10,7 +10,7 @@ import pytest
 from fastmcp import Client
 
 from kubed.hotline.a2a.mapping import MAIL_EXTENSION
-from kubed.hotline.domain import Joined, Registration
+from kubed.hotline.domain import DEFAULT_TENANT, Joined, Registration
 from kubed.hotline.hub import Members
 
 pytestmark = pytest.mark.unit
@@ -27,7 +27,7 @@ async def service(app) -> Members:
 @pytest.fixture
 async def joined(service) -> Joined:
     return await service.register(
-        Registration(namespace="ops", name="x", labels={"role": "code"})
+        DEFAULT_TENANT, Registration(namespace="ops", name="x", labels={"role": "code"})
     )
 
 
@@ -46,7 +46,11 @@ async def test_a_member_card_declares_the_mail_extension(client, joined) -> None
         {
             "uri": MAIL_EXTENSION,
             "required": False,
-            "params": {"labels": {"role": "code"}, "presence": "online"},
+            "params": {
+                "labels": {"role": "code"},
+                "presence": "online",
+                "waiting": 0,
+            },
         }
     ]
     assert card["capabilities"]["streaming"] is False
@@ -54,7 +58,7 @@ async def test_a_member_card_declares_the_mail_extension(client, joined) -> None
 
 
 async def test_presence_is_offline_after_leave(client, service, joined) -> None:
-    await service.leave(joined.member_key, joined.member_token)
+    await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     response = await client.get(CARD)
     # A2A-5: an offline agent's card is a 404; #21 revisits it knowingly.
     assert (response.status_code, response.json()) == (404, NO_AGENT)
@@ -66,10 +70,37 @@ async def test_a_configured_agents_card_has_no_extension(client) -> None:
     assert card["capabilities"]["streaming"] is True
 
 
-async def test_waiting_and_wake_are_absent(client, joined) -> None:
-    card = (await client.get(CARD)).json()
-    params = card["capabilities"]["extensions"][0]["params"]
-    assert set(params) == {"labels", "presence"}
+async def test_a_member_card_declares_waiting_and_not_its_wake(
+    app, hub, client, service, joined
+) -> None:
+    """``params.waiting`` is the box's mail now. A2A-19's ``params.wake`` is not built:
+    an offline member's card is a 404 and a presence clears the wake."""
+    from kubed.hotline.domain import SendRequest, WakeRecord
+    from kubed.hotline.hub import MemberRecords
+
+    params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
+    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 0}
+    for text in ("one", "two"):
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message=text), wait=0
+        )
+    records = await app.resolve(MemberRecords)
+    await records.update_wake(
+        DEFAULT_TENANT,
+        joined.member_key,
+        lambda _: WakeRecord(
+            tenant=DEFAULT_TENANT,
+            member_key=joined.member_key,
+            agent="ops/x",
+            state="claimed",
+            since="2026-12-09T00:00:00+00:00",
+            attempt=1,
+            waiting=2,
+            by="r",
+        ),
+    )
+    params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
+    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 2}
 
 
 async def test_the_a2a_sdk_parses_a_member_card(client, joined) -> None:
@@ -96,16 +127,19 @@ async def test_card_uri_resource_serves_the_same(app, client, joined) -> None:
 
 
 async def test_a_busy_member_is_present(client, service) -> None:
-    await service.register(Registration(namespace="ops", name="x", status="busy"))
+    await service.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x", status="busy")
+    )
     card = (await client.get(CARD)).json()
     assert card["capabilities"]["extensions"][0]["params"]["presence"] == "online"
 
 
 async def test_the_card_describes_the_session(client, service) -> None:
     await service.register(
-        Registration(namespace="ops", name="x", harness="claude", title="Ops X")
+        DEFAULT_TENANT,
+        Registration(namespace="ops", name="x", harness="claude", title="Ops X"),
     )
-    await service.register(Registration(namespace="ops", name="y"))
+    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="y"))
     with_harness = (await client.get(CARD)).json()
     bare = (await client.get("/agents/ops/y/.well-known/agent-card.json")).json()
     assert with_harness["name"] == "Ops X"

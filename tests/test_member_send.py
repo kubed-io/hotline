@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import ToolError
+from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import (
     CARRIED_MEMBER,
@@ -17,12 +18,15 @@ from kubed.hotline.caller import (
     carried,
 )
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     MemberForbidden,
     MemberNotFound,
     Registration,
     TaskQuery,
+    TaskState,
 )
 from kubed.hotline.hub import Hub, Members
+from kubed.hotline.hub.member_records import box_name
 from kubed.hotline.hub.members import LEFT
 from tests.test_caller import _request
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
@@ -40,7 +44,9 @@ def app(state):
 
 async def join(app, name: str = "x") -> Any:
     members = await app.resolve(Members)
-    return await members.register(Registration(namespace="ops", name=name))
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name=name)
+    )
 
 
 def creds(joined: Any, **more: str) -> dict[str, str]:
@@ -53,15 +59,15 @@ def creds(joined: Any, **more: str) -> dict[str, str]:
 
 async def callers(app, to: str = "ops/y") -> list[str]:
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks("ops/x", TaskQuery(agent=to))
+    page = await hub.list_tasks(DEFAULT_TENANT, "ops/x", TaskQuery(agent=to))
     return [t.caller for t in page.tasks]
 
 
 async def every_caller(app) -> list[str]:
     store = await app.resolve(Hub)
     seen: list[str] = []
-    for who in ("ops/x", "anonymous", "someone-else"):
-        page = await store.list_tasks(who, TaskQuery(agent="ops/y"))
+    for who in ("ops/x", "default/anonymous", "default/someone-else"):
+        page = await store.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         seen += [t.caller for t in page.tasks]
     return seen
 
@@ -72,18 +78,21 @@ async def every_caller(app) -> list[str]:
 async def test_identify_gives_the_address_and_refuses_the_rest(app) -> None:
     members = await app.resolve(Members)
     joined = await join(app)
-    assert await members.identify(joined.member_key, joined.member_token) == "ops/x"
+    assert (
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
+        == "ops/x"
+    )
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, "wrong")
+        await members.identify(DEFAULT_TENANT, joined.member_key, "wrong")
     with pytest.raises(MemberForbidden):
-        await members.identify(joined.member_key, None)
+        await members.identify(DEFAULT_TENANT, joined.member_key, None)
     with pytest.raises(MemberNotFound):
-        await members.identify("not-a-key", joined.member_token)
+        await members.identify(DEFAULT_TENANT, "not-a-key", joined.member_token)
     with pytest.raises(MemberNotFound):
-        await members.identify(None, joined.member_token)
-    await members.leave(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, None, joined.member_token)
+    await members.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     with pytest.raises(MemberForbidden, match=LEFT):
-        await members.identify(joined.member_key, joined.member_token)
+        await members.identify(DEFAULT_TENANT, joined.member_key, joined.member_token)
 
 
 # A plain call.
@@ -105,7 +114,19 @@ async def test_without_member_headers_the_caller_is_the_agent_slug(app) -> None:
         await client.call_tool(
             "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
         )
-    assert await every_caller(app) == ["someone-else"]
+    assert await every_caller(app) == ["default/someone-else"]
+
+
+async def test_a_member_beats_a_namespaced_hotline_agent(app) -> None:
+    await join(app, "y")
+    sender = await join(app)
+    async with over_http(
+        app, creds(sender, **{"Hotline-Agent": "cluster/liar"})
+    ) as client:
+        await client.call_tool(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+    assert await every_caller(app) == ["ops/x"]
 
 
 @pytest.mark.parametrize("fault", ["token", "none", "key", "key-less", "left"])
@@ -126,7 +147,7 @@ async def test_a_bad_member_is_refused_and_no_task_is_made(app, fault: str) -> N
         expect = "no such member"
     else:
         members = await app.resolve(Members)
-        await members.leave(sender.member_key, sender.member_token)
+        await members.leave(DEFAULT_TENANT, sender.member_key, sender.member_token)
         expect = LEFT
     async with over_http(app, headers) as client:
         with pytest.raises(ToolError) as refused:
@@ -206,8 +227,10 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
         else:
             out = (await client.call_tool("send_message", args)).structured_content
     hub = await app.resolve(Hub)
-    for who in ("ops/x", "anonymous", "someone-else"):
-        for t in (await hub.list_tasks(who, TaskQuery(agent="ops/y"))).tasks:
+    for who in ("ops/x", "default/anonymous", "default/someone-else"):
+        for t in (
+            await hub.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
+        ).tasks:
             if t.task_id == out["task_id"]:
                 return t.caller
     raise AssertionError("no such task")
@@ -216,9 +239,9 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
 @pytest.mark.parametrize("tasked", [False, True])
 async def test_a_forged_carried_member_is_nobody(app, tasked: bool) -> None:
     await join(app, "y")
-    assert await sent_by(app, FORGED, tasked=tasked) == "anonymous"
+    assert await sent_by(app, FORGED, tasked=tasked) == "default/anonymous"
     got = await sent_by(app, {**FORGED, "Hotline-Agent": "someone-else"}, tasked=tasked)
-    assert got == "someone-else"
+    assert got == "default/someone-else"
 
 
 async def test_a_forged_carried_member_reads_no_task(app) -> None:
@@ -303,3 +326,53 @@ async def test_a_member_is_not_told_it_is_anonymous(app) -> None:
     # A partial set of member headers is a member's too: nothing is echoed either.
     half = await instructed(app, {KEY_HEADER: sender.member_key, "Hotline-Agent": "x"})
     assert "You are" not in half
+
+
+# A sender is shown as displayed (MBR-7, MAIL-2).
+
+
+async def join_in_default(app, name: str) -> Any:
+    members = await app.resolve(Members)
+    return await members.register(
+        DEFAULT_TENANT, Registration(namespace="default", name=name)
+    )
+
+
+async def sent_from_default(app) -> tuple[Any, Any, dict[str, Any], str]:
+    """Member ``default/x`` sends to ``ops/y``; returns both, y's message and the task."""
+    recipient = await join(app, "y")
+    sender = await join_in_default(app, "x")
+    async with over_http(app, creds(sender)) as client:
+        sent = await client.call_tool(
+            "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        )
+    inbox = await app.resolve(Inbox)
+    taken = await inbox.take(
+        box_name(DEFAULT_TENANT, recipient.member_key), reader="the-test", count=10
+    )
+    [(_, message)] = taken
+    return sender, recipient, message, sent.structured_content["task_id"]
+
+
+async def test_a_members_message_in_default_is_from_its_bare_name(app) -> None:
+    _, _, message, _ = await sent_from_default(app)
+    assert message["from"] == "x"
+
+
+async def test_an_answer_to_the_shown_from_reaches_the_pair(app) -> None:
+    sender, recipient, message, task_id = await sent_from_default(app)
+    async with over_http(app, creds(recipient)) as client:
+        await client.call_tool(
+            "send_message",
+            {"to": message["from"], "message": "back", "wait_seconds": 0},
+        )
+    hub = await app.resolve(Hub)
+    task = await hub.get(DEFAULT_TENANT, "default/x", task_id)
+    assert task.state == TaskState.COMPLETED
+    inbox = await app.resolve(Inbox)
+    assert (
+        await inbox.take(
+            box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
+        )
+        == []
+    )

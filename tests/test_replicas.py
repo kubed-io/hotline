@@ -43,8 +43,8 @@ from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import TaskQuery, TaskState
-from kubed.hotline.hub import Hub
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
+from kubed.hotline.hub import Hub, MemberRecords
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, status_of
@@ -56,8 +56,8 @@ from tests.streaming_asgi import StreamingASGITransport
 pytestmark = pytest.mark.unit
 
 REDIS_HOST = os.environ.get("HOTLINE_TEST_REDIS_HOST")
-CALLER = "alice"
-ALICE = {"Hotline-Agent": CALLER}
+CALLER = "default/alice"
+ALICE = {"Hotline-Agent": "alice"}
 COMPLETED = A2AState.TASK_STATE_COMPLETED
 STOPPED = "the server stopped; send again"
 # B's wait in the wake test: past ``ENDS / 2``, so a wake the bus never sends fails
@@ -85,9 +85,9 @@ def ran_on(monkeypatch: pytest.MonkeyPatch) -> list[Hub]:
     seen: list[Hub] = []
     real = Hub.run_turn
 
-    async def run_turn(self: Hub, task_id: str, number: int, **options: Any) -> Any:
+    async def run_turn(self: Hub, *args: Any, **options: Any) -> Any:
         seen.append(self)
-        return await real(self, task_id, number, **options)
+        return await real(self, *args, **options)
 
     monkeypatch.setattr(Hub, "run_turn", run_turn)
     return seen
@@ -301,7 +301,7 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
                 subscribed = start(subscribe())
 
                 async def both_wait() -> bool:
-                    return await listeners(changed_topic(task_id)) == 2
+                    return await listeners(changed_topic(DEFAULT_TENANT, task_id)) == 2
 
                 # Both wait on B: B's get_task and B's subscription each listen.
                 await until(both_wait, timeout=ENDS)
@@ -366,10 +366,12 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
             )
             await until(lambda: ran_on and polled(mock), timeout=ENDS)
             _, other = split(pair, ran_on[0])
-            page = await other.hub.list_tasks(CALLER, TaskQuery(agent="worker"))
+            page = await other.hub.list_tasks(
+                DEFAULT_TENANT, CALLER, TaskQuery(agent="worker")
+            )
             [running] = page.tasks
             # The runner, path A's execution, listens on the task's cancel topic.
-            heard = await listeners(cancel_topic(running.task_id))
+            heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
             _, there = await a2a_client(other.http, "worker")
             cancelled = await there.cancel_task(CancelTaskRequest(id=running.task_id))
             # It ends only if its runner heard: its stuck poll never would.
@@ -559,7 +561,7 @@ async def test_one_subscriber_per_running_path_a_turn(
         return int((await redis_client.info("clients"))["connected_clients"])
 
     async def numsub(task_ids: list[str]) -> list[int]:
-        channels = [f"{prefix}:bus:{cancel_topic(t)}" for t in task_ids]
+        channels = [f"{prefix}:bus:{cancel_topic(DEFAULT_TENANT, t)}" for t in task_ids]
         return [n for _, n in await redis_client.pubsub_numsub(*channels)]
 
     try:
@@ -575,7 +577,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 before = await clients()
                 [warmed] = (
                     await (await served.app.resolve(Hub)).list_tasks(
-                        CALLER, TaskQuery(agent="assistant")
+                        DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                     )
                 ).tasks
                 started = await asyncio.gather(
@@ -590,7 +592,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 )
                 await until(lambda: mock.waiting == turns, timeout=ENDS)
                 page = await (await served.app.resolve(Hub)).list_tasks(
-                    CALLER, TaskQuery(agent="assistant")
+                    DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
                 )
                 ids = [t.task_id for t in page.tasks if t.task_id != warmed.task_id]
                 during_subscribers = await numsub(ids)
@@ -612,3 +614,79 @@ async def test_one_subscriber_per_running_path_a_turn(
     assert len(ids) == turns
     assert during_subscribers == [1] * turns
     assert [r["state"] for r in results] == ["completed"] * turns
+
+
+async def test_two_replicas_send_one_wake(shared) -> None:
+    """Mail to one absent member, sent on both replicas at once, sends one ``wake``
+    (MAIL-7): the compare-and-set that writes ``pending`` is the one that publishes, and
+    the other send counts its message. Heard through redis-py on the literal channel."""
+    import json
+
+    import redis.asyncio
+
+    mock = OpenAIMock()
+    channel = f"{shared['store']['prefix']}:bus:t:{DEFAULT_TENANT}:wake"
+    client = redis.asyncio.Redis(**shared["redis"])
+    pubsub = client.pubsub()
+    events: list[dict[str, Any]] = []
+    sentinel = {"sentinel": True}
+    try:
+        await pubsub.subscribe(channel)
+        async with asyncio.timeout(ENDS):
+            while True:
+                reply = await pubsub.get_message(
+                    ignore_subscribe_messages=False, timeout=0.1
+                )
+                if reply is not None and reply["type"] == "subscribe":
+                    break
+        async with background() as start, replicas(shared, mock) as (a, b):
+            async with asyncio.timeout(ENDS):
+                joined = (
+                    await a.http.post(
+                        "/members/register",
+                        json={"namespace": "default", "name": "sleeper"},
+                    )
+                ).json()
+                await a.http.delete(
+                    f"/members/{joined['member_key']}",
+                    headers={"Hotline-Member-Token": joined["member_token"]},
+                )
+
+                async def read() -> None:
+                    while True:
+                        reply = await pubsub.get_message(
+                            ignore_subscribe_messages=True, timeout=0.1
+                        )
+                        if reply is not None and reply["type"] == "message":
+                            events.append(json.loads(reply["data"]))
+
+                start(read())
+                await asyncio.gather(
+                    *(
+                        r.hub.send(
+                            DEFAULT_TENANT,
+                            "alice",
+                            SendRequest(to="sleeper", message=text),
+                            wait=0,
+                        )
+                        for r, text in ((a, "from a"), (b, "from b"))
+                    )
+                )
+                await until(lambda: events, timeout=ENDS)
+                # Both sends have returned, so every wake they published precedes this.
+                await client.publish(channel, json.dumps(sentinel))
+                await until(lambda: sentinel in events, timeout=ENDS)
+            records = await a.app.resolve(MemberRecords)
+            wake = await records.wake(DEFAULT_TENANT, joined["member_key"])
+    finally:
+        await pubsub.aclose()
+        await client.aclose()
+    heard = [e for e in events if e != sentinel]
+    [event] = heard
+    assert (event["member_key"], event["agent"]) == (
+        joined["member_key"],
+        "default/sleeper",
+    )
+    assert event["attempt"] == 1
+    assert wake is not None
+    assert (wake.state, wake.waiting) == ("pending", 2)

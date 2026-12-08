@@ -32,6 +32,7 @@ from .base import (
     TurnResult,
     UnknownInputError,
 )
+from .base import auth_headers as base_auth_headers
 from .mapping import failed, map_error, map_response
 from .sanitize import redact
 
@@ -160,12 +161,8 @@ def _token(agent: OpenAIResponsesConfig) -> str | None:
 
 
 def auth_headers(agent: OpenAIResponsesConfig) -> dict[str, str]:
-    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token."""
-    token = _token(agent)
-    if agent.auth.type == "none" or token is None:
-        return {}
-    value = f"Bearer {token}" if agent.auth.type == "bearer" else token
-    return {agent.auth.header: value}
+    """BCK-2: the agent's auth as headers (``base.auth_headers``)."""
+    return base_auth_headers(agent.auth)
 
 
 def request_body(

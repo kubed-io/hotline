@@ -1,15 +1,17 @@
 """The JSON-RPC endpoint's one entry (A2A-3, A2A-4, A2A-7, A2A-8, A2A-12 to A2A-15).
 
 ``serve`` checks a request in this order, and the first check that fails answers:
-the agent (404), the JSON (``-32700``, HTTP 400), the request's shape (``-32600``,
-HTTP 400), the ``A2A-Version`` (``-32009``), the method (``-32003``, ``-32004`` or
-``-32601``),
-the caller's agent, the only other header read, and the params (``-32602``). Only
-then does a method run, under ``errors.refusals``. Every JSON-RPC error after the
-shape's is HTTP 200. No error text quotes a header, the version, an unknown method's
-name, or a params value other than a task or context id. An agent or a method a text
-names is one the server knows: the configured agent the URL matched, or a method in
-``UNSUPPORTED``.
+the agent (404, judged in the tenant the request hints at: ``params.tenant``, then
+``Hotline-Tenant``, then ``?tenant=``, else ``default``; a hint that is bad or
+conflicting is read as far as it goes and never refuses here), the JSON (``-32700``,
+HTTP 400), the request's shape (``-32600``, HTTP 400), the ``A2A-Version``
+(``-32009``), the method (``-32003``, ``-32004`` or ``-32601``), the tenant and the
+caller's agent, the only other headers read, and the params (``-32602``: a bad or
+conflicting tenant first). Only then does a method run, under ``errors.refusals``.
+Every JSON-RPC error after the shape's is HTTP 200. No error text quotes a header,
+the version, an unknown method's name, or a params value other than a task or context
+id. An agent or a method a text names is one the server knows: the configured agent
+the URL matched, or a method in ``UNSUPPORTED``.
 
 A streaming method's first frame is awaited under the same table, so a refusal there
 is a plain JSON-RPC error. After it, the answer is Server-Sent Events: each event's
@@ -29,8 +31,8 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from ..caller import A2A_ANONYMOUS, Caller, agent_of
-from ..domain import UnknownAgent
+from ..caller import A2A_ANONYMOUS, Caller, agent_of, tenant_of
+from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
 from ..hub import Directory
 from .errors import (
     INVALID_PARAMS,
@@ -144,27 +146,57 @@ def _params(model: type[BaseModel], params: Any) -> BaseModel:
         raise A2AError(INVALID_PARAMS, invalid_params(invalid)) from None
 
 
-async def _exists(mcp: QuickMCP, agent: str) -> bool:
-    """Whether the directory has the agent at any status: a disabled agent's
-    endpoint still reads its tasks."""
+def _mapping(params: Any) -> dict[str, Any] | None:
+    """``params`` when it is an object, else None: ``_params`` refuses the rest."""
+    return params if isinstance(params, dict) else None
+
+
+def _hinted_tenant(request: Request, payload: Any) -> str:
+    """The tenant the request hints at, for the agent's 404 only; never raises. The
+    body may not be JSON yet, so a bad or conflicting hint falls back to the request's
+    own, then to ``default``: ``serve`` refuses it later, in its place in the order."""
+    params = _mapping(payload.get("params")) if isinstance(payload, dict) else None
+    for given in (params, None):
+        try:
+            return tenant_of(request, params=given)
+        except InvalidRequest:
+            continue
+    return DEFAULT_TENANT
+
+
+async def _exists(mcp: QuickMCP, tenant: str, agent: str) -> bool:
+    """Whether the directory has the agent in the tenant at any status: a disabled
+    agent's endpoint still reads its tasks."""
     try:
-        await (await mcp.resolve(Directory)).card(agent)
+        await (await mcp.resolve(Directory)).card(tenant, agent)
     except UnknownAgent:
         return False
     return True
 
 
-async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
-    """Answers a JSON-RPC request for the agent at the address ``agent``; None is
-    the default endpoint with no default agent."""
+async def serve(
+    mcp: QuickMCP, request: Request, agent: str | None = None, *, default: bool = False
+) -> Response:
+    """Answers a JSON-RPC request for the agent at the address ``agent``. With
+    ``default`` the agent is the default endpoint's, the one of the tenant the request
+    hints at; none is the 404 ``NO_DEFAULT``."""
+    body = await request.body()
+    try:
+        payload: Any = _json(body)
+    except (ValueError, RecursionError):
+        payload = None
+        parsed = False
+    else:
+        parsed = True
+    hinted = _hinted_tenant(request, payload)
+    if default:
+        agent = await (await mcp.resolve(A2A)).default_agent(hinted)
     if agent is None:
         return not_found(NO_DEFAULT)
-    if not await _exists(mcp, agent):
+    if not await _exists(mcp, hinted, agent):
         return not_found(NO_RPC_AGENT)
 
-    try:
-        payload = _json(await request.body())
-    except (ValueError, RecursionError):
+    if not parsed:
         return JSONResponse(error(None, PARSE_ERROR, NOT_JSON), status_code=400)
     id = _id_of(payload)
     if (
@@ -190,8 +222,12 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
     a2a = await mcp.resolve(A2A)
     try:
         with refusals():
-            # Only the agent: A2A routes by its URL, never by Hotline-Agents (A2A-8).
-            caller = Caller(agent=agent_of(request, default=A2A_ANONYMOUS))
+            # The agent and the tenant only: A2A routes by its URL, never by
+            # Hotline-Agents (A2A-8). The tenant's own refusal is -32602 (TNT-6).
+            caller = Caller(
+                agent=agent_of(request, default=A2A_ANONYMOUS),
+                tenant=tenant_of(request, params=_mapping(payload.get("params"))),
+            )
             params = _params(method.params, payload.get("params"))
             handler = getattr(a2a, method.handler)
             if not method.streams:
@@ -200,6 +236,9 @@ async def serve(mcp: QuickMCP, request: Request, agent: str | None) -> Response:
                 frames = handler(agent, caller, params)
                 # The first frame is the task: a refusal before it is plain JSON.
                 answer = await anext(frames)
+    except NotAccepted:
+        # An agent that refuses this caller is an agent that isn't there (A2A-7).
+        return not_found(NO_DEFAULT if default else NO_RPC_AGENT)
     except A2AError as refused:
         return JSONResponse(error(id, refused.code, refused.message))
     if not method.streams:

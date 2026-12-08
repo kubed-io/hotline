@@ -11,6 +11,9 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.domain.selection import SHAPE
+from kubed.hotline.hub import Members
 from kubed.hotline.hub import members as members_module
 
 pytestmark = pytest.mark.unit
@@ -65,6 +68,27 @@ async def test_register_is_a_join_without_member_id(web) -> None:
     listed = await web.get("/agents", params={"namespace": "selenium-flow"})
     names = [a for a in listed.json()["agents"] if a["status"] == "online"]
     assert len(names) == 1
+
+
+async def test_register_takes_accepts(web, app) -> None:
+    got = await join(web, accepts="label:team=party")
+    members = await app.resolve(Members)
+    found = await members.find(DEFAULT_TENANT, "selenium-flow", "code-245")
+    assert found is not None
+    assert found.record.member_key == got["member_key"]
+    assert found.record.accepts == "label:team=party"
+
+
+async def test_a_bad_accepts_is_400_naming_the_item_by_position(web) -> None:
+    reply = await web.post(
+        "/members/register",
+        json={"namespace": "ops", "name": "a", "accepts": "ok,Bad"},
+    )
+    assert reply.status_code == 400
+    assert reply.json() == {
+        "error": "invalid_request",
+        "detail": f"accepts: Value error, accepts item 2 {SHAPE}",
+    }
 
 
 async def test_register_with_member_id_derives_a_name(web) -> None:
@@ -137,6 +161,24 @@ async def test_a_bad_heartbeat_body_is_a_400_that_quotes_nothing(web) -> None:
         )
         assert reply.status_code == 400
         assert SECRET not in reply.text
+
+
+async def test_a_heartbeat_checks_the_token_before_the_body(web) -> None:
+    """An unauthenticated caller learns nothing from the body's check (#53)."""
+    got = await join(web)
+    key, unknown = got["member_key"], "mbr_" + "0" * 32
+    for body in (b"not json", b'{"status": "offline"}'):
+        for path, headers, status in (
+            (f"/members/{key}/heartbeat", {}, 403),
+            (f"/members/{key}/heartbeat", {TOKEN: "mtk_wrong"}, 403),
+            (f"/members/{unknown}/heartbeat", auth(got), 404),
+        ):
+            reply = await web.post(path, content=body, headers=headers)
+            assert reply.status_code == status, (body, path, headers)
+        mine = await web.post(
+            f"/members/{key}/heartbeat", content=body, headers=auth(got)
+        )
+        assert mine.status_code == 400, body
 
 
 async def test_a_taken_name_is_a_409(web) -> None:
@@ -337,3 +379,104 @@ async def test_the_token_answer_is_no_store(web) -> None:
     )
     assert reply.status_code == 200
     assert reply.headers["cache-control"] == "no-store"
+
+
+# --- Tenants (TNT-7, MBR-20, HTTP-2) ---
+
+TENANT = "Hotline-Tenant"
+BAD_TENANT = "Work" + SECRET
+
+
+async def test_register_is_in_the_requests_tenant(web) -> None:
+    body = {"namespace": "ops", "name": "w"}
+    by_header = await web.post("/members/register", json=body, headers={TENANT: "work"})
+    by_query = await web.post(
+        "/members/register", json={**body, "name": "q"}, params={"tenant": "work"}
+    )
+    assert by_header.status_code == by_query.status_code == 200
+    listed = (
+        await web.get("/agents", headers={TENANT: "work"}, params={"namespace": "ops"})
+    ).json()["agents"]
+    assert sorted(a["name"] for a in listed) == ["q", "w"]
+    assert (await web.get("/agents", params={"namespace": "ops"})).json() == {
+        "agents": []
+    }
+    refused = await web.post("/members/register", json={**body, "tenant": "work"})
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_request"
+
+
+async def test_member_routes_in_the_wrong_tenant_are_not_found(web) -> None:
+    got = (
+        await web.post(
+            "/members/register",
+            json={"namespace": "ops", "name": "w"},
+            headers={TENANT: "work"},
+        )
+    ).json()
+    unknown = await web.delete(
+        "/members/mbr_" + "0" * 32, headers={TOKEN: got["member_token"]}
+    )
+    base = f"/members/{got['member_key']}"
+    calls = [
+        ("POST", f"{base}/heartbeat", {}),
+        ("DELETE", base, None),
+        ("POST", f"{base}/inbox/take", {}),
+        ("POST", f"{base}/inbox/ack", {"ids": ["x"]}),
+        ("POST", f"{base}/send", {"to": "assistant", "text": "hi"}),
+    ]
+    for other in ({TENANT: "personal"}, {}):
+        for method, path, body in calls:
+            headers = {TOKEN: got["member_token"], **other}
+            reply = await web.request(method, path, json=body, headers=headers)
+            assert reply.status_code == 404, (method, path)
+            assert (
+                reply.json()
+                == unknown.json()
+                == {
+                    "error": "not_found",
+                    "detail": "no such member",
+                }
+            )
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/members/register"),
+        ("POST", "/members/mbr_x/heartbeat"),
+        ("DELETE", "/members/mbr_x"),
+        ("POST", "/members/mbr_x/inbox/take"),
+        ("POST", "/members/mbr_x/inbox/ack"),
+        ("POST", "/members/mbr_x/send"),
+        ("GET", "/agents"),
+    ],
+)
+async def test_a_bad_tenant_is_a_400_that_quotes_nothing(web, method, path) -> None:
+    body = {"namespace": "ops", "name": "a", "ids": ["x"], "to": "a", "text": "t"}
+    for how in ({"headers": {TENANT: BAD_TENANT}}, {"params": {"tenant": BAD_TENANT}}):
+        reply = await web.request(
+            method, path, json=body if method != "GET" else None, **how
+        )
+        assert reply.status_code == 400, (path, how)
+        assert reply.json()["error"] == "invalid_request"
+        assert BAD_TENANT not in reply.text and SECRET not in reply.text
+        assert "Hotline-Tenant" in reply.json()["detail"]
+
+
+async def test_agents_route_lists_one_tenant(web) -> None:
+    for tenant, name in (("work", "w"), ("personal", "p"), ("default", "d")):
+        await web.post(
+            "/members/register",
+            json={"namespace": "ops", "name": name},
+            headers={TENANT: tenant},
+        )
+
+    async def listed(headers: dict[str, str]) -> list[str]:
+        reply = await web.get("/agents", headers=headers, params={"namespace": "ops"})
+        return [a["name"] for a in reply.json()["agents"]]
+
+    assert await listed({TENANT: "work"}) == ["w"]
+    assert await listed({TENANT: "personal"}) == ["p"]
+    assert await listed({}) == ["d"]
+    assert await listed({TENANT: "default"}) == ["d"]

@@ -5,23 +5,27 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
 from kubed.hotline.domain import (
+    DEFAULT_TENANT,
     PendingInput,
     SendRequest,
     TaskRecord,
     TaskState,
     agent_message,
 )
-from kubed.hotline.hub import Hub
+from kubed.hotline.hub import Hub, MemberRecords
+from kubed.hotline.hub.wakes import stuck_key
 
 
-async def new_task(hub: Hub, text: str = "hello") -> TaskRecord:
+async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
-    accepted = await hub.accept("alice", SendRequest(to="assistant", message=text))
+    accepted = await hub.accept(
+        DEFAULT_TENANT, caller, SendRequest(to="assistant", message=text)
+    )
     return accepted.record
 
 
@@ -33,6 +37,21 @@ def completed(text: str = "hi", **fields: Any) -> TurnResult:
 def pending(*ids: str) -> list[PendingInput]:
     """An approval pending under each of ``ids``."""
     return [PendingInput(input_id=i, kind="approval", prompt="May I?") for i in ids]
+
+
+async def fire_stuck(
+    app: Any, docket: Any, key: str, attempt: int = 1, tenant: str = DEFAULT_TENANT
+) -> None:
+    """The ``stuck:`` timer of a wake attempt comes due: the wake's ``since`` is moved
+    back past any ``stuck_after``, as time passing would, and the timer fires."""
+    records = await app.resolve(MemberRecords)
+    ago = (datetime.now(UTC) - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+
+    def older(stored: Any) -> Any:
+        return None if stored is None else stored.model_copy(update={"since": ago})
+
+    await records.update_wake(tenant, key, older)
+    await docket.fire(stuck_key(tenant, key, attempt))
 
 
 async def until(condition: Callable[[], Any], *, timeout: float = 2.0) -> None:
@@ -142,8 +161,8 @@ def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
     gets the ``hub`` and the ``mail`` its function takes by those names."""
     docket.provided.update(hub=hub, **({} if mail is None else {"mail": mail}))
 
-    async def turn(task_id: str, number: int, key: str) -> None:
-        await hub.run_turn(task_id, number, runner=key)
+    async def turn(tenant: str, task_id: str, number: int, key: str) -> None:
+        await hub.run_turn(tenant, task_id, number, runner=key)
 
     docket._run = turn
 

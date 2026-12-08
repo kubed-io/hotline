@@ -666,3 +666,104 @@ def test_canonical_is_address_joined(value: str, expected: str) -> None:
 
 def test_display_drops_only_the_default_namespace() -> None:
     assert (display("default", "foo"), display("ops", "foo")) == ("foo", "ops/foo")
+
+
+# ``tenants`` (TNT-5, CFG-8).
+
+
+def test_tenants_default_to_every_tenant() -> None:
+    assert agents(AGENT).agents[0].tenants is None
+
+
+async def test_agents_in_follows_tenants() -> None:
+    from kubed.hotline.backends import BackendRegistry
+
+    app = create_app(
+        {
+            "backends": [BACKEND],
+            "agents": [
+                AGENT,
+                {**AGENT, "name": "w", "tenants": ["work"]},
+                {**AGENT, "name": "wp", "tenants": ["work", "personal"]},
+            ],
+        }
+    )
+    registry = await app.resolve(BackendRegistry)
+
+    def names(tenant: str) -> list[str]:
+        return [a.name for a in registry.agents_in(tenant)]
+
+    assert names("work") == ["assistant", "w", "wp"]
+    assert names("personal") == ["assistant", "wp"]
+    assert names("anything") == ["assistant"]
+
+
+@pytest.mark.parametrize("bad", [["Work"], ["a:b"], [""], ["work", "x" * 65], "work"])
+def test_a_bad_tenant_slug_fails_the_load_naming_the_field(bad: Any) -> None:
+    with pytest.raises(ValueError, match=r"agents\[0\]\.tenants"):
+        agents({**AGENT, "tenants": bad})
+
+
+def test_an_empty_tenants_list_fails_the_load() -> None:
+    with pytest.raises(ValueError, match=r"agents\[0\]\.tenants"):
+        agents({**AGENT, "tenants": []})
+
+
+@pytest.mark.parametrize("tenants", [[], ["Bad Tenant"]])
+def test_a_bad_tenants_list_fails_through_the_env_json(tenants: list[str]) -> None:
+    with pytest.raises(ValueError, match=r"agents\[0\]\.tenants"):
+        load(
+            environ={
+                "HOTLINE_BACKENDS": json.dumps([BACKEND]),
+                "HOTLINE_AGENTS": json.dumps([{**AGENT, "tenants": tenants}]),
+            }
+        )
+
+
+# ``accepts`` (TNT-12, CFG-8).
+
+
+def test_accepts_default_to_every_caller() -> None:
+    assert agents(AGENT).agents[0].accepts is None
+
+
+def test_accepts_load_as_written() -> None:
+    text = "*/cluster-*, label:team=party"
+    assert agents({**AGENT, "accepts": text}).agents[0].accepts == text
+    loaded = load(
+        environ={
+            "HOTLINE_BACKENDS": json.dumps([BACKEND]),
+            "HOTLINE_AGENTS": json.dumps([{**AGENT, "accepts": text}]),
+        }
+    )
+    assert loaded.agents[0].accepts == text
+
+
+@pytest.mark.parametrize("bad", ["ok,Bad", "r=ops/a", ""])
+def test_a_bad_accepts_fails_the_load_naming_the_field(bad: str) -> None:
+    with pytest.raises(ValueError, match=r"agents\[0\]\.accepts") as refused:
+        agents({**AGENT, "accepts": bad})
+    for value in ("Bad", "ops/a"):
+        assert value not in str(refused.value)
+
+
+def test_the_schema_lists_tenants_on_agents(capsys) -> None:
+    assert cli(["schema"], {}) == 0
+    entry = json.loads(capsys.readouterr().out)["$defs"]["AgentEntry"]
+    tenants = entry["properties"]["tenants"]
+    assert "tenants" not in entry.get("required", [])
+    listed = next(arm for arm in tenants["anyOf"] if arm.get("type") == "array")
+    assert listed["items"]["pattern"] and listed["minItems"] == 1
+    on_disk = json.loads(
+        (EXAMPLE.parent.parent / "generated" / "config.schema.json").read_text()
+    )
+    assert "tenants" in on_disk["$defs"]["AgentEntry"]["properties"]
+
+
+def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
+    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "b")
+    monkeypatch.setenv("RESEARCHER_KEY", "c")
+    config = load(["--config-file", str(EXAMPLE)])
+    listed = [a for a in config.agents if a.tenants]
+    assert len(listed) == 1 and listed[0].tenants

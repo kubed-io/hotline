@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from .errors import InvalidSelection
+
 MemberStatus = Literal["online", "busy"]
 
 # ``backends.base.SLUG``: this package imports no backend.
@@ -43,7 +45,7 @@ def slug_of(text: str) -> str:
     return slug[:NAME_MAX].strip("-")
 
 
-def _has_control(text: str) -> bool:
+def has_control(text: str) -> bool:
     return any(ord(c) < 32 or ord(c) == 127 for c in text)
 
 
@@ -60,7 +62,7 @@ def _check_member_id(value: str | None) -> str | None:
         return None
     if len(value) > MAX_MEMBER_ID:
         raise ValueError("member_id is at most 200 characters")
-    if _has_control(value) or any(c.isspace() for c in value):
+    if has_control(value) or any(c.isspace() for c in value):
         raise ValueError("member_id holds no whitespace or control character")
     return value
 
@@ -70,7 +72,7 @@ def _check_title(value: str | None) -> str | None:
         return None
     if len(value) > MAX_TITLE:
         raise ValueError("title is at most 200 characters")
-    if _has_control(value):
+    if has_control(value):
         raise ValueError("title holds no control character")
     return value
 
@@ -80,6 +82,7 @@ class MemberRecord(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tenant: str = Field(description="The tenant it lives in (TNT-7).")
     member_key: str
     namespace: str
     name: str
@@ -90,6 +93,7 @@ class MemberRecord(BaseModel):
     title: str = ""
     status: MemberStatus = "online"
     labels: dict[str, str] = Field(default_factory=dict)
+    accepts: str | None = None
     token_hash: str
     created_at: str
     updated_at: str
@@ -134,6 +138,10 @@ class Registration(BaseModel):
     title: str = ""
     status: MemberStatus = "online"
     labels: dict[str, str] = Field(default_factory=dict)
+    accepts: str | None = Field(
+        None,
+        description="Who may send to this member: a selection of senders (TNT-12).",
+    )
 
     _member_id = field_validator("member_id")(staticmethod(_check_member_id))
     _title = field_validator("title")(staticmethod(_check_title))
@@ -160,8 +168,19 @@ class Registration(BaseModel):
                 )
             if len(text) > MAX_LABEL_VALUE:
                 raise ValueError("a label value is at most 256 characters")
-            if _has_control(text):
+            if has_control(text):
                 raise ValueError("a label value holds no control character")
+        return value
+
+    @field_validator("accepts")
+    @classmethod
+    def _accepts(cls, value: str | None) -> str | None:
+        from .selection import accepts_of  # selection imports this module
+
+        try:
+            accepts_of(value)
+        except InvalidSelection as refused:
+            raise ValueError(str(refused)) from None
         return value
 
     @model_validator(mode="before")

@@ -84,6 +84,7 @@ class AgentInterface(Wire):
     url: str
     protocol_binding: str = PROTOCOL_BINDING
     protocol_version: str = PROTOCOL_VERSION
+    tenant: str | None = None
 
 
 class AgentExtension(Wire):

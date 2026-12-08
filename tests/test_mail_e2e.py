@@ -121,7 +121,7 @@ async def test_an_a2a_sender_gets_the_members_answer(engine) -> None:
                 task = await sending
             finally:
                 sending.cancel()
-            record = await stored(app, task.id, A2A_ANONYMOUS)
+            record = await stored(app, task.id, "default/a2a")
     assert message["text"] == "ping"
     assert task.status.state == A2AState.TASK_STATE_COMPLETED
     assert [p.text for p in task.status.message.parts] == ["pong"]

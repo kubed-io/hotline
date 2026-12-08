@@ -16,6 +16,20 @@ paths:
       summary: The default agent's A2A Agent Card.
       tags:
       - a2a
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: The default agent's A2A Agent Card.
@@ -23,12 +37,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
-        '404':
-          description: No default agent.
+        '400':
+          description: The tenant isn't a slug.
           content:
             application/json:
               schema: &id001
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: No default agent.
+          content:
+            application/json:
+              schema: *id001
   /a2a:
     post:
       operationId: default_agent_rpc
@@ -54,13 +73,30 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:
@@ -90,15 +126,44 @@ paths:
   /agents:
     get:
       operationId: agents
-      summary: Every agent's card, filtered by namespace, status and label.
+      summary: Every agent's card, filtered by selection, namespace, status and label.
       description: 'Whatever its status, unless `status` says otherwise: what `list_agents`
 
         returns. Members follow the configured agents; `label` keeps the members with
 
-        every pair.'
+        every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
+
+        names, members included; `label`, `namespace` and `status` filter them
+
+        further. Each member carries its `wake` state, or null. `wake` keeps only the
+
+        boxes in that state, and then also lists the open names nobody holds that
+
+        have one (offline, no labels): their `wake.member_key` is what a waker
+
+        claims and redrives with. The query is decoded once, so in a URL a literal
+
+        comma in a label value is `%252C` and a literal space `%2520` (`%20` and `+`
+
+        decode to a raw space, which is refused); in the header they are `%2C` and
+
+        `%20`.'
       tags:
       - agents
       parameters:
+      - name: Hotline-Agents
+        in: header
+        required: false
+        description: 'A selection in MCP-23''s grammar: [alias=]address, globs and label:KEY[=VALUE] items,
+          '';'' for AND, '','' or a repeat for OR.'
+        schema:
+          type: string
+      - name: agents
+        in: query
+        required: false
+        description: The selection, where a header can't be sent; repeatable (OR).
+        schema:
+          type: string
       - name: namespace
         in: query
         required: false
@@ -116,21 +181,44 @@ paths:
           - offline
           - all
           type: string
+      - name: wake
+        in: query
+        required: false
+        description: Only the boxes in this wake state. Open names nobody holds are listed only with it.
+        schema:
+          enum:
+          - pending
+          - claimed
+          - stuck
+          type: string
       - name: label
         in: query
         required: false
         description: KEY=VALUE, repeatable; every pair must match, a key once (else 400).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
-          description: Every agent's card, filtered by namespace, status and label.
+          description: Every agent's card, filtered by selection, namespace, status and label.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentList'
         '400':
-          description: A filter's value isn't one this route takes.
+          description: A filter's value, the selection or the tenant isn't one this route takes.
           content:
             application/json:
               schema: *id001
@@ -152,6 +240,19 @@ paths:
         required: true
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: An agent's A2A Agent Card, by namespace and name.
@@ -159,6 +260,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '404':
           description: No such agent, or it is disabled.
           content:
@@ -199,13 +305,30 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:
@@ -244,6 +367,19 @@ paths:
         required: true
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '200':
           description: An agent's A2A Agent Card, in the default namespace.
@@ -251,6 +387,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AgentCard'
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '404':
           description: No such agent, or it is disabled.
           content:
@@ -286,13 +427,30 @@ paths:
       - name: Hotline-Agent
         in: header
         required: false
-        description: The caller. Defaults to a2a (A2A-8).
+        description: 'The caller: a name, or namespace/name; a bare name is in default. Defaults to a2a
+          (A2A-8).'
         schema:
           type: string
       - name: agent
         in: query
         required: false
-        description: The caller, where a header can't be sent. Defaults to a2a (A2A-8).
+        description: 'The caller, where a header can''t be sent: a name, or namespace/name; a bare name
+          is in default. Defaults to a2a (A2A-8).'
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. The request''s params.tenant is the request''s
+          tenant and is used when no header is given; one that names another tenant than the header or
+          the query is invalid params. Defaults to default.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent; params.tenant is used when it is absent.
+          Defaults to default.
         schema:
           type: string
       requestBody:
@@ -356,6 +514,20 @@ paths:
         `harness` is required and `alias` optional.'
       tags:
       - members
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -370,7 +542,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Joined'
         '400':
-          description: The body isn't a join or a registration.
+          description: The body isn't a join or a registration, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -402,9 +574,27 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       responses:
         '204':
           description: The member has left; a second leave is the same.
+        '400':
+          description: The tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
         '403':
           description: The token is missing, wrong or superseded.
           content:
@@ -424,7 +614,9 @@ paths:
     post:
       operationId: heartbeat
       summary: Refreshes a member's presence, and may change its title, status or binding.
-      description: The body may be empty. A lapsed presence is revived while the record lives.
+      description: 'The body may be empty. A lapsed presence is revived while the record lives.
+
+        The token is checked before the body.'
       tags:
       - members
       parameters:
@@ -439,6 +631,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -449,7 +654,7 @@ paths:
         '204':
           description: The presence is refreshed.
         '400':
-          description: The body isn't a heartbeat.
+          description: The body isn't a heartbeat, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -492,6 +697,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -506,7 +724,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Acked'
         '400':
-          description: The body isn't valid for this call.
+          description: The body isn't valid for this call, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -550,6 +768,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -566,7 +797,7 @@ paths:
         '204':
           description: There is no mail.
         '400':
-          description: The body isn't valid for this call.
+          description: The body isn't valid for this call, or the tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -608,6 +839,19 @@ paths:
         description: The member's current token (MBR-22).
         schema:
           type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -622,7 +866,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sent'
         '400':
-          description: The body isn't a send, or its text is blank.
+          description: The body isn't a send, its text is blank, or the tenant is no slug.
           content:
             application/json:
               schema: *id001
@@ -643,6 +887,126 @@ paths:
               schema: *id001
         '503':
           description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/wake:
+    post:
+      operationId: redrive_wake
+      summary: Sends a box's wake again, past `max_attempts`, from any state.
+      description: 'The wake is attempt `n + 1` (the first with none), `pending`, and a `wake`
+
+        event goes out. Takes no body and no member token.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Sends a box's wake again, past `max_attempts`, from any state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WakeView'
+        '400':
+          description: The body isn't valid for this call, or the tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: The box has no wake, or no such box.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The agent is present, or the box is empty.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy, or there is no scheduler; try again.
+          content:
+            application/json:
+              schema: *id001
+  /members/{member_key}/wake/claim:
+    post:
+      operationId: claim_wake
+      summary: 'Answers a box''s wake: the waker says it took it, or could not.'
+      description: 'A claim marks the wake `claimed` with `by`, `ref` and `note`; a second claim
+
+        replaces the first''s. With `failed` the wake becomes `stuck` and `note` says
+
+        why. With `attempt`, a claim for an attempt that has since been sent again is
+
+        refused. Takes no member token: the key names the box.'
+      tags:
+      - members
+      parameters:
+      - name: member_key
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WakeClaim'
+      responses:
+        '200':
+          description: 'Answers a box''s wake: the waker says it took it, or could not.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WakeView'
+        '400':
+          description: The body isn't valid for this call, or the tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: The box has no wake, or no such box.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The wake is stuck, or has moved on from `attempt`.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy, or there is no scheduler; try again.
           content:
             application/json:
               schema: *id001
@@ -814,6 +1178,12 @@ components:
           default: '1.0'
           title: Protocolversion
           type: string
+        tenant:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Tenant
       required:
       - url
       title: AgentInterface
@@ -870,6 +1240,12 @@ components:
           description: 'A member''s labels: shown, never a credential. Empty for a configured agent.'
           title: Labels
           type: object
+        wake:
+          anyOf:
+          - $ref: '#/components/schemas/WakeView'
+          - type: 'null'
+          description: The box's wake state (MAIL-8), with the member_key a waker claims and redrives
+            with; null when it has none. Always null for a configured agent.
       required:
       - namespace
       - name
@@ -880,6 +1256,7 @@ components:
       - skills
       - capabilities
       - labels
+      - wake
       title: AgentView
       type: object
     ComponentFailed:
@@ -1325,6 +1702,13 @@ components:
             type: string
           title: Labels
           type: object
+        accepts:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 'Who may send to this member: a selection of senders (TNT-12).'
+          title: Accepts
       required:
       - namespace
       title: Registration
@@ -1421,6 +1805,102 @@ components:
       required:
       - signals
       title: TelemetryHealth
+      type: object
+    WakeClaim:
+      additionalProperties: false
+      description: 'A waker''s answer to a wake (MAIL-17): who took it, and with what. ``failed``
+
+        says it could not start the agent, which marks the wake ``stuck``. ``attempt``
+
+        refuses a claim for a wake that has since been sent again.'
+      properties:
+        by:
+          description: Who claims it.
+          maxLength: 128
+          minLength: 1
+          title: By
+          type: string
+        ref:
+          anyOf:
+          - maxLength: 512
+            type: string
+          - type: 'null'
+          default: null
+          description: 'What it started: a job, a run.'
+          title: Ref
+        note:
+          anyOf:
+          - maxLength: 1024
+            type: string
+          - type: 'null'
+          default: null
+          title: Note
+        failed:
+          default: false
+          description: It could not start the agent.
+          title: Failed
+          type: boolean
+        attempt:
+          anyOf:
+          - minimum: 1
+            type: integer
+          - type: 'null'
+          default: null
+          description: The attempt the waker heard; a later one refuses.
+          title: Attempt
+      required:
+      - by
+      title: WakeClaim
+      type: object
+    WakeView:
+      description: What a box shows of its wake.
+      properties:
+        member_key:
+          title: Member Key
+          type: string
+        state:
+          enum:
+          - pending
+          - claimed
+          - stuck
+          title: State
+          type: string
+        since:
+          title: Since
+          type: string
+        attempt:
+          title: Attempt
+          type: integer
+        waiting:
+          description: 'The most mail the box has held during this wake: an ack does not lower it. Not
+            the card''s top-level `waiting`, which is the mail in the box now.'
+          title: Waiting
+          type: integer
+        by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: By
+        ref:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Ref
+        note:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Note
+      required:
+      - member_key
+      - state
+      - since
+      - attempt
+      - waiting
+      title: WakeView
       type: object
     kubed__hotline__a2a__wire__AgentCapabilities:
       properties:

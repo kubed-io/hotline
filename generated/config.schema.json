@@ -135,6 +135,37 @@
           "title": "Backend",
           "type": "string"
         },
+        "tenants": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The tenants the agent is in (TNT-5); in every tenant when unset. Elsewhere it is unknown. Each is its own agent there, with its own tasks and contexts.",
+          "title": "Tenants"
+        },
+        "accepts": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "title": "Accepts"
+        },
         "params": {
           "additionalProperties": {
             "anyOf": [
@@ -513,6 +544,10 @@
           ],
           "title": "Mailbox",
           "type": "string"
+        },
+        "wake": {
+          "$ref": "#/$defs/WakeSettings",
+          "description": "How mail to an absent member wakes it."
         }
       },
       "required": [
@@ -827,6 +862,65 @@
         }
       },
       "title": "TelemetrySettings",
+      "type": "object"
+    },
+    "WakeSettings": {
+      "additionalProperties": false,
+      "description": "How a namespace wakes an absent member (CFG-13).",
+      "properties": {
+        "stuck_after": {
+          "default": 900,
+          "description": "Seconds a wake may go unclaimed before the box is stuck.",
+          "exclusiveMinimum": 0,
+          "title": "Stuck After",
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 5,
+          "description": "Wakes sent for one box before mail stops redriving it.",
+          "exclusiveMinimum": 0,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "webhook": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeWebhook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A URL to POST each wake to; none means the bus alone."
+        }
+      },
+      "title": "WakeSettings",
+      "type": "object"
+    },
+    "WakeWebhook": {
+      "additionalProperties": false,
+      "description": "Where Hotline POSTs a wake (CFG-13, MAIL-10).",
+      "properties": {
+        "url": {
+          "description": "The endpoint a wake is POSTed to: an http or https URL.",
+          "title": "Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth"
+        },
+        "timeout": {
+          "default": 10,
+          "description": "Seconds the POST may take.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "WakeWebhook",
       "type": "object"
     }
   },

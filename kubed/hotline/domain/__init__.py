@@ -31,11 +31,14 @@ from .errors import (
     MemberNotFound,
     NameTaken,
     NoScheduler,
+    NotAccepted,
+    NoWake,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
+    WakeConflict,
     WatchStopped,
     Words,
 )
@@ -59,7 +62,15 @@ from .members import (
     token_matches,
 )
 from .records import ContextRecord, TaskPage, TaskRecord
-from .selection import EVERY, AgentTool, Selection, SelectionItem
+from .selection import (
+    EVERY,
+    AgentTool,
+    LabelCondition,
+    NameCondition,
+    Selection,
+    SelectionItem,
+    accepts_of,
+)
 from .states import (
     A2A_STATE,
     INTERRUPTED_STATES,
@@ -67,9 +78,19 @@ from .states import (
     TERMINAL_STATES,
     TaskState,
 )
+from .tenant import BAD_TENANT, DEFAULT_TENANT, slug_refusal, tenant_key, tenant_slug
+from .wakes import (
+    WakeClaim,
+    WakeEvent,
+    WakeRecord,
+    WakeState,
+    WakeView,
+)
 
 __all__ = [
     "A2A_STATE",
+    "BAD_TENANT",
+    "DEFAULT_TENANT",
     "EVERY",
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
@@ -96,6 +117,7 @@ __all__ = [
     "InvalidRequest",
     "InvalidSelection",
     "Joined",
+    "LabelCondition",
     "MailMessage",
     "MemberForbidden",
     "MemberNotFound",
@@ -103,8 +125,11 @@ __all__ = [
     "MemberSend",
     "MemberStatus",
     "Message",
+    "NameCondition",
     "NameTaken",
     "NoScheduler",
+    "NoWake",
+    "NotAccepted",
     "Part",
     "PendingInput",
     "Registration",
@@ -124,13 +149,23 @@ __all__ = [
     "TaskTerminal",
     "TextPart",
     "UnknownAgent",
+    "WakeClaim",
+    "WakeConflict",
+    "WakeEvent",
+    "WakeRecord",
+    "WakeState",
+    "WakeView",
     "WatchStopped",
     "Words",
+    "accepts_of",
     "agent_message",
     "hash_token",
     "new_id",
     "new_token",
     "slug_of",
+    "slug_refusal",
+    "tenant_key",
+    "tenant_slug",
     "token_matches",
     "utc_now",
 ]

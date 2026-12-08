@@ -74,3 +74,38 @@ def test_a_long_name_is_cut_to_a_valid_slug(tmp_path: Path) -> None:
     found = workspace_namespace(long, {})
     assert found == "a" * 63
     assert len(found) <= 64
+
+
+def test_a_hung_git_costs_one_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``hotline member join`` with no ``--namespace``: a ``git`` that never answers
+    is waited for once, never once per lookup (#53)."""
+    import httpx2
+
+    from kubed.hotline import workspace
+    from kubed.hotline.member_cli import run
+
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexec sleep 30\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setattr(workspace, "GIT_TIMEOUT", 0.5)
+    sent: list[bytes] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.content)
+        joined = {"member_key": "mbr_k", "member_token": "mtk_t", "address": "w/a"}
+        return httpx2.Response(200, json=joined)
+
+    def factory(**kw: object) -> httpx2.Client:
+        return httpx2.Client(transport=httpx2.MockTransport(answer), **kw)
+
+    where = tmp_path / "work-dir"
+    where.mkdir()
+    env = {"HOTLINE_URL": "http://test"}
+    assert run(["join", "--name", "a"], env, where, client_factory=factory) == 0
+    assert len(calls.read_text().splitlines()) == 1
+    assert b'"namespace":"work-dir"' in sent[0]

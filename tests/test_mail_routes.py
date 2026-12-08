@@ -10,7 +10,7 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 
-from kubed.hotline.domain import SendRequest
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hub import Hub
 
 pytestmark = pytest.mark.unit
@@ -39,7 +39,9 @@ def auth(joined: dict[str, str]) -> dict[str, str]:
 
 
 async def mail(hub: Hub, to: str = "ops/code-245", text: str = "hello") -> str:
-    record = await hub.send("alice", SendRequest(to=to, message=text), wait=0)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to=to, message=text), wait=0
+    )
     return record.task_id
 
 
