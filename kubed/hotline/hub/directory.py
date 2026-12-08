@@ -130,9 +130,8 @@ class Directory:
         else:
             matched = {}
             for item in scope.items:
-                namespace, name = address(item.selector)
                 for i, entry in enumerate(entries):
-                    if entry.namespace == namespace and name in ("*", entry.name):
+                    if item.matches(entry.namespace, entry.name, {}):
                         matched.setdefault(i, []).append(item)
         aliases: dict[int, SelectionItem] = {}
         for item in scope.items or ():

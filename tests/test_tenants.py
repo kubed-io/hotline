@@ -668,11 +668,7 @@ async def test_a_configured_agent_is_in_every_tenant_unless_it_lists_some(
             await call
         assert "Available agents: assistant." in str(refused.value)
         assert WORK not in str(refused.value)
-    from kubed.hotline.domain import SelectionItem
-
-    scoped = Selection(
-        items=[SelectionItem(selector="wk", alias=None, text="wk", position=0)]
-    )
+    scoped = Selection.parse("wk")
     assert await directory.select(PERSONAL, scoped) == []
 
 

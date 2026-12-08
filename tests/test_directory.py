@@ -237,6 +237,13 @@ async def test_select_by_address_name_and_namespace() -> None:
     ]
 
 
+async def test_globs_and_labels_select_configured_agents() -> None:
+    d = await directory([agent("a", "x"), agent("ab", "x"), agent("a", "y")])
+    assert await tools(d, "*/a") == [("x__a", "x/a"), ("y__a", "y/a")]
+    assert await tools(d, "x/a*") == [("a", "x/a"), ("ab", "x/ab")]
+    assert await tools(d, "label:team") == []
+
+
 async def test_an_item_matching_nothing_adds_nothing() -> None:
     d = await directory([agent("a"), agent("b")])
     assert await tools(d, "a, nobody, nowhere/*") == [("a", "default/a")]

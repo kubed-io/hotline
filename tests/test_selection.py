@@ -14,7 +14,11 @@ from kubed.hotline.domain import (
     selection,
 )
 
-SHAPE = "must be [alias=]name, [alias=]namespace/name or namespace/*."
+SHAPE = (
+    "must be [alias=]name, [alias=]namespace/name, a glob or label:KEY[=VALUE], "
+    "joined with ';'."
+)
+ALIASED = "can't give an alias to a glob, a label or a ';' condition."
 
 
 def test_no_value_is_every_agent():
@@ -22,15 +26,81 @@ def test_no_value_is_every_agent():
     assert EVERY.items is None
 
 
-def test_items_parse():
+def test_items_parse_into_conditions():
     parsed = Selection.parse("reviewer=selenium-flow/code-245, bar ,ns/*")
     assert parsed.items is not None
-    assert [(i.position, i.alias, i.selector) for i in parsed.items] == [
+    assert [(i.position, i.alias, i.exact) for i in parsed.items] == [
         (1, "reviewer", "selenium-flow/code-245"),
-        (2, None, "bar"),
-        (3, None, "ns/*"),
+        (2, None, "default/bar"),
+        (3, None, None),
     ]
     assert parsed.items[1].text == "bar"
+
+
+@pytest.mark.parametrize(
+    ("selector", "address", "matches"),
+    [
+        ("*/cluster-*", "cluster/cluster-15", True),
+        ("*/cluster-*", "actions/cluster-1", True),
+        ("cluster/cluster-*", "actions/cluster-1", False),
+        ("cluster-*", "default/cluster-x", True),
+        ("cluster-*", "ops/cluster-x", False),
+        ("cluster*", "default/cluster", True),
+        ("*/reviewer", "kagent/reviewer", True),
+        ("*", "default/a", True),
+        ("*", "ops/a", False),
+        ("*/*", "ops/a", True),
+        ("ns/*", "ns/a", True),
+    ],
+)
+def test_a_glob_matches_any_run_of_slug_characters(selector, address, matches):
+    namespace, name = config.address(address)
+    assert Selection.parse(selector).matches(namespace, name, {}) is matches
+
+
+def test_a_label_item_matches_a_value_or_a_key():
+    value = Selection.parse("label:team=party")
+    assert value.matches("a", "b", {"team": "party"})
+    assert not value.matches("a", "b", {"team": "ops"})
+    assert not value.matches("a", "b", {})
+    key = Selection.parse("label:team")
+    assert key.matches("a", "b", {"team": "party"})
+    assert key.matches("a", "b", {"team": "ops"})
+    assert not key.matches("a", "b", {})
+    empty = Selection.parse("label:team=")
+    assert empty.matches("a", "b", {"team": ""})
+    assert not empty.matches("a", "b", {"team": "x"})
+    assert not empty.matches("a", "b", {})
+
+
+def test_a_semicolon_is_and():
+    chosen = Selection.parse("*/cluster-*;label:team=party")
+    assert chosen.matches("cluster", "cluster-1", {"team": "party"})
+    assert not chosen.matches("cluster", "cluster-1", {"team": "ops"})
+    assert not chosen.matches("ops", "x", {"team": "party"})
+
+
+def test_a_comma_is_or():
+    chosen = Selection.parse("ops/x, label:team=party")
+    assert chosen.matches("ops", "x", {})
+    assert chosen.matches("a", "b", {"team": "party"})
+    assert not chosen.matches("a", "b", {})
+    assert EVERY.matches("any", "thing", {})
+
+
+@pytest.mark.parametrize(
+    ("item", "labels"),
+    [
+        ("label:topic=a%2Cb", {"topic": "a,b"}),
+        ("label:k=a%3Bb", {"k": "a;b"}),
+        ("label:k=a%25b", {"k": "a%b"}),
+        ("label:k=a+b", {"k": "a+b"}),
+        ("label:example.com%2Fteam=x", {"example.com/team": "x"}),
+        ("label:k=a=b", {"k": "a=b"}),
+    ],
+)
+def test_a_label_is_percent_decoded(item, labels):
+    assert Selection.parse(item).matches("a", "b", labels)
 
 
 def test_empty_items_are_skipped():
@@ -47,7 +117,27 @@ def test_no_item_is_refused():
 
 
 @pytest.mark.parametrize(
-    "bad", ["Bad", "a/b/c", "=a", "a=", "*", "a=b=c", "A=b", "Ab/c"]
+    "bad",
+    [
+        "Bad",
+        "a/b/c",
+        "=a",
+        "a=",
+        "a=b=c",
+        "A=b",
+        "Ab/c",
+        "label:",
+        "label:=x",
+        "label:-k",
+        "label:k=%zz",
+        "label:k=%E9",
+        "label:k=%07",
+        "label:k=%",
+        "x;",
+        "x;;y",
+        "ops/**x*Y",
+        f"{'a' * 65}*",
+    ],
 )
 def test_a_bad_item_is_refused_naming_it(bad):
     with pytest.raises(InvalidSelection) as raised:
@@ -55,16 +145,28 @@ def test_a_bad_item_is_refused_naming_it(bad):
     assert str(raised.value) == f"Hotline-Agents item 2 '{bad}' {SHAPE}"
 
 
-def test_an_alias_on_a_wildcard_is_refused():
+def test_an_over_long_label_value_is_refused():
     with pytest.raises(InvalidSelection) as raised:
-        Selection.parse("r=ns/*")
-    assert (
-        str(raised.value)
-        == "Hotline-Agents item 1 'r=ns/*' can't give an alias to namespace/*."
-    )
+        Selection.parse("label:k=" + "v" * 257)
+    assert str(raised.value) == f"Hotline-Agents item 1 {SHAPE}"
 
 
-@pytest.mark.parametrize("bad", ["a\x07", "a b", "a" * 10_000])
+@pytest.mark.parametrize(
+    "item", ["r=ns/*", "r=*/x", "r=label:k", "r=label:k=v", "r=x;label:k", "r=x;y"]
+)
+def test_an_alias_is_only_on_one_exact_address(item):
+    with pytest.raises(InvalidSelection) as raised:
+        Selection.parse(item)
+    assert str(raised.value) == f"Hotline-Agents item 1 '{item}' {ALIASED}"
+
+
+def test_a_bad_condition_beats_an_alias():
+    with pytest.raises(InvalidSelection) as raised:
+        Selection.parse("r=*;Bad")
+    assert str(raised.value) == f"Hotline-Agents item 1 'r=*;Bad' {SHAPE}"
+
+
+@pytest.mark.parametrize("bad", ["a\x07", "a b", "a" * 10_000, "label:k=a b"])
 def test_an_unsafe_item_is_named_by_position_only(bad):
     with pytest.raises(InvalidSelection) as raised:
         Selection.parse(bad)

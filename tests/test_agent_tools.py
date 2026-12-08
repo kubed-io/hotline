@@ -57,8 +57,8 @@ AGENTS: list[dict[str, Any]] = [
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
 EVERY = ["get_task", "list_agents", "send_message"]
 BAD = (
-    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name "
-    "or namespace/*."
+    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
+    "a glob or label:KEY[=VALUE], joined with ';'."
 )
 CONFLICT = "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
 SENDS_A = (

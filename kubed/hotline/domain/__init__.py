@@ -59,7 +59,14 @@ from .members import (
     token_matches,
 )
 from .records import ContextRecord, TaskPage, TaskRecord
-from .selection import EVERY, AgentTool, Selection, SelectionItem
+from .selection import (
+    EVERY,
+    AgentTool,
+    LabelCondition,
+    NameCondition,
+    Selection,
+    SelectionItem,
+)
 from .states import (
     A2A_STATE,
     INTERRUPTED_STATES,
@@ -99,6 +106,7 @@ __all__ = [
     "InvalidRequest",
     "InvalidSelection",
     "Joined",
+    "LabelCondition",
     "MailMessage",
     "MemberForbidden",
     "MemberNotFound",
@@ -106,6 +114,7 @@ __all__ = [
     "MemberSend",
     "MemberStatus",
     "Message",
+    "NameCondition",
     "NameTaken",
     "NoScheduler",
     "Part",
