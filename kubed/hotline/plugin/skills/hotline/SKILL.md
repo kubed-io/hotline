@@ -10,7 +10,13 @@ server knows you from the connection.
 
 ## Find an agent
 
-Call `list_agents` (optionally `status` or `kind`). Pass an agent's `name` as `to`.
+Call `list_agents` (optionally `status` or `kind`). Each agent has a `namespace` and a
+`name`: pass `<namespace>/<name>` as `to`. A bare `name` means `default/<name>`, so an agent in
+another namespace needs its namespace.
+
+Some sessions have no `list_agents`: each agent is a tool of its own (the tool's name is the
+agent's), which sends to that agent and takes no `to`. Everything below holds for those tools
+too.
 
 ## Send a message
 

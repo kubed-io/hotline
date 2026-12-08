@@ -314,7 +314,8 @@ async def list_agents(
     ] = None,
 ) -> AgentList:
     """List the agents you can send a message to, each with its name, what it is for
-    and whether it is online. Pass a name as `to` in send_message."""
+    and whether it is online. Pass `<namespace>/<name>` as `to` in send_message; a bare
+    name means `default/<name>`."""
     with refusals():
         cards = await hub.directory.cards(status=status, kind=kind, scope=caller.agents)
     return AgentList(agents=[AgentView.of(card) for card in cards])
@@ -326,8 +327,9 @@ async def send_message(
     to: Annotated[
         str,
         Field(
-            description="The agent's name, from list_agents, or the `from` of a "
-            "message you took with check_inbox."
+            description="The agent's address, <namespace>/<name> from list_agents (a "
+            "bare name means default/<name>), or the `from` of a message you took "
+            "with check_inbox."
         ),
     ],
     message: Annotated[
