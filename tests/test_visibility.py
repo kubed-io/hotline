@@ -600,6 +600,27 @@ async def test_no_text_names_check_inbox(mcp) -> None:
         assert len(write(longest, False, member=True)) < 800, mode
 
 
+async def test_a_member_is_told_to_read_next_until_its_message_is_null(mcp) -> None:
+    """MCP-32: ``_next`` acknowledges a message only on the read after it, so every
+    text that sends a member there says to read until ``message`` is null: that
+    read acknowledges the last message and empties the box (MAIL-8)."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+    from kubed.hotline.mcp.library import NEXT_DESCRIPTION
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    texts = {"_next": NEXT_DESCRIPTION, "skill": " ".join(skill.split())}
+    for mode in ("directory", "agents"):
+        headers = {"Hotline-Tools": mode, KEY_HEADER: "mbr_1"}
+        async with over_http(mcp, headers) as client:
+            texts[mode] = client.instructions or ""
+    for name, text in texts.items():
+        assert "until its message is null" in text, name
+
+
 def test_the_token_is_not_in_a_callers_repr() -> None:
     from kubed.hotline.caller import member_of
 

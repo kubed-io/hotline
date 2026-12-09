@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent's `accepts` (in its config entry, or `hotline member join --accepts`) says which callers may send to it, in the `Hotline-Agents` grammar; anyone else is answered as if it did not exist, and answers always get through.
 - `GET /agents` takes `agents=` (or `Hotline-Agents`).
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails (a config whose `hub.task_ttl` is at or below it does not load), and a box keeps its mail for `members.message_ttl` after its latest message. A message from a member in `default` shows its bare name in `from`.
-- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
+- `inbox/take`, `inbox/ack` and `send` routes, and `hotline member take|ack|send`. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `GET /agents` filters by `label=KEY=VALUE`.
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
@@ -45,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A member's instructions name `a2a://inbox/_next` for mail, and `a2a://inbox/_index.md` for the list.
+- A member's instructions name `a2a://inbox/_next` for its mail.
 - `send_message` returns the agent's message, not a reply: an answer is a send.
 - A selection item, `*/*` included, reaches members: a glob or label clash renames the tool `<namespace>__<name>` instead of refusing it.
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.
@@ -69,7 +69,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **BREAKING:** the `check_inbox` tool; read `a2a://inbox/_next` with the same member headers.
 - **BREAKING:** the `list_agents` and `get_task` tools; read `a2a://agents` and `a2a://tasks/{task_id}` instead.
 - **BREAKING:** `get_task`'s `cancel`; cancel with `send_message(to, task_id, decision="cancel")`.
 - **BREAKING:** the `task://` and `card://` resources; they are `a2a://tasks/{task_id}` and `a2a://agents/{namespace}/{name}`.

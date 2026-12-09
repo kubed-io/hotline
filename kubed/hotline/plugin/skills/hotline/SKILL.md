@@ -55,13 +55,14 @@ under a second is written in `ms` (`?wait=500ms`).
 
 A member reads `a2a://inbox/_index.md` to see its mail, and `a2a://inbox/_next` to
 take it in order: each read of `_next` acknowledges the message it gave before (use
-`read_resource` when resources are tools). A message is `{id, from, task_id,
-context_id, text}`. There is no reply: answer a message by sending to its `from` with
-`send_message(to=<from>, message=...)`. Don't pass `task_id`. A send to an agent that
-holds an open task to you answers that task; a new send to the same agent replaces
-your open one. Anonymous callers share one identity, so they replace each other's.
-In a Claude Code session with Hotline's hooks, mail arrives in the context the same
-shape, and is answered the same way.
+`read_resource` when resources are tools). Read it until its message is null: that
+read acknowledges the last one, which otherwise stays in your box. A message is
+`{id, from, task_id, context_id, text}`. There is no reply: answer a message by
+sending to its `from` with `send_message(to=<from>, message=...)`. Don't pass
+`task_id`. A send to an agent that holds an open task to you answers that task; a
+new send to the same agent replaces your open one. Anonymous callers share one
+identity, so they replace each other's. In a Claude Code session with Hotline's
+hooks, mail arrives in the context the same shape, and is answered the same way.
 
 ## When it fails
 

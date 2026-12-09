@@ -18,8 +18,9 @@ OFF = "Hotline is driven by a plugin in this session; it calls its tools itself.
 # The Mail line (MCP-20): a member reads its inbox's cursor; any other caller of the
 # directory mode only answers what it was sent.
 MEMBER_MAIL = (
-    "- Mail: read a2a://inbox/_next for your next message; each read acknowledges the "
-    "one before. Answer with send_message(to=<its from>, message=...), no task_id.\n"
+    "- Mail: read a2a://inbox/_next until its message is null; each read acknowledges "
+    "the one before. Answer each with send_message(to=<its from>, message=...), no "
+    "task_id.\n"
 )
 CALLER_MAIL = (
     "- Mail: answer a message you took with send_message(to=<its from>, "

@@ -627,6 +627,41 @@ async def test_acking_the_last_message_clears_the_wake(
     assert await members.wake(DEFAULT_TENANT, key) is None
 
 
+async def test_reading_next_until_null_clears_the_wake(
+    app, hub, docket, wakes, service, inbox, members: MemberRecords, heard
+) -> None:
+    """MCP-32, MAIL-8: a member woken for its mail reads a2a://inbox/_next until its
+    message is null. The null read acknowledges the last message, so the box is
+    empty, the wake is cleared, and the leave after it sends no second wake."""
+    import json
+
+    from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
+
+    joined = await join(service)
+    key = joined.member_key
+    await send(hub, "ops/x", text="one")
+    await send(hub, "ops/x", text="two")
+    await lapse(members, joined)
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    assert len(wakes_on(heard)) == 1
+    headers = {KEY_HEADER: key, TOKEN_HEADER: joined.member_token}
+    read: list[Any] = []
+    states = []
+    async with over_http(app, headers) as client:
+        while not read or read[-1]["message"] is not None:
+            got = await client.read_resource("a2a://inbox/_next")
+            read.append(json.loads(got[0].text))
+            wake = await members.wake(DEFAULT_TENANT, key)
+            states.append(None if wake is None else wake.state)
+    assert [r["message"] and r["message"]["text"] for r in read] == ["one", "two", None]
+    # The wake holds while a message given is unacknowledged, and the null read ends it.
+    assert states == ["pending", "pending", None]
+    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
+    await leave(service, joined)
+    assert len(wakes_on(heard)) == 1
+    assert await members.wake(DEFAULT_TENANT, key) is None
+
+
 async def test_taken_unacked_mail_still_wakes(
     hub, docket, wakes, service, mail: Mail, members: MemberRecords, heard
 ) -> None:

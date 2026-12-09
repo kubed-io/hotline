@@ -79,7 +79,7 @@ them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label.
 | `a2a://tasks/{task_id}?wait=30` | A task you sent, waiting for its next change |
 | `a2a://inbox` | Your mail, oldest first, each row showing the sender and the task (members only, on the member headers) |
 | `a2a://inbox/{message_id}` | One message |
-| `a2a://inbox/_next` | Unlisted: the next message, acknowledging the one the last read gave |
+| `a2a://inbox/_next` | Unlisted: the next message, acknowledging the one the last read gave; read it until `message` is null |
 
 Reference: [Resources](https://github.com/kubed-io/hotline/wiki/Resources). The resource tools,
 for clients that can't read resources, and the `Hotline-Resources` switch are

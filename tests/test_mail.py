@@ -1227,20 +1227,24 @@ async def test_next_counts_what_remains_held_elsewhere(hub: Hub, mail, service) 
 
 
 async def test_an_ack_by_next_clears_the_wake(
-    hub: Hub, mail, service, monkeypatch
+    app, hub: Hub, docket, mail, members, service
 ) -> None:
-    key, _ = await enrol(service)
+    """The real wake: it holds while ``_next``'s message is unacknowledged, and the
+    read that acknowledges it and finds the box empty clears it."""
+    from kubed.hotline.domain import hash_token
+    from kubed.hotline.hub.wakes import lapse_key
+
+    docket.provided["wakes"] = await app.resolve(Wakes)
+    key, token = await enrol(service)
     await sent(hub, "alice", "a")
-    emptied: list[tuple[str, str]] = []
-
-    async def spy(self: Any, tenant: str, member: str) -> None:
-        emptied.append((tenant, member))
-
-    monkeypatch.setattr(Wakes, "emptied", spy)
+    await members.drop_presence(DEFAULT_TENANT, key, hash_token(token))
+    await docket.fire(lapse_key(DEFAULT_TENANT, key))
+    assert await members.wake(DEFAULT_TENANT, key) is not None
     given, _ = await mail.next(DEFAULT_TENANT, key)
-    assert given is not None and emptied == []  # nothing acked yet
+    assert given is not None
+    assert await members.wake(DEFAULT_TENANT, key) is not None  # nothing acked yet
     assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert emptied == [(DEFAULT_TENANT, key)]
+    assert await members.wake(DEFAULT_TENANT, key) is None
 
 
 # --- A follow-up to a mail task ---
