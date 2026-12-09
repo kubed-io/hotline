@@ -185,7 +185,7 @@ async def test_an_unknown_agent_is_refused(hub) -> None:
         )
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Call list_agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
 
 
@@ -199,7 +199,7 @@ async def test_accept_is_scoped(hub, records) -> None:
         )
     assert str(refused.value) == (
         "Unknown agent 'assistant'. Available agents in this session's "
-        "Hotline-Agents selection: none. Call list_agents to inspect."
+        "Hotline-Agents selection: none. Read a2a://agents/_index.md to inspect."
     )
     assert (
         await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))

@@ -23,6 +23,7 @@ always runs ``stop_hub`` first, which is ``test_a_stopped_replica_...``'s case.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -248,7 +249,7 @@ async def test_a_task_started_on_a_is_read_on_b(shared) -> None:
                 "send_message", {"to": "assistant", "message": "hi"}
             )
             out = sent.structured_content
-            read = await on_b.call_tool("get_task", {"task_id": out["task_id"]})
+            read = await on_b.read_resource(f"a2a://tasks/{out['task_id']}")
             # ``polling`` sends ``returnImmediately``: the send answers at once.
             _, a2a_a = await a2a_client(a.http, "assistant", polling=True)
             _, a2a_b = await a2a_client(b.http, "assistant")
@@ -263,7 +264,7 @@ async def test_a_task_started_on_a_is_read_on_b(shared) -> None:
             record = await stored(b.app, task.id, CALLER)
         seen = posts(mock)
     assert (out["state"], out["message"]) == ("completed", "turn 1")
-    assert read.structured_content == out
+    assert json.loads(read[0].text) == out
     assert {t.id for t in listed.tasks} == {out["task_id"], task.id}
     assert (record.state, record.caller) == (TaskState.COMPLETED, CALLER)
     assert sorted(p.json["input"] for p in seen) == ["hello", "hi"]
@@ -293,31 +294,31 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
                     events.append(event)
 
             async with background() as start:
+                # A fraction of a second is written in ms (RES-17).
+                wait = f"{int(WAKE_WAIT * 1000)}ms"
                 waiting = start(
-                    on_b.call_tool(
-                        "get_task", {"task_id": task_id, "wait_seconds": WAKE_WAIT}
-                    )
+                    on_b.read_resource(f"a2a://tasks/{task_id}?wait={wait}")
                 )
                 subscribed = start(subscribe())
 
                 async def both_wait() -> bool:
                     return await listeners(changed_topic(DEFAULT_TENANT, task_id)) == 2
 
-                # Both wait on B: B's get_task and B's subscription each listen.
+                # Both wait on B: B's task read and B's subscription each listen.
                 await until(both_wait, timeout=ENDS)
                 loop = asyncio.get_running_loop()
                 mock.gate.set()
                 opened = loop.time()
                 got = await waiting
                 took = loop.time() - opened
-                # The plan's one timing assertion. Without the bus, B's get_task
+                # The plan's one timing assertion. Without the bus, B's read
                 # would return only once its own wait ran out, at ``WAKE_WAIT``:
                 # asserted here, before the subscription that would never end.
                 assert took < ENDS / 2, took
                 await subscribed
         seen = posts(mock)
-    assert got.structured_content["state"] == "completed"
-    assert got.structured_content["message"] == "turn 1"
+    read = json.loads(got[0].text)
+    assert (read["state"], read["message"]) == ("completed", "turn 1")
     assert events[0].WhichOneof("payload") == "task"
     assert status_of(events[-1]).state == COMPLETED
     assert len(seen) == 1
@@ -447,8 +448,8 @@ async def test_a_stopped_replica_fails_its_turn_and_the_other_reads_it(
             async with other.mcp(mode="legacy") as there:
 
                 async def read() -> dict[str, Any]:
-                    got = await there.call_tool("get_task", {"task_id": task_id})
-                    return got.structured_content
+                    got = await there.read_resource(f"a2a://tasks/{task_id}")
+                    return json.loads(got[0].text)
 
                 failed: list[dict[str, Any]] = []
 

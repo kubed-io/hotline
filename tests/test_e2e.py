@@ -92,17 +92,14 @@ async def test_mcp_path_b_end_to_end(app, queued) -> None:
                 "send_message", {"to": "assistant", "message": "hi"}
             )
             out = sent.structured_content
-            polled = await client.call_tool("get_task", {"task_id": out["task_id"]})
-            read = await client.read_resource(f"task://{out['task_id']}")
+            read = await client.read_resource(f"a2a://tasks/{out['task_id']}")
             record = await stored(app, out["task_id"])
         seen = posts(mock)
     assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert queued == [(out["task_id"], 1)], "path B: queued on Docket"
-    assert polled.structured_content == out
-    resource = json.loads(read[0].text)
-    assert resource == record.model_dump(mode="json", exclude={"backend_state"})
-    assert (resource["task_id"], resource["state"]) == (out["task_id"], "completed")
-    assert resource["messages"][-1]["parts"][0]["text"] == "turn 1"
+    # A read says what the send returned (MCP-11).
+    assert json.loads(read[0].text) == out
+    assert record.messages[-1].parts[0].text == "turn 1"
     assert record.agent == "default/assistant"
     [post] = seen
     assert (post.json["input"], post.json["model"]) == ("hi", "gpt-5")
@@ -179,7 +176,7 @@ async def test_the_agents_mode_reaches_the_backend(app) -> None:
             out = sent.structured_content
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert names == ["assistant", "get_task"]
+    assert names == ["assistant"]
     assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert record.agent == "default/assistant"
     assert len(seen) == 1

@@ -128,8 +128,8 @@ class HubComponent(Component):
 
 
 class McpComponent(Component):
-    """The MCP front door: three tools, ``task://``, the hotline skill, and what a
-    caller is shown and may call, an agent's own tool included.
+    """The MCP front door: the tools, the ``a2a://`` library, the hotline skill, and
+    what a caller is shown and may call, an agent's own tool included.
 
     The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
     ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
@@ -137,16 +137,27 @@ class McpComponent(Component):
     """
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from .a2a.service import A2A
         from .caller import Caller, caller_of
-        from .hub import Directory, Members
-        from .mcp import resources, tools
+        from .hub import Directory, Hub, Mail, Members
+        from .mcp import tools
         from .mcp.instructions import instructions
+        from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
 
         # One per call, so every tool and resource in a call sees one caller.
         mcp.transient(Caller, caller_of)
         tools.register(mcp)
-        resources.register(mcp)
+        # Resolved on use, so registration builds nothing. The card's item is declared
+        # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
+        a2a_on = getattr(mcp.config, "a2a").enabled  # noqa: B009 - a section key
+        mcp.add_library(
+            A2ALibrary(
+                lambda: mcp.resolve(Hub),
+                (lambda: mcp.resolve(A2A)) if a2a_on else None,
+                lambda: mcp.resolve(Mail),
+            )
+        )
         # The directory resolves on use, as ``Turns``'s Docket does: the container
         # builds nothing at registration.
         mcp.add_middleware(
@@ -193,8 +204,8 @@ class TasksComponent(Component):
 
 
 class A2AComponent(Component):
-    """The A2A front door: Agent Cards and JSON-RPC, when ``a2a.enabled``, and the
-    ``card://`` resource beside them: with A2A off its URL would be a 404."""
+    """The A2A front door: Agent Cards and JSON-RPC, when ``a2a.enabled``. MCP reads a
+    card through the ``a2a://`` library, which ``McpComponent`` adds."""
 
     section = A2ASettings
 
@@ -203,11 +214,9 @@ class A2AComponent(Component):
             return
         from .a2a import routes
         from .a2a.service import A2A
-        from .mcp import resources
 
         mcp.singleton(A2A)
         routes.register(mcp)
-        resources.register_card(mcp)
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         return {"enabled": bool(getattr(section, "enabled", True))}

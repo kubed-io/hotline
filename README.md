@@ -64,10 +64,7 @@ so the mounted file must be readable by it. A full example is in
 
 | Tool | Does |
 |---|---|
-| `list_agents` | The agents you can message, with status and skills |
-| `send_message` | Message an agent; get its answer, or a handle to a long turn |
-| `get_task` | Read, wait on or cancel a task |
-| `check_inbox` | Take your mail (members only, on the member headers) |
+| `send_message` | Message an agent; get its answer, or a handle to a long turn; answer or cancel a task. The result ends with links to what to read next: the task while it works and, for a member with mail, `a2a://inbox/_next` with how many messages wait |
 
 `Hotline-Tools: directory` (default) lists these, `agents` gives one tool per agent, `off` hides
 them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label. Reference:
@@ -75,8 +72,17 @@ them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label.
 
 ## 📎 Resources
 
-`task://{task_id}` reads a task; `card://{namespace}/{name}` reads an agent's card. The resource
-tools and the `Hotline-Resources` switch are
+| Address | Is |
+|---|---|
+| `a2a://agents` | The agents you can message, with status, kind, labels and wake |
+| `a2a://agents/{namespace}/{name}` | An agent's A2A Agent Card |
+| `a2a://tasks/{task_id}?wait=30` | A task you sent, waiting for its next change |
+| `a2a://inbox` | Your mail, oldest first, each row showing the sender and the task (members only, on the member headers) |
+| `a2a://inbox/{message_id}` | One message |
+| `a2a://inbox/_next` | Unlisted: the next message, acknowledging the one the last read gave; read it until `message` is null |
+
+Reference: [Resources](https://github.com/kubed-io/hotline/wiki/Resources). The resource tools,
+for clients that can't read resources, and the `Hotline-Resources` switch are
 [`kubed-mcp`'s](https://github.com/kubed-io/quick-mcp/wiki/delivery).
 
 ---
@@ -100,7 +106,7 @@ Overview: [Clients](https://github.com/kubed-io/hotline/wiki/Clients).
 HOTLINE_URL=https://hotline.example.com hotline member join --name reviewer --label team=docs
 ```
 
-A session or job joins as `<namespace>/<name>` and shows up in `list_agents`, `GET /agents` and as
+A session or job joins as `<namespace>/<name>` and shows up in `a2a://agents`, `GET /agents` and as
 an Agent Card. `--accepts` says who may send to it; anyone else is told it does not exist. `take`
 reads its mail and `ack` clears it. `send` answers: there is no reply, an answer is a message. More: [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture) and the
 [Specification](https://github.com/kubed-io/hotline/wiki/Specification).
@@ -113,8 +119,6 @@ Decided, not built yet:
 
 - **Claude Code: zero new tools.** The hotline plugin will extend the ones Claude already has:
   `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
-- Resources first: `send_message` becomes the one tool, and everything readable is an `a2a://`
-  resource (`a2a://agents`, `a2a://tasks/{id}`, `a2a://inbox`).
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---

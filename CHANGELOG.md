@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `send_message` result ends with what to read next, as a `resource_link` and a line of text: the task while it is still working, and `a2a://inbox/_next` with how many messages wait, for a member.
+- A member reads its mail as `a2a://inbox` (with its `_index.md`) and `a2a://inbox/{message_id}`, and takes it in order with `a2a://inbox/_next`, where each read acknowledges the message before; when the member leaves or its presence lapses, Hotline acknowledges the last message `_next` gave, so a member that stops after one read is not woken again for it.
 - `hotline hook claude <event>` puts a member's mail into a Claude Code session's context mid-turn, binding the session to `HOTLINE_MEMBER` or registering it under its name.
 - `examples/claude-code/` holds the hooks' settings and an MCP config that answers as the member.
 - Mail to an absent member publishes one wake event on the `wake` topic and to a namespace's `wake.webhook`; the box shows `pending`, `claimed` or `stuck`.
@@ -29,27 +31,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent's `accepts` (in its config entry, or `hotline member join --accepts`) says which callers may send to it, in the `Hotline-Agents` grammar; anyone else is answered as if it did not exist, and answers always get through.
 - `GET /agents` takes `agents=` (or `Hotline-Agents`).
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails (a config whose `hub.task_ttl` is at or below it does not load), and a box keeps its mail for `members.message_ttl` after its latest message. A message from a member in `default` shows its bare name in `from`.
-- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
+- `inbox/take`, `inbox/ack` and `send` routes, and `hotline member take|ack|send`. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `GET /agents` filters by `label=KEY=VALUE`.
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
 - `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
-- Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence.
+- Members appear in `a2a://agents`, `GET /agents` and as Agent Cards, with labels and presence.
 - The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
 - `Hotline-Tenant` (or `?tenant=`, or `params.tenant` on A2A) names a tenant: its own agents, mail, tasks and cards, and nothing crosses.
 - An agent's `tenants` lists where it is served; a member joins one tenant with `--tenant` or `HOTLINE_TENANT`.
 - An Agent Card served in a tenant other than `default` declares its `tenant`, so A2A clients send it back; the default's declares none.
+- `a2a://agents` lists the agents you can reach, with status, kind, labels and a member's wake; `a2a://agents/{namespace}/{name}` reads one's Agent Card, and `a2a://tasks/{task_id}?wait=30` reads a task, waiting for its next change.
+- `send_message(to, task_id, decision="cancel")` cancels a task, and an agent tool takes `decision="cancel"` too.
 
 ### Changed
 
+- A member's instructions name `a2a://inbox/_next` for its mail.
 - `send_message` returns the agent's message, not a reply: an answer is a send.
 - A selection item, `*/*` included, reaches members: a glob or label clash renames the tool `<namespace>__<name>` instead of refusing it.
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.
 - The server instructions are trimmed to stay under 800 characters with a namespaced caller.
 - Records are kept under `t:<tenant>:` keys; nothing from before is read.
+- A connection named by `?client=vscode` gets `list_resources` and `read_resource`, as VS Code's own `clientInfo` does (kubed-mcp 0.12).
+- A client that can't read resources (`?client=vscode`, `Hotline-Resources: off`) gets `list_resources` and `read_resource` in the `agents` mode too.
+- Hotline's refusals and "still working" texts name `a2a://tasks/<id>` and `a2a://agents/_index.md` where they named `get_task` and `list_agents`.
+- A card read under a clashing `Hotline-Agents` selection is refused, as every other read is.
 
 ### Fixed
 
+- Behind a gateway prefix, the addresses in `send_message`'s results and refusals carry it, a call run as an MCP task included.
 - A send cancelled just as it starts a task no longer keeps its conversation busy for 10 seconds.
 - After joins of one name race, the newest member no longer shows offline, and its leave ends its presence and wakes for waiting mail.
 - `hotline member` says to set `HOTLINE_TOKEN` on a 401, and no longer blames the member's token or name for a gateway's 403 or a wrong `HOTLINE_URL`'s 404.
@@ -58,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A session registering twice at once under two aliases no longer loses its name.
 - A joined member that left no longer blocks its session from registering.
 - A heartbeat checks the member's token before its body.
+
+### Removed
+
+- **BREAKING:** the `list_agents` and `get_task` tools; read `a2a://agents` and `a2a://tasks/{task_id}` instead.
+- **BREAKING:** `get_task`'s `cancel`; cancel with `send_message(to, task_id, decision="cancel")`.
+- **BREAKING:** the `task://` and `card://` resources; they are `a2a://tasks/{task_id}` and `a2a://agents/{namespace}/{name}`.
 
 ## [0.2.0] - 2026-12-07
 

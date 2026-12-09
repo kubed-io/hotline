@@ -1,5 +1,5 @@
 """What a caller is shown: the tool listing per mode (MCP-4), the tasks switch (MCP-5),
-the instructions (MCP-20), ``task://`` (MCP-19) and the hotline skill (MCP-21).
+the instructions (MCP-20), ``a2a://tasks/`` (MCP-19) and the hotline skill (MCP-21).
 
 A header is a live HTTP request's, so most of these serve the app over in-process
 HTTP (Task 1's findings). FastMCP's ``Client`` declares the tasks extension in every
@@ -39,8 +39,7 @@ from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-ANONYMOUS = "anonymous"
-EVERY = ["get_task", "list_agents", "send_message"]
+EVERY = ["send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -48,17 +47,20 @@ ENDS = 5.0
 
 @asynccontextmanager
 async def over_http(
-    app: QuickMCP, headers: dict[str, str] | None = None, **options: Any
+    app: QuickMCP,
+    headers: dict[str, str] | None = None,
+    url: str = "http://test/mcp",
+    **options: Any,
 ) -> AsyncIterator[Client]:
-    """A client of ``app`` over in-process HTTP, sending ``headers``: it binds no
-    port, and runs the lifespan with a real Docket."""
+    """A client of ``app`` over in-process HTTP at ``url``, sending ``headers``: it
+    binds no port, and runs the lifespan with a real Docket."""
     asgi = app.server.http_app()
 
     def factory(**kwargs: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
 
     transport = StreamableHttpTransport(
-        "http://test/mcp", headers=headers or {}, httpx_client_factory=factory
+        url, headers=headers or {}, httpx_client_factory=factory
     )
     async with asgi.router.lifespan_context(asgi), Client(transport, **options) as c:
         yield c
@@ -80,14 +82,83 @@ def served(app, scripted: Scripted):
 # tools/list (MCP-4).
 
 
-async def test_no_request_lists_every_tool(mcp) -> None:
-    """The wiki generator lists outside any request: every tool."""
-    assert sorted(t.name for t in await mcp.server.list_tools()) == sorted(
-        [*EVERY, "check_inbox"]
+VSCODE = "http://test/mcp?client=vscode"  # resources off (DLV-6)
+AGENTS_MODE = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
+
+
+async def test_the_directory_mode_lists_send_message(served) -> None:
+    async with over_http(served) as client:
+        assert await listed(client) == ["send_message"]
+
+
+async def test_the_agents_mode_lists_the_agent_tools(served) -> None:
+    async with over_http(served, AGENTS_MODE) as client:
+        assert await listed(client) == ["assistant"]
+
+
+async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> None:
+    """A client that can't read resources reads a2a:// through kubed-mcp's resource
+    tools, in the agents mode too: there is no other way to read a task."""
+    async with over_http(served, url=VSCODE) as client:
+        assert await listed(client) == [
+            "list_resources",
+            "read_resource",
+            "send_message",
+        ]
+    async with over_http(served, AGENTS_MODE, url=VSCODE) as client:
+        assert await listed(client) == ["assistant", "list_resources", "read_resource"]
+    async with over_http(served, {"Hotline-Tools": "off"}, url=VSCODE) as client:
+        assert await listed(client) == []
+
+
+async def test_no_text_names_a_removed_tool(mcp) -> None:
+    """MCP-13, MCP-20, MCP-21, MCP-22: every text a model reads names a2a://
+    addresses, never list_agents or get_task."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    caller = Caller(agent="alice", tenant=DEFAULT_TENANT)
+    written = {mode: write(caller) for mode, write in INSTRUCTIONS.items()}
+    send = await mcp.get_tool("send_message")
+    texts = {
+        **written,
+        "skill": skill,
+        "send_message": send.description or "",
+        "fields": json.dumps(send.parameters),
+        "still": tools.STILL_WORKING,
+        "polls": tools.POLL_BUSY + tools.POLL_DOWN + tools.POLL_FAILED,
+    }
+    for name, text in texts.items():
+        assert "list_agents" not in text, name
+        assert "get_task" not in text, name
+    assert "a2a://agents/_index.md" in written["directory"]
+    for mode in ("directory", "agents"):
+        assert "a2a://tasks/" in written[mode], mode
+        assert "decision='cancel'" in written[mode], mode
+    assert "a2a://agents/_index.md" in skill and "a2a://tasks/" in skill
+    assert 'decision="cancel"' in skill
+    assert tools.STILL_WORKING == (
+        "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+    )
+    assert tools.POLL_BUSY == "Hotline's store is busy; read a2a://tasks/{task_id}."
+    assert tools.POLL_DOWN == (
+        "Hotline's store can't be reached; read a2a://tasks/{task_id}."
+    )
+    assert tools.POLL_FAILED == (
+        "Hotline couldn't finish the call ({type}); read a2a://tasks/{task_id}."
     )
 
 
-async def test_directory_lists_three(mcp) -> None:
+async def test_no_request_lists_every_tool(mcp) -> None:
+    """The wiki generator lists outside any request: every tool."""
+    assert sorted(t.name for t in await mcp.server.list_tools()) == EVERY
+
+
+async def test_directory_lists_every_tool(mcp) -> None:
     for headers in ({}, {"Hotline-Tools": "directory"}):
         async with over_http(mcp, headers, mode="legacy") as client:
             assert await listed(client) == EVERY
@@ -98,58 +169,42 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
     refuses as it would listed."""
     async with over_http(mcp, {"Hotline-Tools": "off"}) as client:
         assert await listed(client) == []
-        result = await client.call_tool("list_agents", {})
+        result = await client.call_tool(
+            "read_resource", {"uri": "a2a://agents/_index.json"}
+        )
         with pytest.raises(ToolError) as missing:
-            await client.call_tool("get_task", {"task_id": "tsk_1"})
+            await client.call_tool(
+                "send_message",
+                {"to": "assistant", "task_id": "tsk_1", "decision": "cancel"},
+            )
         with pytest.raises(ToolError) as unknown:
             await client.call_tool("send_message", {"to": "nobody", "message": "hi"})
-    assert [a["name"] for a in result.structured_content["agents"]] == ["assistant"]
+    rows = json.loads(result.content[0].text)
+    assert [row["name"] for row in rows] == ["assistant", "reviewer"]
     assert str(missing.value) == "Task 'tsk_1' not found."
     assert str(unknown.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Call list_agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
 
 
-async def test_a_tasks_client_is_not_shown_get_task(mcp) -> None:
-    async with over_http(mcp) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
+async def test_a_tasks_client_is_shown_the_same_tools(mcp) -> None:
+    """With ``get_task`` gone, a tasks client is shown what any client is: a task is
+    read at ``a2a://tasks/`` whoever polls it."""
+    for headers in ({}, {"Hotline-Tasks": "auto"}, {"Hotline-Tasks": "off"}):
+        async with over_http(mcp, headers) as client:
+            assert await listed(client) == EVERY
+        async with over_http(mcp, headers, mode="legacy") as client:
+            assert await listed(client) == EVERY
     # On stdio too: the caller is the default, and the client declares tasks.
     async with Client(mcp.server) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
-
-
-async def test_a_tasks_client_with_tasks_off_is_shown_get_task(mcp) -> None:
-    async with over_http(mcp, {"Hotline-Tasks": "off"}) as client:
-        assert await listed(client) == EVERY
-
-
-async def test_a_tasks_client_in_auto_still_calls_get_task_by_name(mcp) -> None:
-    """MCP-4: hidden is not disabled. The client declares tasks on its ``tools/list``
-    request's ``_meta`` and sends ``Hotline-Tasks: auto``; ``get_task`` is not
-    listed, and a call by name runs (its own refusal proves it)."""
-    async with over_http(mcp, {"Hotline-Tasks": "auto"}) as client:
-        assert "get_task" not in await listed(client)
-        with pytest.raises(ToolError) as missing:
-            await client.call_tool("get_task", {"task_id": "tsk_1"})
-    assert str(missing.value) == "Task 'tsk_1' not found."
-
-
-async def test_a_declaration_on_a_call_alone_does_not_hide_get_task(mcp) -> None:
-    """MCP-4: a client that declares tasks only in a call's ``_meta``, not on
-    ``tools/list``, is still shown ``get_task``."""
-    declared = {CAPS: {"extensions": {TASKS: {}}}}
-    async with over_http(mcp, mode="legacy") as client:
-        assert await listed(client) == EVERY
-        with pytest.raises(ToolError):
-            await client.call_tool("get_task", {"task_id": "tsk_1"}, meta=declared)
         assert await listed(client) == EVERY
 
 
 def test_the_listings_per_mode() -> None:
-    names = ("list_agents", "send_message", "get_task")
+    names = ("send_message", "read_resource")
     assert LISTINGS["directory"](names, False) == names
-    assert LISTINGS["directory"](names, True) == ("list_agents", "send_message")
+    assert LISTINGS["directory"](names, True) == names
     assert LISTINGS["off"](names, False) == ()
     assert LISTINGS["off"](names, True) == ()
 
@@ -281,7 +336,14 @@ async def test_instructions_per_mode(mcp) -> None:
         off = client.instructions
     assert directory is not None
     assert len(directory) < 800
-    for named in ("'alice'", "list_agents", "send_message", "context_id", "get_task"):
+    for named in (
+        "'alice'",
+        "a2a://agents/_index.md",
+        "send_message",
+        "context_id",
+        "a2a://tasks/<task_id>?wait=30",
+        "decision='cancel'",
+    ):
         assert named in directory
     assert "decision" in directory
     assert off == OFF
@@ -298,6 +360,29 @@ async def test_instructions_per_mode(mcp) -> None:
         len(INSTRUCTIONS["directory"](Caller(agent="a" * 64, tenant=DEFAULT_TENANT)))
         < 800
     )
+
+
+SIXTEEN = "abcdefghijklmno+"  # MCP-20's prefix room
+
+
+@pytest.mark.parametrize("tools", ["directory", "agents", "off"])
+@pytest.mark.parametrize("member", [False, True])
+async def test_the_instructions_fit_behind_a_prefix(mcp, tools, member) -> None:
+    """MCP-20: under 800 characters as a client receives them, with the longest
+    caller and a 16-character prefix written into each address (DLV-11)."""
+    headers = {
+        "Hotline-Tools": tools,
+        "Hotline-Resource-Prefix": SIXTEEN,
+        "Hotline-Agent": f"{'a' * 64}/{'b' * 64}",
+    }
+    if member:
+        headers[KEY_HEADER] = "mbr_" + "0" * 32
+    async with over_http(mcp, headers) as client:
+        text = client.instructions or ""
+    assert len(text) < 800, len(text)
+    if tools != "off":
+        assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
+        assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
 
 
 def test_the_instructions_show_the_caller_as_displayed() -> None:
@@ -327,12 +412,12 @@ async def test_agents_instructions_name_no_tool(mcp, headers) -> None:
     assert len(text) < 800
     for held in (
         "'alice'",
-        "Each tool except get_task sends to one agent.",
-        "get_task",
-        "decision",
+        "Each tool sends to one agent.",
+        "a2a://tasks/<task_id>?wait=30",
+        "decision='cancel'",
     ):
         assert held in text
-    assert "list_agents" not in text
+    assert "list_agents" not in text and "get_task" not in text
     assert "send_message" not in text
 
 
@@ -368,10 +453,10 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
     )
 
 
-# task:// (MCP-19).
+# a2a://tasks/ (MCP-19).
 
 
-async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
+async def test_a_task_read_hides_backend_state(app, records: TaskRecords) -> None:
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "default/anonymous", SendRequest(to="assistant", message="hi")
@@ -383,13 +468,9 @@ async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> N
         lambda old: old.model_copy(update={"backend_state": {"secret": "s3cr3t"}}),
     )
     async with Client(app.server) as client:
-        read = await client.read_resource(f"task://{task_id}")
+        read = await client.read_resource(f"a2a://tasks/{task_id}")
     body = json.loads(read[0].text)
-    assert (body["task_id"], body["caller"], body["state"]) == (
-        task_id,
-        "default/anonymous",
-        "submitted",
-    )
+    assert (body["task_id"], body["state"]) == (task_id, "submitted")
     assert "backend_state" not in body
     assert "s3cr3t" not in read[0].text
 
@@ -400,8 +481,8 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 ) -> None:
     async with over_http(mcp, {"Hotline-Agent": value}) as client:
         with pytest.raises(MCPError) as refused:
-            await client.read_resource("task://tsk_1")
-        # Only task:// reads the caller: the skill is anyone's.
+            await client.read_resource("a2a://tasks/tsk_1")
+        # Only a2a:// reads the caller: the skill is anyone's.
         skill = await client.read_resource("skill://hotline/hotline/SKILL.md")
     error = refused.value.error
     assert (error.code, error.message) == (INVALID_REQUEST, BAD_AGENT)
@@ -409,21 +490,20 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
     assert "context_id" in skill[0].text
 
 
-async def test_task_resource_is_not_found_for_another_caller(app) -> None:
+async def test_a_task_read_is_the_plain_miss_for_another_caller(app) -> None:
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
-    uri = f"task://{task_id}"
+    uri = f"a2a://tasks/{task_id}"
     async with Client(app.server) as client:
         with pytest.raises(MCPError) as missing:
             await client.read_resource(uri)
     error = missing.value.error
-    assert (error.code, error.message, error.data) == (
+    assert (error.code, error.message) == (
         INVALID_PARAMS,
-        f"Task '{task_id}' not found.",
-        {"uri": uri},
+        f"Resource not found: {uri!r}",
     )
 
 
@@ -434,7 +514,7 @@ async def test_the_hotline_skill_is_served(mcp) -> None:
     async with Client(mcp.server) as client:
         text = (await client.read_resource("skill://hotline/hotline/SKILL.md"))[0].text
     assert text.startswith("---\nname: hotline\n")
-    for named in ("context_id", "decision", "get_task"):
+    for named in ("context_id", "decision", "a2a://agents", "a2a://tasks/"):
         assert named in text
 
 
@@ -445,17 +525,17 @@ async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
         resources = [str(r.uri) for r in await client.list_resources()]
         templates = [t.uri_template for t in await client.list_resource_templates()]
     assert not [uri for uri in (*resources, *templates) if uri.startswith("agent://")]
-    assert "task://{task_id}" in templates
+    assert "a2a://tasks/{task_id}{?wait}" in templates
+    assert not [uri for uri in templates if uri.startswith("task://")]
     assert [p.namespace for p in mcp.plugins] == ["hotline"]
 
 
-# check_inbox (MBR-7): the member's headers, never its arguments.
+# A member (MBR-7): its headers, never its arguments. Its mail is a2a://inbox
+# (tests/test_inbox.py).
 
 KEY_HEADER = "Hotline-Member-Key"
 TOKEN_HEADER = "Hotline-Member-Token"
-NAMES_BOTH = (
-    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
-)
+NEXT = "a2a://inbox/_next"
 
 
 async def joined_member(mcp: QuickMCP) -> Any:
@@ -468,67 +548,108 @@ async def joined_member(mcp: QuickMCP) -> Any:
     )
 
 
-async def test_check_inbox_is_listed_only_with_the_key_header(mcp) -> None:
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        assert await listed(client) == ["check_inbox", "list_agents", "send_message"]
-    async with over_http(mcp, {TOKEN_HEADER: "tok"}) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
-    async with over_http(mcp) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
-    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "off"}) as client:
-        assert await listed(client) == []
-    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "agents"}) as c:
-        assert "check_inbox" in await listed(c)
-
-
-async def test_the_key_in_the_query_lists_nothing(mcp) -> None:
-    """Only a header carries a member's key: a URL ends up in logs."""
-    async with over_http(mcp) as client:
-        client.transport.url = "http://test/mcp?member_key=mbr_1"
-        assert "check_inbox" not in await listed(client)
+async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
+    """kubed-mcp 0.12 names the client from ?client= (its DLV-15 vscode row)."""
+    async with over_http(mcp) as plain:
+        assert "read_resource" not in await listed(plain)
+    async with over_http(mcp, url="http://test/mcp?client=vscode") as vscode:
+        assert {"list_resources", "read_resource"} <= set(await listed(vscode))
 
 
 async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        tools = {t.name: t for t in await client.list_tools()}
-    schema = tools["check_inbox"].input_schema
-    assert sorted(schema["properties"]) == ["count", "wait_seconds"]
-    assert "token" not in json.dumps([t.input_schema for t in tools.values()]).lower()
+    async with over_http(mcp, {KEY_HEADER: "mbr_1"}, url=VSCODE) as client:
+        tools = await client.list_tools()
+    schemas = json.dumps([t.input_schema for t in tools]).lower()
+    assert "token" not in schemas and "member" not in schemas
 
 
-async def test_check_inbox_takes_and_acks_in_one_call(mcp) -> None:
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await sender.call_tool(
-            "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
-        )
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            first = await client.call_tool("check_inbox", {})
-            second = await client.call_tool("check_inbox", {})
-    [got] = first.structured_content["messages"]
-    assert (got["from"], got["text"]) == (ANONYMOUS, "hi")
-    assert second.structured_content == {"messages": []}
-
-
-async def test_check_inbox_without_the_headers_names_them(mcp) -> None:
-    async with over_http(mcp) as client:
-        with pytest.raises(ToolError) as refused:
-            await client.call_tool("check_inbox", {})
-    assert str(refused.value) == NAMES_BOTH
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        with pytest.raises(ToolError) as half:
-            await client.call_tool("check_inbox", {})
-    assert str(half.value) == NAMES_BOTH
-
-
-async def test_check_inbox_with_a_wrong_token_is_the_take_routes_refusal(mcp) -> None:
+async def test_check_inbox_is_gone(mcp) -> None:
+    """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a member's
+    call of it is FastMCP's unknown tool, or in the agents mode the unknown agent."""
     member = await joined_member(mcp)
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "badtoken"}
-    async with over_http(mcp, headers) as client:
-        with pytest.raises(ToolError) as refused:
+    creds = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+    async with over_http(mcp, creds) as client:
+        shown = await listed(client)
+        with pytest.raises(ToolError) as unknown:
             await client.call_tool("check_inbox", {})
-    assert str(refused.value) == "the member token is missing, wrong or superseded"
+    async with over_http(mcp, {**creds, "Hotline-Tools": "agents"}, url=VSCODE) as c:
+        agents = await listed(c)
+        with pytest.raises(ToolError) as no_agent:
+            await c.call_tool("check_inbox", {})
+    assert shown == ["send_message"]
+    assert "check_inbox" not in agents and "read_resource" in agents
+    assert str(unknown.value) == "Unknown tool: 'check_inbox'"
+    assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
+
+
+async def test_no_text_names_check_inbox(mcp) -> None:
+    """MCP-20, MCP-21: a member is told to read a2a://inbox/_next, in both sending
+    modes; without the key header the directory mode keeps its answer line and the
+    agents mode has none. No text names check_inbox."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    send = await mcp.get_tool("send_message")
+    member = {KEY_HEADER: "mbr_1"}
+    told: dict[str, str | None] = {}
+    for mode in ("directory", "agents", "off"):
+        for who, headers in (("member", member), ("caller", {})):
+            async with over_http(mcp, {"Hotline-Tools": mode, **headers}) as client:
+                told[f"{mode} {who}"] = client.instructions
+    texts = {
+        **{name: text or "" for name, text in told.items()},
+        "skill": skill,
+        "send_message": send.description or "",
+        "fields": json.dumps(send.parameters),
+    }
+    for name, text in texts.items():
+        assert "check_inbox" not in text, name
+    for mode in ("directory", "agents"):
+        assert "a2a://inbox/_next" in texts[f"{mode} member"], mode
+        assert "a2a://inbox" not in texts[f"{mode} caller"], mode
+    assert "- Mail: answer a message with" in texts["directory caller"]
+    assert "Mail" not in texts["agents caller"]
+    assert texts["off member"] == texts["off caller"] == OFF
+    assert "a2a://inbox/_next" in skill and "a2a://inbox/_index.md" in skill
+    # MCP-21, MCP-33: the skill names both links a send_message result ends with.
+    flat = " ".join(skill.split())
+    assert "ends with a link to the task, `a2a://tasks/<task_id>`" in flat
+    assert "ends with a link to `a2a://inbox/_next`" in flat
+    # kubed-mcp writes no input-schema description, so the address is the tool's
+    # description's, and `to` says where a sender comes from in words (#66).
+    assert "your inbox" in json.dumps(send.parameters)
+    assert "a2a://" not in json.dumps(send.parameters)
+    assert "a2a://agents/_index.md" in (send.description or "")
+    # A member is never named (MCP-20), which leaves its Mail line the room.
+    longest = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
+    for mode, write in INSTRUCTIONS.items():
+        assert len(write(longest)) < 800, mode
+        assert len(write(longest, False, member=True)) < 800, mode
+
+
+async def test_a_member_is_told_to_read_next_until_its_message_is_null(mcp) -> None:
+    """MCP-32: ``_next`` acknowledges a message only on the read after it, so every
+    text that sends a member there says to read until ``message`` is null: that
+    read acknowledges the last message and empties the box (MAIL-8)."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+    from kubed.hotline.mcp.library import NEXT_DESCRIPTION
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    texts = {"_next": NEXT_DESCRIPTION, "skill": " ".join(skill.split())}
+    for mode in ("directory", "agents"):
+        headers = {"Hotline-Tools": mode, KEY_HEADER: "mbr_1"}
+        async with over_http(mcp, headers) as client:
+            texts[mode] = client.instructions or ""
+    for name, text in texts.items():
+        assert "until its message is null" in text, name
 
 
 def test_the_token_is_not_in_a_callers_repr() -> None:
@@ -537,70 +658,6 @@ def test_the_token_is_not_in_a_callers_repr() -> None:
     request = _request(headers={TOKEN_HEADER: "s3cret", KEY_HEADER: "mbr_1"})
     assert "s3cret" not in repr(caller_of(request))
     assert member_of(request) == ("mbr_1", "s3cret")
-
-
-async def send_hi(sender: Client) -> None:
-    await sender.call_tool(
-        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
-    )
-
-
-async def test_check_inbox_answer_validates_against_its_listed_schema(mcp) -> None:
-    import jsonschema
-
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            tool = next(t for t in await client.list_tools() if t.name == "check_inbox")
-            result = await client.call_tool("check_inbox", {})
-    schema = tool.output_schema
-    assert "from" in json.dumps(schema) and "from_" not in json.dumps(schema)
-    jsonschema.validate(result.structured_content, schema)
-
-
-async def test_a_failure_building_the_answer_leaves_the_mail_for_retake(
-    mcp, monkeypatch
-) -> None:
-    from kubed.hotline.hub import mail as mail_module
-    from kubed.hotline.mcp import tools as tools_module
-
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    real = tools_module.Taken
-    calls = []
-
-    def once(**kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("boom")
-        return real(**kwargs)
-
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            monkeypatch.setattr(tools_module, "Taken", once)
-            with pytest.raises(ToolError):
-                await client.call_tool("check_inbox", {})
-            monkeypatch.setattr(tools_module, "Taken", real)
-            again = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in again.structured_content["messages"]] == ["hi"]
-
-
-async def test_check_inbox_is_callable_by_name_in_the_agents_mode(mcp) -> None:
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {
-            KEY_HEADER: member.member_key,
-            TOKEN_HEADER: member.member_token,
-            "Hotline-Tools": "agents",
-        }
-        async with over_http(mcp, headers) as client:
-            result = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in result.structured_content["messages"]] == ["hi"]
 
 
 # Tenants (TNT-7, MCP-1): the member and the directory are the request's tenant's.
@@ -616,7 +673,7 @@ async def member_in(mcp: QuickMCP, tenant: str, name: str = "x") -> Any:
     return await members.register(tenant, Registration(namespace="ops", name=name))
 
 
-async def test_list_agents_and_check_inbox_are_in_the_callers_tenant(mcp) -> None:
+async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> None:
     from kubed.mcp.queue import Inbox
 
     from kubed.hotline.hub.member_records import box_name
@@ -630,8 +687,8 @@ async def test_list_agents_and_check_inbox_are_in_the_callers_tenant(mcp) -> Non
 
     async def agents(headers: dict[str, str]) -> list[str]:
         async with over_http(mcp, headers) as client:
-            got = await client.call_tool("list_agents", {"status": "all"})
-        return [a["name"] for a in got.structured_content["agents"]]
+            got = await client.read_resource("a2a://agents/_index.json")
+        return [row["uri"].rsplit("/", 1)[1] for row in json.loads(got[0].text)]
 
     assert "w" in await agents({TENANT: "work"})
     assert "p" not in await agents({TENANT: "work"})
@@ -639,13 +696,16 @@ async def test_list_agents_and_check_inbox_are_in_the_callers_tenant(mcp) -> Non
     assert "w" not in await agents({})
 
     creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
-    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
-        got = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in got.structured_content["messages"]] == ["hi"]
     for headers in ({**creds}, {**creds, TENANT: "personal"}):
         async with over_http(mcp, headers) as client:
-            with pytest.raises(ToolError, match="no such member"):
-                await client.call_tool("check_inbox", {})
+            with pytest.raises(MCPError) as missing:
+                await client.read_resource(NEXT)
+        assert missing.value.error.message == f"Resource not found: '{NEXT}'"
+    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+        empty = json.loads((await client.read_resource(NEXT))[0].text)
+    assert got["message"]["text"] == "hi"
+    assert empty["message"] is None
     assert await inbox.size(box_name("work", work.member_key)) == 0
 
 
@@ -653,22 +713,23 @@ async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
     work = await member_in(mcp, "work")
     creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
     # tools/call is strict: another tenant's member is refused, by the same text.
+    index = {"uri": "a2a://agents/_index.md"}
     async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
         with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("list_agents", {})
+            await client.call_tool("read_resource", index)
     async with over_http(mcp, creds) as client:
         with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("list_agents", {})
+            await client.call_tool("read_resource", index)
     # tools/list only shapes: it is simply no member there.
     async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        assert await listed(client) == ["check_inbox", "list_agents", "send_message"]
+        assert await listed(client) == ["send_message"]
     async with over_http(mcp, {**creds, TENANT: "work"}) as client:
-        await client.call_tool("list_agents", {})
+        await client.call_tool("read_resource", index)
 
 
 async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:
     async with over_http(mcp, {TENANT: "Work"}) as client:
         with pytest.raises(ToolError) as refused:
-            await client.call_tool("list_agents", {})
+            await client.call_tool("send_message", {"to": "a", "message": "hi"})
     assert str(refused.value).startswith("Hotline-Tenant must be a slug")
     assert "Work" not in str(refused.value).split("slug", 1)[1]

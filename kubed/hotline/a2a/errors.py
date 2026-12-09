@@ -62,7 +62,7 @@ WORDS = Words(
     context_id="message.contextId",
     input_id="inputId",
     decision="a decision data part",
-    list_agents="GET /agents",
+    inspect="Call GET /agents",
     page_token="pageToken",
     given="{name} '{value}'",
 )

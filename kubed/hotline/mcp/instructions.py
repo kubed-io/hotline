@@ -15,6 +15,26 @@ from ..domain import InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
 
+# The Mail line (MCP-20): a member reads its inbox's cursor; any other caller of the
+# directory mode only answers what it was sent.
+MEMBER_MAIL = (
+    "- Mail: read a2a://inbox/_next until its message is null; each read acknowledges "
+    "the one before. Answer each with send_message(to=<its from>, message=...), no "
+    "task_id.\n"
+)
+CALLER_MAIL = (
+    "- Mail: answer a message with send_message(to=<its from>, message=...), no "
+    "task_id.\n"
+)
+# Both sending modes' lines on a conversation and on a task still working.
+CONTEXT = (
+    "- context_id: pass a message's context_id to continue it; omit it to start anew.\n"
+)
+WORKING = (
+    "- A task still working: read a2a://tasks/<task_id>?wait=30, never resend; "
+    "cancel it with decision='cancel'.\n"
+)
+
 
 def _who(caller: Caller, named: bool) -> str:
     """Who the caller is, said only when nothing resolves it later: a connection with
@@ -23,43 +43,48 @@ def _who(caller: Caller, named: bool) -> str:
     return f" You are '{display(*address(caller.agent))}'." if named else ""
 
 
-def _directory(caller: Caller, named: bool = True) -> str:
+def _mail(member: bool) -> str:
+    """The Mail line: the inbox's cursor for a connection with the member key header,
+    else the directory mode's answer line."""
+    return MEMBER_MAIL if member else CALLER_MAIL
+
+
+def _directory(caller: Caller, named: bool = True, member: bool = False) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Call list_agents to see who you can reach, then "
-        "send_message(to=<namespace>/<name>, message=...): its reply comes "
-        "back in the result.\n"
-        "- context_id: pass the one a message returned to continue it; omit it to "
-        "start a new conversation.\n"
-        "- Approvals: a task in input_required waits on you. Answer it with "
-        "send_message(to, task_id, decision='approve' or 'reject').\n"
-        "- Mail: answer a message you took with send_message(to=<its from>, "
-        "message=...), with no task_id.\n"
-        "- get_task: a task still working returns its task_id. Poll "
-        "get_task(task_id, wait_seconds=...); never resend.\n"
-        "The full guide: skill://hotline/hotline/SKILL.md"
+        "Read a2a://agents/_index.md for who you can reach, then "
+        "send_message(to=<namespace>/<name>, message=...): its reply is in the "
+        "result.\n"
+        f"{CONTEXT}"
+        "- Approvals: answer a task in input_required with send_message(to, "
+        "task_id, decision='approve' or 'reject').\n"
+        f"{_mail(member)}"
+        f"{WORKING}"
+        "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _agents(caller: Caller, named: bool = True) -> str:
+def _agents(caller: Caller, named: bool = True, member: bool = False) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Each tool except get_task sends to one agent.\n"
-        "- context_id: pass the one a message returned to continue it; omit it to "
-        "start a new conversation.\n"
-        "- Approvals: a task in input_required waits on you. Answer it with the same "
-        "tool, passing task_id and decision='approve' or 'reject'.\n"
-        "- get_task: a task still working returns its task_id. Poll "
-        "get_task(task_id, wait_seconds=...); never resend.\n"
-        "The full guide: skill://hotline/hotline/SKILL.md"
+        "Each tool sends to one agent.\n"
+        f"{CONTEXT}"
+        "- Approvals: answer a task in input_required with the same tool, passing "
+        "task_id and decision='approve' or 'reject'.\n"
+        # send_message is callable by name in this mode, so a member is told of it.
+        f"{_mail(True) if member else ''}"
+        f"{WORKING}"
+        "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _off(caller: Caller, named: bool = True) -> str:
+def _off(caller: Caller, named: bool = True, member: bool = False) -> str:
     return OFF
 
 
-# The instructions for each ``Hotline-Tools`` mode, each under 800 characters.
+# The instructions for each ``Hotline-Tools`` mode, each under 800 characters as a
+# client receives them, behind a prefix of up to 16 characters (MCP-20): kubed-mcp
+# writes the prefix into each address, so each address costs that much again.
 INSTRUCTIONS: dict[str, Callable[..., str]] = {
     "directory": _directory,
     "agents": _agents,
@@ -77,5 +102,7 @@ def instructions(_delivery: Any) -> str | None:
         return None
     # No middleware hook has run in a handshake, so a member's address isn't known
     # here: a connection with a key or a token is not named, whoever it claims to be.
-    named = member_of() == (None, None)
-    return INSTRUCTIONS[caller.tools](caller, named)
+    # One with the key header is told of its inbox.
+    key, token = member_of()
+    named = (key, token) == (None, None)
+    return INSTRUCTIONS[caller.tools](caller, named, member=key is not None)

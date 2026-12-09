@@ -85,7 +85,7 @@ async def test_every_route_is_in_the_openapi_document(http) -> None:
         }
         assert "text/event-stream" in op["description"]
     card = paths["/agents/{namespace}/{name}/.well-known/agent-card.json"]["get"]
-    assert card["x-mcp-resource"] == "card://{namespace}/{name}"
+    assert card["x-mcp-resource"] == "a2a://agents/{namespace}/{name}"
 
 
 async def test_the_document_names_its_server_license_and_summary(http) -> None:

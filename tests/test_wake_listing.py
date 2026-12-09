@@ -1,18 +1,21 @@
-"""The wake in ``GET /agents`` and ``list_agents`` (MAIL-8, HTTP-2), and the card's
-``waiting`` (A2A-19), over HTTP and MCP on both engines. Mail goes in through
-``Hub.send``; the stuck timer is the fake Docket's."""
+"""The wake in ``GET /agents`` and the ``a2a://agents`` rows (MAIL-8, HTTP-2, MCP-7),
+and the card's ``waiting`` (A2A-19), over HTTP and MCP on both engines. Mail goes in
+through ``Hub.send``; the stuck timer is the fake Docket's."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
+from fastmcp import Client
 
 from kubed.hotline.domain import DEFAULT_TENANT, Registration, SendRequest
 from kubed.hotline.hub import Hub, Members, Wakes
 from tests.fakes import FakeDocket, fire_stuck
+from tests.test_library import ext_request
 
 pytestmark = pytest.mark.unit
 
@@ -73,10 +76,32 @@ async def test_agents_entries_carry_their_wake(app, web, hub) -> None:
     assert (wake["state"], wake["attempt"], wake["waiting"]) == ("pending", 1, 1)
     assert web_agents["up"]["wake"] is None
     assert web_agents["assistant"]["wake"] is None
-    result = await app.server.call_tool("list_agents", {"status": "all"})
-    over_mcp = by_name(result.structured_content)
-    assert over_mcp["sleeper"]["wake"] == wake
-    assert over_mcp["up"]["wake"] is None
+
+
+async def test_a2a_agents_rows_carry_a_members_wake(app, web, hub) -> None:
+    """A member's row says its wake in its description and carries it in ``_meta``,
+    as ``GET /agents`` shows it, through a directory read and ``_index.json``."""
+    await absent(app, hub, "sleeper")
+    members = await app.resolve(Members)
+    await members.register(DEFAULT_TENANT, Registration(namespace="ops", name="up"))
+    shown = by_name((await web.get("/agents")).json())
+    async with Client(app.server) as client:
+        read = await ext_request(client, "resources/directory/read", uri="a2a://agents")
+        index = json.loads(
+            (await client.read_resource("a2a://agents/_index.json"))[0].text
+        )
+    for rows in (read["resources"], index):
+        by_uri = {row["uri"]: row for row in rows}
+        sleeper = by_uri["a2a://agents/ops/sleeper"]
+        assert sleeper["description"].startswith("sleeper (offline, wake pending). ")
+        assert sleeper["_meta"]["io.kubed.hotline/wake"] == shown["sleeper"]["wake"]
+        up = by_uri["a2a://agents/ops/up"]
+        assert up["description"].startswith("up (online). ")
+        assert up["_meta"]["io.kubed.hotline/wake"] is None
+        assert (
+            by_uri["a2a://agents/default/assistant"]["_meta"]["io.kubed.hotline/wake"]
+            is None
+        )
 
 
 async def test_the_plain_listing_holds_no_open_box(app, web, hub) -> None:

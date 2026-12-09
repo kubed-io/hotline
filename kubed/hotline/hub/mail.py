@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -28,7 +29,7 @@ from ..domain import (
     TextPart,
     tenant_key,
 )
-from .member_records import box_name
+from .member_records import box_name, next_reader
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
@@ -42,6 +43,17 @@ RETAKE_IDLE = 30
 
 # The most one take or one ack carries.
 MAX_COUNT = 1000
+
+# The most rows the inbox folder lists (MCP-19), oldest first.
+INBOX_ROWS = 100
+
+# A box's cap: ``post`` keeps at most this many messages, so a peek of this many reads
+# a whole box, which is how ``message`` finds one by its id.
+BOX_MAX = 10_000
+
+# A message id as ``Inbox.send`` makes it, ASCII digits only; anything else names no
+# message.
+MESSAGE_ID = re.compile(r"\d{1,20}-\d{1,20}", re.ASCII)
 
 BAD_COUNT = f"count must be a whole number, from 1 to {MAX_COUNT}"
 BAD_WAIT = "wait must be a number of seconds, 0 or more"
@@ -68,6 +80,18 @@ def _is_wait(value: Any) -> bool:
 def expire_key(tenant: str, task_id: str) -> str:
     """The Docket key of a task's ``expire:`` timer, under its tenant (MAIL-16)."""
     return tenant_key(tenant, f"expire:{task_id}")
+
+
+def _wire(message_id: str, body: Any) -> dict[str, Any]:
+    """The wire message for a box entry: ``{id, from, task_id, context_id, text}``."""
+    body = body if isinstance(body, dict) else {}
+    return {
+        "id": message_id,
+        "from": body.get("from"),
+        "task_id": body.get("task_id"),
+        "context_id": body.get("context_id"),
+        "text": body.get("text", ""),
+    }
 
 
 def no_answer(agent: str) -> str:
@@ -135,6 +159,19 @@ class Mail:
         key = await self._members.key_of(tenant, namespace, name)
         return 0 if key is None else await self._inbox.size(box_name(tenant, key))
 
+    async def unread(self, tenant: str, namespace: str, name: str) -> int:
+        """The mail at the address that ``_next`` has not given yet (MCP-33): the
+        box's size less what ``next_reader`` holds, so a hook's take still counts,
+        as ``next``'s ``remaining`` counts it. A ``_next`` read now gives at most
+        this many. Reads only: an address with no key counts 0."""
+        key = await self._members.key_of(tenant, namespace, name)
+        if key is None:
+            return 0
+        box = box_name(tenant, key)
+        size = await self._inbox.size(box)
+        held = await self._inbox.pending(box, next_reader(key))
+        return max(size - len(held), 0)
+
     def _due(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
 
@@ -180,6 +217,7 @@ class Mail:
                 "from": display(*address(record.caller)),
                 "text": text,
             },
+            max_len=BOX_MAX,
             ttl=self._settings.message_ttl,
         )
 
@@ -274,14 +312,7 @@ class Mail:
 
         if isinstance(task_id, str) and is_key_safe(task_id):
             await self._records.update(tenant, task_id, start)
-        body = body if isinstance(body, dict) else {}
-        return {
-            "id": message_id,
-            "from": body.get("from"),
-            "task_id": task_id,
-            "context_id": body.get("context_id"),
-            "text": body.get("text", ""),
-        }
+        return _wire(message_id, body)
 
     async def ack(
         self, tenant: str, key: str, token: str | None, ids: list[str]
@@ -293,9 +324,83 @@ class Mail:
             InvalidRequest: an id isn't one a take returns.
         """
         await self._active(tenant, key, token)
+        return await self._ack(tenant, key, ids)
+
+    async def _ack(self, tenant: str, key: str, ids: list[str]) -> int:
+        """``ack`` for a key already proved: removes ``ids`` and clears an emptied
+        box's wake."""
         try:
             removed = await self._inbox.ack(box_name(tenant, key), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
         await self._wakes.emptied(tenant, key)
         return removed
+
+    # -- the inbox as resources (MCP-19, MCP-32, MCP-34) ------------------------
+    #
+    # The key of ``peek``, ``message`` and ``next`` is one the caller proved
+    # (``prove``, or a key ``HotlineVisibility`` bound): they check no token.
+
+    async def prove(self, tenant: str, key: str, token: str) -> None:
+        """Proves the member ``key`` and ``token`` name, as a take does: a member that
+        has left is refused.
+
+        Raises:
+            MemberNotFound, MemberForbidden: the key or the token, or the member has
+                left.
+        """
+        await self._active(tenant, key, token)
+
+    async def peek(
+        self, tenant: str, key: str, *, count: int = INBOX_ROWS
+    ) -> list[dict[str, Any]]:
+        """Up to ``count`` messages of the member's box, oldest first, each ``{id,
+        from, task_id, context_id, text}``, taken or not. Nothing is taken, acked or
+        started, and a box nobody sent to is not made."""
+        given = await self._inbox.peek(box_name(tenant, key), count)
+        return [_wire(*m) for m in given]
+
+    async def message(
+        self, tenant: str, key: str, message_id: str
+    ) -> dict[str, Any] | None:
+        """The message ``message_id`` of the member's own box, or None. An id that
+        isn't a message id is None before the store is asked. Nothing is taken."""
+        if not MESSAGE_ID.fullmatch(message_id):
+            return None
+        for found in await self._inbox.peek(box_name(tenant, key), BOX_MAX):
+            if found[0] == message_id:
+                return _wire(*found)
+        return None
+
+    async def next(self, tenant: str, key: str) -> tuple[dict[str, Any] | None, int]:
+        """The ``a2a://inbox/_next`` cursor (MCP-32): acks what the last ``_next``
+        gave (its own reader, ``next_reader``, never a hook's take), then gives the
+        next message, an idle one first, and starts its task as a take does. Returns
+        the message, or None, and how many the box holds besides it.
+
+        Nothing after the take fails the read: a read that failed would leave the
+        message under ``next_reader`` for the retry to acknowledge, unseen. So the
+        size is read before the take, and a task that doesn't start is logged by
+        type and the message delivered all the same, as a take delivers it."""
+        box = box_name(tenant, key)
+        reader = next_reader(key)
+        held = await self._inbox.pending(box, reader)
+        if held:
+            await self._ack(tenant, key, held)
+        size = await self._inbox.size(box)
+        given = await self._inbox.retake(box, reader=reader, idle=RETAKE_IDLE, count=1)
+        if not given:
+            given = await self._inbox.take(box, reader=reader, count=1, wait=0)
+        if not given:
+            return None, size
+        try:
+            message = await self._start(tenant, key, *given[0])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the message is delivered anyway
+            log.warning(
+                "an a2a://inbox/_next read didn't start its task (%s)",
+                type(exc).__name__,
+            )
+            message = _wire(*given[0])
+        return message, max(size - 1, 0)

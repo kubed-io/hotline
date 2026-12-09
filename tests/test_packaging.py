@@ -12,6 +12,7 @@ import zipfile
 import pytest
 import yaml
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 
 pytestmark = pytest.mark.unit
 
@@ -133,7 +134,7 @@ def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
 
 def test_requirements_script_keeps_the_base_extras() -> None:
     deps = requirements.runtime(requirements.read(PYPROJECT), [])
-    assert "kubed-mcp[tasks,store]>=0.11,<0.12" in deps
+    assert "kubed-mcp[tasks,store]>=0.12.0,<0.13" in deps
 
 
 def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
@@ -142,6 +143,19 @@ def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
     extra = _named(project["optional-dependencies"]["telemetry"], "kubed-mcp")
     assert "telemetry" in extra.extras
     assert extra.specifier == base.specifier
+    assert extra.url == base.url
+
+
+def test_kubed_mcp_comes_from_the_index() -> None:
+    """PyPI refuses a distribution whose metadata names a direct reference."""
+    project = _project()
+    for deps in (
+        project["dependencies"],
+        project["optional-dependencies"]["telemetry"],
+    ):
+        kubed = _named(deps, "kubed-mcp")
+        assert kubed.url is None
+        assert kubed.specifier == SpecifierSet(">=0.12.0,<0.13")
 
 
 def test_direct_imports_are_declared() -> None:

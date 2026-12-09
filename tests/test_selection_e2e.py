@@ -1,11 +1,12 @@
 """The selection through MCP, end to end (MCP-23 to MCP-27): the agents mode's tools,
-``list_agents``, the ghost text, ``card://`` and the refusals, over in-process HTTP
+``a2a://agents``, the ghost text, the ``a2a://`` cards and the refusals, over in-process HTTP
 with the real lifespan and Docket worker. The module takes ``engine``, so it runs on
 the memory engine and, with a Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -67,8 +68,8 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     headers = {MODE: "agents", AGENTS: "*/cluster-*,label:team=party"}
     async with over_http(app, headers, mode="legacy") as client:
         names = [tool.name for tool in await client.list_tools()]
-    # Newest first; the configured agents are not selected; then get_task.
-    assert names == ["cluster-16", "p", "cluster-15", "get_task"]
+    # Newest first; the configured agents are not selected.
+    assert names == ["cluster-16", "p", "cluster-15"]
 
 
 async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
@@ -78,18 +79,18 @@ async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
         every = [tool.name for tool in await client.list_tools()]
     # R1: no selection keeps the configured agents; any item, even */*, reaches members.
-    assert none == ["assistant", "reviewer", "get_task"]
-    assert every == ["assistant", "reviewer", "cluster-15", "get_task"]
+    assert none == ["assistant", "reviewer"]
+    assert every == ["assistant", "reviewer", "cluster-15"]
 
 
-async def test_list_agents_is_the_selection(app) -> None:
+async def test_a2a_agents_is_the_selection(app) -> None:
     await join(app, "ops", "x")
     await join(app, "ops", "p", team="party")
     url = "http://test/mcp?agents=assistant&agents=label:team=party"
     async with over_http(app, url=url, mode="legacy") as client:
-        result = await client.call_tool("list_agents", {"status": "all"})
-    names = [a["name"] for a in result.structured_content["agents"]]
-    assert sorted(names) == ["assistant", "p"]
+        result = await client.read_resource("a2a://agents/_index.json")
+    names = [row["name"] for row in json.loads(result[0].text)]
+    assert sorted(names) == ["assistant", "ops/p"]
 
 
 async def test_a_member_tool_sends_mail(app) -> None:
@@ -121,23 +122,27 @@ async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
     headers = {MODE: "agents", AGENTS: "*/cluster-*"}
     async with over_http(app, headers, mode="legacy") as client:
         tools = [
-            (await refusal(client, name, {"message": "hi"})).replace(name, "<tool>")
+            (await refusal(client, name, {"message": "hi"})).replace(
+                f"'{name}'", "'<tool>'"
+            )
             for name in ("x", "ghost")
         ]
     assert tools[0] == tools[1]
     assert "cluster/cluster-15" in tools[0]
 
 
-async def test_a_card_outside_the_selection_is_unknown(app) -> None:
+async def test_a_card_outside_the_selection_is_the_plain_miss(app) -> None:
     await join(app, "ops", "x")
     await join(app, "cluster", "cluster-15")
     async with over_http(app, {AGENTS: "*/cluster-*"}, mode="legacy") as client:
         texts = []
         for name in ("x", "ghost"):
-            with pytest.raises(Exception) as unknown:
-                await client.read_resource(f"card://ops/{name}")
+            uri = f"a2a://agents/ops/{name}"
+            with pytest.raises(MCPError) as unknown:
+                await client.read_resource(uri)
+            assert unknown.value.error.message == f"Resource not found: '{uri}'"
             texts.append(str(unknown.value).replace(name, "<name>"))
-        card = await client.read_resource("card://cluster/cluster-15")
+        card = await client.read_resource("a2a://agents/cluster/cluster-15")
     assert texts[0] == texts[1]
     assert "cluster-15" in card[0].text
 
@@ -150,9 +155,9 @@ async def test_a_bad_item_is_invalid_params_on_every_request(app, mode: str) -> 
         with pytest.raises(MCPError) as listing:
             await client.list_tools()
         with pytest.raises(MCPError) as called:
-            await client.call_tool("list_agents", {})
+            await client.call_tool("send_message", {"to": "a", "message": "hi"})
         with pytest.raises(MCPError) as read:
-            await client.read_resource("task://tsk_1")
+            await client.read_resource("a2a://tasks/tsk_1")
     for refused in (listing, called, read):
         assert (refused.value.error.code, refused.value.error.message) == (
             INVALID_PARAMS,
@@ -206,9 +211,9 @@ async def test_a_selection_follows_a_new_name(app) -> None:
         await members.leave(DEFAULT_TENANT, old.member_key, old.member_token)
         await join(app, "cluster", "cluster-16")
         after = [tool.name for tool in await client.list_tools()]
-    assert before == ["cluster-15", "get_task"]
+    assert before == ["cluster-15"]
     # The left member's record lives, so it stays selected (MCP-23).
-    assert after == ["cluster-16", "cluster-15", "get_task"]
+    assert after == ["cluster-16", "cluster-15"]
 
 
 async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
@@ -220,8 +225,8 @@ async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
         # The exact item still names the configured agent (offline here), never
         # MCP-24's stale tool.
         text = await refusal(client, "reviewer", {"message": "hi"})
-    assert before == ["reviewer", "get_task"]
-    assert after == ["reviewer", "ops__reviewer", "get_task"]
+    assert before == ["reviewer"]
+    assert after == ["reviewer", "ops__reviewer"]
     assert text == "Agent 'reviewer' is currently offline."
 
 
@@ -231,10 +236,10 @@ async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
     url = "http://test/mcp?agents=label:team=%E2%82%AC"
     async with over_http(app, {MODE: "agents"}, url=url, mode="legacy") as client:
         names = [tool.name for tool in await client.list_tools()]
-        listed = await client.call_tool("list_agents", {"status": "all"})
+        listed = await client.read_resource("a2a://agents/_index.json")
         sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
-    assert names == ["euro", "get_task"]
-    assert [a["name"] for a in listed.structured_content["agents"]] == ["euro"]
+    assert names == ["euro"]
+    assert [row["name"] for row in json.loads(listed[0].text)] == ["ops/euro"]
     assert sent.structured_content["agent"] == "ops/euro"
     # Path A: the worker rebuilds the selection from the carry.
     async with over_http(app, {MODE: "agents"}, url=url) as client:

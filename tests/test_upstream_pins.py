@@ -1,4 +1,4 @@
-"""Pins on kubed-mcp 0.11 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
+"""Pins on kubed-mcp 0.12 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
 and the MCP surface rely on, what agent tools need, what the A2A surface needs
 from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
 plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
@@ -39,7 +39,6 @@ from kubed.mcp import (
     Context,
     Inject,
     Middleware,
-    NotFoundError,
     QuickMCP,
     ToolError,
     ToolResult,
@@ -69,7 +68,7 @@ from kubed.hotline.a2a import wire
 from kubed.hotline.hub import Hub
 from kubed.hotline.main import build, components, create_app
 from kubed.hotline.names import SERVER_NAME
-from tests.conftest import REDIS_HOST
+from tests.conftest import AGENTS, BACKENDS, REDIS_HOST
 from tests.streaming_asgi import StreamingASGITransport
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -498,52 +497,73 @@ def test_add_plugin_is_refused_beside_hotlines_agent_resource(tmp_path: Path) ->
         served.resource("agent://{name}")(lambda name: name)
 
 
-async def test_a_resource_keeps_its_not_found_text_only_as_an_mcp_error() -> None:
-    """The resource not-found error: ``MCPError(INVALID_PARAMS, text, data={"uri":
-    uri})`` reaches the client as it is; ``NotFoundError`` is rewrapped as an internal
-    error ("task://")."""
+async def test_a_library_miss_is_resource_not_found_with_its_reason() -> None:
+    """A hook's ``NotFound()`` is FastMCP's own miss: ``INVALID_PARAMS``,
+    "Resource not found: '<uri>'" and ``data={"uri": <uri>}``; ``NotFound(text)``
+    adds ": <text>" (``answered``, MCP-19's misses)."""
+    from kubed.mcp.resources import Library, NotFound, item
+
+    class Pin(Library):
+        """Pins."""
+
+        scheme = "pin-lib"
+
+        @item("plain/{x}", description="A plain miss.")
+        async def plain(self, caller: Any, x: str) -> str:
+            raise NotFound()
+
+        @item("said/{x}", description="A miss with its reason.")
+        async def said(self, caller: Any, x: str) -> str:
+            raise NotFound("why")
+
     mcp = create_app()
-
-    @mcp.resource("pin-mcp://{task_id}")
-    async def by_mcp_error(task_id: str) -> str:
-        uri = f"pin-mcp://{task_id}"
-        raise MCPError(
-            INVALID_PARAMS, f"Task '{task_id}' not found.", data={"uri": uri}
-        )
-
-    @mcp.resource("pin-nf://{task_id}")
-    async def by_not_found(task_id: str) -> str:
-        raise NotFoundError(f"Task '{task_id}' not found.")
-
+    mcp.add_library(Pin())
     async with Client(mcp.server) as client:
-        with pytest.raises(MCPError) as kept:
-            await client.read_resource("pin-mcp://tsk_1")
-        with pytest.raises(MCPError) as wrapped:
-            await client.read_resource("pin-nf://tsk_1")
-
-    error = kept.value.error
+        with pytest.raises(MCPError) as plain:
+            await client.read_resource("pin-lib://plain/a")
+        with pytest.raises(MCPError) as said:
+            await client.read_resource("pin-lib://said/a")
+    error = plain.value.error
     assert (error.code, error.message, error.data) == (
         INVALID_PARAMS,
-        "Task 'tsk_1' not found.",
-        {"uri": "pin-mcp://tsk_1"},
+        "Resource not found: 'pin-lib://plain/a'",
+        {"uri": "pin-lib://plain/a"},
     )
-    assert wrapped.value.error.code == types.INTERNAL_ERROR
-    assert wrapped.value.error.message.startswith("Error reading resource")
+    assert said.value.error.message == "Resource not found: 'pin-lib://said/a': why"
 
 
-async def test_an_unknown_uri_is_resource_not_found() -> None:
-    """FastMCP's own not-found: ``INVALID_PARAMS``, "Resource not found: '<uri>'" and
-    ``data={"uri": <uri>}`` ("task://")."""
-    async with Client(create_app().server) as client:
-        with pytest.raises(MCPError) as missing:
-            await client.read_resource("nothing://here")
+async def test_a_waits_hooks_awaitable_ends_the_read() -> None:
+    """RES-16: the awaitable an ``async`` waits hook returns ends a ``?wait=`` read
+    when it ends, so ``a2a://tasks/``' wait is capped by ``hub.max_wait`` where it
+    is made, and a ``wait_cap`` of 1e12 never binds (Found 5, 6). A hook's None
+    reads at once."""
+    from kubed.mcp.resources import Library, item
 
-    error = missing.value.error
-    assert (error.code, error.message, error.data) == (
-        INVALID_PARAMS,
-        "Resource not found: 'nothing://here'",
-        {"uri": "nothing://here"},
-    )
+    class Pin(Library):
+        """Pins."""
+
+        scheme = "pin-wait"
+        wait_cap = 1e12
+
+        @item("x/{n}", description="Waits n tenths of a second.", waits="changes")
+        async def x(self, caller: Any, n: str) -> str:
+            return n
+
+        async def changes(self, caller: Any, n: str) -> Any:
+            return asyncio.sleep(int(n) / 10) if int(n) else None
+
+    mcp = create_app()
+    mcp.add_library(Pin())
+    loop = asyncio.get_running_loop()
+    async with Client(mcp.server) as client:
+        started = loop.time()
+        await client.read_resource("pin-wait://x/3?wait=10")
+        waited = loop.time() - started
+        started = loop.time()
+        await client.read_resource("pin-wait://x/0?wait=10")
+        at_once = loop.time() - started
+    assert 0.25 <= waited < 2
+    assert at_once < 0.25
 
 
 # What agent tools need (#33's "Task 1 findings").
@@ -651,7 +671,7 @@ class _Lookup(Middleware):
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
         self.calls += 1
         server = context.fastmcp_context.fastmcp
-        for name in ("target", "alias", "get_task"):
+        for name in ("target", "alias", "send_message"):
             self.found[name] = await server.get_tool(name) is not None
         return await call_next(context)
 
@@ -669,7 +689,7 @@ async def test_a_middleware_finds_a_registered_tool_by_name() -> None:
         await client.call_tool("target", {"to": "a", "message": "hi"})
     direct = await mcp.server.call_tool("target", {"to": "a", "message": "hi"})
 
-    assert lookup.found == {"target": True, "alias": False, "get_task": True}
+    assert lookup.found == {"target": True, "alias": False, "send_message": True}
     # One call each, the lookups included: get_tool reran no on_call_tool.
     assert lookup.calls == 2
     assert direct.structured_content == {"result": "a:hi"}
@@ -900,8 +920,8 @@ async def test_responses_documents_a_json_rpc_400() -> None:
 
 async def test_a_resource_template_segment_matches_no_slash() -> None:
     """A template's ``{namespace}`` matches no ``/``: ``pin://a/b/c`` against
-    ``pin://{namespace}/{name}`` is FastMCP's not-found, -32602 (ruling 6:
-    ``card://a/b/c``)."""
+    ``pin://{namespace}/{name}`` is FastMCP's not-found, -32602 (ruling 6: a
+    multi-slash address names no agent)."""
     mcp = create_app()
 
     @mcp.resource("pin://{namespace}/{name}")
@@ -922,27 +942,162 @@ async def test_a_resource_template_segment_matches_no_slash() -> None:
     )
 
 
-async def test_card_scheme_registers_beside_the_plugin() -> None:
-    """``card://`` isn't one of PLUG-72's reserved schemes: ``create_app()`` carries
-    the ``hotline`` plugin, so ``agent://`` is refused, and ``card://{namespace}/{name}``
-    registers, is listed and reads (MCP-19)."""
+def test_a2a_is_no_reserved_scheme() -> None:
+    """Hotline's library takes ``a2a://`` (MCP-19): kubed-mcp reserves the plugins'
+    schemes and MCP Apps' ``ui://``, not it."""
+    from kubed.mcp.resources import RESERVED_SCHEMES
+
+    assert "a2a" not in RESERVED_SCHEMES
+
+
+async def test_a2a_registers_beside_the_plugin() -> None:
+    """``create_app()`` carries the ``hotline`` plugin, so ``agent://`` is refused
+    (PLUG-72), and the ``a2a://`` library is listed beside it."""
     mcp = create_app()
     with pytest.raises(ValueError, match="reserved for the plugins"):
         mcp.resource("agent://{name}")(lambda name: name)
-
-    @mcp.resource(
-        "card://{namespace}/{name}", name="card", mime_type="application/json"
-    )
-    def card(namespace: str, name: str) -> dict[str, Any]:
-        return {"name": f"{namespace}/{name}"}
-
     async with Client(mcp.server) as client:
-        templates = await client.list_resource_templates()
-        read = (await client.read_resource("card://default/echo"))[0]
+        templates = {t.uri_template for t in await client.list_resource_templates()}
+    assert "a2a://agents/{namespace}/{name}" in templates
 
-    listed = {t.uri_template: t for t in templates}
-    assert listed["card://{namespace}/{name}"].mime_type == "application/json"
-    assert read.text == '{"name": "default/echo"}'
+
+async def test_a_folder_address_with_a_query_is_a_miss() -> None:
+    """RES-25: a library address takes no query, so ``a2a://agents`` has no filters
+    (MCP-7)."""
+    uri = "a2a://agents?status=all"
+    async with Client(create_app().server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(uri)
+    assert missing.value.error.message == (
+        f"Resource not found: '{uri}': a library address takes no query"
+    )
+
+
+def test_a_special_takes_no_waits() -> None:
+    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/_next`` answers at once
+    (#65's Decided 5). Delete this pin, and the next, when kubed-mcp adds waits to a
+    special."""
+    from kubed.mcp.resources import special
+
+    with pytest.raises(TypeError, match="waits"):
+        special("x/_y", waits="hook")  # type: ignore[call-arg]
+
+
+async def test_an_unlisted_special_with_a_wait_is_a_miss() -> None:
+    """RES-25: ``?wait=`` on an unlisted special is a library address with a query,
+    a miss that runs no hook."""
+    from kubed.mcp.resources import Library, special
+
+    ran: list[str] = []
+
+    class Pin(Library):
+        """Pins."""
+
+        scheme = "pin-special"
+
+        @special("box/_next", listed=False, description="An unlisted special.")
+        async def next_one(self, caller: Any) -> str:
+            ran.append("next")
+            return "next"
+
+    mcp = create_app()
+    mcp.add_library(Pin())
+    uri = "pin-special://box/_next?wait=5"
+    async with Client(mcp.server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(uri)
+        read = await client.read_resource("pin-special://box/_next")
+    assert missing.value.error.message == (
+        f"Resource not found: '{uri}': a library address takes no query"
+    )
+    assert ran == ["next"] and read[0].text == "next"
+
+
+async def test_a_completion_runs_the_collection_hook_without_read_middleware() -> None:
+    """kubed-io/quick-mcp#202: ``completion/complete`` runs ``a2a://agents``' hook
+    and no ``on_read_resource``, so Hotline's hooks apply the tenant and the selection
+    themselves (MCP-23). Delete this pin when #202 lands."""
+    seen: list[str] = []
+
+    class Spy(Middleware):
+        async def on_read_resource(self, context: Any, call_next: Any) -> Any:
+            seen.append(str(context.message.uri))
+            return await call_next(context)
+
+    mcp = create_app({"backends": BACKENDS, "agents": AGENTS})
+    mcp.add_middleware(Spy())
+    async with Client(mcp.server) as client:
+        done = await client.complete(
+            {"type": "ref/resource", "uri": "a2a://agents/{namespace}/{name}"},
+            {"name": "name", "value": ""},
+            {"namespace": "default"},
+        )
+    assert list(done.values) == ["assistant", "reviewer"]
+    assert seen == []
+
+
+# What Hotline writes the gateway prefix around (#66's Found 4, 5 and 7). Each tool
+# names an a2a:// address, a scheme the server serves, behind ``p+``.
+
+
+def _naming(mcp: QuickMCP) -> QuickMCP:
+    """``mcp`` with three tools that name ``a2a://x``: one returns it, one raises it,
+    and one returns it and may run as a task."""
+
+    @mcp.tool
+    async def says() -> str:
+        return "read a2a://x"
+
+    @mcp.tool
+    async def refuses() -> str:
+        raise ToolError("read a2a://x")
+
+    @mcp.tool(task=TaskConfig(mode="optional"))
+    async def tasked() -> str:
+        return "read a2a://x"
+
+    return mcp
+
+
+async def test_a_tool_error_s_text_is_not_written() -> None:
+    """kubed-io/quick-mcp#204: a ``ToolError``'s text reaches the client unwritten,
+    while a result's text is written, so ``refusals()`` writes its own (MCP-22).
+    Delete this pin when #204 lands; Hotline's write is then a no-op."""
+    from tests.test_visibility import over_http
+
+    mcp = _naming(create_app())
+    async with over_http(mcp, {"Hotline-Resource-Prefix": "p+"}) as client:
+        said = await client.call_tool("says", {})
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("refuses", {})
+    assert said.content[0].text == "read p+a2a://x"
+    assert str(refused.value) == "read a2a://x"
+
+
+async def test_a_task_run_result_is_not_written() -> None:
+    """RES-14: a result run as an MCP task reaches the client unwritten, so Hotline
+    writes a path A result itself (#66's Found 4)."""
+    from tests.test_visibility import over_http
+
+    mcp = _naming(create_app())
+    async with over_http(mcp, {"Hotline-Resource-Prefix": "p+"}) as client:
+        task = await call_tool_task(client, "tasked", {})
+        result = await asyncio.wait_for(task.result(), 5)
+    assert result.content[0].text == "read a2a://x"
+
+
+async def test_a_plugin_named_as_the_target_is_not_written() -> None:
+    """kubed-io/quick-mcp#205 (#66's Found 7): behind a target named ``hotline``,
+    the skill's address stays plain in the instructions, and a read of it misses,
+    so tests go behind ``hl+``. Delete this pin when #205 lands."""
+    from tests.test_visibility import over_http
+
+    headers = {"Hotline-Resource-Prefix": "hotline+"}
+    async with over_http(create_app(), headers) as client:
+        told = client.instructions or ""
+        with pytest.raises(MCPError):
+            await client.read_resource("skill://hotline/hotline/SKILL.md")
+    assert told.endswith("skill://hotline/hotline/SKILL.md")
 
 
 async def test_a_route_streams_chunk_by_chunk() -> None:

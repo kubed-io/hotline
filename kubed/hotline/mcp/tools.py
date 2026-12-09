@@ -1,5 +1,7 @@
-"""The four tools. Each is its arguments, a call on the hub, and a view of the
-answer: no rule lives here.
+"""The tool: ``send_message``. It is its arguments, a call on the hub, and a view of
+the answer: no rule lives here. The agents are read at ``a2a://agents``, a task at
+``a2a://tasks/{task_id}`` and a member's mail at ``a2a://inbox`` (``library.py``); a
+task is cancelled with ``send_message(..., decision="cancel")``.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
 ``send_message``, which reads ``caller_of()`` in its body because, as an MCP task, its
@@ -14,6 +16,11 @@ changed here changes ``tools/list``, the wiki's Tools page and nothing else.
 execution is the turn's runner: it accepts and runs the turn inline, and queues
 nothing (path A, QUE-10). Called plainly, it accepts, queues the turn on Docket and
 waits up to ``wait_seconds`` (path B).
+
+Either way its result is the ``TaskView`` JSON, then the links to what to read next
+(``hints.py``, MCP-33); ``structuredContent`` is the view alone. ``deliver`` and
+``cancel_task`` return the view, so an agent tool, rewritten to ``send_message``,
+ends the same way.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ from __future__ import annotations
 import logging
 import traceback
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -33,21 +40,20 @@ from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of, carried_task, member_of
+from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
 from ..domain import (
-    Decision,
     HotlineError,
     SendRequest,
-    Taken,
     TaskRecord,
     TaskState,
     WatchStopped,
     new_id,
 )
-from ..hub import Hub, Mail
+from ..hub import Hub
 from ..hub.hub import MCP_RUNNER, message_id_for
-from ..views import AgentList, AgentView, TaskView
+from ..views import TaskView
+from . import hints
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -64,49 +70,29 @@ BEAT_EVERY = 5.0
 STORE_BUSY = "Hotline's store is busy; try again."
 STORE_DOWN = "Hotline's store can't be reached; try again."
 FAILED = "Hotline couldn't take the call ({type}); try again."
-POLL_BUSY = "Hotline's store is busy; poll get_task(task_id='{task_id}')."
-POLL_DOWN = "Hotline's store can't be reached; poll get_task(task_id='{task_id}')."
-POLL_FAILED = (
-    "Hotline couldn't finish the call ({type}); poll get_task(task_id='{task_id}')."
-)
+POLL_BUSY = "Hotline's store is busy; read a2a://tasks/{task_id}."
+POLL_DOWN = "Hotline's store can't be reached; read a2a://tasks/{task_id}."
+POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task_id}."
 
-# MCP-13: a path B send that took longer than the wait.
-STILL_WORKING = (
-    "Still working; call get_task(task_id='{task_id}') to poll for completion."
-)
+# MCP-13: a send that took longer than the wait. A template: ``_answer`` writes it in
+# the request's prefix (GW-11), as kubed-mcp writes no path A result.
+STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
-    "list_agents": ToolAnnotations(
-        read_only_hint=True,
-        destructive_hint=False,
-        idempotent_hint=True,
-        open_world_hint=False,
-    ),
     "send_message": ToolAnnotations(
         read_only_hint=False,
         destructive_hint=False,
         idempotent_hint=False,
         open_world_hint=True,
     ),
-    "get_task": ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=True,
-        open_world_hint=False,
-    ),
-    "check_inbox": ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=False,
-        open_world_hint=False,
-    ),
 }
 
-# MBR-7: the refusal of a call that carries no member headers.
-NEEDS_MEMBER = (
-    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
-)
+# MCP-8: a decision, or a cancel (a controller ruling of 2026-12-09). A2A cancels with
+# its own CancelTask, so ``domain.Decision`` stays approve | reject.
+Answer = Literal["approve", "reject", "cancel"]
+CANCEL_NEEDS_TASK = "decision='cancel' requires task_id."
+CANCEL_ONLY = "decision='cancel' takes no message, input_id or context_id."
 
 
 @contextmanager
@@ -122,17 +108,20 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll; without one, it reads "try again". A
     ``ToolError`` raised inside, such as a nested ``refusals``', passes unchanged.
+
+    Every text it raises is written in the request's prefix (GW-11): kubed-mcp 0.12
+    writes no ``ToolError`` (quick-mcp#204), and the write is idempotent.
     """
     try:
         yield
     except HotlineError as refused:
-        raise ToolError(str(refused)) from None
+        raise _refused(str(refused)) from None
     except StoreConflict:
         log.warning("a call was refused: the store stayed busy (StoreConflict)")
         task_id = taken() if taken is not None else None
         if task_id is not None:
-            raise ToolError(POLL_BUSY.format(task_id=task_id)) from None
-        raise ToolError(STORE_BUSY) from None
+            raise _refused(POLL_BUSY.format(task_id=task_id)) from None
+        raise _refused(STORE_BUSY) from None
     except ToolError:
         raise
     except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
@@ -142,11 +131,16 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
         task_id = taken() if taken is not None else None
         if task_id is not None:
             if isinstance(failed, StoreUnavailable):
-                raise ToolError(POLL_DOWN.format(task_id=task_id)) from None
-            raise ToolError(POLL_FAILED.format(type=kind, task_id=task_id)) from None
+                raise _refused(POLL_DOWN.format(task_id=task_id)) from None
+            raise _refused(POLL_FAILED.format(type=kind, task_id=task_id)) from None
         if isinstance(failed, StoreUnavailable):
-            raise ToolError(STORE_DOWN) from None
-        raise ToolError(FAILED.format(type=kind)) from None
+            raise _refused(STORE_DOWN) from None
+        raise _refused(FAILED.format(type=kind)) from None
+
+
+def _refused(text: str) -> ToolError:
+    """The tool error ``refusals`` raises, its addresses in the request's prefix."""
+    return ToolError(hints.written(text))
 
 
 def in_task(ctx: Context) -> bool:
@@ -274,9 +268,8 @@ def _answer(record: TaskRecord, via: str) -> TaskView:
     """The view of a send's task, which names how to poll one still running."""
     view = TaskView.of(record, via=via)
     if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
-        return view.model_copy(
-            update={"status_message": STILL_WORKING.format(task_id=record.task_id)}
-        )
+        text = STILL_WORKING.format(task_id=record.task_id)
+        return view.model_copy(update={"status_message": hints.written(text)})
     return view
 
 
@@ -312,37 +305,17 @@ async def via_of(hub: Hub, caller: Caller, to: str) -> str:
     return "send_message"
 
 
-async def list_agents(
-    hub: Inject[Hub],
-    caller: Inject[Caller],
-    status: Annotated[
-        Literal["online", "busy", "offline", "all"],
-        Field(description="Which agents to list, by status."),
-    ] = "online",
-    kind: Annotated[
-        str | None,
-        Field(description="Only agents of this kind, such as openai_responses."),
-    ] = None,
-) -> AgentList:
-    """List the agents you can send a message to, each with its name, what it is for
-    and whether it is online. Pass `<namespace>/<name>` as `to` in send_message; a bare
-    name means `default/<name>`."""
-    with refusals():
-        cards = await hub.directory.cards(
-            caller.tenant, status=status, kind=kind, scope=caller.agents
-        )
-    return AgentList(agents=[AgentView.of(card) for card in cards])
-
-
 async def send_message(
     hub: Inject[Hub],
     ctx: Context,
     to: Annotated[
         str,
         Field(
-            description="The agent's address, <namespace>/<name> from list_agents (a "
-            "bare name means default/<name>), or the `from` of a message you took "
-            "with check_inbox."
+            # Named with no address: kubed-mcp writes no input-schema description
+            # behind a gateway, so the tool's description names the directory.
+            description="The agent's address, <namespace>/<name> as the directory "
+            "lists it (a bare name means default/<name>), or the `from` of a message "
+            "in your inbox."
         ),
     ],
     message: Annotated[
@@ -364,8 +337,11 @@ async def send_message(
         Field(description="The task a decision answers. Only with decision."),
     ] = None,
     decision: Annotated[
-        Decision | None,
-        Field(description="Answer a task that is waiting for approval."),
+        Answer | None,
+        Field(
+            description="approve or reject a task waiting for approval, or cancel "
+            "a task."
+        ),
     ] = None,
     input_id: Annotated[
         str | None,
@@ -382,11 +358,26 @@ async def send_message(
             "task that is still working. Defaults to the server's.",
         ),
     ] = None,
-) -> TaskView:
+) -> ToolResult:
     """Send a message to an agent and get its message, or answer an approval it asked
-    for. A send that takes longer than the wait comes back as a task still working:
-    poll it with get_task. A state of input_required lists pending_inputs to answer
-    with another send_message carrying task_id and decision."""
+    for. The agents you can reach are in a2a://agents/_index.md. A send that takes
+    longer than the wait comes back as a task still working: read
+    a2a://tasks/<task_id>?wait=30. A state of input_required lists pending_inputs to
+    answer with another send_message carrying task_id and decision;
+    decision='cancel' with task_id cancels a task. The result ends with links to
+    what to read next."""
+    if decision == "cancel":
+        # Wire checks, before the hub is asked. ``wait_seconds`` is ignored: a cancel
+        # answers at once.
+        if task_id is None:
+            raise ToolError(CANCEL_NEEDS_TASK)
+        if message is not None or input_id is not None or context_id is not None:
+            raise ToolError(CANCEL_ONLY)
+        with refusals():
+            caller = caller_of()
+            via = await via_of(hub, caller, to)
+            view = await cancel_task(hub, caller, to, task_id, via)
+        return hints.result(view, await hints.links(hub, caller, view))
     request = SendRequest(
         to=to,
         message=message,
@@ -398,84 +389,24 @@ async def send_message(
     with refusals():
         caller = caller_of()
         via = await via_of(hub, caller, to)
-        return await deliver(
+        view = await deliver(
             hub, caller, ctx, request, wait_seconds=wait_seconds, via=via
         )
+    return hints.result(view, await hints.links(hub, caller, view))
 
 
-async def get_task(
-    hub: Inject[Hub],
-    caller: Inject[Caller],
-    ctx: Context,
-    task_id: Annotated[str, Field(description="The task_id send_message returned.")],
-    wait_seconds: Annotated[
-        float,
-        Field(ge=0, description="Wait up to this long for the task to change."),
-    ] = 0,
-    cancel: Annotated[
-        bool, Field(description="Cancel the task, then return it.")
-    ] = False,
+async def cancel_task(
+    hub: Hub, caller: Caller, to: str, task_id: str, via: str
 ) -> TaskView:
-    """Read a task send_message left working, optionally waiting for it to change,
-    or cancel it."""
-    with refusals():
-        if cancel:
-            record = await hub.cancel(caller.tenant, caller.agent, task_id)
-        else:
-            record = await hub.get(caller.tenant, caller.agent, task_id)
-            if wait_seconds:
-                # After the version read here, so a change in between is not missed.
-                # The bus closing (the server stopping) leaves the task as read, as
-                # a wait that runs out does.
-                with suppress(WatchStopped):
-                    record = await hub.wait(
-                        caller.tenant,
-                        caller.agent,
-                        task_id,
-                        after=record.version,
-                        timeout=hub.clamp_wait(wait_seconds),
-                    )
-        via = await via_of(hub, caller, record.agent)
+    """Cancels the caller's task ``task_id`` of agent ``to`` (MCP-8): the task as it
+    was written cancelled. ``Hub.cancel``'s refusals (``Task '<id>' not found.`` for
+    a task that is not the caller's or not ``to``'s, or one already ended) pass to
+    ``refusals``."""
+    record = await hub.cancel(caller.tenant, caller.agent, task_id, agent=to)
     return TaskView.of(record, via=via)
 
 
-async def check_inbox(
-    mail: Inject[Mail],
-    caller: Inject[Caller],
-    count: Annotated[
-        int, Field(ge=1, le=100, description="At most this many messages.")
-    ] = 10,
-    wait_seconds: Annotated[
-        float,
-        Field(
-            ge=0,
-            description="Wait up to this long when the inbox is empty; capped by the "
-            "server.",
-        ),
-    ] = 0,
-) -> Taken:
-    """Take the messages waiting in your inbox, and acknowledge them in the same call:
-    a second call returns only newer mail. Answer a message with
-    send_message(to=<its from>, message=...); don't pass task_id. Your member key and
-    token come from the connection's headers, never from arguments."""
-    # The member's own headers, read here and handed straight to Mail: the token is in
-    # no argument, no Caller and no log (MBR-7).
-    key, token = member_of()
-    if key is None or token is None:
-        raise ToolError(NEEDS_MEMBER)
-    with refusals():
-        got = await mail.take(caller.tenant, key, token, count=count, wait=wait_seconds)
-        # By alias, as the take route answers: a message's sender is `from`. Built
-        # before the ack, so a failure here leaves the mail for a retake.
-        taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
-        if got:
-            await mail.ack(
-                caller.tenant, key, token, [message["id"] for message in got]
-            )
-    return ToolResult(structured_content=taken)  # type: ignore[return-value]
-
-
-TOOLS = (list_agents, send_message, get_task, check_inbox)
+TOOLS = (send_message,)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:
@@ -486,19 +417,13 @@ def _hub_settings(mcp: QuickMCP) -> HubSettings:
 
 def register(mcp: QuickMCP) -> None:
     """The tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
-    tasks client to poll every ``hub.poll_interval`` seconds."""
+    tasks client to poll every ``hub.poll_interval`` seconds. It returns a
+    ``ToolResult``, so its output schema is given: the view's (MCP-11)."""
     poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:
-        task = (
-            TaskConfig(mode="optional", poll_interval=poll)
-            if tool is send_message
-            else None
-        )
+        task = None
         extra: dict[str, Any] = {}
-        if tool is check_inbox:
-            # FastMCP derives a schema by field name (`from_`); the answer carries
-            # the alias, as the take route's does.
-            extra["output_schema"] = Taken.model_json_schema(
-                by_alias=True, mode="serialization"
-            )
+        if tool is send_message:
+            task = TaskConfig(mode="optional", poll_interval=poll)
+            extra["output_schema"] = TaskView.model_json_schema(mode="serialization")
         mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task, **extra)

@@ -11,6 +11,7 @@ it runs on the memory engine and on Redis.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 import httpx2
 import pytest
 from kubed.mcp import ToolError
+from kubed.mcp.protocol import MCPError
 from kubed.mcp.queue import Inbox
 from kubed.mcp.store import Store
 
@@ -46,6 +48,7 @@ THEIRS = {WORK: PERSONAL, PERSONAL: WORK}
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
 TOKEN = "Hotline-Member-Token"
+NEXT = "a2a://inbox/_next"
 ENDS = 5.0
 PEER_A2A = "/agents/repo/peer/a2a"
 UNKNOWN_TASK = "Task '{}' not found."
@@ -68,7 +71,6 @@ NAMES = {
     PERSONAL: {"assistant", "peer", "asker", "homeonly"},
 }
 ONLY = {WORK: "workonly", PERSONAL: "homeonly"}
-CONFIGURED = {WORK: "assistant, wk", PERSONAL: "assistant"}
 
 
 @pytest.fixture
@@ -153,10 +155,12 @@ async def keys_of(store: Store) -> set[str]:
 async def test_each_door_lists_only_its_tenants_agents(app, world, web) -> None:
     for tenant in TENANTS:
         want = NAMES[tenant]
-        # MCP list_agents, the agents mode's tools, and card://.
+        # a2a://agents, the agents mode's tools, and the cards.
         async with mcp_in(app, tenant) as client:
-            got = await client.call_tool("list_agents", {"status": "all"})
-            assert names_of(got.structured_content["agents"]) == want
+            rows = json.loads(
+                (await client.read_resource("a2a://agents/_index.json"))[0].text
+            )
+            assert {r["uri"].rsplit("/", 1)[1] for r in rows} == want
         async with mcp_in(app, tenant, **{"Hotline-Tools": "agents"}) as client:
             tools = {t.name for t in await client.list_tools()}
         assert {"assistant", "wk"} & tools == {"assistant", "wk"} & want
@@ -181,14 +185,15 @@ async def test_each_door_lists_only_its_tenants_agents(app, world, web) -> None:
                 assert tenant not in card.text and THEIRS[tenant] not in card.text
         async with mcp_in(app, tenant) as client:
             for name in ("workonly", "homeonly"):
-                reading = client.read_resource(f"card://repo/{name}")
+                uri = f"a2a://agents/repo/{name}"
+                reading = client.read_resource(uri)
                 if name in want:
                     assert name in (await reading)[0].text
                 else:
-                    with pytest.raises(Exception, match="Available agents") as lost:
+                    # Another tenant's agent is the plain miss: it names nothing.
+                    with pytest.raises(MCPError) as lost:
                         await reading
-                    shown = str(lost.value).split("Available agents: ", 1)[1]
-                    assert shown.split(".")[0] == CONFIGURED[tenant]
+                    assert lost.value.error.message == f"Resource not found: '{uri}'"
     # The A2A root card is the default agent's, and ``wk`` is in work only.
     root = "/.well-known/agent-card.json"
     work_root = await web.get(root, headers={TENANT: WORK})
@@ -318,8 +323,9 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
         PERSONAL,
         **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
     ) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("check_inbox", {})
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(NEXT)
+    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
     assert await inbox.size(box) == 1
     # Personal's own member of the same name takes nothing.
     own = await web.post(
@@ -328,7 +334,7 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
         headers={TOKEN: there.member_token, TENANT: PERSONAL},
     )
     assert own.status_code == 204
-    # In work the route, check_inbox and the ack take and remove it.
+    # In work the route and the ack take and remove it.
     got = await web.post(
         take, json={}, headers={TOKEN: peer.member_token, TENANT: WORK}
     )
@@ -351,13 +357,13 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
     assert await inbox.size(box) == 0
 
 
-async def test_check_inbox_takes_in_its_tenant(app, world, web) -> None:
+async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
     creds = {"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token}
     async with mcp_in(app, WORK, **creds) as client:
-        got = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in got.structured_content["messages"]] == ["hi"]
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+    assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
     assert await inbox.size(box_name(PERSONAL, there.member_key)) == 0
 
@@ -416,17 +422,14 @@ async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another
     task_id = await send_work(app, web, world, "mcp", WORK)
     unknown = UNKNOWN_TASK.format(task_id)
     other = {TENANT: PERSONAL, AGENT: "alice"}
+    cancel = {"to": "repo/peer", "task_id": task_id, "decision": "cancel"}
     async with mcp_in(app, PERSONAL) as client:
-        for call in (
-            client.call_tool("get_task", {"task_id": task_id}),
-            client.call_tool("get_task", {"task_id": task_id, "cancel": True}),
-        ):
-            with pytest.raises(ToolError) as refused:
-                await call
-            assert unknown in str(refused.value)
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("send_message", cancel)
+        assert unknown in str(refused.value)
         with pytest.raises(Exception, match="not found") as missed:
-            await client.read_resource(f"task://{task_id}")
-        assert unknown in str(missed.value)
+            await client.read_resource(f"a2a://tasks/{task_id}")
+        assert str(missed.value) == f"Resource not found: 'a2a://tasks/{task_id}'"
     for method, params in (
         ("GetTask", {"id": task_id}),
         ("CancelTask", {"id": task_id}),
@@ -444,9 +447,8 @@ async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another
     seen = await rpc(web, "ListTasks", {}, path=PEER_A2A, headers=mine)
     assert [t["id"] for t in seen.json()["result"]["tasks"]] == [task_id]
     async with mcp_in(app, WORK) as client:
-        got = await client.call_tool("get_task", {"task_id": task_id})
-        assert got.structured_content["state"] == "submitted"
-        assert task_id in (await client.read_resource(f"task://{task_id}"))[0].text
+        got = await client.read_resource(f"a2a://tasks/{task_id}")
+        assert json.loads(got[0].text)["state"] == "submitted"
 
 
 # Contexts (MCP-29, A2A-9).
@@ -574,8 +576,9 @@ async def test_a_member_is_unreachable_with_another_tenant(app, world, web) -> N
         PERSONAL,
         **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
     ) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("check_inbox", {})
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(NEXT)
+    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
     # Nothing changed: the member is still there, and still work's.
     still = await members.get(WORK, peer.member_key)
     assert still is not None and still.tenant == WORK
@@ -747,10 +750,10 @@ async def test_an_agent_in_one_tenant_is_unknown_at_every_door_in_the_other(
     assert docket.added == []
     # In work it is listed and sendable.
     async with mcp_in(app, WORK) as client:
-        rows = (
-            await client.call_tool("list_agents", {"status": "all"})
-        ).structured_content
-        assert "wk" in names_of(rows["agents"])
+        rows = json.loads(
+            (await client.read_resource("a2a://agents/_index.json"))[0].text
+        )
+        assert "wk" in {r["uri"].rsplit("/", 1)[1] for r in rows}
         sent = await client.call_tool(
             "send_message", {"to": "wk", "message": "x", "wait_seconds": 0}
         )

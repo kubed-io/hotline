@@ -157,8 +157,8 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
-                    listed = await client.call_tool("list_agents", {"status": "all"})
-                    resource = await client.read_resource("card://repo/peer")
+                    listed = await client.read_resource("a2a://agents/_index.json")
+                    resource = await client.read_resource("a2a://agents/repo/peer")
                 over_http = await served.http.get(
                     "/agents", params={"status": "all"}, headers={TENANT: tenant}
                 )
@@ -167,19 +167,23 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                     headers={TENANT: tenant},
                 )
                 seen[tenant] = {
-                    "mcp": listed.structured_content["agents"],
-                    "card://": json.loads(resource[0].text),
+                    "mcp": json.loads(listed[0].text),
+                    "a2a://": json.loads(resource[0].text),
                     "http": over_http.json()["agents"],
                     "card": card.json(),
                 }
     assert peers[WORK][KEY] != peers[PERSONAL][KEY]
     for tenant in TENANTS:
-        for door in ("mcp", "http"):
-            rows = seen[tenant][door]
-            assert {r["name"] for r in rows} == CONFIGURED | {"peer"}, door
-            [peer] = [r for r in rows if r["name"] == "peer"]
-            assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
-        for door in ("card", "card://"):
+        rows = seen[tenant]["http"]
+        assert {r["name"] for r in rows} == CONFIGURED | {"peer"}
+        [peer] = [r for r in rows if r["name"] == "peer"]
+        assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
+        # a2a://agents' rows: named by the address, the labels in _meta.
+        rows = seen[tenant]["mcp"]
+        assert {r["uri"].rsplit("/", 1)[1] for r in rows} == CONFIGURED | {"peer"}
+        [peer] = [r for r in rows if r["name"] == "repo/peer"]
+        assert peer["_meta"]["io.kubed.hotline/labels"] == {"home": tenant}
+        for door in ("card", "a2a://"):
             card = seen[tenant][door]
             assert [i["tenant"] for i in card["supportedInterfaces"]] == [tenant]
             assert labels_on(card) == [{"home": tenant}], door
@@ -235,14 +239,21 @@ async def test_a_task_in_a_tenant_is_unknown_in_the_other(engine) -> None:
             for task_id in (over_mcp["task_id"], "tsk_" + "0" * 32):
                 theirs = {TENANT: PERSONAL, AGENT: "alice"}
                 async with served.mcp(theirs, mode="legacy") as client:
-                    with pytest.raises(ToolError) as polled:
-                        await client.call_tool("get_task", {"task_id": task_id})
+                    with pytest.raises(ToolError) as cancelled:
+                        await client.call_tool(
+                            "send_message",
+                            {
+                                "to": "assistant",
+                                "task_id": task_id,
+                                "decision": "cancel",
+                            },
+                        )
                     with pytest.raises(Exception) as read:
-                        await client.read_resource(f"task://{task_id}")
-                texts.setdefault("get_task", []).append(
-                    str(polled.value).replace(task_id, "<id>")
+                        await client.read_resource(f"a2a://tasks/{task_id}")
+                texts.setdefault("cancel", []).append(
+                    str(cancelled.value).replace(task_id, "<id>")
                 )
-                texts.setdefault("task://", []).append(
+                texts.setdefault("a2a://tasks/", []).append(
                     str(read.value).replace(task_id, "<id>")
                 )
             replies = []
@@ -393,8 +404,8 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
             async with served.mcp({**tools, TENANT: PERSONAL}, mode="legacy") as client:
                 elsewhere = [t.name for t in await client.list_tools()]
     assert before[KEY] == after[KEY]
-    assert seen_before == (["cluster-15", "get_task"], ["cluster-15"])
-    assert seen_after == (["cluster-16", "get_task"], ["cluster-16"])
+    assert seen_before == (["cluster-15"], ["cluster-15"])
+    assert seen_after == (["cluster-16"], ["cluster-16"])
     assert first.structured_content["agent"] == "cluster/cluster-15"
     assert second["agent"] == "cluster/cluster-16"
     assert stale.startswith("Unknown agent 'cluster-15'")
@@ -404,7 +415,7 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
         ("ops/watcher", "before"),
         ("ops/watcher", "after"),
     ]
-    assert elsewhere == ["get_task"]
+    assert elsewhere == []
 
 
 async def test_a_label_group_reaches_each_other(engine) -> None:
@@ -441,8 +452,8 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
                 d_sees = sorted(t.name for t in await client.list_tools())
             refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
             ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
-    # A bound member also has check_inbox; each sees itself too.
-    assert a_sees == ["a", "b", "c", "check_inbox", "get_task"]
+    # Each sees itself too.
+    assert a_sees == ["a", "b", "c"]
     assert d_sees == a_sees
     assert a_to_b.structured_content["agent"] == "cluster/b"
     assert b_to_c.status_code == 200, b_to_c.text
