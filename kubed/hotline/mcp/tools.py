@@ -309,7 +309,8 @@ async def send_message(
     to: Annotated[
         str,
         Field(
-            description="The agent's address, <namespace>/<name> from a2a://agents "
+            description="The agent's address, <namespace>/<name> from "
+            "a2a://agents/_index.md "
             "(a bare name means default/<name>), or the `from` of a message you took "
             "with check_inbox."
         ),

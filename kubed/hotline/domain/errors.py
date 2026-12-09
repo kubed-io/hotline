@@ -39,7 +39,7 @@ MCP_WORDS = Words(
     context_id="context_id",
     input_id="input_id",
     decision="decision",
-    inspect="Read a2a://agents",
+    inspect="Read a2a://agents/_index.md",
     page_token="page_token",
     given="{name}='{value}'",
 )

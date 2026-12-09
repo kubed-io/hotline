@@ -280,7 +280,7 @@ async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
         )
     assert texts[0] == texts[1]
     assert texts[0].endswith(
-        "selection: cluster/cluster-15. Read a2a://agents to inspect."
+        "selection: cluster/cluster-15. Read a2a://agents/_index.md to inspect."
     )
     assert not sent.is_error
     assert scripted.sent == []
@@ -367,7 +367,7 @@ async def test_a_stale_agent_tool_is_unknown(app, scripted) -> None:
             await client.call_tool("b", {"message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
-        "selection: a. Read a2a://agents to inspect."
+        "selection: a. Read a2a://agents/_index.md to inspect."
     )
     assert scripted.sent == []
 

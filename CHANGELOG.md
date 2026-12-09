@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Records are kept under `t:<tenant>:` keys; nothing from before is read.
 - A connection named by `?client=vscode` gets `list_resources` and `read_resource`, as VS Code's own `clientInfo` does (kubed-mcp 0.12).
 - A client that can't read resources (`?client=vscode`, `Hotline-Resources: off`) gets `list_resources` and `read_resource` in the `agents` mode too.
+- Hotline's refusals and "still working" texts name `a2a://tasks/<id>` and `a2a://agents/_index.md` where they named `get_task` and `list_agents`.
+- A card read under a clashing `Hotline-Agents` selection is refused, as every other read is.
 
 ### Fixed
 

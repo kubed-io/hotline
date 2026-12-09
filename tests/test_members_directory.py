@@ -401,7 +401,7 @@ async def test_an_agent_outside_the_selection_reads_as_a_ghost(
         texts.append(str(refused.value).replace(asked, "<to>"))
     assert texts[0] == texts[1]
     assert texts[0].endswith(
-        "selection: cluster/cluster-15. Read a2a://agents to inspect."
+        "selection: cluster/cluster-15. Read a2a://agents/_index.md to inspect."
     )
 
 

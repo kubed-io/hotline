@@ -132,7 +132,7 @@ async def test_a_caller_outside_accepts_is_refused_as_a_ghost(hub) -> None:
     refused = await refused_text(hub, "ops/y", "guarded")
     assert refused == (
         "Unknown agent 'guarded'. Available agents: assistant. "
-        "Read a2a://agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
     assert refused == ghost_of(
         await ghost_text(hub, "ops/y", "ghost"), "ghost", "guarded"
@@ -177,7 +177,7 @@ async def test_the_listing_leaves_out_agents_that_refuse_the_caller(
     await join(members, "ops/x", accepts="*/cluster-*")
     scope = Selection.parse("*/*")
     listed = "Available agents in this session's Hotline-Agents selection: "
-    wanted = f"{listed}assistant, cluster/cluster-15. Read a2a://agents to inspect."
+    wanted = f"{listed}assistant, cluster/cluster-15. Read a2a://agents/_index.md to inspect."
     refused = await refused_text(hub, "ops/y", "ops/x", scope=scope)
     assert refused == f"Unknown agent 'ops/x'. {wanted}"
     ghost = await ghost_text(hub, "ops/y", "ops/ghost", scope=scope)
@@ -265,7 +265,7 @@ async def test_a_boxless_member_reads_as_a_ghost_for_the_caller(
         await send(hub, "ops/y", "ops/x")
     assert str(refused.value) == (
         "Unknown agent 'ops/x'. Available agents: assistant. "
-        "Read a2a://agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
 
 

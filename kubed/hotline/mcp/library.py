@@ -60,7 +60,10 @@ META = "io.kubed.hotline"
 # kubed-mcp's cut on a ``?wait=``, set so it never binds: the waits hook caps a wait
 # at ``hub.max_wait``, which kubed-mcp's per-class cap cannot carry (Decided 1).
 WAIT_CEILING = 1e12
-NO_A2A = "A2A is not served here (a2a.enabled is false); a2a://agents lists the agents."
+NO_A2A = (
+    "A2A is not served here (a2a.enabled is false); a2a://agents/_index.md lists the "
+    "agents."
+)
 
 AGENTS_DESCRIPTION = (
     "The agents you can send a message to, every status: each row's name is the "

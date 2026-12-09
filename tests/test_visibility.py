@@ -136,11 +136,11 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
     for name, text in texts.items():
         assert "list_agents" not in text, name
         assert "get_task" not in text, name
-    assert "a2a://agents" in written["directory"]
+    assert "a2a://agents/_index.md" in written["directory"]
     for mode in ("directory", "agents"):
         assert "a2a://tasks/" in written[mode], mode
         assert "decision='cancel'" in written[mode], mode
-    assert "a2a://agents" in skill and "a2a://tasks/" in skill
+    assert "a2a://agents/_index.md" in skill and "a2a://tasks/" in skill
     assert 'decision="cancel"' in skill
     assert tools.STILL_WORKING == (
         "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
@@ -187,7 +187,7 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
     assert str(missing.value) == "Task 'tsk_1' not found."
     assert str(unknown.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
 
 
@@ -341,7 +341,7 @@ async def test_instructions_per_mode(mcp) -> None:
     assert len(directory) < 800
     for named in (
         "'alice'",
-        "a2a://agents",
+        "a2a://agents/_index.md",
         "send_message",
         "context_id",
         "a2a://tasks/<task_id>?wait=30",

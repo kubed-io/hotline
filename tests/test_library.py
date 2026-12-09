@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import pytest
@@ -353,6 +355,35 @@ async def read_task(
     return json.loads(await read_text(client, task_uri(task_id, wait)))
 
 
+@asynccontextmanager
+async def two_connections(
+    app: QuickMCP, headers: tuple[dict[str, str], ...], url: str = VSCODE
+) -> AsyncIterator[tuple[Client, ...]]:
+    """Clients of ``app`` over in-process HTTP, one per ``headers``, under one lifespan:
+    separate connections to the same server."""
+    import httpx2
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    asgi = app.server.http_app()
+
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(asgi.router.lifespan_context(asgi))
+        clients = [
+            await stack.enter_async_context(
+                Client(
+                    StreamableHttpTransport(
+                        url, headers=sent, httpx_client_factory=factory
+                    )
+                )
+            )
+            for sent in headers
+        ]
+        yield tuple(clients)
+
+
 async def accepted(app: QuickMCP, caller: str = ANONYMOUS) -> str:
     """A submitted task of ``caller``'s, its id."""
     from kubed.hotline.domain import SendRequest
@@ -425,23 +456,37 @@ async def test_a_task_waiting_for_approval_says_how_to_answer(app) -> None:
     )
 
 
-async def test_another_callers_task_is_the_plain_miss(app) -> None:
-    task_id = await accepted(app, "default/alice")
+async def timed_miss(client: Client, uri: str) -> tuple[Any, float]:
+    import time
+
+    started = time.monotonic()
+    error = await miss(client, uri)
+    return error, time.monotonic() - started
+
+
+@pytest.mark.parametrize("wait", [None, "5"])
+async def test_another_callers_task_is_the_plain_miss(app, wait: str | None) -> None:
+    """With ``?wait=`` too, the miss is the ``changes`` hook's, at once: a working
+    task of another caller's never waits, so timing tells nothing either."""
+    task_id = await working(app, "default/alice")
     async with Client(app.server) as client:
-        theirs = await miss(client, task_uri(task_id))
-        absent = await miss(client, task_uri("tsk_absent"))
+        theirs, elapsed = await timed_miss(client, task_uri(task_id, wait))
+        absent = await miss(client, task_uri("tsk_absent", wait))
     assert (theirs.code, theirs.message) == (
         INVALID_PARAMS,
-        f"Resource not found: '{task_uri(task_id)}'",
+        f"Resource not found: '{task_uri(task_id, wait)}'",
     )
-    assert absent.message == f"Resource not found: '{task_uri('tsk_absent')}'"
+    assert absent.message == f"Resource not found: '{task_uri('tsk_absent', wait)}'"
+    assert elapsed < 0.5
 
 
-async def test_another_tenants_task_is_the_plain_miss(app) -> None:
-    task_id = await accepted(app)
+@pytest.mark.parametrize("wait", [None, "5"])
+async def test_another_tenants_task_is_the_plain_miss(app, wait: str | None) -> None:
+    task_id = await working(app)
     async with over_http(app, {"Hotline-Tenant": "work"}) as client:
-        error = await miss(client, task_uri(task_id))
-    assert error.message == f"Resource not found: '{task_uri(task_id)}'"
+        error, elapsed = await timed_miss(client, task_uri(task_id, wait))
+    assert error.message == f"Resource not found: '{task_uri(task_id, wait)}'"
+    assert elapsed < 0.5
 
 
 @pytest.mark.parametrize("task_id", ["a%20b", "x%07", "%20"])
@@ -670,3 +715,59 @@ async def test_a_forged_carried_member_reads_no_task(app) -> None:
         error = await miss(client, task_uri(mine))
     assert str(through_tool.value) == f"Resource not found: '{task_uri(mine)}'"
     assert error.message == f"Resource not found: '{task_uri(mine)}'"
+
+
+async def test_a_binding_ends_with_its_request(app) -> None:
+    """A member bound on one request is not the caller of the next: a request with no
+    member headers, after one that bound a member, reads as anonymous (the
+    ``_identify`` early return keeps only this request's own binding)."""
+    members = await app.resolve(Members)
+    member = await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
+    mine = await accepted(app, "ops/x")
+    anonymous = await accepted(app, ANONYMOUS)
+    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+    async with two_connections(app, (headers, {})) as (bound, plain):
+        read = await bound.call_tool("read_resource", {"uri": task_uri(mine)})
+        assert json.loads(read.content[0].text)["task_id"] == mine
+        with pytest.raises(Exception) as through_tool:
+            await plain.call_tool("read_resource", {"uri": task_uri(mine)})
+        direct = await miss(plain, task_uri(mine))
+        own = await read_task(plain, anonymous)
+    assert str(through_tool.value) == f"Resource not found: '{task_uri(mine)}'"
+    assert direct.message == f"Resource not found: '{task_uri(mine)}'"
+    assert own["task_id"] == anonymous
+
+
+async def raw_read(client: Client, uri: str) -> Any:
+    """The error a ``resources/read`` of ``uri`` answers with, ``uri`` sent as written:
+    fastmcp's ``Client`` would lowercase its scheme first."""
+    with pytest.raises(MCPError) as raised:
+        await ext_request(client, "resources/read", uri=uri)
+    return raised.value.error
+
+
+async def test_a_wrong_token_is_refused_whatever_the_schemes_case(app) -> None:
+    """``HotlineVisibility`` matches the scheme in any case, as kubed-mcp serves it:
+    ``A2A://tasks/<id>`` proves its member as ``a2a://tasks/<id>`` does."""
+    members = await app.resolve(Members)
+    member = await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
+    mine = await accepted(app, "ops/x")
+    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "wrong"}
+    async with over_http(app, headers) as client:
+        lower = await raw_read(client, f"a2a://tasks/{mine}")
+        upper = await raw_read(client, f"A2A://tasks/{mine}")
+    assert "token" in lower.message
+    assert (upper.code, upper.message) == (lower.code, lower.message)
+
+
+async def test_a_clashing_selection_is_refused_whatever_the_schemes_case() -> None:
+    headers = {"Hotline-Agents": "x=assistant,y=assistant"}
+    async with over_http(app_of(), headers) as client:
+        lower = await raw_read(client, "a2a://agents/_index.md")
+        upper = await raw_read(client, "A2A://agents/_index.md")
+    assert lower.message.startswith("Hotline-Agents item 2")
+    assert (upper.code, upper.message) == (lower.code, lower.message)

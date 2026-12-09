@@ -101,10 +101,18 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
     }
 
 
-# What an a2a:// URI starts with: the library's, which reads the caller.
-A2A_SCHEME = "a2a://"
-# What a task's URI starts with: the one resource that resolves the member.
-TASK_SCHEME = A2A_SCHEME + "tasks/"
+# The library's scheme, which reads the caller.
+A2A_SCHEME = "a2a"
+# What a task's address starts with after the scheme: the one resource that
+# resolves the member.
+TASK_PATH = "tasks/"
+
+
+def _a2a_path(uri: str) -> str | None:
+    """What follows ``a2a://`` in ``uri``, or None for another scheme. The scheme is
+    matched in any case, as kubed-mcp serves it."""
+    scheme, sep, rest = uri.strip().partition("://")
+    return rest if sep and scheme.lower() == A2A_SCHEME else None
 
 
 @contextmanager
@@ -272,15 +280,15 @@ class HotlineVisibility(Middleware):
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
-        uri = str(context.message.uri)
-        task = uri.startswith(TASK_SCHEME)
+        path = _a2a_path(str(context.message.uri))
+        task = path is not None and path.startswith(TASK_PATH)
         # A task is the caller's, so a member there is proven; any other resource
         # only has the client's carried member removed.
         try:
             await self._identify(strict=task, strip=False, resolve=task)
         except ToolError as refused:
             raise MCPError(INVALID_REQUEST, str(refused)) from None
-        if task or uri.startswith(A2A_SCHEME):
+        if path is not None:
             # A bad header is refused with its own text, not as the caller's
             # dependency failing to resolve.
             caller = _caller(_mcp_refusals)

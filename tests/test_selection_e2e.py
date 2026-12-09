@@ -122,7 +122,9 @@ async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
     headers = {MODE: "agents", AGENTS: "*/cluster-*"}
     async with over_http(app, headers, mode="legacy") as client:
         tools = [
-            (await refusal(client, name, {"message": "hi"})).replace(name, "<tool>")
+            (await refusal(client, name, {"message": "hi"})).replace(
+                f"'{name}'", "'<tool>'"
+            )
             for name in ("x", "ghost")
         ]
     assert tools[0] == tools[1]

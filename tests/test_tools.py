@@ -191,7 +191,7 @@ async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
         await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
     assert refused.value.__cause__ is None
     assert refused.value.__suppress_context__
@@ -208,7 +208,7 @@ async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
         await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents to inspect."
+        "Read a2a://agents/_index.md to inspect."
     )
     unknown = await hub.directory.unknown(
         DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS, bound=False
@@ -1037,7 +1037,8 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "to": {
-            "description": "The agent's address, <namespace>/<name> from a2a://agents "
+            "description": "The agent's address, <namespace>/<name> from "
+            "a2a://agents/_index.md "
             "(a bare name means default/<name>), or the `from` of a message you took "
             "with check_inbox.",
             "type": "string",
@@ -1107,7 +1108,7 @@ async def test_send_message_outside_the_selection_is_unknown(
             await client.call_tool("send_message", {"to": "reviewer", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'reviewer'. Available agents in this session's "
-        "Hotline-Agents selection: assistant. Read a2a://agents to inspect."
+        "Hotline-Agents selection: assistant. Read a2a://agents/_index.md to inspect."
     )
     assert scripted.sent == []
     assert (
