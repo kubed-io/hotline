@@ -139,7 +139,7 @@ class McpComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .a2a.service import A2A
         from .caller import Caller, caller_of
-        from .hub import Directory, Hub, Members
+        from .hub import Directory, Hub, Mail, Members
         from .mcp import tools
         from .mcp.instructions import instructions
         from .mcp.library import A2ALibrary
@@ -155,6 +155,7 @@ class McpComponent(Component):
             A2ALibrary(
                 lambda: mcp.resolve(Hub),
                 (lambda: mcp.resolve(A2A)) if a2a_on else None,
+                lambda: mcp.resolve(Mail),
             )
         )
         # The directory resolves on use, as ``Turns``'s Docket does: the container

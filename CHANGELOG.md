@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A member reads its mail as `a2a://inbox` (with its `_index.md`) and `a2a://inbox/{message_id}`, and takes it in order with `a2a://inbox/_next`, where each read acknowledges the message before; when the member leaves or its presence lapses, Hotline acknowledges the last message `_next` gave, so a member that stops after one read is not woken again for it.
 - `hotline hook claude <event>` puts a member's mail into a Claude Code session's context mid-turn, binding the session to `HOTLINE_MEMBER` or registering it under its name.
 - `examples/claude-code/` holds the hooks' settings and an MCP config that answers as the member.
 - Mail to an absent member publishes one wake event on the `wake` topic and to a namespace's `wake.webhook`; the box shows `pending`, `claimed` or `stuck`.
@@ -29,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent's `accepts` (in its config entry, or `hotline member join --accepts`) says which callers may send to it, in the `Hotline-Agents` grammar; anyone else is answered as if it did not exist, and answers always get through.
 - `GET /agents` takes `agents=` (or `Hotline-Agents`).
 - Mail to a member waits in its box until it takes it, over any door; a task nobody answers within `members.answer_timeout` fails (a config whose `hub.task_ttl` is at or below it does not load), and a box keeps its mail for `members.message_ttl` after its latest message. A message from a member in `default` shows its bare name in `from`.
-- `inbox/take`, `inbox/ack` and `send` routes, `hotline member take|ack|send`, and a `check_inbox` MCP tool. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
+- `inbox/take`, `inbox/ack` and `send` routes, and `hotline member take|ack|send`. There is no reply: a member answers by sending. A send to an agent that holds an open mail task to you answers it, and a new send to the same agent supersedes your open one.
 - A namespace's `mailbox: open` gives every name a box, so mail can wait for an agent that has not joined yet.
 - `GET /agents` filters by `label=KEY=VALUE`.
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
@@ -44,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A member's instructions name `a2a://inbox/_next` for its mail.
 - `send_message` returns the agent's message, not a reply: an answer is a send.
 - A selection item, `*/*` included, reaches members: a glob or label clash renames the tool `<namespace>__<name>` instead of refusing it.
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.

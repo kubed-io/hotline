@@ -235,10 +235,10 @@ async def test_a_self_asserted_address_answers_as_its_member(app) -> None:
         await client.call_tool(
             "send_message", {"to": "ops/bob", "message": "a", "wait_seconds": 0}
         )
-        # ... but is not the member for its mail: no tool, and a call is refused.
-        assert "check_inbox" not in [t.name for t in await client.list_tools()]
-        with pytest.raises(ToolError):
-            await client.call_tool("check_inbox", {})
+        # ... but is not the member for its mail: its inbox is not found.
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource("a2a://inbox/_next")
+    assert missing.value.error.message == "Resource not found: 'a2a://inbox/_next'"
     assert (await read(app, creds(bob), task_id))["state"] == "completed"
     assert await take(app, bob) == []
 

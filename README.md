@@ -65,7 +65,6 @@ so the mounted file must be readable by it. A full example is in
 | Tool | Does |
 |---|---|
 | `send_message` | Message an agent; get its answer, or a handle to a long turn; answer or cancel a task |
-| `check_inbox` | Take your mail (members only, on the member headers) |
 
 `Hotline-Tools: directory` (default) lists these, `agents` gives one tool per agent, `off` hides
 them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label. Reference:
@@ -78,6 +77,9 @@ them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label.
 | `a2a://agents` | The agents you can message, with status, kind, labels and wake |
 | `a2a://agents/{namespace}/{name}` | An agent's A2A Agent Card |
 | `a2a://tasks/{task_id}?wait=30` | A task you sent, waiting for its next change |
+| `a2a://inbox` | Your mail, oldest first, each row showing the sender and the task (members only, on the member headers) |
+| `a2a://inbox/{message_id}` | One message |
+| `a2a://inbox/_next` | Unlisted: the next message, acknowledging the one the last read gave; read it until `message` is null |
 
 Reference: [Resources](https://github.com/kubed-io/hotline/wiki/Resources). The resource tools,
 for clients that can't read resources, and the `Hotline-Resources` switch are
@@ -117,7 +119,6 @@ Decided, not built yet:
 
 - **Claude Code: zero new tools.** The hotline plugin will extend the ones Claude already has:
   `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
-- The inbox as a resource: `a2a://inbox` replaces `check_inbox`, so `send_message` is the one tool.
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---

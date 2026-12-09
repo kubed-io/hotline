@@ -452,8 +452,8 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
                 d_sees = sorted(t.name for t in await client.list_tools())
             refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
             ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
-    # A bound member also has check_inbox; each sees itself too.
-    assert a_sees == ["a", "b", "c", "check_inbox"]
+    # Each sees itself too.
+    assert a_sees == ["a", "b", "c"]
     assert d_sees == a_sees
     assert a_to_b.structured_content["agent"] == "cluster/b"
     assert b_to_c.status_code == 200, b_to_c.text

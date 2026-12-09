@@ -48,6 +48,7 @@ THEIRS = {WORK: PERSONAL, PERSONAL: WORK}
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
 TOKEN = "Hotline-Member-Token"
+NEXT = "a2a://inbox/_next"
 ENDS = 5.0
 PEER_A2A = "/agents/repo/peer/a2a"
 UNKNOWN_TASK = "Task '{}' not found."
@@ -322,8 +323,9 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
         PERSONAL,
         **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
     ) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("check_inbox", {})
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(NEXT)
+    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
     assert await inbox.size(box) == 1
     # Personal's own member of the same name takes nothing.
     own = await web.post(
@@ -332,7 +334,7 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
         headers={TOKEN: there.member_token, TENANT: PERSONAL},
     )
     assert own.status_code == 204
-    # In work the route, check_inbox and the ack take and remove it.
+    # In work the route and the ack take and remove it.
     got = await web.post(
         take, json={}, headers={TOKEN: peer.member_token, TENANT: WORK}
     )
@@ -355,13 +357,13 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
     assert await inbox.size(box) == 0
 
 
-async def test_check_inbox_takes_in_its_tenant(app, world, web) -> None:
+async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
     creds = {"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token}
     async with mcp_in(app, WORK, **creds) as client:
-        got = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in got.structured_content["messages"]] == ["hi"]
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+    assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
     assert await inbox.size(box_name(PERSONAL, there.member_key)) == 0
 
@@ -574,8 +576,9 @@ async def test_a_member_is_unreachable_with_another_tenant(app, world, web) -> N
         PERSONAL,
         **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
     ) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("check_inbox", {})
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(NEXT)
+    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
     # Nothing changed: the member is still there, and still work's.
     still = await members.get(WORK, peer.member_key)
     assert still is not None and still.tenant == WORK
