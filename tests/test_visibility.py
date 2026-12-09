@@ -39,7 +39,6 @@ from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-ANONYMOUS = "anonymous"
 EVERY = ["send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
@@ -156,9 +155,7 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
 
 async def test_no_request_lists_every_tool(mcp) -> None:
     """The wiki generator lists outside any request: every tool."""
-    assert sorted(t.name for t in await mcp.server.list_tools()) == sorted(
-        [*EVERY, "check_inbox"]
-    )
+    assert sorted(t.name for t in await mcp.server.list_tools()) == EVERY
 
 
 async def test_directory_lists_every_tool(mcp) -> None:
@@ -205,7 +202,7 @@ async def test_a_tasks_client_is_shown_the_same_tools(mcp) -> None:
 
 
 def test_the_listings_per_mode() -> None:
-    names = ("send_message", "check_inbox")
+    names = ("send_message", "read_resource")
     assert LISTINGS["directory"](names, False) == names
     assert LISTINGS["directory"](names, True) == names
     assert LISTINGS["off"](names, False) == ()
@@ -510,13 +507,12 @@ async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
     assert [p.namespace for p in mcp.plugins] == ["hotline"]
 
 
-# check_inbox (MBR-7): the member's headers, never its arguments.
+# A member (MBR-7): its headers, never its arguments. Its mail is a2a://inbox
+# (tests/test_inbox.py).
 
 KEY_HEADER = "Hotline-Member-Key"
 TOKEN_HEADER = "Hotline-Member-Token"
-NAMES_BOTH = (
-    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
-)
+NEXT = "a2a://inbox/_next"
 
 
 async def joined_member(mcp: QuickMCP) -> Any:
@@ -529,26 +525,6 @@ async def joined_member(mcp: QuickMCP) -> Any:
     )
 
 
-async def test_check_inbox_is_listed_only_with_the_key_header(mcp) -> None:
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        assert await listed(client) == ["check_inbox", "send_message"]
-    async with over_http(mcp, {TOKEN_HEADER: "tok"}) as client:
-        assert await listed(client) == ["send_message"]
-    async with over_http(mcp) as client:
-        assert await listed(client) == ["send_message"]
-    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "off"}) as client:
-        assert await listed(client) == []
-    async with over_http(mcp, {KEY_HEADER: "mbr_1", "Hotline-Tools": "agents"}) as c:
-        assert "check_inbox" in await listed(c)
-
-
-async def test_the_key_in_the_query_lists_nothing(mcp) -> None:
-    """Only a header carries a member's key: a URL ends up in logs."""
-    async with over_http(mcp) as client:
-        client.transport.url = "http://test/mcp?member_key=mbr_1"
-        assert "check_inbox" not in await listed(client)
-
-
 async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
     """kubed-mcp 0.12 names the client from ?client= (its DLV-15 vscode row)."""
     async with over_http(mcp) as plain:
@@ -558,46 +534,70 @@ async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
 
 
 async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        tools = {t.name: t for t in await client.list_tools()}
-    schema = tools["check_inbox"].input_schema
-    assert sorted(schema["properties"]) == ["count", "wait_seconds"]
-    assert "token" not in json.dumps([t.input_schema for t in tools.values()]).lower()
+    async with over_http(mcp, {KEY_HEADER: "mbr_1"}, url=VSCODE) as client:
+        tools = await client.list_tools()
+    schemas = json.dumps([t.input_schema for t in tools]).lower()
+    assert "token" not in schemas and "member" not in schemas
 
 
-async def test_check_inbox_takes_and_acks_in_one_call(mcp) -> None:
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await sender.call_tool(
-            "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
-        )
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            first = await client.call_tool("check_inbox", {})
-            second = await client.call_tool("check_inbox", {})
-    [got] = first.structured_content["messages"]
-    assert (got["from"], got["text"]) == (ANONYMOUS, "hi")
-    assert second.structured_content == {"messages": []}
-
-
-async def test_check_inbox_without_the_headers_names_them(mcp) -> None:
-    async with over_http(mcp) as client:
-        with pytest.raises(ToolError) as refused:
-            await client.call_tool("check_inbox", {})
-    assert str(refused.value) == NAMES_BOTH
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}) as client:
-        with pytest.raises(ToolError) as half:
-            await client.call_tool("check_inbox", {})
-    assert str(half.value) == NAMES_BOTH
-
-
-async def test_check_inbox_with_a_wrong_token_is_the_take_routes_refusal(mcp) -> None:
+async def test_check_inbox_is_gone(mcp) -> None:
+    """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a member's
+    call of it is FastMCP's unknown tool, or in the agents mode the unknown agent."""
     member = await joined_member(mcp)
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "badtoken"}
-    async with over_http(mcp, headers) as client:
-        with pytest.raises(ToolError) as refused:
+    creds = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+    async with over_http(mcp, creds) as client:
+        shown = await listed(client)
+        with pytest.raises(ToolError) as unknown:
             await client.call_tool("check_inbox", {})
-    assert str(refused.value) == "the member token is missing, wrong or superseded"
+    async with over_http(mcp, {**creds, "Hotline-Tools": "agents"}, url=VSCODE) as c:
+        agents = await listed(c)
+        with pytest.raises(ToolError) as no_agent:
+            await c.call_tool("check_inbox", {})
+    assert shown == ["send_message"]
+    assert "check_inbox" not in agents and "read_resource" in agents
+    assert str(unknown.value) == "Unknown tool: 'check_inbox'"
+    assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
+
+
+async def test_no_text_names_check_inbox(mcp) -> None:
+    """MCP-20, MCP-21: a member is told to read a2a://inbox/_next, in both sending
+    modes; without the key header the directory mode keeps its answer line and the
+    agents mode has none. No text names check_inbox."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    send = await mcp.get_tool("send_message")
+    member = {KEY_HEADER: "mbr_1"}
+    told: dict[str, str | None] = {}
+    for mode in ("directory", "agents", "off"):
+        for who, headers in (("member", member), ("caller", {})):
+            async with over_http(mcp, {"Hotline-Tools": mode, **headers}) as client:
+                told[f"{mode} {who}"] = client.instructions
+    texts = {
+        **{name: text or "" for name, text in told.items()},
+        "skill": skill,
+        "send_message": send.description or "",
+        "fields": json.dumps(send.parameters),
+    }
+    for name, text in texts.items():
+        assert "check_inbox" not in text, name
+    for mode in ("directory", "agents"):
+        assert "a2a://inbox/_next" in texts[f"{mode} member"], mode
+        assert "a2a://inbox" not in texts[f"{mode} caller"], mode
+    assert "- Mail: answer a message you took" in texts["directory caller"]
+    assert "Mail" not in texts["agents caller"]
+    assert texts["off member"] == texts["off caller"] == OFF
+    assert "a2a://inbox/_next" in skill and "a2a://inbox/_index.md" in skill
+    assert "a2a://inbox" in json.dumps(send.parameters)
+    # A member is never named (MCP-20), which leaves its Mail line the room.
+    longest = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
+    for mode, write in INSTRUCTIONS.items():
+        assert len(write(longest)) < 800, mode
+        assert len(write(longest, False, member=True)) < 800, mode
 
 
 def test_the_token_is_not_in_a_callers_repr() -> None:
@@ -606,70 +606,6 @@ def test_the_token_is_not_in_a_callers_repr() -> None:
     request = _request(headers={TOKEN_HEADER: "s3cret", KEY_HEADER: "mbr_1"})
     assert "s3cret" not in repr(caller_of(request))
     assert member_of(request) == ("mbr_1", "s3cret")
-
-
-async def send_hi(sender: Client) -> None:
-    await sender.call_tool(
-        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
-    )
-
-
-async def test_check_inbox_answer_validates_against_its_listed_schema(mcp) -> None:
-    import jsonschema
-
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            tool = next(t for t in await client.list_tools() if t.name == "check_inbox")
-            result = await client.call_tool("check_inbox", {})
-    schema = tool.output_schema
-    assert "from" in json.dumps(schema) and "from_" not in json.dumps(schema)
-    jsonschema.validate(result.structured_content, schema)
-
-
-async def test_a_failure_building_the_answer_leaves_the_mail_for_retake(
-    mcp, monkeypatch
-) -> None:
-    from kubed.hotline.hub import mail as mail_module
-    from kubed.hotline.mcp import tools as tools_module
-
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    real = tools_module.Taken
-    calls = []
-
-    def once(**kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("boom")
-        return real(**kwargs)
-
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-        async with over_http(mcp, headers) as client:
-            monkeypatch.setattr(tools_module, "Taken", once)
-            with pytest.raises(ToolError):
-                await client.call_tool("check_inbox", {})
-            monkeypatch.setattr(tools_module, "Taken", real)
-            again = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in again.structured_content["messages"]] == ["hi"]
-
-
-async def test_check_inbox_is_callable_by_name_in_the_agents_mode(mcp) -> None:
-    async with over_http(mcp) as sender:
-        member = await joined_member(mcp)
-        await send_hi(sender)
-        headers = {
-            KEY_HEADER: member.member_key,
-            TOKEN_HEADER: member.member_token,
-            "Hotline-Tools": "agents",
-        }
-        async with over_http(mcp, headers) as client:
-            result = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in result.structured_content["messages"]] == ["hi"]
 
 
 # Tenants (TNT-7, MCP-1): the member and the directory are the request's tenant's.
@@ -685,7 +621,7 @@ async def member_in(mcp: QuickMCP, tenant: str, name: str = "x") -> Any:
     return await members.register(tenant, Registration(namespace="ops", name=name))
 
 
-async def test_the_directory_and_check_inbox_are_in_the_callers_tenant(mcp) -> None:
+async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> None:
     from kubed.mcp.queue import Inbox
 
     from kubed.hotline.hub.member_records import box_name
@@ -708,13 +644,16 @@ async def test_the_directory_and_check_inbox_are_in_the_callers_tenant(mcp) -> N
     assert "w" not in await agents({})
 
     creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
-    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
-        got = await client.call_tool("check_inbox", {})
-    assert [m["text"] for m in got.structured_content["messages"]] == ["hi"]
     for headers in ({**creds}, {**creds, TENANT: "personal"}):
         async with over_http(mcp, headers) as client:
-            with pytest.raises(ToolError, match="no such member"):
-                await client.call_tool("check_inbox", {})
+            with pytest.raises(MCPError) as missing:
+                await client.read_resource(NEXT)
+        assert missing.value.error.message == f"Resource not found: '{NEXT}'"
+    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+        empty = json.loads((await client.read_resource(NEXT))[0].text)
+    assert got["message"]["text"] == "hi"
+    assert empty["message"] is None
     assert await inbox.size(box_name("work", work.member_key)) == 0
 
 
@@ -731,7 +670,7 @@ async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
             await client.call_tool("read_resource", index)
     # tools/list only shapes: it is simply no member there.
     async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        assert await listed(client) == ["check_inbox", "send_message"]
+        assert await listed(client) == ["send_message"]
     async with over_http(mcp, {**creds, TENANT: "work"}) as client:
         await client.call_tool("read_resource", index)
 

@@ -12,10 +12,10 @@ internal error.
 ``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool per
 selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). Both
 sending modes list kubed-mcp's resource tools when it delivers them (DLV-6: a client
-with resources off), so ``a2a://`` can be read, and ``check_inbox`` to a connection with
-a member key (MCP-4). A call of a name the server doesn't register is looked up among
-the selected agents' tools, in every mode, and becomes ``send_message`` with ``to``
-bound: a mode changes what is listed, never what can be called.
+with resources off), so ``a2a://`` can be read, a member's inbox included (MCP-4). A
+call of a name the server doesn't register is looked up among the selected agents'
+tools, in every mode, and becomes ``send_message`` with ``to`` bound: a mode changes
+what is listed, never what can be called.
 
 Every middleware wraps the tasks extension, so on ``tools/call`` this runs before the
 extension reads the call's name and the client's per-request tasks setting.
@@ -59,7 +59,6 @@ if TYPE_CHECKING:
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
 SEND = "send_message"
-INBOX = "check_inbox"
 # kubed-mcp's resource tools, listed only to a client with resources off (DLV-6).
 RESOURCE_TOOLS = ("list_resources", "read_resource")
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
@@ -275,11 +274,6 @@ class HotlineVisibility(Middleware):
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
         tools = await call_next(context)
-        # check_inbox (MBR-7) is for a connection that carries a member key: no other
-        # has an inbox to check. It is still callable by name, and refuses with the
-        # headers it needs.
-        member = member_of()[0] is not None
-        tools = [tool for tool in tools if member or tool.name != INBOX]
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
@@ -289,7 +283,7 @@ class HotlineVisibility(Middleware):
         listed = [agent_tool(send, s) for s in selected] if send else []
         # What kubed-mcp listed of its resource tools: a task is read through them
         # when resources are off.
-        listed += [tool for tool in tools if tool.name in (*RESOURCE_TOOLS, INBOX)]
+        listed += [tool for tool in tools if tool.name in RESOURCE_TOOLS]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
@@ -314,11 +308,10 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-        # The member, once for the call, before any caller is read from it. A tool
-        # that reads no member headers (the inbox takes them itself) only has the
-        # client's carried member removed.
-        own = context.message.name == INBOX
-        await self._identify(strict=True, strip=not own, resolve=not own)
+        # The member, once for the call, before any caller is read from it. Its key
+        # is bound beside its address, for a read the call nests (``read_resource``
+        # of the inbox), and the key and token headers are stripped.
+        await self._identify(strict=True, strip=True, resolve=True)
         caller = _caller(refusals)
         directory = await self._directory()
         if caller.agents.items is not None:

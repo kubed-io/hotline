@@ -53,7 +53,9 @@ under a second is written in `ms` (`?wait=500ms`).
 
 ## Mail
 
-A member that takes its mail with `check_inbox` gets messages as `{id, from, task_id,
+A member reads `a2a://inbox/_index.md` to see its mail, and `a2a://inbox/_next` to
+take it in order: each read of `_next` acknowledges the message it gave before (use
+`read_resource` when resources are tools). A message is `{id, from, task_id,
 context_id, text}`. There is no reply: answer a message by sending to its `from` with
 `send_message(to=<from>, message=...)`. Don't pass `task_id`. A send to an agent that
 holds an open task to you answers that task; a new send to the same agent replaces

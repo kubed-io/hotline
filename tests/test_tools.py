@@ -397,7 +397,6 @@ async def test_send_message_declares_optional_task_support(state) -> None:
     tool = await app.get_tool("send_message")
     assert tool.task_config.mode == "optional"
     assert tool.task_config.poll_interval == timedelta(seconds=2.5)
-    assert (await app.get_tool("check_inbox")).task_config.mode == "forbidden"
 
 
 # send_message, path A: an MCP task.
@@ -1039,8 +1038,8 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "to": {
             "description": "The agent's address, <namespace>/<name> from "
             "a2a://agents/_index.md "
-            "(a bare name means default/<name>), or the `from` of a message you took "
-            "with check_inbox.",
+            "(a bare name means default/<name>), or the `from` of a message in "
+            "a2a://inbox.",
             "type": "string",
         },
         "message": {

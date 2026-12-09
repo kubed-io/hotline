@@ -46,7 +46,8 @@ TOOLS = ("hotline-tools", "tools")
 AGENTS = ("hotline-agents", "agents")
 TENANT = ("hotline-tenant", "tenant")
 # A member's own key and token (MBR-7): headers only, never a query parameter, which a
-# URL would carry into a log. ``check_inbox`` is a plain call, so neither is carried.
+# URL would carry into a log. Neither is carried: a tool call strips both once it has
+# bound the member.
 MEMBER_KEY = "hotline-member-key"
 MEMBER_TOKEN = "hotline-member-token"
 # The member address ``HotlineVisibility`` resolved on the live request from the key
@@ -320,8 +321,8 @@ def bound_key() -> str | None:
 def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
     """The member key and token the request's headers carry, None for each that is
     absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
-    only the inbox reads it (``a2a://inbox``'s hooks, and ``check_inbox``), and hands
-    it straight to ``Mail``."""
+    only a member's proof reads it (``HotlineVisibility`` and ``a2a://inbox``'s
+    hooks), and hands it straight to ``Members`` or ``Mail``."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)

@@ -34,10 +34,7 @@ async def _tools(mcp) -> dict:
 
 
 async def test_the_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == [
-        "check_inbox",
-        "send_message",
-    ]
+    assert sorted(await _tools(mcp)) == ["send_message"]
 
 
 @pytest.mark.parametrize(
@@ -86,7 +83,6 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
     }
     assert hints == {
         "send_message": (False, False, False, True),
-        "check_inbox": (False, False, False, False),
     }
 
 

@@ -1,7 +1,7 @@
-"""The tools: ``send_message``, and ``check_inbox`` for a member. Each is its
-arguments, a call on the hub, and a view of the answer: no rule lives here. The
-agents are read at ``a2a://agents`` and a task at ``a2a://tasks/{task_id}``
-(``library.py``); a task is cancelled with ``send_message(..., decision="cancel")``.
+"""The tool: ``send_message``. It is its arguments, a call on the hub, and a view of
+the answer: no rule lives here. The agents are read at ``a2a://agents``, a task at
+``a2a://tasks/{task_id}`` and a member's mail at ``a2a://inbox`` (``library.py``); a
+task is cancelled with ``send_message(..., decision="cancel")``.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
 ``send_message``, which reads ``caller_of()`` in its body because, as an MCP task, its
@@ -25,28 +25,27 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 import anyio
-from kubed.mcp import Context, Inject, ToolError, ToolResult
+from kubed.mcp import Context, Inject, ToolError
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
 from pydantic import Field
 
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of, carried_task, member_of
+from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
 from ..domain import (
     HotlineError,
     SendRequest,
-    Taken,
     TaskRecord,
     TaskState,
     WatchStopped,
     new_id,
 )
-from ..hub import Hub, Mail
+from ..hub import Hub
 from ..hub.hub import MCP_RUNNER, message_id_for
 from ..views import TaskView
 
@@ -80,12 +79,6 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
         idempotent_hint=False,
         open_world_hint=True,
     ),
-    "check_inbox": ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=False,
-        open_world_hint=False,
-    ),
 }
 
 # MCP-8: a decision, or a cancel (a controller ruling of 2026-12-09). A2A cancels with
@@ -93,11 +86,6 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
 Answer = Literal["approve", "reject", "cancel"]
 CANCEL_NEEDS_TASK = "decision='cancel' requires task_id."
 CANCEL_ONLY = "decision='cancel' takes no message, input_id or context_id."
-
-# MBR-7: the refusal of a call that carries no member headers.
-NEEDS_MEMBER = (
-    "check_inbox needs the Hotline-Member-Key and Hotline-Member-Token headers."
-)
 
 
 @contextmanager
@@ -311,8 +299,8 @@ async def send_message(
         Field(
             description="The agent's address, <namespace>/<name> from "
             "a2a://agents/_index.md "
-            "(a bare name means default/<name>), or the `from` of a message you took "
-            "with check_inbox."
+            "(a bare name means default/<name>), or the `from` of a message in "
+            "a2a://inbox."
         ),
     ],
     message: Annotated[
@@ -362,8 +350,8 @@ async def send_message(
     pending_inputs to answer with another send_message carrying task_id and
     decision; decision='cancel' with task_id cancels a task."""
     if decision == "cancel":
-        # Wire checks, before the hub is asked, as NEEDS_MEMBER is. ``wait_seconds``
-        # is ignored: a cancel answers at once.
+        # Wire checks, before the hub is asked. ``wait_seconds`` is ignored: a cancel
+        # answers at once.
         if task_id is None:
             raise ToolError(CANCEL_NEEDS_TASK)
         if message is not None or input_id is not None or context_id is not None:
@@ -399,43 +387,7 @@ async def cancel_task(
     return TaskView.of(record, via=via)
 
 
-async def check_inbox(
-    mail: Inject[Mail],
-    caller: Inject[Caller],
-    count: Annotated[
-        int, Field(ge=1, le=100, description="At most this many messages.")
-    ] = 10,
-    wait_seconds: Annotated[
-        float,
-        Field(
-            ge=0,
-            description="Wait up to this long when the inbox is empty; capped by the "
-            "server.",
-        ),
-    ] = 0,
-) -> Taken:
-    """Take the messages waiting in your inbox, and acknowledge them in the same call:
-    a second call returns only newer mail. Answer a message with
-    send_message(to=<its from>, message=...); don't pass task_id. Your member key and
-    token come from the connection's headers, never from arguments."""
-    # The member's own headers, read here and handed straight to Mail: the token is in
-    # no argument, no Caller and no log (MBR-7).
-    key, token = member_of()
-    if key is None or token is None:
-        raise ToolError(NEEDS_MEMBER)
-    with refusals():
-        got = await mail.take(caller.tenant, key, token, count=count, wait=wait_seconds)
-        # By alias, as the take route answers: a message's sender is `from`. Built
-        # before the ack, so a failure here leaves the mail for a retake.
-        taken = Taken(messages=got).model_dump(mode="json", by_alias=True)  # type: ignore[arg-type]
-        if got:
-            await mail.ack(
-                caller.tenant, key, token, [message["id"] for message in got]
-            )
-    return ToolResult(structured_content=taken)  # type: ignore[return-value]
-
-
-TOOLS = (send_message, check_inbox)
+TOOLS = (send_message,)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:
@@ -454,11 +406,4 @@ def register(mcp: QuickMCP) -> None:
             if tool is send_message
             else None
         )
-        extra: dict[str, Any] = {}
-        if tool is check_inbox:
-            # FastMCP derives a schema by field name (`from_`); the answer carries
-            # the alias, as the take route's does.
-            extra["output_schema"] = Taken.model_json_schema(
-                by_alias=True, mode="serialization"
-            )
-        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task, **extra)
+        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task)
