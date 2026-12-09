@@ -14,13 +14,14 @@ from typing import Any
 import httpx2
 import pytest
 from fastmcp import Client
-from kubed.mcp import QuickMCP
+from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 from kubed.mcp.queue import Inbox
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.hub import Mail, TaskRecords
+from kubed.hotline.hub.member_records import box_name
 from tests.test_library import ext_request, miss, read_text
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, joined_member, over_http
 
@@ -468,3 +469,70 @@ async def test_a_store_failure_under_next_is_a_fixed_miss(
     assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
     assert "user:pass" not in logged and "db:6379" not in logged
     assert given["message"]["text"] == "hi"
+
+
+# --- A wrong token: a tool call refuses, a read misses (MCP-2, MCP-34) ---
+
+TOKEN_REFUSED = "the member token is missing, wrong or superseded"
+
+
+async def test_a_wrong_token_is_refused_by_a_tool_call_and_missed_by_a_read(
+    mcp,
+) -> None:
+    """The ``read_resource`` tool is a tool call: a wrong token is refused with its
+    text before the nested read runs, as on every call (MCP-2). Only a direct
+    ``resources/read`` is the inbox's plain miss (MCP-34)."""
+    member = await joined_member(mcp)
+    proofs = (
+        (headers_of(member, token="wrong"), TOKEN_REFUSED),
+        ({**headers_of(member), "Hotline-Tenant": "other"}, "no such member"),
+    )
+    async with mailed(mcp, "hi"):
+        [message_id] = await ids_of(mcp, member)
+        uris = (NEXT, INDEX_MD, f"a2a://inbox/{message_id}")
+        for headers, text in proofs:
+            refused: dict[str, str] = {}
+            async with over_http(mcp, headers, url=VSCODE) as client:
+                for uri in uris:
+                    with pytest.raises(ToolError) as raised:
+                        await client.call_tool("read_resource", {"uri": uri})
+                    refused[uri] = str(raised.value)
+            async with over_http(mcp, headers) as client:
+                missed = {uri: (await miss(client, uri)).message for uri in uris}
+            assert refused == dict.fromkeys(uris, text)
+            assert missed == {uri: plain(uri) for uri in uris}
+        async with over_http(mcp, headers_of(member)) as client:
+            given = await read_next(client)
+    assert given["message"]["text"] == "hi"  # no path took it
+
+
+# --- A box entry Hotline didn't write (MCP-19, MCP-32) ---
+
+
+async def test_an_entry_that_is_no_message_is_the_plain_miss(
+    mcp, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An entry with no string ``task_id`` is not found, logged once naming only its
+    id; ``_next`` misses it once, and its next read moves on."""
+    member = await joined_member(mcp)
+    inbox = await mcp.resolve(Inbox)
+    box = box_name(DEFAULT_TENANT, member.member_key)
+    odd = await inbox.send(box, {"from": "ops/odd", "text": "odd words"})
+    async with mailed(mcp, "hi"):
+        uri = f"a2a://inbox/{odd}"
+        caplog.set_level(logging.DEBUG)
+        async with over_http(mcp, headers_of(member)) as client:
+            caplog.clear()
+            one = await miss(client, uri)
+            logged = [r for r in caplog.records if r.levelno >= logging.WARNING]
+            first = await miss(client, NEXT)
+            then = await read_next(client)
+    assert (one.code, one.message) == (INVALID_PARAMS, plain(uri))
+    assert first.message == plain(NEXT)
+    [line] = logged
+    assert line.levelno == logging.WARNING and odd in line.getMessage()
+    assert line.exc_info is None
+    for record in caplog.records:
+        text = record.getMessage() + str(record.exc_info)
+        assert "odd words" not in text and "ops/odd" not in text
+    assert then["message"]["text"] == "hi"

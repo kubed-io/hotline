@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from kubed.mcp.resources import Entry, Library, NotFound, collection, item, special
 from kubed.mcp.store import StoreConflict, StoreUnavailable
+from pydantic import ValidationError
 
 from ..backends.base import SLUG
 from ..backends.sanitize import redact
@@ -193,6 +194,24 @@ def inbox_entry(message: dict[str, Any]) -> Entry:
             f"{META}/context_id": message.get("context_id"),
         },
     )
+
+
+def wired(message: dict[str, Any]) -> dict[str, Any]:
+    """``message`` as a read answers it, ``MailMessage`` by alias. A box entry that is
+    no message Hotline wrote (no string ``task_id``) names no message: the plain miss,
+    logged as one line naming only its id. Its fields, which the parse error would
+    quote, are never logged."""
+    try:
+        parsed: MailMessage | None = MailMessage(**message)
+    except ValidationError:
+        parsed = None
+    if parsed is None:
+        # Outside the ``except``, so the miss carries no parse error as its context.
+        log.warning(
+            "inbox entry %s is no Hotline message; read as not found", message["id"]
+        )
+        raise NotFound()
+    return parsed.model_dump(mode="json", by_alias=True)
 
 
 def agent_entry(card: AgentCard) -> Entry:
@@ -357,7 +376,7 @@ class A2ALibrary(Library):
             found = await mail.message(who.tenant, key, message_id)
             if found is None:
                 raise NotFound()
-            return MailMessage(**found).model_dump(mode="json", by_alias=True)
+            return wired(found)
 
         return await answered(read())
 
@@ -376,11 +395,8 @@ class A2ALibrary(Library):
             hub, mail = await self._hub(), await self._mail()
             who, key = await inbox_key(hub, mail)
             given, remaining = await mail.next(who.tenant, key)
-            message = (
-                None
-                if given is None
-                else MailMessage(**given).model_dump(mode="json", by_alias=True)
-            )
+            # An entry that is no message is a miss: the next read acks it.
+            message = None if given is None else wired(given)
             return {
                 "message": message,
                 "uri": None if message is None else f"a2a://inbox/{message['id']}",
