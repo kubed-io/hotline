@@ -1,4 +1,4 @@
-"""Hotline's own JSON: what ``list_agents``, ``send_message``, ``get_task`` and the
+"""Hotline's own JSON: what ``send_message``, a read of ``a2a://tasks/`` and the
 plain HTTP routes return. One model per shape, shared by every surface that returns
 it, so a tool's output schema and a route's response never drift apart.
 """

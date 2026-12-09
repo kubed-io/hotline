@@ -1,0 +1,270 @@
+"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19): the directory, the
+cards and the caller's tasks.
+
+``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
+folders' indexes and writes a gateway's prefix into its addresses, so nothing here
+prefixes text. It holds resolvers, not parts, as ``HotlineVisibility`` does, so
+registration builds nothing and ``mcp.override`` still swaps a part.
+
+Each hook reads Hotline's caller (``caller_of()``) and ignores kubed-mcp's, which has
+no tenant, selection or bound member. A folder read and a completion run none of the
+server's read middleware (kubed-io/quick-mcp#202), so ``scoped`` applies the tenant
+and checks the selection here, on every hook. Every hook body goes through
+``answered``: a miss names nothing, and a store error's text never leaves it.
+
+A task's ``?wait=`` is its waits hook, ``changes``: the task's bus watch
+(``Hub.wait``), after the version the hook read and capped at ``hub.max_wait`` there,
+because kubed-mcp's per-class ``wait_cap`` cannot carry a server's config.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import traceback
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, TypeVar
+
+from kubed.mcp.resources import Entry, Library, NotFound, collection, item
+from kubed.mcp.store import StoreConflict, StoreUnavailable
+
+from ..backends.base import SLUG
+from ..backends.sanitize import redact
+from ..caller import Caller, caller_of
+from ..config import display
+from ..domain import (
+    AgentCard,
+    HotlineError,
+    InvalidRequest,
+    TaskNotFound,
+    TaskRecord,
+    UnknownAgent,
+    WatchStopped,
+)
+from ..hub.records import SETTLED
+from ..views import TaskView
+from .tools import STORE_BUSY, STORE_DOWN, via_of
+
+if TYPE_CHECKING:
+    from ..a2a.service import A2A
+    from ..hub import Hub
+
+log = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+JSON = "application/json"
+# The namespace of Hotline's own ``_meta`` keys on a row (RES-22).
+META = "io.kubed.hotline"
+# kubed-mcp's cut on a ``?wait=``, set so it never binds: the waits hook caps a wait
+# at ``hub.max_wait``, which kubed-mcp's per-class cap cannot carry (Decided 1).
+WAIT_CEILING = 1e12
+NO_A2A = (
+    "A2A is not served here (a2a.enabled is false); a2a://agents/_index.md lists the "
+    "agents."
+)
+
+AGENTS_DESCRIPTION = (
+    "The agents you can send a message to, every status: each row's name is the "
+    "address send_message takes as `to`, its description '<title> (<status>). "
+    "<description>', or '<title> (<status>, wake <state>). <description>' for a "
+    "member whose box has a wake."
+)
+CARD_DESCRIPTION = (
+    "An agent's A2A Agent Card, as GET /agents/<namespace>/<name>/.well-known/"
+    "agent-card.json serves it."
+)
+TASK_DESCRIPTION = (
+    "A task you sent, as send_message returned it. ?wait=30 waits up to 30 seconds "
+    "(at most the server's hub.max_wait) for its next change; a fraction is written "
+    "in ms."
+)
+
+
+class HookFailed(Exception):
+    """A hook's fault of ours, with no text and no cause: kubed-mcp logs what a hook
+    raises with its traceback, and ``answered`` has logged the fault, redacted."""
+
+
+async def answered(read: Awaitable[T]) -> T:
+    """``read``, its refusals as the misses a client reads (Decided 6, 7).
+
+    A bad header or selection is the miss with its text. An agent or a task out of
+    scope, or absent, is the plain miss, the same bytes whichever it is. Any other
+    refusal in scope (a disabled agent) says why. A store that stays busy or can't be
+    reached is a fixed miss, logged as one line naming its type: its own text may
+    name a host (MCP-22). Anything else is logged redacted and is an internal error
+    that carries no text.
+    """
+    failure: BaseException | None = None
+    try:
+        return await read
+    except NotFound:
+        raise
+    except InvalidRequest as refused:
+        raise NotFound(str(refused)) from None
+    except (UnknownAgent, TaskNotFound):
+        raise NotFound() from None
+    except HotlineError as refused:
+        raise NotFound(str(refused)) from None
+    except StoreConflict:
+        log.warning("an a2a:// read was refused: the store stayed busy (StoreConflict)")
+        raise NotFound(STORE_BUSY) from None
+    except StoreUnavailable:
+        log.warning(
+            "an a2a:// read was refused: the store can't be reached (StoreUnavailable)"
+        )
+        raise NotFound(STORE_DOWN) from None
+    except Exception as exc:  # noqa: BLE001 - logged redacted below, raised bare
+        failure = exc
+    # Outside the ``except``, so nothing raised here chains the failure: kubed-mcp
+    # logs a hook's exception with its traceback, chain included.
+    trace = redact("".join(traceback.format_exception(failure)))
+    log.error("an a2a:// read failed\n%s", trace.rstrip("\n"))
+    raise HookFailed
+
+
+async def scoped(hub: Hub) -> Caller:
+    """The request's caller, its selection checked whole when it has items (MCP-23):
+    a folder read and a completion run no ``HotlineVisibility``. A bad header or
+    selection raises its refusal, for ``answered`` to make the miss."""
+    who = caller_of()
+    if who.agents.items is not None:
+        await hub.directory.select(who.tenant, who.agents)
+    return who
+
+
+def agent_entry(card: AgentCard) -> Entry:
+    """One ``a2a://agents`` row (Decided 8): named by the address ``to`` takes, its
+    status, kind, labels and wake in ``_meta``. A member's wake (MAIL-8) is in its
+    description too, as ``GET /agents`` shows it in ``wake``."""
+    words = " ".join(card.description.split())
+    state = (
+        card.status if card.wake is None else f"{card.status}, wake {card.wake.state}"
+    )
+    return Entry(
+        f"agents/{card.namespace}/{card.name}",
+        name=display(card.namespace, card.name),
+        description=f"{card.title} ({state}). {words}".rstrip(),
+        mime_type=JSON,
+        meta={
+            f"{META}/status": card.status,
+            f"{META}/kind": card.kind,
+            f"{META}/labels": dict(card.labels),
+            f"{META}/wake": None
+            if card.wake is None
+            else card.wake.model_dump(mode="json"),
+        },
+    )
+
+
+def _slug(value: str) -> bool:
+    return re.fullmatch(SLUG, value) is not None
+
+
+async def _changed(hub: Hub, who: Caller, record: TaskRecord) -> None:
+    """Ends at the task's next version after ``record``'s, or at ``hub.max_wait``
+    (Decided 1, 3). The bus closing (the server stopping) or the task expiring ends it
+    too: the read after it answers with the task as it is, or with the plain miss."""
+
+    async def waited() -> None:
+        with suppress(WatchStopped, TaskNotFound):
+            await hub.wait(
+                who.tenant,
+                who.agent,
+                record.task_id,
+                after=record.version,
+                timeout=hub.settings.max_wait,
+            )
+
+    await answered(waited())
+
+
+class A2ALibrary(Library):
+    """`a2a://`: the agents you can reach, their A2A Agent Cards, and your tasks.
+
+    Every read is in the request's tenant and `Hotline-Agents` selection, and a task is
+    only its caller's. A miss names nothing: an agent or a task that is absent, in
+    another tenant, outside the selection or another caller's reads as plain not
+    found."""
+
+    scheme = "a2a"
+    wait_cap = WAIT_CEILING
+
+    def __init__(
+        self,
+        hub: Callable[[], Awaitable[Hub]],
+        a2a: Callable[[], Awaitable[A2A]] | None,
+    ) -> None:
+        self._hub = hub
+        self._a2a = a2a
+
+    @collection("agents", name="Agents", description=AGENTS_DESCRIPTION)
+    async def agents(self, caller: Any) -> list[Entry]:
+        async def listed() -> list[AgentCard]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            return await hub.directory.cards(who.tenant, status="all", scope=who.agents)
+
+        return [agent_entry(card) for card in await answered(listed())]
+
+    @item(
+        "agents/{namespace}/{name}",
+        name="Agent Card",
+        description=CARD_DESCRIPTION,
+        mime_type=JSON,
+    )
+    async def card(self, caller: Any, namespace: str, name: str) -> dict[str, Any]:
+        resolve = self._a2a
+
+        async def read() -> dict[str, Any]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            if resolve is None:
+                raise NotFound(NO_A2A)
+            # A part that is no slug names no agent: the directory isn't asked.
+            if not (_slug(namespace) and _slug(name)):
+                raise NotFound()
+            a2a = await resolve()
+            found = await a2a.card(
+                who.tenant,
+                f"{namespace}/{name}",
+                base_url=(a2a.settings.public_url or "").rstrip("/"),
+                scope=who.agents,
+            )
+            return found.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+        return await answered(read())
+
+    @item(
+        "tasks/{task_id}",
+        name="Task",
+        description=TASK_DESCRIPTION,
+        mime_type=JSON,
+        waits="changes",
+    )
+    async def task(self, caller: Any, task_id: str) -> dict[str, Any]:
+        async def read() -> dict[str, Any]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            record = await hub.get(who.tenant, who.agent, task_id)
+            via = await via_of(hub, who, record.agent)
+            return TaskView.of(record, via=via).model_dump(mode="json")
+
+        return await answered(read())
+
+    async def changes(self, caller: Any, task_id: str) -> Awaitable[None] | None:
+        """The task's ``?wait=`` (MCP-18): None for a settled task or a server whose
+        ``hub.max_wait`` is 0, which reads at once; else the wait for its next
+        version, from the version read here, so no write in between is missed."""
+
+        async def read() -> tuple[Hub, Caller, TaskRecord]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            return hub, who, await hub.get(who.tenant, who.agent, task_id)
+
+        hub, who, record = await answered(read())
+        if record.state in SETTLED or hub.settings.max_wait <= 0:
+            return None
+        return _changed(hub, who, record)

@@ -5,6 +5,7 @@ The task waits ``answer_timeout``, the message ``message_ttl``: two lifetimes.""
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -1429,9 +1430,11 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
         SendRequest(to="anonymous", message="the answer"),
         wait=0,
     )
-    result = await app.server.call_tool("get_task", {"task_id": task_id})
-    assert result.structured_content["state"] == "completed"
-    assert result.structured_content["message"] == "the answer"
+    async with Client(app.server) as client:
+        read = await client.read_resource(f"a2a://tasks/{task_id}")
+    result = json.loads(read[0].text)
+    assert result["state"] == "completed"
+    assert result["message"] == "the answer"
     transport = httpx2.ASGITransport(app=app.server.http_app())
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
         message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "q2"}]}

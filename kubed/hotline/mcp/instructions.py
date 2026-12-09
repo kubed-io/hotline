@@ -26,32 +26,34 @@ def _who(caller: Caller, named: bool) -> str:
 def _directory(caller: Caller, named: bool = True) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Call list_agents to see who you can reach, then "
-        "send_message(to=<namespace>/<name>, message=...): its reply comes "
-        "back in the result.\n"
-        "- context_id: pass the one a message returned to continue it; omit it to "
-        "start a new conversation.\n"
-        "- Approvals: a task in input_required waits on you. Answer it with "
+        "Read a2a://agents/_index.md for who you can reach, then "
+        "send_message(to=<namespace>/<name>, message=...): its reply is in the "
+        "result.\n"
+        "- context_id: pass the one a message returned to continue it; omit it "
+        "for a new conversation.\n"
+        "- Approvals: a task in input_required waits on you. Answer with "
         "send_message(to, task_id, decision='approve' or 'reject').\n"
         "- Mail: answer a message you took with send_message(to=<its from>, "
-        "message=...), with no task_id.\n"
-        "- get_task: a task still working returns its task_id. Poll "
-        "get_task(task_id, wait_seconds=...); never resend.\n"
-        "The full guide: skill://hotline/hotline/SKILL.md"
+        "message=...), no task_id.\n"
+        "- A task still working returns its task_id: read "
+        "a2a://tasks/<task_id>?wait=30; never resend. Cancel one with "
+        "decision='cancel'.\n"
+        "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
 def _agents(caller: Caller, named: bool = True) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Each tool except get_task sends to one agent.\n"
-        "- context_id: pass the one a message returned to continue it; omit it to "
-        "start a new conversation.\n"
+        "Each tool sends to one agent.\n"
+        "- context_id: pass the one a message returned to continue it; omit it "
+        "for a new conversation.\n"
         "- Approvals: a task in input_required waits on you. Answer it with the same "
         "tool, passing task_id and decision='approve' or 'reject'.\n"
-        "- get_task: a task still working returns its task_id. Poll "
-        "get_task(task_id, wait_seconds=...); never resend.\n"
-        "The full guide: skill://hotline/hotline/SKILL.md"
+        "- A task still working returns its task_id: read "
+        "a2a://tasks/<task_id>?wait=30; never resend. Cancel one with "
+        "decision='cancel'.\n"
+        "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 

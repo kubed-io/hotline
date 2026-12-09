@@ -34,11 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /agents` filters by `label=KEY=VALUE`.
 - `hotline member join`, `heartbeat` and `leave` put a session or a runner turn in Hotline's pool under `<namespace>/<name>`, over HTTP or straight to a Redis store.
 - `POST /members/register`, `POST /members/{member_key}/heartbeat` and `DELETE /members/{member_key}`, guarded by a per-member token.
-- Members appear in `list_agents`, `GET /agents` and as Agent Cards, with labels and presence.
+- Members appear in `a2a://agents`, `GET /agents` and as Agent Cards, with labels and presence.
 - The `members` config section: `ttl`, `join_ttl`, `answer_timeout`, `message_ttl` and the names of `namespaces`.
 - `Hotline-Tenant` (or `?tenant=`, or `params.tenant` on A2A) names a tenant: its own agents, mail, tasks and cards, and nothing crosses.
 - An agent's `tenants` lists where it is served; a member joins one tenant with `--tenant` or `HOTLINE_TENANT`.
 - An Agent Card served in a tenant other than `default` declares its `tenant`, so A2A clients send it back; the default's declares none.
+- `a2a://agents` lists the agents you can reach, with status, kind, labels and a member's wake; `a2a://agents/{namespace}/{name}` reads one's Agent Card, and `a2a://tasks/{task_id}?wait=30` reads a task, waiting for its next change.
+- `send_message(to, task_id, decision="cancel")` cancels a task, and an agent tool takes `decision="cancel"` too.
 
 ### Changed
 
@@ -48,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The server instructions are trimmed to stay under 800 characters with a namespaced caller.
 - Records are kept under `t:<tenant>:` keys; nothing from before is read.
 - A connection named by `?client=vscode` gets `list_resources` and `read_resource`, as VS Code's own `clientInfo` does (kubed-mcp 0.12).
+- A client that can't read resources (`?client=vscode`, `Hotline-Resources: off`) gets `list_resources` and `read_resource` in the `agents` mode too.
+- Hotline's refusals and "still working" texts name `a2a://tasks/<id>` and `a2a://agents/_index.md` where they named `get_task` and `list_agents`.
+- A card read under a clashing `Hotline-Agents` selection is refused, as every other read is.
 
 ### Fixed
 
@@ -59,6 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A session registering twice at once under two aliases no longer loses its name.
 - A joined member that left no longer blocks its session from registering.
 - A heartbeat checks the member's token before its body.
+
+### Removed
+
+- **BREAKING:** the `list_agents` and `get_task` tools; read `a2a://agents` and `a2a://tasks/{task_id}` instead.
+- **BREAKING:** `get_task`'s `cancel`; cancel with `send_message(to, task_id, decision="cancel")`.
+- **BREAKING:** the `task://` and `card://` resources; they are `a2a://tasks/{task_id}` and `a2a://agents/{namespace}/{name}`.
 
 ## [0.2.0] - 2026-12-07
 

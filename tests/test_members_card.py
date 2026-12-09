@@ -117,7 +117,7 @@ async def test_the_a2a_sdk_parses_a_member_card(client, joined) -> None:
 
 async def test_card_uri_resource_serves_the_same(app, client, joined) -> None:
     async with Client(app.server) as mcp:
-        contents = await mcp.read_resource("card://ops/x")
+        contents = await mcp.read_resource("a2a://agents/ops/x")
     over_mcp = json.loads(contents[0].text)
     over_http = (await client.get(CARD)).json()
     # The resource has no request, so its interface URL is relative to the hub.

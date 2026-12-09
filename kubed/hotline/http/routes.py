@@ -85,17 +85,16 @@ def register(mcp: QuickMCP) -> None:
     async def agents(request: Request) -> Response:
         """Every agent's card, filtered by selection, namespace, status and label.
 
-        Whatever its status, unless `status` says otherwise: what `list_agents`
-        returns. Members follow the configured agents; `label` keeps the members with
-        every pair. A selection (`Hotline-Agents`, else `agents`) lists the agents it
-        names, members included; `label`, `namespace` and `status` filter them
-        further. Each member carries its `wake` state, or null. `wake` keeps only the
-        boxes in that state, and then also lists the open names nobody holds that
-        have one (offline, no labels): their `wake.member_key` is what a waker
-        claims and redrives with. The query is decoded once, so in a URL a literal
-        comma in a label value is `%252C` and a literal space `%2520` (`%20` and `+`
-        decode to a raw space, which is refused); in the header they are `%2C` and
-        `%20`.
+        Whatever its status, unless `status` says otherwise: the rows of `a2a://agents`.
+        Members follow the configured agents; `label` keeps the members with every pair.
+        A selection (`Hotline-Agents`, else `agents`) lists the agents it names, members
+        included; `label`, `namespace` and `status` filter them further. Each member
+        carries its `wake` state, or null. `wake` keeps only the boxes in that state,
+        and then also lists the open names nobody holds that have one (offline, no
+        labels): their `wake.member_key` is what a waker claims and redrives with. The
+        query is decoded once, so in a URL a literal comma in a label value is `%252C`
+        and a literal space `%2520` (`%20` and `+` decode to a raw space, which is
+        refused); in the header they are `%2C` and `%20`.
         """
         try:
             tenant = tenant_of(request)

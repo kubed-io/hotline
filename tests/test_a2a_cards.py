@@ -1,5 +1,6 @@
-"""The Agent Cards: one per agent, the default agent's at the root, and ``card://``
-(A2A-2, A2A-5, A2A-6, MCP-19), and that a multi-slash address reaches nothing."""
+"""The Agent Cards: one per agent, the default agent's at the root, and
+``a2a://agents/{namespace}/{name}`` (A2A-2, A2A-5, A2A-6, MCP-19), and that a
+multi-slash address reaches nothing."""
 
 from __future__ import annotations
 
@@ -155,7 +156,7 @@ async def test_the_card_has_no_metadata() -> None:
     assert "backend_streaming" in domain.metadata
     answer = await get_card(app, card_path("assistant"))
     assert "metadata" not in answer.json()
-    assert "metadata" not in await read_card(app, "card://default/assistant")
+    assert "metadata" not in await read_card(app, "a2a://agents/default/assistant")
 
 
 # --- Multi-slash addresses (ruling 6) ---
@@ -184,15 +185,15 @@ async def test_multi_slash_addresses_reach_nothing() -> None:
 
     async with Client(app.server) as mcp:
         with pytest.raises(MCPError) as raised:
-            await mcp.read_resource("card://a/b/c")
+            await mcp.read_resource("a2a://agents/a/b/c")
     error = raised.value.error
     assert (error.code, error.message) == (
         INVALID_PARAMS,
-        "Resource not found: 'card://a/b/c'",
+        "Resource not found: 'a2a://agents/a/b/c'",
     )
 
 
-# --- card:// (MCP-19) ---
+# --- a2a://agents/{namespace}/{name} (MCP-19) ---
 
 
 @pytest.mark.parametrize(
@@ -206,19 +207,19 @@ async def test_card_resource_is_the_http_card(public_url: str | None, url: str) 
     app = app_of(public_url=public_url)
     http = (await get_card(app, card_path("assistant"))).json()
     http["supportedInterfaces"][0]["url"] = url
-    assert await read_card(app, "card://default/assistant") == http
+    assert await read_card(app, "a2a://agents/default/assistant") == http
     assert http == expected(url)
 
 
 @pytest.mark.parametrize(
     ("uri", "text"),
     [
+        # An unknown agent's miss names nothing; a disabled one's says why.
+        ("a2a://agents/default/nobody", "Resource not found: '{uri}'"),
         (
-            "card://default/nobody",
-            "Unknown agent 'nobody'. Available agents: assistant, ops/a. "
-            "Call list_agents to inspect.",
+            "a2a://agents/default/reviewer",
+            "Resource not found: '{uri}': Agent 'reviewer' is currently offline.",
         ),
-        ("card://default/reviewer", "Agent 'reviewer' is currently offline."),
     ],
 )
 async def test_card_resource_refuses_unknown_and_disabled(uri: str, text: str) -> None:
@@ -226,23 +227,19 @@ async def test_card_resource_refuses_unknown_and_disabled(uri: str, text: str) -
         with pytest.raises(MCPError) as raised:
             await mcp.read_resource(uri)
     error = raised.value.error
-    assert (error.code, error.message, error.data) == (
-        INVALID_PARAMS,
-        text,
-        {"uri": uri},
-    )
+    assert (error.code, error.message) == (INVALID_PARAMS, text.format(uri=uri))
 
 
 async def test_card_resource_is_scoped() -> None:
+    uri = "a2a://agents/default/assistant"
     async with over_http(app_of(), {"Hotline-Agents": "reviewer"}) as mcp:
         with pytest.raises(MCPError) as raised:
-            await mcp.read_resource("card://default/assistant")
+            await mcp.read_resource(uri)
     error = raised.value.error
-    assert (error.code, error.data) == (
+    assert (error.code, error.message) == (
         INVALID_PARAMS,
-        {"uri": "card://default/assistant"},
+        f"Resource not found: '{uri}'",
     )
-    assert error.message.startswith("Unknown agent 'assistant'.")
 
 
 # --- A card per tenant (TNT-10, TNT-11, A2A-5) ---
@@ -299,11 +296,11 @@ async def test_a_card_outside_default_declares_its_tenant(how: str) -> None:
 async def test_a_card_resource_declares_the_callers_tenant() -> None:
     app = app_of(public_url=PUBLIC)
     async with over_http(app, {"Hotline-Tenant": WORK}) as mcp:
-        contents = await mcp.read_resource("card://default/assistant")
+        contents = await mcp.read_resource("a2a://agents/default/assistant")
     card = json.loads(contents[0].text)
     assert [i["tenant"] for i in card["supportedInterfaces"]] == [WORK]
     async with over_http(app, {}) as mcp:
-        contents = await mcp.read_resource("card://default/assistant")
+        contents = await mcp.read_resource("a2a://agents/default/assistant")
     assert tenants_in(json.loads(contents[0].text)) == []
 
 
