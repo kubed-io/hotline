@@ -973,6 +973,46 @@ async def test_a_folder_address_with_a_query_is_a_miss() -> None:
     )
 
 
+def test_a_special_takes_no_waits() -> None:
+    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/_next`` answers at once
+    (#65's Decided 5). Delete this pin, and the next, when kubed-mcp adds waits to a
+    special."""
+    from kubed.mcp.resources import special
+
+    with pytest.raises(TypeError, match="waits"):
+        special("x/_y", waits="hook")  # type: ignore[call-arg]
+
+
+async def test_an_unlisted_special_with_a_wait_is_a_miss() -> None:
+    """RES-25: ``?wait=`` on an unlisted special is a library address with a query,
+    a miss that runs no hook."""
+    from kubed.mcp.resources import Library, special
+
+    ran: list[str] = []
+
+    class Pin(Library):
+        """Pins."""
+
+        scheme = "pin-special"
+
+        @special("box/_next", listed=False, description="An unlisted special.")
+        async def next_one(self, caller: Any) -> str:
+            ran.append("next")
+            return "next"
+
+    mcp = create_app()
+    mcp.add_library(Pin())
+    uri = "pin-special://box/_next?wait=5"
+    async with Client(mcp.server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(uri)
+        read = await client.read_resource("pin-special://box/_next")
+    assert missing.value.error.message == (
+        f"Resource not found: '{uri}': a library address takes no query"
+    )
+    assert ran == ["next"] and read[0].text == "next"
+
+
 async def test_a_completion_runs_the_collection_hook_without_read_middleware() -> None:
     """kubed-io/quick-mcp#202: ``completion/complete`` runs ``a2a://agents``' hook
     and no ``on_read_resource``, so Hotline's hooks apply the tenant and the selection

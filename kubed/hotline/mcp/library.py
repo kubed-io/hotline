@@ -31,7 +31,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from kubed.mcp.resources import Entry, Library, NotFound, collection, item
+from kubed.mcp.resources import Entry, Library, NotFound, collection, item, special
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from ..backends.base import SLUG
@@ -99,6 +99,13 @@ MESSAGE_DESCRIPTION = (
     "One message in your inbox, {id, from, task_id, context_id, text}. Reading it "
     "acknowledges nothing; answer with send_message(to=<its from>, message=...)."
 )
+NEXT_DESCRIPTION = (
+    "Takes your next message: each read acknowledges the one it gave you before, then "
+    "answers {message, uri, remaining, inbox}. Never listed; it answers at once and "
+    "takes no ?wait=."
+)
+# The inbox's folder by the address that reads: ``a2a://inbox`` itself is a miss.
+INBOX_INDEX = "a2a://inbox/_index.md"
 
 
 class HookFailed(Exception):
@@ -351,5 +358,34 @@ class A2ALibrary(Library):
             if found is None:
                 raise NotFound()
             return MailMessage(**found).model_dump(mode="json", by_alias=True)
+
+        return await answered(read())
+
+    @special(
+        "inbox/_next",
+        name="Next message",
+        description=NEXT_DESCRIPTION,
+        mime_type=JSON,
+        listed=False,
+    )
+    async def next_message(self, caller: Any) -> dict[str, Any]:
+        """The cursor (MCP-32): ``Mail.next`` acks what the last ``_next`` read gave,
+        then gives the next message, and the answer names the folder by its index."""
+
+        async def read() -> dict[str, Any]:
+            hub, mail = await self._hub(), await self._mail()
+            who, key = await inbox_key(hub, mail)
+            given, remaining = await mail.next(who.tenant, key)
+            message = (
+                None
+                if given is None
+                else MailMessage(**given).model_dump(mode="json", by_alias=True)
+            )
+            return {
+                "message": message,
+                "uri": None if message is None else f"a2a://inbox/{message['id']}",
+                "remaining": remaining,
+                "inbox": INBOX_INDEX,
+            }
 
         return await answered(read())

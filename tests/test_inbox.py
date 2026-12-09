@@ -1,6 +1,7 @@
 """The inbox as resources (MCP-19, MCP-32, MCP-34, MBR-7): ``a2a://inbox``, the
-member's mail as a folder, and ``a2a://inbox/{message_id}``, one message. Read over
-in-process HTTP with the member's headers, because the member is the point."""
+member's mail as a folder, ``a2a://inbox/{message_id}``, one message, and
+``a2a://inbox/_next``, the cursor. Read over in-process HTTP with the member's
+headers, because the member is the point."""
 
 from __future__ import annotations
 
@@ -10,10 +11,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx2
 import pytest
 from fastmcp import Client
 from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import INVALID_PARAMS, MCPError
+from kubed.mcp.queue import Inbox
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskState
@@ -305,3 +308,163 @@ async def test_a_store_failure_under_the_folder_is_a_fixed_miss(
     assert type(failure).__name__ in logged
     assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
     assert "user:pass" not in logged and "db:6379" not in logged
+
+
+# --- The cursor, a2a://inbox/_next (MCP-32) ---
+
+NEXT = "a2a://inbox/_next"
+
+
+async def read_next(client: Client) -> dict[str, Any]:
+    return json.loads(await read_text(client, NEXT))
+
+
+async def test_next_moves_along_the_box(mcp) -> None:
+    member = await joined_member(mcp)
+    async with mailed(mcp, "a", "b") as [_, second]:
+        ids = await ids_of(mcp, member)
+        async with over_http(mcp, headers_of(member)) as client:
+            first = await read_next(client)
+            then = await read_next(client)
+            record = await (await mcp.resolve(TaskRecords)).get(DEFAULT_TENANT, second)
+            empty = await read_next(client)
+            index = await read_text(client, INDEX_MD)
+    assert first["message"]["text"] == "a"
+    assert set(first["message"]) == {"id", "from", "task_id", "context_id", "text"}
+    assert first["message"]["id"] == ids[0]
+    assert (first["uri"], first["remaining"]) == (f"a2a://inbox/{ids[0]}", 1)
+    assert first["inbox"] == INDEX_MD
+    assert then["message"]["text"] == "b"
+    assert (then["uri"], then["remaining"]) == (f"a2a://inbox/{ids[1]}", 0)
+    # Its task starts as a take starts it.
+    assert record is not None and record.state == TaskState.WORKING
+    assert empty == {"message": None, "uri": None, "remaining": 0, "inbox": INDEX_MD}
+    assert "a2a://inbox/" + ids[0] not in index and "a2a://inbox/" + ids[1] not in index
+
+
+async def test_next_is_never_listed(mcp) -> None:
+    member = await joined_member(mcp)
+    async with mailed(mcp, "hi"), over_http(mcp, headers_of(member)) as client:
+        resources = [str(r.uri) for r in await client.list_resources()]
+        templates = [t.uri_template for t in await client.list_resource_templates()]
+        index = await read_text(client, INDEX_MD)
+        rows = await read_text(client, INDEX_JSON)
+    assert not any("_next" in uri for uri in (*resources, *templates))
+    assert "_next" not in index and "_next" not in rows
+
+
+async def test_next_takes_no_wait(mcp) -> None:
+    member = await joined_member(mcp)
+    uri = f"{NEXT}?wait=5"
+    async with mailed(mcp, "hi"), over_http(mcp, headers_of(member)) as client:
+        error = await miss(client, uri)
+        given = await read_next(client)
+    assert error.message == f"{plain(uri)}: a library address takes no query"
+    # Nothing was taken: the next read still gives it.
+    assert given["message"]["text"] == "hi"
+
+
+async def test_next_is_not_found_to_a_non_member(mcp) -> None:
+    member = await joined_member(mcp)
+    async with mailed(mcp, "hi"):
+        for headers in (
+            {},
+            {KEY_HEADER: member.member_key},
+            headers_of(member, token="wrong"),
+            {**headers_of(member), "Hotline-Tenant": "other"},
+        ):
+            async with over_http(mcp, headers) as client:
+                error = await miss(client, NEXT)
+            assert (error.code, error.message) == (INVALID_PARAMS, plain(NEXT))
+        async with over_http(mcp, headers_of(member)) as client:
+            given = await read_next(client)
+    assert given["message"]["text"] == "hi"  # no miss took it
+
+
+async def test_a_member_reads_next_through_read_resource(mcp) -> None:
+    """Review Focus 1: resources off, the tool call strips the key and token, and
+    the nested read takes the key bound beside the address."""
+    member = await joined_member(mcp)
+    async with mailed(mcp, "hi"):
+        async with over_http(mcp, headers_of(member), url=VSCODE) as client:
+            read = await client.call_tool("read_resource", {"uri": NEXT})
+            after = await client.call_tool("read_resource", {"uri": NEXT})
+        async with over_http(mcp, url=VSCODE) as stranger:
+            with pytest.raises(Exception) as missing:
+                await stranger.call_tool("read_resource", {"uri": NEXT})
+    assert json.loads(read.content[0].text)["message"]["text"] == "hi"
+    assert json.loads(after.content[0].text)["message"] is None
+    assert str(missing.value) == plain(NEXT)
+
+
+async def test_a_lost_answer_is_acknowledged_by_the_next_read(mcp) -> None:
+    """MCP-32: a read cannot tell a retry from the next read, so an answer the
+    client lost is acknowledged by whichever read comes after it."""
+    member = await joined_member(mcp)
+    async with mailed(mcp, "a", "b"):
+        [lost, kept] = await ids_of(mcp, member)
+        async with over_http(mcp, headers_of(member)) as client:
+            await read_next(client)  # answered, and lost on the way
+            retried = await read_next(client)
+            index = await read_text(client, INDEX_MD)
+    assert retried["message"]["id"] == kept
+    assert f"a2a://inbox/{lost}" not in index
+    assert await ids_of(mcp, member) == [kept]
+
+
+async def test_a_hook_retakes_what_next_gave_once_idle(
+    mcp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP-32: what ``_next`` gave and nobody acknowledged is a hook's to retake
+    (``POST /members/{key}/inbox/take``) once it has been idle ``RETAKE_IDLE``, and
+    never before."""
+    member = await joined_member(mcp)
+    take = f"/members/{member.member_key}/inbox/take"
+    auth = {TOKEN_HEADER: member.member_token}
+    web = httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=mcp.server.http_app()),
+        base_url="http://test",
+    )
+    async with web, mailed(mcp, "hi"):
+        async with over_http(mcp, headers_of(member)) as client:
+            given = await read_next(client)
+        early = await web.post(take, json={}, headers=auth)
+        monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
+        late = await web.post(take, json={}, headers=auth)
+    assert early.status_code == 204
+    assert [m["id"] for m in late.json()["messages"]] == [given["message"]["id"]]
+
+
+@pytest.mark.parametrize(
+    ("failure", "text"),
+    [
+        (StoreUnavailable(SECRET_URL), "Hotline's store can't be reached; try again."),
+        (StoreConflict(SECRET_URL), "Hotline's store is busy; try again."),
+    ],
+)
+async def test_a_store_failure_under_next_is_a_fixed_miss(
+    mcp,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception,
+    text: str,
+) -> None:
+    """Review Focus 5: the failure's text never leaves, and nothing is taken."""
+
+    async def fails(*args: Any, **kwargs: Any) -> Any:
+        raise failure
+
+    member = await joined_member(mcp)
+    async with mailed(mcp, "hi"):
+        caplog.set_level(logging.DEBUG)
+        async with over_http(mcp, headers_of(member)) as client:
+            with monkeypatch.context() as patched:
+                patched.setattr(Inbox, "pending", fails)
+                error = await miss(client, NEXT)
+            given = await read_next(client)
+    assert error.message == f"{plain(NEXT)}: {text}"
+    logged = "\n".join(r.getMessage() + str(r.exc_info) for r in caplog.records)
+    assert type(failure).__name__ in logged
+    assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
+    assert "user:pass" not in logged and "db:6379" not in logged
+    assert given["message"]["text"] == "hi"
