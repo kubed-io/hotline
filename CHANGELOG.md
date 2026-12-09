@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.
 - The server instructions are trimmed to stay under 800 characters with a namespaced caller.
 - Records are kept under `t:<tenant>:` keys; nothing from before is read.
+- A connection named by `?client=vscode` gets `list_resources` and `read_resource`, as VS Code's own `clientInfo` does (kubed-mcp 0.12).
 
 ### Fixed
 
