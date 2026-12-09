@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `send_message` result ends with what to read next, as a `resource_link` and a line of text: the task while it is still working, and `a2a://inbox/_next` with how many messages wait, for a member.
 - A member reads its mail as `a2a://inbox` (with its `_index.md`) and `a2a://inbox/{message_id}`, and takes it in order with `a2a://inbox/_next`, where each read acknowledges the message before; when the member leaves or its presence lapses, Hotline acknowledges the last message `_next` gave, so a member that stops after one read is not woken again for it.
 - `hotline hook claude <event>` puts a member's mail into a Claude Code session's context mid-turn, binding the session to `HOTLINE_MEMBER` or registering it under its name.
 - `examples/claude-code/` holds the hooks' settings and an MCP config that answers as the member.
@@ -58,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Behind a gateway prefix, the addresses in `send_message`'s results and refusals carry it, a call run as an MCP task included.
 - A send cancelled just as it starts a task no longer keeps its conversation busy for 10 seconds.
 - After joins of one name race, the newest member no longer shows offline, and its leave ends its presence and wakes for waiting mail.
 - `hotline member` says to set `HOTLINE_TOKEN` on a 401, and no longer blames the member's token or name for a gateway's 403 or a wrong `HOTLINE_URL`'s 404.
