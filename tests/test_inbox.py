@@ -471,6 +471,97 @@ async def test_a_store_failure_under_next_is_a_fixed_miss(
     assert given["message"]["text"] == "hi"
 
 
+def failing_once(real: Any, failure: Exception) -> Any:
+    """``real``, raising ``failure`` on its first call only."""
+    calls: list[int] = []
+
+    async def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise failure
+        return await real(*args, **kwargs)
+
+    return once
+
+
+@pytest.mark.parametrize(
+    "failure", [StoreConflict(SECRET_URL), StoreUnavailable(SECRET_URL)]
+)
+async def test_a_task_that_fails_to_start_still_delivers_its_message(
+    app,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception,
+) -> None:
+    """Nothing after the take fails a ``_next`` read: the server knows it sent no
+    answer, so a miss there would leave the message for the retry to acknowledge.
+    The task record's compare-and-set failing is logged as one warning naming its
+    type, and the read gives the message all the same. On both engines."""
+    member = await joined_member(app)
+    async with mailed(app, "a", "b") as [first_task, _]:
+        ids = await ids_of(app, member)
+        monkeypatch.setattr(Mail, "_start", failing_once(Mail._start, failure))
+        caplog.set_level(logging.DEBUG)
+        async with over_http(app, headers_of(member)) as client:
+            caplog.clear()
+            first = await read_next(client)
+            warned = [r for r in caplog.records if r.levelno >= logging.WARNING]
+            then = await read_next(client)
+            empty = await read_next(client)
+        left = await ids_of(app, member)
+    assert first["message"]["id"] == ids[0] and first["message"]["text"] == "a"
+    assert (first["uri"], first["remaining"]) == (f"a2a://inbox/{ids[0]}", 1)
+    assert then["message"]["id"] == ids[1] and then["remaining"] == 0
+    assert empty["message"] is None and left == []
+    [line] = warned
+    assert line.levelno == logging.WARNING and line.exc_info is None
+    said = line.getMessage()
+    assert type(failure).__name__ in said
+    for private in (member.member_key, first_task, ids[0], "user:pass", "db:6379"):
+        assert private not in said
+
+
+async def test_a_size_that_fails_before_the_take_loses_nothing(
+    app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The box's size is read before the take, so a store failure there is the fixed
+    miss with nothing taken: the retry gives the same message. On both engines."""
+    member = await joined_member(app)
+    async with mailed(app, "a", "b"):
+        ids = await ids_of(app, member)
+        async with over_http(app, headers_of(member)) as client:
+            monkeypatch.setattr(
+                Inbox, "size", failing_once(Inbox.size, StoreConflict(SECRET_URL))
+            )
+            error = await miss(client, NEXT)
+            retried = await read_next(client)
+            then = await read_next(client)
+            empty = await read_next(client)
+        left = await ids_of(app, member)
+    assert error.message == f"{plain(NEXT)}: Hotline's store is busy; try again."
+    assert retried["message"]["id"] == ids[0] and retried["remaining"] == 1
+    assert then["message"]["id"] == ids[1] and then["remaining"] == 0
+    assert empty["message"] is None and left == []
+
+
+async def test_the_key_and_token_in_the_query_are_the_plain_miss(mcp) -> None:
+    """Only headers carry a member's key and token: a URL ends up in logs."""
+    member = await joined_member(mcp)
+    key, token = member.member_key, member.member_token
+    queries = (
+        f"member_key={key}&member_token={token}",
+        f"Hotline-Member-Key={key}&Hotline-Member-Token={token}",
+    )
+    async with mailed(mcp, "hi"):
+        for query in queries:
+            async with over_http(mcp, url=f"http://test/mcp?{query}") as client:
+                error = await miss(client, NEXT)
+            assert (error.code, error.message) == (INVALID_PARAMS, plain(NEXT))
+        async with over_http(mcp, headers_of(member)) as client:
+            given = await read_next(client)
+    assert given["message"]["text"] == "hi"  # no query took it
+
+
 # --- A wrong token: a tool call refuses, a read misses (MCP-2, MCP-34) ---
 
 TOKEN_REFUSED = "the member token is missing, wrong or superseded"
@@ -525,14 +616,45 @@ async def test_an_entry_that_is_no_message_is_the_plain_miss(
             caplog.clear()
             one = await miss(client, uri)
             logged = [r for r in caplog.records if r.levelno >= logging.WARNING]
+            caplog.clear()
             first = await miss(client, NEXT)
+            by_next = [r for r in caplog.records if r.levelno >= logging.WARNING]
             then = await read_next(client)
     assert (one.code, one.message) == (INVALID_PARAMS, plain(uri))
     assert first.message == plain(NEXT)
-    [line] = logged
-    assert line.levelno == logging.WARNING and odd in line.getMessage()
-    assert line.exc_info is None
+    for warned in (logged, by_next):
+        [line] = warned
+        assert line.levelno == logging.WARNING and odd in line.getMessage()
+        assert line.exc_info is None
     for record in caplog.records:
         text = record.getMessage() + str(record.exc_info)
         assert "odd words" not in text and "ops/odd" not in text
     assert then["message"]["text"] == "hi"
+
+
+async def test_an_entry_that_is_no_message_is_not_a_row(
+    mcp, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The folder parses each entry as a read does: one Hotline didn't write is no
+    row (and no completion), logged once naming only its id, as its read misses."""
+    member = await joined_member(mcp)
+    inbox = await mcp.resolve(Inbox)
+    box = box_name(DEFAULT_TENANT, member.member_key)
+    odd = await inbox.send(box, {"from": 5, "task_id": None, "text": "odd words"})
+    async with mailed(mcp, "hi") as [task_id]:
+        [_, message_id] = await ids_of(mcp, member)
+        caplog.set_level(logging.DEBUG)
+        async with over_http(mcp, headers_of(member)) as client:
+            caplog.clear()
+            rows = json.loads(await read_text(client, INDEX_JSON))
+            warned = [r for r in caplog.records if r.levelno >= logging.WARNING]
+            index = await read_text(client, INDEX_MD)
+            completed = await completed_ids(client)
+    assert [row["uri"] for row in rows] == [f"a2a://inbox/{message_id}"]
+    assert rows[0]["_meta"]["io.kubed.hotline/task_id"] == task_id
+    assert odd not in index and "None" not in index and odd not in completed
+    [line] = warned
+    assert line.levelno == logging.WARNING and odd in line.getMessage()
+    assert line.exc_info is None
+    for record in caplog.records:
+        assert "odd words" not in record.getMessage() + str(record.exc_info)

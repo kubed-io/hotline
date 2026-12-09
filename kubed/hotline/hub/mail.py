@@ -369,15 +369,31 @@ class Mail:
         """The ``a2a://inbox/_next`` cursor (MCP-32): acks what the last ``_next``
         gave (its own reader, ``next_reader``, never a hook's take), then gives the
         next message, an idle one first, and starts its task as a take does. Returns
-        the message, or None, and how many the box holds besides it."""
+        the message, or None, and how many the box holds besides it.
+
+        Nothing after the take fails the read: a read that failed would leave the
+        message under ``next_reader`` for the retry to acknowledge, unseen. So the
+        size is read before the take, and a task that doesn't start is logged by
+        type and the message delivered all the same, as a take delivers it."""
         box = box_name(tenant, key)
         reader = next_reader(key)
         held = await self._inbox.pending(box, reader)
         if held:
             await self._ack(tenant, key, held)
+        size = await self._inbox.size(box)
         given = await self._inbox.retake(box, reader=reader, idle=RETAKE_IDLE, count=1)
         if not given:
             given = await self._inbox.take(box, reader=reader, count=1, wait=0)
-        message = await self._start(tenant, key, *given[0]) if given else None
-        remaining = await self._inbox.size(box) - (1 if given else 0)
-        return message, max(remaining, 0)
+        if not given:
+            return None, size
+        try:
+            message = await self._start(tenant, key, *given[0])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the message is delivered anyway
+            log.warning(
+                "an a2a://inbox/_next read didn't start its task (%s)",
+                type(exc).__name__,
+            )
+            message = _wire(*given[0])
+        return message, max(size - 1, 0)

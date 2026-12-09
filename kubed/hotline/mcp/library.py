@@ -179,39 +179,47 @@ async def inbox_key(hub: Hub, mail: Mail) -> tuple[Caller, str]:
     return who, key
 
 
-def inbox_entry(message: dict[str, Any]) -> Entry:
-    """One ``a2a://inbox`` row (Decided 3): its sender and task, never its text, which
-    only a read of the message gives."""
-    sender = message.get("from") or "unknown"
-    return Entry(
-        f"inbox/{message['id']}",
-        name=sender,
-        description=f"From {sender} (task {message.get('task_id')}).",
-        mime_type=JSON,
-        meta={
-            f"{META}/from": message.get("from"),
-            f"{META}/task_id": message.get("task_id"),
-            f"{META}/context_id": message.get("context_id"),
-        },
-    )
-
-
-def wired(message: dict[str, Any]) -> dict[str, Any]:
-    """``message`` as a read answers it, ``MailMessage`` by alias. A box entry that is
-    no message Hotline wrote (no string ``task_id``) names no message: the plain miss,
-    logged as one line naming only its id. Its fields, which the parse error would
-    quote, are never logged."""
+def parsed(message: dict[str, Any]) -> dict[str, Any] | None:
+    """``message`` as a read answers it, ``MailMessage`` by alias, or None for a box
+    entry that is no message Hotline wrote (no string ``task_id``), logged as one line
+    naming only its id. Its fields, which the parse error would quote, are never
+    logged."""
     try:
-        parsed: MailMessage | None = MailMessage(**message)
+        found: MailMessage | None = MailMessage(**message)
     except ValidationError:
-        parsed = None
-    if parsed is None:
-        # Outside the ``except``, so the miss carries no parse error as its context.
+        found = None
+    if found is None:
+        # Outside the ``except``, so the line carries no parse error as its context.
         log.warning(
             "inbox entry %s is no Hotline message; read as not found", message["id"]
         )
+        return None
+    return found.model_dump(mode="json", by_alias=True)
+
+
+def wired(message: dict[str, Any]) -> dict[str, Any]:
+    """``parsed``'s message; an entry that is no message is the plain miss."""
+    found = parsed(message)
+    if found is None:
         raise NotFound()
-    return parsed.model_dump(mode="json", by_alias=True)
+    return found
+
+
+def inbox_entry(message: dict[str, Any]) -> Entry:
+    """One ``a2a://inbox`` row (Decided 3) for a ``parsed`` message: its sender and
+    task, never its text, which only a read of the message gives."""
+    sender = message["from"] or "unknown"
+    return Entry(
+        f"inbox/{message['id']}",
+        name=sender,
+        description=f"From {sender} (task {message['task_id']}).",
+        mime_type=JSON,
+        meta={
+            f"{META}/from": message["from"],
+            f"{META}/task_id": message["task_id"],
+            f"{META}/context_id": message["context_id"],
+        },
+    )
 
 
 def agent_entry(card: AgentCard) -> Entry:
@@ -358,7 +366,9 @@ class A2ALibrary(Library):
             who, key = await inbox_key(hub, mail)
             return await mail.peek(who.tenant, key)
 
-        return [inbox_entry(message) for message in await answered(listed())]
+        # An entry that is no message is no row, as its read is the plain miss.
+        found = [parsed(message) for message in await answered(listed())]
+        return [inbox_entry(message) for message in found if message is not None]
 
     @item(
         "inbox/{message_id}",
