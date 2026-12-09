@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A member reads its mail as `a2a://inbox` (with its `_index.md`) and `a2a://inbox/{message_id}`, and takes it in order with `a2a://inbox/_next`, where each read acknowledges the message before.
 - `hotline hook claude <event>` puts a member's mail into a Claude Code session's context mid-turn, binding the session to `HOTLINE_MEMBER` or registering it under its name.
 - `examples/claude-code/` holds the hooks' settings and an MCP config that answers as the member.
 - Mail to an absent member publishes one wake event on the `wake` topic and to a namespace's `wake.webhook`; the box shows `pending`, `claimed` or `stuck`.
@@ -44,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A member's instructions name `a2a://inbox/_next` for mail, and `a2a://inbox/_index.md` for the list.
 - `send_message` returns the agent's message, not a reply: an answer is a send.
 - A selection item, `*/*` included, reaches members: a glob or label clash renames the tool `<namespace>__<name>` instead of refusing it.
 - A self-asserted `Hotline-Agent` now reaches any namespace (`ns/name`), not only `default`.
@@ -67,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **BREAKING:** the `check_inbox` tool; read `a2a://inbox/_next` with the same member headers.
 - **BREAKING:** the `list_agents` and `get_task` tools; read `a2a://agents` and `a2a://tasks/{task_id}` instead.
 - **BREAKING:** `get_task`'s `cancel`; cancel with `send_message(to, task_id, decision="cancel")`.
 - **BREAKING:** the `task://` and `card://` resources; they are `a2a://tasks/{task_id}` and `a2a://agents/{namespace}/{name}`.
