@@ -236,7 +236,11 @@ async def test_a_count_that_fails_never_fails_the_send(
 
 
 async def test_a_cancel_under_the_count_propagates(served, monkeypatch) -> None:
-    """A hint never swallows cancellation: only an ``Exception`` is logged away."""
+    """A hint never swallows cancellation: only an ``Exception`` is logged away.
+
+    ``CancelledError`` is a ``BaseException``, so this guards against widening the catch, not
+    against dropping the explicit re-raise.
+    """
     from kubed.hotline.mcp import hints
 
     async def cancelled(*_: Any, **__: Any) -> int:
@@ -382,7 +386,10 @@ async def test_a_link_that_fails_to_build_leaves_the_view_alone(
 
 
 async def test_a_cancel_under_a_link_propagates(served, monkeypatch) -> None:
-    """R1 guards every link, and still never swallows cancellation."""
+    """R1 guards every link, and still never swallows cancellation.
+
+    Like the count's test, this guards against widening the catch to ``BaseException``.
+    """
     from kubed.hotline.mcp import hints
 
     def cancelled(task_id: str) -> Any:
