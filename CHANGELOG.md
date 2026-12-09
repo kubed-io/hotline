@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
 ### Added
 
 - A `send_message` result ends with what to read next, as a `resource_link` and a line of text: the task while it is still working, and `a2a://inbox/_next` with how many messages wait, for a member.
