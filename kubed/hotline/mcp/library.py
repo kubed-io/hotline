@@ -1,5 +1,5 @@
-"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19): the directory, the
-cards and the caller's tasks.
+"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19, MCP-34): the
+directory, the cards, the caller's tasks and a member's inbox.
 
 ``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
 folders' indexes and writes a gateway's prefix into its addresses, so nothing here
@@ -15,6 +15,11 @@ and checks the selection here, on every hook. Every hook body goes through
 A task's ``?wait=`` is its waits hook, ``changes``: the task's bus watch
 (``Hub.wait``), after the version the hook read and capped at ``hub.max_wait`` there,
 because kubed-mcp's per-class ``wait_cap`` cannot carry a server's config.
+
+The inbox is a member's (MCP-34): ``inbox_key`` proves it from the key
+``HotlineVisibility`` bound on this request, else from the key and token headers, and
+anything less is the plain miss. ``Mail`` reads the box for that key; nothing here
+touches the ``Inbox``.
 """
 
 from __future__ import annotations
@@ -31,24 +36,28 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from ..backends.base import SLUG
 from ..backends.sanitize import redact
-from ..caller import Caller, caller_of
+from ..caller import Caller, bound_key, caller_of, member_of
 from ..config import display
 from ..domain import (
     AgentCard,
     HotlineError,
     InvalidRequest,
+    MailMessage,
+    MemberForbidden,
+    MemberNotFound,
     TaskNotFound,
     TaskRecord,
     UnknownAgent,
     WatchStopped,
 )
+from ..hub.mail import MESSAGE_ID
 from ..hub.records import SETTLED
 from ..views import TaskView
 from .tools import STORE_BUSY, STORE_DOWN, via_of
 
 if TYPE_CHECKING:
     from ..a2a.service import A2A
-    from ..hub import Hub
+    from ..hub import Hub, Mail
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +90,16 @@ TASK_DESCRIPTION = (
     "in ms."
 )
 
+INBOX_DESCRIPTION = (
+    "Your mail as a member, oldest first, at most 100 rows: each row is a message's "
+    "sender and task, never its text. Read a2a://inbox/{message_id} for one message, "
+    "or a2a://inbox/_next to take them in order."
+)
+MESSAGE_DESCRIPTION = (
+    "One message in your inbox, {id, from, task_id, context_id, text}. Reading it "
+    "acknowledges nothing; answer with send_message(to=<its from>, message=...)."
+)
+
 
 class HookFailed(Exception):
     """A hook's fault of ours, with no text and no cause: kubed-mcp logs what a hook
@@ -104,7 +123,7 @@ async def answered(read: Awaitable[T]) -> T:
         raise
     except InvalidRequest as refused:
         raise NotFound(str(refused)) from None
-    except (UnknownAgent, TaskNotFound):
+    except (UnknownAgent, TaskNotFound, MemberNotFound, MemberForbidden):
         raise NotFound() from None
     except HotlineError as refused:
         raise NotFound(str(refused)) from None
@@ -133,6 +152,40 @@ async def scoped(hub: Hub) -> Caller:
     if who.agents.items is not None:
         await hub.directory.select(who.tenant, who.agents)
     return who
+
+
+async def inbox_key(hub: Hub, mail: Mail) -> tuple[Caller, str]:
+    """The request's caller and the member key whose box it reads (MCP-34): the key
+    ``HotlineVisibility`` proved on this request (``bound_key()``, a read nested in a
+    tool call included), else the key and token headers, proven here. A missing,
+    partial or wrong proof, a member that left, or another tenant's key raises a
+    ``Member*`` refusal, which ``answered`` makes the plain miss. The token goes
+    straight to ``Mail.prove`` and nowhere else."""
+    who = await scoped(hub)
+    key = bound_key()
+    if key is None:
+        key, token = member_of()
+        if key is None or token is None:
+            raise NotFound()
+        await mail.prove(who.tenant, key, token)
+    return who, key
+
+
+def inbox_entry(message: dict[str, Any]) -> Entry:
+    """One ``a2a://inbox`` row (Decided 3): its sender and task, never its text, which
+    only a read of the message gives."""
+    sender = message.get("from") or "unknown"
+    return Entry(
+        f"inbox/{message['id']}",
+        name=sender,
+        description=f"From {sender} (task {message.get('task_id')}).",
+        mime_type=JSON,
+        meta={
+            f"{META}/from": message.get("from"),
+            f"{META}/task_id": message.get("task_id"),
+            f"{META}/context_id": message.get("context_id"),
+        },
+    )
 
 
 def agent_entry(card: AgentCard) -> Entry:
@@ -182,12 +235,13 @@ async def _changed(hub: Hub, who: Caller, record: TaskRecord) -> None:
 
 
 class A2ALibrary(Library):
-    """`a2a://`: the agents you can reach, their A2A Agent Cards, and your tasks.
+    """`a2a://`: the agents you can reach, their A2A Agent Cards, your tasks and mail.
 
     Every read is in the request's tenant and `Hotline-Agents` selection, and a task is
     only its caller's. A miss names nothing: an agent or a task that is absent, in
     another tenant, outside the selection or another caller's reads as plain not
-    found."""
+    found. The inbox is a member's, proven by its `Hotline-Member-Key` and
+    `Hotline-Member-Token`: to anyone else it is plain not found."""
 
     scheme = "a2a"
     wait_cap = WAIT_CEILING
@@ -196,9 +250,11 @@ class A2ALibrary(Library):
         self,
         hub: Callable[[], Awaitable[Hub]],
         a2a: Callable[[], Awaitable[A2A]] | None,
+        mail: Callable[[], Awaitable[Mail]],
     ) -> None:
         self._hub = hub
         self._a2a = a2a
+        self._mail = mail
 
     @collection("agents", name="Agents", description=AGENTS_DESCRIPTION)
     async def agents(self, caller: Any) -> list[Entry]:
@@ -268,3 +324,32 @@ class A2ALibrary(Library):
         if record.state in SETTLED or hub.settings.max_wait <= 0:
             return None
         return _changed(hub, who, record)
+
+    @collection("inbox", name="Inbox", description=INBOX_DESCRIPTION)
+    async def inbox(self, caller: Any) -> list[Entry]:
+        async def listed() -> list[dict[str, Any]]:
+            hub, mail = await self._hub(), await self._mail()
+            who, key = await inbox_key(hub, mail)
+            return await mail.peek(who.tenant, key)
+
+        return [inbox_entry(message) for message in await answered(listed())]
+
+    @item(
+        "inbox/{message_id}",
+        name="Message",
+        description=MESSAGE_DESCRIPTION,
+        mime_type=JSON,
+    )
+    async def message(self, caller: Any, message_id: str) -> dict[str, Any]:
+        async def read() -> dict[str, Any]:
+            # An id no box can hold names no message: the member isn't asked.
+            if not MESSAGE_ID.fullmatch(message_id):
+                raise NotFound()
+            hub, mail = await self._hub(), await self._mail()
+            who, key = await inbox_key(hub, mail)
+            found = await mail.message(who.tenant, key, message_id)
+            if found is None:
+                raise NotFound()
+            return MailMessage(**found).model_dump(mode="json", by_alias=True)
+
+        return await answered(read())

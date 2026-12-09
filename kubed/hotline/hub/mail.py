@@ -51,8 +51,9 @@ INBOX_ROWS = 100
 # a whole box, which is how ``message`` finds one by its id.
 BOX_MAX = 10_000
 
-# A message id as ``Inbox.send`` makes it; anything else names no message.
-MESSAGE_ID = re.compile(r"\d{1,20}-\d{1,20}")
+# A message id as ``Inbox.send`` makes it, ASCII digits only; anything else names no
+# message.
+MESSAGE_ID = re.compile(r"\d{1,20}-\d{1,20}", re.ASCII)
 
 BAD_COUNT = f"count must be a whole number, from 1 to {MAX_COUNT}"
 BAD_WAIT = "wait must be a number of seconds, 0 or more"

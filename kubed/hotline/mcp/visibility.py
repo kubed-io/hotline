@@ -37,6 +37,7 @@ from kubed.mcp.protocol import (
 )
 
 from ..caller import (
+    BOUND_KEY,
     BOUND_MEMBER,
     CARRIED_MEMBER,
     MEMBER_KEY,
@@ -103,9 +104,12 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
 
 # The library's scheme, which reads the caller.
 A2A_SCHEME = "a2a"
-# What a task's address starts with after the scheme: the one resource that
-# resolves the member.
+# What a task's address starts with after the scheme: a resource that resolves the
+# member, and refuses a bad key or token.
 TASK_PATH = "tasks/"
+# The inbox's folder, which with every address under it resolves the member without
+# refusing: its hooks make anything short of a proven member the plain miss.
+INBOX_PATH = "inbox"
 
 
 def _a2a_path(uri: str) -> str | None:
@@ -205,13 +209,19 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
-def _bind_member(address: str | None, *, strip: bool = True) -> None:
+def _bind_member(
+    address: str | None, *, key: str | None = None, strip: bool = True
+) -> None:
     """Writes the member a call is from into the live request's headers. Whatever
     the client sent as the carried member is always removed first, so no client names
     itself a member: this runs on every MCP call, member headers or not. With
     ``strip`` the member's key and token go too: the call, and a path A worker's
     snapshot of it, read the address and never the token. A request that isn't HTTP
-    has none."""
+    has none.
+
+    The address and the ``key`` that proved it are bound on the server's own scope
+    together (``BOUND_MEMBER``, ``BOUND_KEY``), and removed together: the inbox reads
+    the key, never the token."""
     from fastmcp.server.dependencies import get_http_request
 
     try:
@@ -224,10 +234,13 @@ def _bind_member(address: str | None, *, strip: bool = True) -> None:
     headers = request.scope["headers"]
     headers[:] = [(k, v) for k, v in headers if k.lower() not in gone]
     request.scope.pop(BOUND_MEMBER, None)
+    request.scope.pop(BOUND_KEY, None)
     if address is not None:
         headers.append((CARRIED_MEMBER.encode(), address.encode("latin-1")))
         # What ``caller_of`` reads on this live call: the scope is the server's.
         request.scope[BOUND_MEMBER] = address
+        if key is not None:
+            request.scope[BOUND_KEY] = key
     # Starlette's Request caches its Headers: rebuilt from the scope.
     request.__dict__.pop("_headers", None)
 
@@ -282,10 +295,14 @@ class HotlineVisibility(Middleware):
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
         path = _a2a_path(str(context.message.uri))
         task = path is not None and path.startswith(TASK_PATH)
-        # A task is the caller's, so a member there is proven; any other resource
-        # only has the client's carried member removed.
+        inbox = path is not None and (
+            path == INBOX_PATH or path.startswith(f"{INBOX_PATH}/")
+        )
+        # A task is the caller's, so a member there is proven, and a bad key or token
+        # refused. The inbox resolves the member without refusing: its hooks miss
+        # plainly. Any other resource only has the client's carried member removed.
         try:
-            await self._identify(strict=task, strip=False, resolve=task)
+            await self._identify(strict=task, strip=False, resolve=task or inbox)
         except ToolError as refused:
             raise MCPError(INVALID_REQUEST, str(refused)) from None
         if path is not None:
@@ -331,7 +348,8 @@ class HotlineVisibility(Middleware):
         A request that carries neither member header but already has a member bound
         keeps it: a read nested in a tool call (``read_resource``), whose headers
         that call stripped once it bound the member. Only this middleware binds one,
-        on the server's own scope, so a client cannot."""
+        on the server's own scope, so a client cannot. The key it proved is bound
+        beside the address, for the inbox."""
         key, token = member_of()
         if key is None and token is None and bound_member() is not None:
             return
@@ -345,4 +363,4 @@ class HotlineVisibility(Middleware):
             except ToolError:
                 if strict:
                     raise
-        _bind_member(address, strip=strip)
+        _bind_member(address, key=key, strip=strip)

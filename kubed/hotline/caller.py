@@ -56,6 +56,9 @@ CARRIED_MEMBER = "hotline-carried-member"
 # resolved. A scope is the server's own: a client's header can't write it, which is why
 # ``caller_of`` reads the member from here and never from the client's headers.
 BOUND_MEMBER = "hotline.member"
+# Beside it, the member key that was proven: what the inbox's hooks read for a box,
+# a read nested in a tool call included, whose key and token that call stripped.
+BOUND_KEY = "hotline.member_key"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
@@ -301,10 +304,24 @@ def bound_member() -> str | None:
     return found if isinstance(found, str) and found else None
 
 
+def bound_key() -> str | None:
+    """The member key ``HotlineVisibility`` proved and bound to the live MCP call,
+    beside ``bound_member()``'s address, or None: what the inbox's hooks read for a
+    box once the key and token are proven (MCP-34)."""
+    from kubed.mcp.request import get_http_request
+
+    try:
+        found = get_http_request().scope.get(BOUND_KEY)
+    except RuntimeError:  # no live HTTP request
+        return None
+    return found if isinstance(found, str) and found else None
+
+
 def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
     """The member key and token the request's headers carry, None for each that is
     absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
-    only ``check_inbox`` reads it, and hands it straight to ``Mail``."""
+    only the inbox reads it (``a2a://inbox``'s hooks, and ``check_inbox``), and hands
+    it straight to ``Mail``."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)

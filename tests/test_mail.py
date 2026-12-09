@@ -1151,7 +1151,7 @@ async def test_message_finds_one_by_id_and_misses_others(
         raise AssertionError("a bad id reached the store")
 
     monkeypatch.setattr(inbox, "peek", asked)
-    for bad in ("abc", "1-0-0", "1-x", "1" + "0" * 25 + "-0", "", "-1"):
+    for bad in ("abc", "1-0-0", "1-x", "1" + "0" * 25 + "-0", "", "-1", "\u0661-0"):
         assert await mail.message(DEFAULT_TENANT, key, bad) is None
 
 
