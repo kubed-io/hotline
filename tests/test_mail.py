@@ -31,6 +31,7 @@ from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import expire_key, no_answer
 from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.wakes import Wakes
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
@@ -1093,6 +1094,153 @@ async def test_ack_touches_only_the_members_own_box(
     [one] = await mail.take(DEFAULT_TENANT, other, other_token)
     assert await mail.ack(DEFAULT_TENANT, key, token, [one["id"]]) == 0
     assert await inbox.size(box_name(DEFAULT_TENANT, other)) == 1
+
+
+# --- The inbox's reads: peek, one message, the _next cursor (#65, MCP-32) ---
+
+
+async def sent(hub: Hub, sender: str, text: str, to: str = "ops/x"):
+    """A message from ``sender``: one sender per message, so none supersedes another."""
+    return await hub.send(
+        DEFAULT_TENANT, sender, SendRequest(to=to, message=text), wait=0
+    )
+
+
+async def test_peek_lists_without_taking_or_starting(
+    hub: Hub, mail, records, service
+) -> None:
+    key, token = await enrol(service)
+    first = await sent(hub, "alice", "a")
+    second = await sent(hub, "bob", "b")
+    peeked = await mail.peek(DEFAULT_TENANT, key)
+    assert [m["text"] for m in peeked] == ["a", "b"]
+    assert [m["task_id"] for m in peeked] == [first.task_id, second.task_id]
+    assert [m["from"] for m in peeked] == ["alice", "bob"]
+    assert peeked[0]["context_id"] == first.context_id
+    assert all(isinstance(m["id"], str) for m in peeked)
+    for record in (first, second):
+        stored = await records.get(DEFAULT_TENANT, record.task_id)
+        assert stored is not None and stored.state == TaskState.SUBMITTED
+    taken = await mail.take(DEFAULT_TENANT, key, token)
+    assert [m["text"] for m in taken] == ["a", "b"]  # nothing was taken
+
+
+async def test_peek_honours_count(hub: Hub, mail, service) -> None:
+    key, _ = await enrol(service)
+    for n in range(3):
+        await sent(hub, f"c{n}", str(n))
+    assert [m["text"] for m in await mail.peek(DEFAULT_TENANT, key, count=2)] == [
+        "0",
+        "1",
+    ]
+
+
+async def test_message_finds_one_by_id_and_misses_others(
+    hub: Hub, mail, inbox, service, monkeypatch
+) -> None:
+    key, _ = await enrol(service)
+    other, _ = await enrol(service, "y")
+    record = await sent(hub, "alice", "hi")
+    [peeked] = await mail.peek(DEFAULT_TENANT, key)
+    assert await mail.message(DEFAULT_TENANT, key, peeked["id"]) == peeked
+    assert peeked["task_id"] == record.task_id and peeked["text"] == "hi"
+    assert await mail.message(DEFAULT_TENANT, key, "9-9") is None
+    assert await mail.message(DEFAULT_TENANT, other, peeked["id"]) is None
+
+    async def asked(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a bad id reached the store")
+
+    monkeypatch.setattr(inbox, "peek", asked)
+    for bad in ("abc", "1-0-0", "1-x", "1" + "0" * 25 + "-0", "", "-1"):
+        assert await mail.message(DEFAULT_TENANT, key, bad) is None
+
+
+async def test_next_gives_the_oldest_and_starts_its_task(
+    hub: Hub, mail, records, service
+) -> None:
+    key, _ = await enrol(service)
+    first = await sent(hub, "alice", "a")
+    second = await sent(hub, "bob", "b")
+    given, remaining = await mail.next(DEFAULT_TENANT, key)
+    assert given is not None
+    assert given["text"] == "a" and given["task_id"] == first.task_id
+    assert given["from"] == "alice" and given["context_id"] == first.context_id
+    assert remaining == 1
+    started = await records.get(DEFAULT_TENANT, first.task_id)
+    assert started is not None and started.state == TaskState.WORKING
+    waiting_ = await records.get(DEFAULT_TENANT, second.task_id)
+    assert waiting_ is not None and waiting_.state == TaskState.SUBMITTED
+
+
+async def test_next_acks_what_it_gave_before(hub: Hub, mail, inbox, service) -> None:
+    key, _ = await enrol(service)
+    await sent(hub, "alice", "a")
+    await sent(hub, "bob", "b")
+    box = box_name(DEFAULT_TENANT, key)
+    a, remaining = await mail.next(DEFAULT_TENANT, key)
+    assert a is not None and a["text"] == "a" and remaining == 1
+    b, remaining = await mail.next(DEFAULT_TENANT, key)
+    assert b is not None and b["text"] == "b" and remaining == 0
+    assert await inbox.size(box) == 1  # a is acked, b is held
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
+    assert await inbox.size(box) == 0
+
+
+async def test_an_unread_next_comes_back_only_once_idle(
+    hub: Hub, mail, service, monkeypatch
+) -> None:
+    key, token = await enrol(service)
+    await sent(hub, "alice", "a")
+    [taken] = await mail.take(DEFAULT_TENANT, key, token)  # a hook's, never acked
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)  # not idle yet
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    again, remaining = await mail.next(DEFAULT_TENANT, key)
+    assert again is not None and again["id"] == taken["id"] and remaining == 0
+
+
+async def test_next_never_acks_a_hooks_take(hub: Hub, mail, inbox, service) -> None:
+    key, token = await enrol(service)
+    await sent(hub, "alice", "a")
+    [taken] = await mail.take(DEFAULT_TENANT, key, token)
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)
+    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
+    assert await mail.ack(DEFAULT_TENANT, key, token, [taken["id"]]) == 1
+
+
+async def test_next_on_an_empty_box_makes_nothing(mail, service, store) -> None:
+    key, _ = await enrol(service)
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
+    assert [k async for k in store.keys("inbox:")] == []
+
+
+async def test_next_counts_what_remains_held_elsewhere(hub: Hub, mail, service) -> None:
+    key, token = await enrol(service)
+    await sent(hub, "alice", "a")
+    await sent(hub, "bob", "b")
+    [held] = await mail.take(DEFAULT_TENANT, key, token, count=1)
+    assert held["text"] == "a"
+    given, remaining = await mail.next(DEFAULT_TENANT, key)
+    assert given is not None and given["text"] == "b"
+    assert remaining == 1  # the hook's take of a, not acked yet
+
+
+async def test_an_ack_by_next_clears_the_wake(
+    hub: Hub, mail, service, monkeypatch
+) -> None:
+    key, _ = await enrol(service)
+    await sent(hub, "alice", "a")
+    emptied: list[tuple[str, str]] = []
+
+    async def spy(self: Any, tenant: str, member: str) -> None:
+        emptied.append((tenant, member))
+
+    monkeypatch.setattr(Wakes, "emptied", spy)
+    given, _ = await mail.next(DEFAULT_TENANT, key)
+    assert given is not None and emptied == []  # nothing acked yet
+    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
+    assert emptied == [(DEFAULT_TENANT, key)]
 
 
 # --- A follow-up to a mail task ---
