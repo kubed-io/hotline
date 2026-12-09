@@ -159,6 +159,19 @@ class Mail:
         key = await self._members.key_of(tenant, namespace, name)
         return 0 if key is None else await self._inbox.size(box_name(tenant, key))
 
+    async def unread(self, tenant: str, namespace: str, name: str) -> int:
+        """The mail at the address that ``_next`` has not given yet (MCP-33): the
+        box's size less what ``next_reader`` holds, so a hook's take still counts,
+        as ``next``'s ``remaining`` counts it. A ``_next`` read now gives at most
+        this many. Reads only: an address with no key counts 0."""
+        key = await self._members.key_of(tenant, namespace, name)
+        if key is None:
+            return 0
+        box = box_name(tenant, key)
+        size = await self._inbox.size(box)
+        held = await self._inbox.pending(box, next_reader(key))
+        return max(size - len(held), 0)
+
     def _due(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
 
