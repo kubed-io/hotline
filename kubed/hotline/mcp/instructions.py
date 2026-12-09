@@ -23,8 +23,16 @@ MEMBER_MAIL = (
     "task_id.\n"
 )
 CALLER_MAIL = (
-    "- Mail: answer a message you took with send_message(to=<its from>, "
-    "message=...), no task_id.\n"
+    "- Mail: answer a message with send_message(to=<its from>, message=...), no "
+    "task_id.\n"
+)
+# Both sending modes' lines on a conversation and on a task still working.
+CONTEXT = (
+    "- context_id: pass a message's context_id to continue it; omit it to start anew.\n"
+)
+WORKING = (
+    "- A task still working: read a2a://tasks/<task_id>?wait=30, never resend; "
+    "cancel it with decision='cancel'.\n"
 )
 
 
@@ -47,14 +55,11 @@ def _directory(caller: Caller, named: bool = True, member: bool = False) -> str:
         "Read a2a://agents/_index.md for who you can reach, then "
         "send_message(to=<namespace>/<name>, message=...): its reply is in the "
         "result.\n"
-        "- context_id: pass the one a message returned to continue it; omit it "
-        "for a new conversation.\n"
-        "- Approvals: a task in input_required waits on you. Answer with "
-        "send_message(to, task_id, decision='approve' or 'reject').\n"
+        f"{CONTEXT}"
+        "- Approvals: answer a task in input_required with send_message(to, "
+        "task_id, decision='approve' or 'reject').\n"
         f"{_mail(member)}"
-        "- A task still working returns its task_id: read "
-        "a2a://tasks/<task_id>?wait=30; never resend. Cancel one with "
-        "decision='cancel'.\n"
+        f"{WORKING}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
@@ -63,15 +68,12 @@ def _agents(caller: Caller, named: bool = True, member: bool = False) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Each tool sends to one agent.\n"
-        "- context_id: pass the one a message returned to continue it; omit it "
-        "for a new conversation.\n"
-        "- Approvals: a task in input_required waits on you. Answer it with the same "
-        "tool, passing task_id and decision='approve' or 'reject'.\n"
+        f"{CONTEXT}"
+        "- Approvals: answer a task in input_required with the same tool, passing "
+        "task_id and decision='approve' or 'reject'.\n"
         # send_message is callable by name in this mode, so a member is told of it.
         f"{_mail(True) if member else ''}"
-        "- A task still working returns its task_id: read "
-        "a2a://tasks/<task_id>?wait=30; never resend. Cancel one with "
-        "decision='cancel'.\n"
+        f"{WORKING}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
@@ -80,7 +82,9 @@ def _off(caller: Caller, named: bool = True, member: bool = False) -> str:
     return OFF
 
 
-# The instructions for each ``Hotline-Tools`` mode, each under 800 characters.
+# The instructions for each ``Hotline-Tools`` mode, each under 800 characters as a
+# client receives them, behind a prefix of up to 16 characters (MCP-20): kubed-mcp
+# writes the prefix into each address, so each address costs that much again.
 INSTRUCTIONS: dict[str, Callable[..., str]] = {
     "directory": _directory,
     "agents": _agents,

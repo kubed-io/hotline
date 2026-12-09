@@ -1247,6 +1247,50 @@ async def test_an_ack_by_next_clears_the_wake(
     assert await members.wake(DEFAULT_TENANT, key) is None
 
 
+# --- The count a send's inbox link shows: what _next has not given yet (#66) ---
+
+
+async def test_unread_counts_the_whole_box(hub: Hub, mail, service) -> None:
+    await enrol(service)
+    for n in range(3):
+        await sent(hub, f"c{n}", str(n))
+    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 3
+    assert await mail.unread(DEFAULT_TENANT, "ops", "x") == 3
+
+
+async def test_unread_leaves_out_what_next_gave(hub: Hub, mail, service) -> None:
+    key, _ = await enrol(service)
+    for n in range(3):
+        await sent(hub, f"c{n}", str(n))
+    a, _ = await mail.next(DEFAULT_TENANT, key)
+    assert a is not None and a["text"] == "0"
+    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 2
+    b, _ = await mail.next(DEFAULT_TENANT, key)  # a is acked, b is held
+    assert b is not None and b["text"] == "1"
+    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 1
+
+
+async def test_unread_counts_a_hooks_take(hub: Hub, mail, service) -> None:
+    key, token = await enrol(service)
+    await sent(hub, "alice", "a")
+    await sent(hub, "bob", "b")
+    [taken] = await mail.take(DEFAULT_TENANT, key, token, count=1)  # never acked
+    assert taken["text"] == "a"
+    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 2
+
+
+async def test_unread_is_0_for_no_member_and_another_tenant(
+    hub: Hub, mail, service, store
+) -> None:
+    await enrol(service)
+    await sent(hub, "alice", "a")
+    before = {k async for k in store.keys("")}
+    assert await hub.unread(DEFAULT_TENANT, "ops/nobody") == 0
+    assert await hub.unread("other", "ops/x") == 0
+    assert await mail.unread("other", "ops", "x") == 0
+    assert {k async for k in store.keys("")} == before  # it reads only
+
+
 # --- A follow-up to a mail task ---
 
 

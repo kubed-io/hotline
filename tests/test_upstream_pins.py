@@ -1036,6 +1036,70 @@ async def test_a_completion_runs_the_collection_hook_without_read_middleware() -
     assert seen == []
 
 
+# What Hotline writes the gateway prefix around (#66's Found 4, 5 and 7). Each tool
+# names an a2a:// address, a scheme the server serves, behind ``p+``.
+
+
+def _naming(mcp: QuickMCP) -> QuickMCP:
+    """``mcp`` with three tools that name ``a2a://x``: one returns it, one raises it,
+    and one returns it and may run as a task."""
+
+    @mcp.tool
+    async def says() -> str:
+        return "read a2a://x"
+
+    @mcp.tool
+    async def refuses() -> str:
+        raise ToolError("read a2a://x")
+
+    @mcp.tool(task=TaskConfig(mode="optional"))
+    async def tasked() -> str:
+        return "read a2a://x"
+
+    return mcp
+
+
+async def test_a_tool_error_s_text_is_not_written() -> None:
+    """kubed-io/quick-mcp#204: a ``ToolError``'s text reaches the client unwritten,
+    while a result's text is written, so ``refusals()`` writes its own (MCP-22).
+    Delete this pin when #204 lands; Hotline's write is then a no-op."""
+    from tests.test_visibility import over_http
+
+    mcp = _naming(create_app())
+    async with over_http(mcp, {"Hotline-Resource-Prefix": "p+"}) as client:
+        said = await client.call_tool("says", {})
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("refuses", {})
+    assert said.content[0].text == "read p+a2a://x"
+    assert str(refused.value) == "read a2a://x"
+
+
+async def test_a_task_run_result_is_not_written() -> None:
+    """RES-14: a result run as an MCP task reaches the client unwritten, so Hotline
+    writes a path A result itself (#66's Found 4)."""
+    from tests.test_visibility import over_http
+
+    mcp = _naming(create_app())
+    async with over_http(mcp, {"Hotline-Resource-Prefix": "p+"}) as client:
+        task = await call_tool_task(client, "tasked", {})
+        result = await asyncio.wait_for(task.result(), 5)
+    assert result.content[0].text == "read a2a://x"
+
+
+async def test_a_plugin_named_as_the_target_is_not_written() -> None:
+    """kubed-io/quick-mcp#205 (#66's Found 7): behind a target named ``hotline``,
+    the skill's address stays plain in the instructions, and a read of it misses,
+    so tests go behind ``hl+``. Delete this pin when #205 lands."""
+    from tests.test_visibility import over_http
+
+    headers = {"Hotline-Resource-Prefix": "hotline+"}
+    async with over_http(create_app(), headers) as client:
+        told = client.instructions or ""
+        with pytest.raises(MCPError):
+            await client.read_resource("skill://hotline/hotline/SKILL.md")
+    assert told.endswith("skill://hotline/hotline/SKILL.md")
+
+
 async def test_a_route_streams_chunk_by_chunk() -> None:
     """Through ``StreamingASGITransport``, a declared route's ``StreamingResponse``
     reaches the client one chunk at a time: the app sends the next only once the

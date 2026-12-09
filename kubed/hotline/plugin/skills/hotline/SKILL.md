@@ -42,7 +42,8 @@ one input is pending. The task then carries on.
 A task still `working` (or `submitted`) when the wait ends comes back with its
 `task_id`. Read `a2a://tasks/<task_id>?wait=30`: it answers as soon as the task
 changes, or after 30 seconds, so read in that rhythm, never in a tight loop. A wait
-under a second is written in `ms` (`?wait=500ms`).
+under a second is written in `ms` (`?wait=500ms`). The result also ends with a link to
+the task, `a2a://tasks/<task_id>`, while it works.
 
 - **Never resend after a timeout.** The message was delivered; sending it again
   starts a second task. Read the first one instead.
@@ -63,6 +64,8 @@ sending to its `from` with `send_message(to=<from>, message=...)`. Don't pass
 new send to the same agent replaces your open one. Anonymous callers share one
 identity, so they replace each other's. In a Claude Code session with Hotline's
 hooks, mail arrives in the context the same shape, and is answered the same way.
+When you are a member with mail waiting, a `send_message` result ends with a link to
+`a2a://inbox/_next` and how many messages wait.
 
 ## When it fails
 
