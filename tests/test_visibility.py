@@ -362,6 +362,29 @@ async def test_instructions_per_mode(mcp) -> None:
     )
 
 
+SIXTEEN = "abcdefghijklmno+"  # MCP-20's prefix room
+
+
+@pytest.mark.parametrize("tools", ["directory", "agents", "off"])
+@pytest.mark.parametrize("member", [False, True])
+async def test_the_instructions_fit_behind_a_prefix(mcp, tools, member) -> None:
+    """MCP-20: under 800 characters as a client receives them, with the longest
+    caller and a 16-character prefix written into each address (DLV-11)."""
+    headers = {
+        "Hotline-Tools": tools,
+        "Hotline-Resource-Prefix": SIXTEEN,
+        "Hotline-Agent": f"{'a' * 64}/{'b' * 64}",
+    }
+    if member:
+        headers[KEY_HEADER] = "mbr_" + "0" * 32
+    async with over_http(mcp, headers) as client:
+        text = client.instructions or ""
+    assert len(text) < 800, len(text)
+    if tools != "off":
+        assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
+        assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
+
+
 def test_the_instructions_show_the_caller_as_displayed() -> None:
     default = INSTRUCTIONS["directory"](
         Caller(agent="default/bob", tenant=DEFAULT_TENANT)
@@ -588,10 +611,14 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     for mode in ("directory", "agents"):
         assert "a2a://inbox/_next" in texts[f"{mode} member"], mode
         assert "a2a://inbox" not in texts[f"{mode} caller"], mode
-    assert "- Mail: answer a message you took" in texts["directory caller"]
+    assert "- Mail: answer a message with" in texts["directory caller"]
     assert "Mail" not in texts["agents caller"]
     assert texts["off member"] == texts["off caller"] == OFF
     assert "a2a://inbox/_next" in skill and "a2a://inbox/_index.md" in skill
+    # MCP-21, MCP-33: the skill names both links a send_message result ends with.
+    flat = " ".join(skill.split())
+    assert "ends with a link to the task, `a2a://tasks/<task_id>`" in flat
+    assert "ends with a link to `a2a://inbox/_next`" in flat
     # kubed-mcp writes no input-schema description, so the address is the tool's
     # description's, and `to` says where a sender comes from in words (#66).
     assert "your inbox" in json.dumps(send.parameters)
