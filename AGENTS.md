@@ -23,7 +23,7 @@ is the overview.
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
-| `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`: agents, tasks and the inbox), visibility, instructions |
+| `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`: agents, tasks and the inbox), visibility, instructions, `hints.py` (a result's links, and Hotline's own writes of the gateway prefix) |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
@@ -179,3 +179,6 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`SessionEnd` never leaves a joined member.** Its job's `member leave` owns it; only a self-registered member is left, then the state file is deleted.
 - **A hook imports neither FastMCP nor the hub over HTTP** (`test_a_hook_loads_neither_fastmcp_nor_the_hub`), as it runs on every tool batch.
 - **The state file is the only place a self-registered session's token is kept.** `0600` in a `0700` directory, never through a symlink; a joined member's token stays in the environment.
+- **A hint never fails the send.** `hints.links` wraps its whole body: any failure building a link is one WARNING naming only the exception type, the `TaskView` goes out untouched, and cancellation still propagates. A failed inbox count (read only for `caller.bound`) drops only the inbox link; the task link stays (MCP-33).
+- **Every address Hotline writes into a tool result, a refusal or a miss's reason is in the request's prefix** (GW-11): `refusals()` raises each text through `_refused`, `NO_A2A` is `hints.written` in `library.py`, `send_message`'s own text goes through `hints.written`, and the links are `resource_link`. kubed-mcp 0.12 writes no path A result, no `ToolError` and no `NotFound` reason. Both writes are idempotent, so path B's second write is harmless.
+- **A text that kubed-mcp serves unwritten names no absolute address:** an input-schema description and a library node's description (`resources/list`). The address goes in the tool's description or the instructions, which are written.
