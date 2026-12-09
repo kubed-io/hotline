@@ -8,6 +8,7 @@ Redis at hand, on Redis too."""
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -268,9 +269,8 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
                         "send_message", {"to": "assistant", "message": "hi"}
                     )
                 ).structured_content
-                polled = (
-                    await client.call_tool("get_task", {"task_id": sent["task_id"]})
-                ).structured_content
+                read = await client.read_resource(f"a2a://tasks/{sent['task_id']}")
+                polled = json.loads(read[0].text)
             card, a2a = await a2a_client(served.http, "assistant")
             task = await a2a_send(a2a, "hello")
             got = await a2a.get_task(GetTaskRequest(id=task.id))

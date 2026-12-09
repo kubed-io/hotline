@@ -1,5 +1,5 @@
 """What a caller is shown: the tool listing per mode (MCP-4), the tasks switch (MCP-5),
-the instructions (MCP-20), ``task://`` (MCP-19) and the hotline skill (MCP-21).
+the instructions (MCP-20), ``a2a://tasks/`` (MCP-19) and the hotline skill (MCP-21).
 
 A header is a live HTTP request's, so most of these serve the app over in-process
 HTTP (Task 1's findings). FastMCP's ``Client`` declares the tasks extension in every
@@ -40,7 +40,7 @@ from tests.test_caller import _request
 pytestmark = pytest.mark.unit
 
 ANONYMOUS = "anonymous"
-EVERY = ["get_task", "list_agents", "send_message"]
+EVERY = ["list_agents", "send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -90,7 +90,7 @@ async def test_no_request_lists_every_tool(mcp) -> None:
     )
 
 
-async def test_directory_lists_three(mcp) -> None:
+async def test_directory_lists_every_tool(mcp) -> None:
     for headers in ({}, {"Hotline-Tools": "directory"}):
         async with over_http(mcp, headers, mode="legacy") as client:
             assert await listed(client) == EVERY
@@ -103,7 +103,10 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
         assert await listed(client) == []
         result = await client.call_tool("list_agents", {})
         with pytest.raises(ToolError) as missing:
-            await client.call_tool("get_task", {"task_id": "tsk_1"})
+            await client.call_tool(
+                "send_message",
+                {"to": "assistant", "task_id": "tsk_1", "decision": "cancel"},
+            )
         with pytest.raises(ToolError) as unknown:
             await client.call_tool("send_message", {"to": "nobody", "message": "hi"})
     assert [a["name"] for a in result.structured_content["agents"]] == ["assistant"]
@@ -114,45 +117,23 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
     )
 
 
-async def test_a_tasks_client_is_not_shown_get_task(mcp) -> None:
-    async with over_http(mcp) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
+async def test_a_tasks_client_is_shown_the_same_tools(mcp) -> None:
+    """With ``get_task`` gone, a tasks client is shown what any client is: a task is
+    read at ``a2a://tasks/`` whoever polls it."""
+    for headers in ({}, {"Hotline-Tasks": "auto"}, {"Hotline-Tasks": "off"}):
+        async with over_http(mcp, headers) as client:
+            assert await listed(client) == EVERY
+        async with over_http(mcp, headers, mode="legacy") as client:
+            assert await listed(client) == EVERY
     # On stdio too: the caller is the default, and the client declares tasks.
     async with Client(mcp.server) as client:
-        assert await listed(client) == ["list_agents", "send_message"]
-
-
-async def test_a_tasks_client_with_tasks_off_is_shown_get_task(mcp) -> None:
-    async with over_http(mcp, {"Hotline-Tasks": "off"}) as client:
-        assert await listed(client) == EVERY
-
-
-async def test_a_tasks_client_in_auto_still_calls_get_task_by_name(mcp) -> None:
-    """MCP-4: hidden is not disabled. The client declares tasks on its ``tools/list``
-    request's ``_meta`` and sends ``Hotline-Tasks: auto``; ``get_task`` is not
-    listed, and a call by name runs (its own refusal proves it)."""
-    async with over_http(mcp, {"Hotline-Tasks": "auto"}) as client:
-        assert "get_task" not in await listed(client)
-        with pytest.raises(ToolError) as missing:
-            await client.call_tool("get_task", {"task_id": "tsk_1"})
-    assert str(missing.value) == "Task 'tsk_1' not found."
-
-
-async def test_a_declaration_on_a_call_alone_does_not_hide_get_task(mcp) -> None:
-    """MCP-4: a client that declares tasks only in a call's ``_meta``, not on
-    ``tools/list``, is still shown ``get_task``."""
-    declared = {CAPS: {"extensions": {TASKS: {}}}}
-    async with over_http(mcp, mode="legacy") as client:
-        assert await listed(client) == EVERY
-        with pytest.raises(ToolError):
-            await client.call_tool("get_task", {"task_id": "tsk_1"}, meta=declared)
         assert await listed(client) == EVERY
 
 
 def test_the_listings_per_mode() -> None:
-    names = ("list_agents", "send_message", "get_task")
+    names = ("list_agents", "send_message")
     assert LISTINGS["directory"](names, False) == names
-    assert LISTINGS["directory"](names, True) == ("list_agents", "send_message")
+    assert LISTINGS["directory"](names, True) == names
     assert LISTINGS["off"](names, False) == ()
     assert LISTINGS["off"](names, True) == ()
 
@@ -371,10 +352,10 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
     )
 
 
-# task:// (MCP-19).
+# a2a://tasks/ (MCP-19).
 
 
-async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> None:
+async def test_a_task_read_hides_backend_state(app, records: TaskRecords) -> None:
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "default/anonymous", SendRequest(to="assistant", message="hi")
@@ -386,13 +367,9 @@ async def test_task_resource_hides_backend_state(app, records: TaskRecords) -> N
         lambda old: old.model_copy(update={"backend_state": {"secret": "s3cr3t"}}),
     )
     async with Client(app.server) as client:
-        read = await client.read_resource(f"task://{task_id}")
+        read = await client.read_resource(f"a2a://tasks/{task_id}")
     body = json.loads(read[0].text)
-    assert (body["task_id"], body["caller"], body["state"]) == (
-        task_id,
-        "default/anonymous",
-        "submitted",
-    )
+    assert (body["task_id"], body["state"]) == (task_id, "submitted")
     assert "backend_state" not in body
     assert "s3cr3t" not in read[0].text
 
@@ -403,8 +380,8 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 ) -> None:
     async with over_http(mcp, {"Hotline-Agent": value}) as client:
         with pytest.raises(MCPError) as refused:
-            await client.read_resource("task://tsk_1")
-        # Only task:// reads the caller: the skill is anyone's.
+            await client.read_resource("a2a://tasks/tsk_1")
+        # Only a2a:// reads the caller: the skill is anyone's.
         skill = await client.read_resource("skill://hotline/hotline/SKILL.md")
     error = refused.value.error
     assert (error.code, error.message) == (INVALID_REQUEST, BAD_AGENT)
@@ -412,21 +389,20 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
     assert "context_id" in skill[0].text
 
 
-async def test_task_resource_is_not_found_for_another_caller(app) -> None:
+async def test_a_task_read_is_the_plain_miss_for_another_caller(app) -> None:
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
-    uri = f"task://{task_id}"
+    uri = f"a2a://tasks/{task_id}"
     async with Client(app.server) as client:
         with pytest.raises(MCPError) as missing:
             await client.read_resource(uri)
     error = missing.value.error
-    assert (error.code, error.message, error.data) == (
+    assert (error.code, error.message) == (
         INVALID_PARAMS,
-        f"Task '{task_id}' not found.",
-        {"uri": uri},
+        f"Resource not found: {uri!r}",
     )
 
 
@@ -448,7 +424,8 @@ async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
         resources = [str(r.uri) for r in await client.list_resources()]
         templates = [t.uri_template for t in await client.list_resource_templates()]
     assert not [uri for uri in (*resources, *templates) if uri.startswith("agent://")]
-    assert "task://{task_id}" in templates
+    assert "a2a://tasks/{task_id}{?wait}" in templates
+    assert not [uri for uri in templates if uri.startswith("task://")]
     assert [p.namespace for p in mcp.plugins] == ["hotline"]
 
 

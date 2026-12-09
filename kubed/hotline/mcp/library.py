@@ -1,4 +1,5 @@
-"""The ``a2a://`` resource library (MCP-7, MCP-19): the directory and the cards.
+"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19): the directory, the
+cards and the caller's tasks.
 
 ``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
 folders' indexes and writes a gateway's prefix into its addresses, so nothing here
@@ -10,6 +11,10 @@ no tenant, selection or bound member. A folder read and a completion run none of
 server's read middleware (kubed-io/quick-mcp#202), so ``scoped`` applies the tenant
 and checks the selection here, on every hook. Every hook body goes through
 ``answered``: a miss names nothing, and a store error's text never leaves it.
+
+A task's ``?wait=`` is its waits hook, ``changes``: the task's bus watch
+(``Hub.wait``), after the version the hook read and capped at ``hub.max_wait`` there,
+because kubed-mcp's per-class ``wait_cap`` cannot carry a server's config.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import logging
 import re
 import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from kubed.mcp.resources import Entry, Library, NotFound, collection, item
@@ -32,9 +38,13 @@ from ..domain import (
     HotlineError,
     InvalidRequest,
     TaskNotFound,
+    TaskRecord,
     UnknownAgent,
+    WatchStopped,
 )
-from .tools import STORE_BUSY, STORE_DOWN
+from ..hub.records import SETTLED
+from ..views import TaskView
+from .tools import STORE_BUSY, STORE_DOWN, via_of
 
 if TYPE_CHECKING:
     from ..a2a.service import A2A
@@ -60,6 +70,11 @@ AGENTS_DESCRIPTION = (
 CARD_DESCRIPTION = (
     "An agent's A2A Agent Card, as GET /agents/<namespace>/<name>/.well-known/"
     "agent-card.json serves it."
+)
+TASK_DESCRIPTION = (
+    "A task you sent, as send_message returned it. ?wait=30 waits up to 30 seconds "
+    "(at most the server's hub.max_wait) for its next change; a fraction is written "
+    "in ms."
 )
 
 
@@ -137,12 +152,31 @@ def _slug(value: str) -> bool:
     return re.fullmatch(SLUG, value) is not None
 
 
-class A2ALibrary(Library):
-    """`a2a://`: the agents you can reach, and their A2A Agent Cards.
+async def _changed(hub: Hub, who: Caller, record: TaskRecord) -> None:
+    """Ends at the task's next version after ``record``'s, or at ``hub.max_wait``
+    (Decided 1, 3). The bus closing (the server stopping) or the task expiring ends it
+    too: the read after it answers with the task as it is, or with the plain miss."""
 
-    Every read is in the request's tenant and `Hotline-Agents` selection. A miss names
-    nothing: an agent that is absent, in another tenant or outside the selection reads
-    as plain not found."""
+    async def waited() -> None:
+        with suppress(WatchStopped, TaskNotFound):
+            await hub.wait(
+                who.tenant,
+                who.agent,
+                record.task_id,
+                after=record.version,
+                timeout=hub.settings.max_wait,
+            )
+
+    await answered(waited())
+
+
+class A2ALibrary(Library):
+    """`a2a://`: the agents you can reach, their A2A Agent Cards, and your tasks.
+
+    Every read is in the request's tenant and `Hotline-Agents` selection, and a task is
+    only its caller's. A miss names nothing: an agent or a task that is absent, in
+    another tenant, outside the selection or another caller's reads as plain not
+    found."""
 
     scheme = "a2a"
     wait_cap = WAIT_CEILING
@@ -191,3 +225,35 @@ class A2ALibrary(Library):
             return found.model_dump(mode="json", by_alias=True, exclude_none=True)
 
         return await answered(read())
+
+    @item(
+        "tasks/{task_id}",
+        name="Task",
+        description=TASK_DESCRIPTION,
+        mime_type=JSON,
+        waits="changes",
+    )
+    async def task(self, caller: Any, task_id: str) -> dict[str, Any]:
+        async def read() -> dict[str, Any]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            record = await hub.get(who.tenant, who.agent, task_id)
+            via = await via_of(hub, who, record.agent)
+            return TaskView.of(record, via=via).model_dump(mode="json")
+
+        return await answered(read())
+
+    async def changes(self, caller: Any, task_id: str) -> Awaitable[None] | None:
+        """The task's ``?wait=`` (MCP-18): None for a settled task or a server whose
+        ``hub.max_wait`` is 0, which reads at once; else the wait for its next
+        version, from the version read here, so no write in between is missed."""
+
+        async def read() -> tuple[Hub, Caller, TaskRecord]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            return hub, who, await hub.get(who.tenant, who.agent, task_id)
+
+        hub, who, record = await answered(read())
+        if record.state in SETTLED or hub.settings.max_wait <= 0:
+            return None
+        return _changed(hub, who, record)

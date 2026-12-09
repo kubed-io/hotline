@@ -235,14 +235,21 @@ async def test_a_task_in_a_tenant_is_unknown_in_the_other(engine) -> None:
             for task_id in (over_mcp["task_id"], "tsk_" + "0" * 32):
                 theirs = {TENANT: PERSONAL, AGENT: "alice"}
                 async with served.mcp(theirs, mode="legacy") as client:
-                    with pytest.raises(ToolError) as polled:
-                        await client.call_tool("get_task", {"task_id": task_id})
+                    with pytest.raises(ToolError) as cancelled:
+                        await client.call_tool(
+                            "send_message",
+                            {
+                                "to": "assistant",
+                                "task_id": task_id,
+                                "decision": "cancel",
+                            },
+                        )
                     with pytest.raises(Exception) as read:
-                        await client.read_resource(f"task://{task_id}")
-                texts.setdefault("get_task", []).append(
-                    str(polled.value).replace(task_id, "<id>")
+                        await client.read_resource(f"a2a://tasks/{task_id}")
+                texts.setdefault("cancel", []).append(
+                    str(cancelled.value).replace(task_id, "<id>")
                 )
-                texts.setdefault("task://", []).append(
+                texts.setdefault("a2a://tasks/", []).append(
                     str(read.value).replace(task_id, "<id>")
                 )
             replies = []
@@ -393,8 +400,8 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
             async with served.mcp({**tools, TENANT: PERSONAL}, mode="legacy") as client:
                 elsewhere = [t.name for t in await client.list_tools()]
     assert before[KEY] == after[KEY]
-    assert seen_before == (["cluster-15", "get_task"], ["cluster-15"])
-    assert seen_after == (["cluster-16", "get_task"], ["cluster-16"])
+    assert seen_before == (["cluster-15"], ["cluster-15"])
+    assert seen_after == (["cluster-16"], ["cluster-16"])
     assert first.structured_content["agent"] == "cluster/cluster-15"
     assert second["agent"] == "cluster/cluster-16"
     assert stale.startswith("Unknown agent 'cluster-15'")
@@ -404,7 +411,7 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
         ("ops/watcher", "before"),
         ("ops/watcher", "after"),
     ]
-    assert elsewhere == ["get_task"]
+    assert elsewhere == []
 
 
 async def test_a_label_group_reaches_each_other(engine) -> None:
@@ -442,7 +449,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
             refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
             ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
     # A bound member also has check_inbox; each sees itself too.
-    assert a_sees == ["a", "b", "c", "check_inbox", "get_task"]
+    assert a_sees == ["a", "b", "c", "check_inbox"]
     assert d_sees == a_sees
     assert a_to_b.structured_content["agent"] == "cluster/b"
     assert b_to_c.status_code == 200, b_to_c.text

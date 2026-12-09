@@ -422,17 +422,14 @@ async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another
     task_id = await send_work(app, web, world, "mcp", WORK)
     unknown = UNKNOWN_TASK.format(task_id)
     other = {TENANT: PERSONAL, AGENT: "alice"}
+    cancel = {"to": "repo/peer", "task_id": task_id, "decision": "cancel"}
     async with mcp_in(app, PERSONAL) as client:
-        for call in (
-            client.call_tool("get_task", {"task_id": task_id}),
-            client.call_tool("get_task", {"task_id": task_id, "cancel": True}),
-        ):
-            with pytest.raises(ToolError) as refused:
-                await call
-            assert unknown in str(refused.value)
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("send_message", cancel)
+        assert unknown in str(refused.value)
         with pytest.raises(Exception, match="not found") as missed:
-            await client.read_resource(f"task://{task_id}")
-        assert unknown in str(missed.value)
+            await client.read_resource(f"a2a://tasks/{task_id}")
+        assert str(missed.value) == f"Resource not found: 'a2a://tasks/{task_id}'"
     for method, params in (
         ("GetTask", {"id": task_id}),
         ("CancelTask", {"id": task_id}),
@@ -450,9 +447,8 @@ async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another
     seen = await rpc(web, "ListTasks", {}, path=PEER_A2A, headers=mine)
     assert [t["id"] for t in seen.json()["result"]["tasks"]] == [task_id]
     async with mcp_in(app, WORK) as client:
-        got = await client.call_tool("get_task", {"task_id": task_id})
-        assert got.structured_content["state"] == "submitted"
-        assert task_id in (await client.read_resource(f"task://{task_id}"))[0].text
+        got = await client.read_resource(f"a2a://tasks/{task_id}")
+        assert json.loads(got[0].text)["state"] == "submitted"
 
 
 # Contexts (MCP-29, A2A-9).

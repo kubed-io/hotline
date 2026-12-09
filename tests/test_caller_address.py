@@ -10,6 +10,7 @@ so it runs on the memory engine and on Redis.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
 from typing import Any
@@ -37,7 +38,7 @@ pytestmark = pytest.mark.unit
 
 ENDS = 5.0
 AGENT = "Hotline-Agent"
-NOT_FOUND = "Task '{}' not found."
+NOT_FOUND = "Resource not found: 'a2a://tasks/{}'"
 HELLO = {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}}
 SEND = {"to": "ops/bob", "message": "hi", "wait_seconds": 0}
 BAD = [
@@ -79,17 +80,30 @@ async def send(app, headers: dict[str, str], to: str = "ops/bob", **more: Any) -
     return sent.structured_content["task_id"]
 
 
-async def read(app, headers: dict[str, str], task_id: str, **args: Any) -> Any:
+async def read_in(client: Any, task_id: str) -> Any:
+    """``a2a://tasks/<task_id>`` read on ``client``'s connection."""
+    got = await client.read_resource(f"a2a://tasks/{task_id}")
+    return json.loads(got[0].text)
+
+
+async def read(app, headers: dict[str, str], task_id: str) -> Any:
     async with over_http(app, headers) as client:
-        got = await client.call_tool("get_task", {"task_id": task_id, **args})
+        return await read_in(client, task_id)
+
+
+async def cancel(app, headers: dict[str, str], task_id: str, to: str) -> Any:
+    async with over_http(app, headers) as client:
+        got = await client.call_tool(
+            "send_message", {"to": to, "task_id": task_id, "decision": "cancel"}
+        )
     return got.structured_content
 
 
 async def unseen(app, headers: dict[str, str], task_id: str) -> None:
     async with over_http(app, headers) as client:
-        with pytest.raises(ToolError) as refused:
-            await client.call_tool("get_task", {"task_id": task_id})
-    assert str(refused.value) == NOT_FOUND.format(task_id)
+        with pytest.raises(MCPError) as refused:
+            await client.read_resource(f"a2a://tasks/{task_id}")
+    assert refused.value.error.message == NOT_FOUND.format(task_id)
 
 
 async def take(app, member: Any) -> list[dict[str, Any]]:
@@ -108,11 +122,11 @@ async def test_a_bare_name_and_its_default_address_are_one_caller(app) -> None:
         assert (await read(app, headers, task_id))["task_id"] == task_id
     for url in ("agent=default/alice", "agent=alice"):
         async with over_http(app, url=f"http://test/mcp?{url}") as client:
-            got = await client.call_tool("get_task", {"task_id": task_id})
-        assert got.structured_content["task_id"] == task_id
+            got = await read_in(client, task_id)
+        assert got["task_id"] == task_id
     await unseen(app, {AGENT: "bob"}, task_id)
     await unseen(app, {AGENT: "ops/alice"}, task_id)
-    gone = await read(app, {AGENT: "default/alice"}, task_id, cancel=True)
+    gone = await cancel(app, {AGENT: "default/alice"}, task_id, to="ops/bob")
     assert gone["state"] == "cancelled"
     assert (await read(app, {AGENT: "alice"}, task_id))["state"] == "cancelled"
 
@@ -239,8 +253,8 @@ async def test_a_self_asserted_address_reads_its_members_tasks(app) -> None:
     async with over_http(
         app, url="http://test/mcp?agent=cluster%2Fcluster-15"
     ) as client:
-        got = await client.call_tool("get_task", {"task_id": task_id})
-    assert got.structured_content["task_id"] == task_id
+        got = await read_in(client, task_id)
+    assert got["task_id"] == task_id
     await unseen(app, {AGENT: "cluster-15"}, task_id)
 
 
@@ -353,13 +367,11 @@ async def test_a_bad_address_is_refused_on_mcp_and_writes_nothing(app, value) ->
                 await client.list_tools()
             with pytest.raises(ToolError) as sent:
                 await client.call_tool("send_message", SEND)
-            with pytest.raises(ToolError) as got:
-                await client.call_tool("get_task", {"task_id": "tsk_1"})
             with pytest.raises(MCPError) as resource:
-                await client.read_resource("task://tsk_1")
+                await client.read_resource("a2a://tasks/tsk_1")
         assert listed.value.error.message == BAD_AGENT
         assert resource.value.error.message == BAD_AGENT
-        assert str(sent.value) == str(got.value) == BAD_AGENT
+        assert str(sent.value) == BAD_AGENT
         assert value not in BAD_AGENT
     assert {k async for k in store.keys("")} == before
 
@@ -387,12 +399,12 @@ async def test_an_encoded_slash_is_a_slash_only_in_the_query(app) -> None:
     await join(app, "ops", "bob")
     task_id = await send(app, {AGENT: "cluster/x"})
     async with over_http(app, url="http://test/mcp?agent=cluster%2Fx") as client:
-        got = await client.call_tool("get_task", {"task_id": task_id})
-    assert got.structured_content["task_id"] == task_id
+        got = await read_in(client, task_id)
+    assert got["task_id"] == task_id
     async with over_http(app, {AGENT: "cluster%2Fx"}) as client:
-        with pytest.raises(ToolError) as refused:
-            await client.call_tool("get_task", {"task_id": task_id})
-    assert str(refused.value) == BAD_AGENT
+        with pytest.raises(MCPError) as refused:
+            await read_in(client, task_id)
+    assert refused.value.error.message == BAD_AGENT
 
 
 @pytest.mark.parametrize("value", BAD)

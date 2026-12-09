@@ -67,8 +67,8 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     headers = {MODE: "agents", AGENTS: "*/cluster-*,label:team=party"}
     async with over_http(app, headers, mode="legacy") as client:
         names = [tool.name for tool in await client.list_tools()]
-    # Newest first; the configured agents are not selected; then get_task.
-    assert names == ["cluster-16", "p", "cluster-15", "get_task"]
+    # Newest first; the configured agents are not selected.
+    assert names == ["cluster-16", "p", "cluster-15"]
 
 
 async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
@@ -78,8 +78,8 @@ async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
         every = [tool.name for tool in await client.list_tools()]
     # R1: no selection keeps the configured agents; any item, even */*, reaches members.
-    assert none == ["assistant", "reviewer", "get_task"]
-    assert every == ["assistant", "reviewer", "cluster-15", "get_task"]
+    assert none == ["assistant", "reviewer"]
+    assert every == ["assistant", "reviewer", "cluster-15"]
 
 
 async def test_list_agents_is_the_selection(app) -> None:
@@ -154,7 +154,7 @@ async def test_a_bad_item_is_invalid_params_on_every_request(app, mode: str) -> 
         with pytest.raises(MCPError) as called:
             await client.call_tool("list_agents", {})
         with pytest.raises(MCPError) as read:
-            await client.read_resource("task://tsk_1")
+            await client.read_resource("a2a://tasks/tsk_1")
     for refused in (listing, called, read):
         assert (refused.value.error.code, refused.value.error.message) == (
             INVALID_PARAMS,
@@ -208,9 +208,9 @@ async def test_a_selection_follows_a_new_name(app) -> None:
         await members.leave(DEFAULT_TENANT, old.member_key, old.member_token)
         await join(app, "cluster", "cluster-16")
         after = [tool.name for tool in await client.list_tools()]
-    assert before == ["cluster-15", "get_task"]
+    assert before == ["cluster-15"]
     # The left member's record lives, so it stays selected (MCP-23).
-    assert after == ["cluster-16", "cluster-15", "get_task"]
+    assert after == ["cluster-16", "cluster-15"]
 
 
 async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
@@ -222,8 +222,8 @@ async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
         # The exact item still names the configured agent (offline here), never
         # MCP-24's stale tool.
         text = await refusal(client, "reviewer", {"message": "hi"})
-    assert before == ["reviewer", "get_task"]
-    assert after == ["reviewer", "ops__reviewer", "get_task"]
+    assert before == ["reviewer"]
+    assert after == ["reviewer", "ops__reviewer"]
     assert text == "Agent 'reviewer' is currently offline."
 
 
@@ -235,7 +235,7 @@ async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
         names = [tool.name for tool in await client.list_tools()]
         listed = await client.call_tool("list_agents", {"status": "all"})
         sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
-    assert names == ["euro", "get_task"]
+    assert names == ["euro"]
     assert [a["name"] for a in listed.structured_content["agents"]] == ["euro"]
     assert sent.structured_content["agent"] == "ops/euro"
     # Path A: the worker rebuilds the selection from the carry.

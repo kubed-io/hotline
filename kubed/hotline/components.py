@@ -128,8 +128,8 @@ class HubComponent(Component):
 
 
 class McpComponent(Component):
-    """The MCP front door: the tools, ``task://``, the ``a2a://`` library, the hotline
-    skill, and what a caller is shown and may call, an agent's own tool included.
+    """The MCP front door: the tools, the ``a2a://`` library, the hotline skill, and
+    what a caller is shown and may call, an agent's own tool included.
 
     The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
     ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
@@ -140,7 +140,7 @@ class McpComponent(Component):
         from .a2a.service import A2A
         from .caller import Caller, caller_of
         from .hub import Directory, Hub, Members
-        from .mcp import resources, tools
+        from .mcp import tools
         from .mcp.instructions import instructions
         from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
@@ -148,7 +148,6 @@ class McpComponent(Component):
         # One per call, so every tool and resource in a call sees one caller.
         mcp.transient(Caller, caller_of)
         tools.register(mcp)
-        resources.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared
         # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
         a2a_on = getattr(mcp.config, "a2a").enabled  # noqa: B009 - a section key

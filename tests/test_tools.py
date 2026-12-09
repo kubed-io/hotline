@@ -1,5 +1,5 @@
 """The MCP tools: the view (MCP-11, DOM-10), ``send_message`` on both paths (MCP-12
-to MCP-17) and ``get_task`` (MCP-18).
+to MCP-17) and a cancel, a ``send_message`` decision (MCP-8).
 
 Path B runs a turn on a ``FakeDocket`` wired to the hub. Path A runs under the
 in-process client (Task 1's findings), with the lifespan and a real Docket, and
@@ -324,7 +324,7 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
 async def test_a_store_error_before_a_task_exists_reads_try_again(
     mcp_hub, records, monkeypatch
 ) -> None:
-    """#35 1: get_task and list_agents never created a task; neither did a send
+    """#35 1: a cancel and list_agents never create a task; neither did a send
     refused before ``accept`` wrote one."""
     app, hub = mcp_hub
     accepted = await hub.accept(
@@ -336,7 +336,14 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
 
     monkeypatch.setattr(records, "get", get)
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
+        await app.server.call_tool(
+            "send_message",
+            {
+                "to": "assistant",
+                "task_id": accepted.record.task_id,
+                "decision": "cancel",
+            },
+        )
     assert str(refused.value) == "Hotline's store can't be reached; try again."
 
     async def cards(*args: Any, **kwargs: Any) -> Any:
@@ -370,7 +377,7 @@ async def test_send_message_declares_optional_task_support(state) -> None:
     tool = await app.get_tool("send_message")
     assert tool.task_config.mode == "optional"
     assert tool.task_config.poll_interval == timedelta(seconds=2.5)
-    for name in ("list_agents", "get_task"):
+    for name in ("list_agents",):
         assert (await app.get_tool(name)).task_config.mode == "forbidden"
 
 
@@ -727,48 +734,143 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
     assert enqueued == []
 
 
-# get_task.
+# Cancel: a decision (MCP-8, a controller ruling of 2026-12-09).
 
 
-async def test_get_task_reads_a_task(mcp_hub) -> None:
+async def test_cancel_is_a_decision(mcp_hub, scripted) -> None:
     app, hub = mcp_hub
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
-    result = await app.server.call_tool(
-        "get_task", {"task_id": accepted.record.task_id}
-    )
+    task_id = accepted.record.task_id
+    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
+    result = await app.server.call_tool("send_message", cancel)
     out = result.structured_content
-    assert (out["task_id"], out["state"]) == (accepted.record.task_id, "submitted")
+    assert (out["task_id"], out["state"], out["status_message"]) == (
+        task_id,
+        "cancelled",
+        "cancelled by the caller",
+    )
+    assert scripted.cancelled == [task_id]
+    with pytest.raises(ToolError, match=rf"^Task '{task_id}' is already cancelled\.$"):
+        await app.server.call_tool("send_message", cancel)
 
 
-async def test_get_task_on_a_closed_bus_returns_the_task_as_it_read_it(
-    mcp_hub, monkeypatch
-) -> None:
-    """The bus closed under get_task's wait: the task as it read it, as a wait that
-    ran out returns, never a tool error."""
+async def test_cancel_ignores_wait_seconds(mcp_hub) -> None:
     app, hub = mcp_hub
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
+    cancel = {
+        "to": "assistant",
+        "task_id": accepted.record.task_id,
+        "decision": "cancel",
+        "wait_seconds": 30,
+    }
+    started = time.monotonic()
+    result = await app.server.call_tool("send_message", cancel)
+    assert result.structured_content["state"] == "cancelled"
+    assert time.monotonic() - started < 1
 
-    monkeypatch.setattr(Bus, "wait_for", closed)
-    async with asyncio.timeout(ENDS):
-        result = await app.server.call_tool(
-            "get_task", {"task_id": accepted.record.task_id, "wait_seconds": ENDS}
-        )
-    out = result.structured_content
-    assert (out["task_id"], out["state"]) == (accepted.record.task_id, "submitted")
+
+async def test_cancel_names_the_tasks_agent(mcp_hub) -> None:
+    app, hub = mcp_hub
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
+    task_id = accepted.record.task_id
+    cancel = {"to": "reviewer", "task_id": task_id, "decision": "cancel"}
+    with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
+        await app.server.call_tool("send_message", cancel)
+    assert (await hub.get(DEFAULT_TENANT, ANONYMOUS, task_id)).state == "submitted"
 
 
-async def test_get_task_refuses_another_callers_task(mcp_hub) -> None:
+async def test_cancel_refuses_another_callers_task(mcp_hub) -> None:
     app, hub = mcp_hub
     accepted = await hub.accept(
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
+    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
     with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
-        await app.server.call_tool("get_task", {"task_id": task_id})
+        await app.server.call_tool("send_message", cancel)
+
+
+@pytest.mark.parametrize(
+    "extra", [{"message": "x"}, {"input_id": "in_1"}, {"context_id": "ctx_1"}]
+)
+async def test_cancel_takes_only_to_and_task_id(
+    mcp_hub, scripted, extra: dict[str, Any]
+) -> None:
+    from kubed.hotline.mcp.tools import CANCEL_ONLY
+
+    app, hub = mcp_hub
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
+    task_id = accepted.record.task_id
+    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel", **extra}
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", cancel)
+    assert str(refused.value) == CANCEL_ONLY
+    assert CANCEL_ONLY == (
+        "decision='cancel' takes no message, input_id or context_id."
+    )
+    assert (await hub.get(DEFAULT_TENANT, ANONYMOUS, task_id)).state == "submitted"
+    assert scripted.cancelled == []
+
+
+async def test_cancel_needs_a_task_id(mcp_hub) -> None:
+    from kubed.hotline.mcp.tools import CANCEL_NEEDS_TASK
+
+    app, _ = mcp_hub
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool(
+            "send_message", {"to": "assistant", "decision": "cancel"}
+        )
+    assert str(refused.value) == CANCEL_NEEDS_TASK
+    assert CANCEL_NEEDS_TASK == "decision='cancel' requires task_id."
+
+
+async def test_an_agent_tool_cancels(served_tools, scripted) -> None:
+    from tests.test_visibility import over_http
+
+    app, hub = served_tools
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
+    task_id = accepted.record.task_id
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
+    async with over_http(app, headers) as client:
+        result = await client.call_tool(
+            "assistant", {"task_id": task_id, "decision": "cancel"}
+        )
+    assert result.structured_content["state"] == "cancelled"
+    assert scripted.cancelled == [task_id]
+
+
+async def test_a_tasked_cancel_cancels_at_once(served_tools, scripted) -> None:
+    """As an MCP task (path A) too, a cancel is a cancel: no turn is accepted."""
+    from tests.test_visibility import over_http
+
+    app, hub = served_tools
+    accepted = await hub.accept(
+        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+    )
+    task_id = accepted.record.task_id
+    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
+    async with over_http(app) as client:
+        task = await call_tool_task(client, "send_message", cancel)
+        out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+    assert (out["task_id"], out["state"]) == (task_id, "cancelled")
+    assert scripted.sent == []
+
+
+async def test_get_task_is_gone(mcp_hub) -> None:
+    app, _ = mcp_hub
+    assert "get_task" not in {t.name for t in await app.server.list_tools()}
+    with pytest.raises(Exception, match="get_task"):
+        await app.server.call_tool("get_task", {"task_id": "tsk_1"})
 
 
 def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -793,7 +895,7 @@ def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
         pytest.param(b'"a\xed\xa0\x80"', id="utf-8"),
     ],
 )
-async def test_a_lone_surrogate_in_get_task_never_reaches_the_hub(
+async def test_a_lone_surrogate_in_a_cancel_never_reaches_the_hub(
     mcp_hub, monkeypatch, caplog, task_id: bytes
 ) -> None:
     """Fix round 1: over HTTP the MCP SDK refuses a body holding a lone surrogate as
@@ -827,7 +929,8 @@ async def test_a_lone_surrogate_in_get_task_never_reaches_the_hub(
     }
     call = (
         b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
-        b'{"name":"get_task","arguments":{"task_id":' + task_id + b"}}}"
+        b'{"name":"send_message","arguments":{"to":"assistant",'
+        b'"decision":"cancel","task_id":' + task_id + b"}}}"
     )
     transport = httpx2.ASGITransport(app=asgi)
     async with (
@@ -846,20 +949,16 @@ async def test_a_lone_surrogate_in_get_task_never_reaches_the_hub(
     assert errors_logged(caplog) == []
 
 
-@pytest.mark.parametrize(
-    "options",
-    [{}, {"wait_seconds": 1}, {"cancel": True}],
-    ids=["get", "wait", "cancel"],
-)
 @pytest.mark.parametrize("task_id", UNKEYABLE)
-async def test_get_task_on_an_id_no_key_can_hold_is_not_found(
-    mcp_hub, caplog, task_id: str, options: dict[str, Any]
+async def test_a_cancel_of_an_id_no_key_can_hold_is_not_found(
+    mcp_hub, caplog, task_id: str
 ) -> None:
     """Dr K on PR #39: MCP-9's not-found text, never the store's ValueError as
     "couldn't take the call" with a traceback logged."""
     app, _ = mcp_hub
+    arguments = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("get_task", {"task_id": task_id, **options})
+        await app.server.call_tool("send_message", arguments)
     assert str(refused.value) == f"Task '{task_id}' not found."
     assert errors_logged(caplog) == []
 
@@ -891,73 +990,20 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
     assert errors_logged(caplog) == []
 
 
-async def test_get_task_waits_after_the_version_it_read(mcp_hub, records) -> None:
-    """MCP-18: it returns on the first write after its read, well before the wait."""
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    task_id = accepted.record.task_id
-    working = await records.update(
-        DEFAULT_TENANT,
-        task_id,
-        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 1}),
-    )
-    assert working is not None
-
-    async def write_later() -> None:
-        await asyncio.sleep(0.1)
-        await records.update(
-            DEFAULT_TENANT,
-            task_id,
-            lambda old: old.model_copy(update={"status_message": "halfway"}),
-        )
-
-    writer = asyncio.ensure_future(write_later())
-    started = time.monotonic()
-    result = await app.server.call_tool(
-        "get_task", {"task_id": task_id, "wait_seconds": 1}
-    )
-    elapsed = time.monotonic() - started
-    await writer
-    out = result.structured_content
-    assert (out["state"], out["status_message"]) == ("working", "halfway")
-    assert elapsed < 1
-
-
-async def test_get_task_without_a_wait_returns_at_once(mcp_hub, records) -> None:
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    started = time.monotonic()
-    await app.server.call_tool("get_task", {"task_id": accepted.record.task_id})
-    assert time.monotonic() - started < 0.5
-
-
-async def test_get_task_cancel(mcp_hub, scripted) -> None:
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    task_id = accepted.record.task_id
-    result = await app.server.call_tool(
-        "get_task", {"task_id": task_id, "cancel": True}
-    )
-    out = result.structured_content
-    assert (out["state"], out["status_message"]) == (
-        "cancelled",
-        "cancelled by the caller",
-    )
-    assert scripted.cancelled == [task_id]
-    with pytest.raises(ToolError, match=rf"^Task '{task_id}' is already cancelled\.$"):
-        await app.server.call_tool("get_task", {"task_id": task_id, "cancel": True})
-
-
 @pytest.fixture
 async def mcp_hub(app, hub: Hub) -> tuple[Any, Hub]:
     """The app whose tools are called, and its hub (``hub``'s fakes installed)."""
     return app, hub
+
+
+@pytest.fixture
+async def served_tools(app, scripted: Scripted) -> tuple[Any, Hub]:
+    """The app, ``scripted`` answering for every agent, to serve over HTTP with its
+    real Docket; and its hub."""
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app.override(OpenAIResponsesBackend, scripted)
+    return app, await app.resolve(Hub)
 
 
 # The Hotline-Agents selection (MCP-24) and via (MCP-11).
@@ -1007,7 +1053,7 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         },
         "decision": {
             "anyOf": [
-                {"enum": ["approve", "reject"], "type": "string"},
+                {"enum": ["approve", "reject", "cancel"], "type": "string"},
                 {"type": "null"},
             ],
             "default": None,

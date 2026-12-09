@@ -4,11 +4,13 @@ sees is the member's address, never the self-asserted ``Hotline-Agent``."""
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import ToolError
+from kubed.mcp.protocol import MCPError
 from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import (
@@ -254,9 +256,12 @@ async def test_a_forged_carried_member_reads_no_task(app) -> None:
     task_id = sent.structured_content["task_id"]
     async with over_http(app, FORGED) as client:
         with pytest.raises(ToolError):
-            await client.call_tool("get_task", {"task_id": task_id})
+            await client.call_tool(
+                "send_message",
+                {"to": "ops/y", "task_id": task_id, "decision": "cancel"},
+            )
         with pytest.raises(Exception):  # noqa: B017 - the resource read
-            await client.read_resource(f"task://{task_id}")
+            await client.read_resource(f"a2a://tasks/{task_id}")
 
 
 # One identity per connection.
@@ -271,13 +276,20 @@ async def test_a_member_reads_and_cancels_its_own_tasks(app) -> None:
             "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
         )
         task_id = sent.structured_content["task_id"]
-        read = await client.call_tool("get_task", {"task_id": task_id})
-        assert read.structured_content["task_id"] == task_id
-        gone = await client.call_tool("get_task", {"task_id": task_id, "cancel": True})
+        read = await client.read_resource(f"a2a://tasks/{task_id}")
+        assert json.loads(read[0].text)["task_id"] == task_id
+        gone = await client.call_tool(
+            "send_message", {"to": "ops/y", "task_id": task_id, "decision": "cancel"}
+        )
         assert gone.structured_content["state"] == "cancelled"
     async with over_http(app, creds(other)) as client:
+        with pytest.raises(MCPError, match="not found"):
+            await client.read_resource(f"a2a://tasks/{task_id}")
         with pytest.raises(ToolError, match="not found"):
-            await client.call_tool("get_task", {"task_id": task_id})
+            await client.call_tool(
+                "send_message",
+                {"to": "ops/y", "task_id": task_id, "decision": "cancel"},
+            )
 
 
 # No token anywhere else.

@@ -33,10 +33,9 @@ async def _tools(mcp) -> dict:
     return {tool.name: tool for tool in await mcp.server.list_tools()}
 
 
-async def test_four_tools_are_served(mcp) -> None:
+async def test_the_tools_are_served(mcp) -> None:
     assert sorted(await _tools(mcp)) == [
         "check_inbox",
-        "get_task",
         "list_agents",
         "send_message",
     ]
@@ -59,7 +58,6 @@ async def test_four_tools_are_served(mcp) -> None:
             },
             {"to"},
         ),
-        ("get_task", {"task_id", "wait_seconds", "cancel"}, {"task_id"}),
     ],
 )
 async def test_a_tools_inputs_are_exactly_the_specs(
@@ -91,7 +89,6 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
     assert hints == {
         "list_agents": (True, False, True, False),
         "send_message": (False, False, False, True),
-        "get_task": (False, False, True, False),
         "check_inbox": (False, False, False, False),
     }
 
@@ -101,10 +98,9 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
     assert set(tools["list_agents"].output_schema["properties"]) == set(
         AgentList.model_fields
     )
-    for name in ("send_message", "get_task"):
-        assert set(tools[name].output_schema["properties"]) == set(
-            TaskView.model_fields
-        )
+    assert set(tools["send_message"].output_schema["properties"]) == set(
+        TaskView.model_fields
+    )
 
 
 async def _templates(app) -> list[str]:
@@ -115,7 +111,7 @@ async def _templates(app) -> list[str]:
 
 async def test_the_resource_templates(mcp) -> None:
     """The card's template is declared with A2A off too: its read misses then."""
-    templates = ["a2a://agents/{namespace}/{name}", "task://{task_id}"]
+    templates = ["a2a://agents/{namespace}/{name}", "a2a://tasks/{task_id}{?wait}"]
     assert await _templates(mcp) == templates
     off = create_app({"a2a": {"enabled": False}})
     assert await _templates(off) == templates
@@ -230,11 +226,12 @@ async def test_health_keys_each_agent_by_its_address() -> None:
     }
 
 
-async def test_get_task_refuses_a_task_it_cant_find(mcp) -> None:
+async def test_a_cancel_refuses_a_task_it_cant_find(mcp) -> None:
     from kubed.mcp import ToolError
 
+    cancel = {"to": "assistant", "task_id": "tsk_1", "decision": "cancel"}
     with pytest.raises(ToolError, match=r"^Task 'tsk_1' not found\.$"):
-        await mcp.server.call_tool("get_task", {"task_id": "tsk_1"})
+        await mcp.server.call_tool("send_message", cancel)
 
 
 def test_the_caller_defaults_off_http() -> None:

@@ -1,17 +1,17 @@
 """Which tools a caller is shown, what its call runs, and whether it may run as an MCP
 task (MCP-4, MCP-5, MCP-23, MCP-25 to MCP-27).
 
-``HotlineVisibility`` reads the caller first, on ``tools/list``, ``tools/call`` and a
-``task://`` or ``a2a://`` read, so a bad ``Hotline-*`` header is refused with its own
-text. A bad ``Hotline-Agents`` selection, whether its grammar or two items that clash,
-is invalid params on all of them, in every mode (MCP-23). A folder read and a
+``HotlineVisibility`` reads the caller first, on ``tools/list``, ``tools/call`` and an
+``a2a://`` read, so a bad ``Hotline-*`` header is refused with its own text. A bad
+``Hotline-Agents`` selection, whether its grammar or two items that clash, is invalid
+params on all of them, in every mode (MCP-23). A folder read and a
 completion of ``a2a://`` run no read middleware: the library's hooks refuse there.
 Its component sits before ``TasksComponent``, whose carry would turn a refusal into an
 internal error.
 
 ``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool
-per selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``), and
-``get_task``. A call of a name the server doesn't register is looked up among the
+per selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). A
+call of a name the server doesn't register is looked up among the
 selected agents' tools, in every mode, and becomes ``send_message`` with ``to``
 bound: a mode changes what is listed, never what can be called.
 
@@ -40,6 +40,7 @@ from ..caller import (
     MEMBER_KEY,
     MEMBER_TOKEN,
     Caller,
+    bound_member,
     caller_of,
     member_of,
     tenant_of,
@@ -47,7 +48,6 @@ from ..caller import (
 from ..config import canonical
 from ..domain import AgentTool, InvalidSelection, Selection
 from .agent_tools import agent_tool
-from .resources import TASK_URI
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
@@ -62,9 +62,8 @@ REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 
 
 def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
-    """Every tool. A tasks client polls a task through the extension, so it is not
-    shown ``get_task``, which it may still call."""
-    return tuple(name for name in names if not (tasks_client and name == "get_task"))
+    """Every tool."""
+    return names
 
 
 def _off(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
@@ -98,10 +97,10 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
     }
 
 
-# What a task:// URI starts with: the one resource that resolves the member.
-TASK_SCHEME = TASK_URI.split("{", 1)[0]
-# What an a2a:// URI starts with: the library's, which reads the caller too.
+# What an a2a:// URI starts with: the library's, which reads the caller.
 A2A_SCHEME = "a2a://"
+# What a task's URI starts with: the one resource that resolves the member.
+TASK_SCHEME = A2A_SCHEME + "tasks/"
 
 
 @contextmanager
@@ -263,15 +262,13 @@ class HotlineVisibility(Middleware):
             return [tool for tool in tools if tool.name in shown]
         send = next((tool for tool in tools if tool.name == SEND), None)
         listed = [agent_tool(send, s) for s in selected] if send else []
-        if not tasks_client:
-            listed += [tool for tool in tools if tool.name == "get_task"]
         listed += [tool for tool in tools if tool.name == INBOX]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
         uri = str(context.message.uri)
         task = uri.startswith(TASK_SCHEME)
-        # task:// is the caller's, so a member there is proven; any other resource
+        # A task is the caller's, so a member there is proven; any other resource
         # only has the client's carried member removed.
         try:
             await self._identify(strict=task, strip=False, resolve=task)
@@ -315,17 +312,23 @@ class HotlineVisibility(Middleware):
         (``caller_of``). ``strict``: a bad key or token, or a member that left, is
         refused here, before any task is made, and never falls back to
         ``Hotline-Agent``; otherwise it is simply no member. No member headers: no
-        member. The client's own carried member is removed on every call."""
+        member. The client's own carried member is removed on every call.
+
+        A request that carries neither member header but already has a member bound
+        keeps it: a read nested in a tool call (``read_resource``), whose headers
+        that call stripped once it bound the member. Only this middleware binds one,
+        on the server's own scope, so a client cannot."""
+        key, token = member_of()
+        if key is None and token is None and bound_member() is not None:
+            return
         address = None
-        if resolve and self._members is not None:
-            key, token = member_of()
-            if key is not None or token is not None:
-                try:
-                    with refusals():
-                        address = await (await self._members()).identify(
-                            tenant_of(), key, token
-                        )
-                except ToolError:
-                    if strict:
-                        raise
+        if resolve and self._members is not None and (key, token) != (None, None):
+            try:
+                with refusals():
+                    address = await (await self._members()).identify(
+                        tenant_of(), key, token
+                    )
+            except ToolError:
+                if strict:
+                    raise
         _bind_member(address, strip=strip)

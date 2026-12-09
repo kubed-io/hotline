@@ -330,3 +330,341 @@ async def test_any_other_failure_is_an_internal_error_with_no_text(
     assert "lost" not in error.message and "user:pass" not in error.message
     assert "RuntimeError" in caplog.text
     assert "user:pass" not in caplog.text
+
+
+# --- A task (MCP-11, MCP-18, MCP-19) ---
+
+ANONYMOUS = "default/anonymous"  # every in-process read's caller
+ENDS = 5.0
+KEY_HEADER = "Hotline-Member-Key"
+TOKEN_HEADER = "Hotline-Member-Token"
+VSCODE = "http://test/mcp?client=vscode"  # resources off: the resource tools (DLV-6)
+
+
+def task_uri(task_id: str, wait: str | None = None) -> str:
+    return f"a2a://tasks/{task_id}" + (f"?wait={wait}" if wait is not None else "")
+
+
+async def read_task(
+    client: Client, task_id: str, wait: str | None = None
+) -> dict[str, Any]:
+    return json.loads(await read_text(client, task_uri(task_id, wait)))
+
+
+async def accepted(app: QuickMCP, caller: str = ANONYMOUS) -> str:
+    """A submitted task of ``caller``'s, its id."""
+    from kubed.hotline.domain import SendRequest
+    from kubed.hotline.hub import Hub
+
+    hub = await app.resolve(Hub)
+    done = await hub.accept(
+        DEFAULT_TENANT, caller, SendRequest(to="assistant", message="hi")
+    )
+    return done.record.task_id
+
+
+async def working(app: QuickMCP, caller: str = ANONYMOUS) -> str:
+    """A task of ``caller``'s, working: a wait on it waits."""
+    from kubed.hotline.domain import TaskState
+    from kubed.hotline.hub import TaskRecords
+
+    task_id = await accepted(app, caller)
+    records = await app.resolve(TaskRecords)
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 1}),
+    )
+    return task_id
+
+
+async def timed(client: Client, task_id: str, wait: str) -> tuple[Any, float]:
+    import time
+
+    started = time.monotonic()
+    read = await read_task(client, task_id, wait)
+    return read, time.monotonic() - started
+
+
+async def test_a_task_reads_as_the_send_result_says_it(app) -> None:
+    task_id = await accepted(app)
+    async with Client(app.server) as client:
+        read = await read_task(client, task_id)
+    assert (read["task_id"], read["state"], read["agent"]) == (
+        task_id,
+        "submitted",
+        "assistant",
+    )
+    assert "backend_state" not in read and "caller" not in read
+
+
+async def test_a_task_waiting_for_approval_says_how_to_answer(app) -> None:
+    from kubed.hotline.domain import TaskState
+    from kubed.hotline.hub import TaskRecords
+    from tests.fakes import pending
+
+    task_id = await accepted(app)
+    records = await app.resolve(TaskRecords)
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.INPUT_REQUIRED,
+                "pending_inputs": pending("in_1"),
+            }
+        ),
+    )
+    async with Client(app.server) as client:
+        read = await read_task(client, task_id)
+    assert read["status_message"] == (
+        f"Waiting for approval: call send_message(to='assistant', "
+        f"task_id='{task_id}', decision='approve'|'reject')."
+    )
+
+
+async def test_another_callers_task_is_the_plain_miss(app) -> None:
+    task_id = await accepted(app, "default/alice")
+    async with Client(app.server) as client:
+        theirs = await miss(client, task_uri(task_id))
+        absent = await miss(client, task_uri("tsk_absent"))
+    assert (theirs.code, theirs.message) == (
+        INVALID_PARAMS,
+        f"Resource not found: '{task_uri(task_id)}'",
+    )
+    assert absent.message == f"Resource not found: '{task_uri('tsk_absent')}'"
+
+
+async def test_another_tenants_task_is_the_plain_miss(app) -> None:
+    task_id = await accepted(app)
+    async with over_http(app, {"Hotline-Tenant": "work"}) as client:
+        error = await miss(client, task_uri(task_id))
+    assert error.message == f"Resource not found: '{task_uri(task_id)}'"
+
+
+@pytest.mark.parametrize("task_id", ["a%20b", "x%07", "%20"])
+async def test_an_id_no_key_can_hold_is_the_plain_miss(
+    app, caplog: pytest.LogCaptureFixture, task_id: str
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with Client(app.server) as client:
+        error = await miss(client, task_uri(task_id))
+    assert error.code == INVALID_PARAMS
+    assert error.message.startswith("Resource not found: ")
+    assert ": " not in error.message.removeprefix("Resource not found: ")
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_a_wait_ends_on_the_next_write(app) -> None:
+    import asyncio
+
+    from kubed.hotline.hub import TaskRecords
+
+    task_id = await working(app)
+    records = await app.resolve(TaskRecords)
+
+    async def write_later() -> None:
+        await asyncio.sleep(0.1)
+        await records.update(
+            DEFAULT_TENANT,
+            task_id,
+            lambda old: old.model_copy(update={"status_message": "halfway"}),
+        )
+
+    writer = asyncio.ensure_future(write_later())
+    async with Client(app.server) as client:
+        read, elapsed = await timed(client, task_id, "1")
+    await writer
+    assert (read["state"], read["status_message"]) == ("working", "halfway")
+    assert elapsed < 1
+
+
+async def test_a_wait_is_capped_by_hub_max_wait(state) -> None:
+    app = state(max_wait=1, default_wait=1)
+    task_id = await working(app)
+    async with Client(app.server) as client:
+        read, elapsed = await timed(client, task_id, "5")
+    assert read["state"] == "working"
+    assert 0.9 <= elapsed < 2
+
+
+async def test_max_wait_zero_reads_at_once(state) -> None:
+    app = state(max_wait=0, default_wait=0)
+    task_id = await working(app)
+    async with Client(app.server) as client:
+        read, elapsed = await timed(client, task_id, "5")
+    assert read["state"] == "working"
+    assert elapsed < 0.5
+
+
+async def test_a_settled_task_reads_at_once_with_a_wait(app) -> None:
+    from kubed.hotline.domain import TaskState
+    from kubed.hotline.hub import TaskRecords
+
+    task_id = await accepted(app)
+    records = await app.resolve(TaskRecords)
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.COMPLETED}),
+    )
+    async with Client(app.server) as client:
+        read, elapsed = await timed(client, task_id, "5")
+    assert read["state"] == "completed"
+    assert elapsed < 0.5
+
+
+async def test_a_fraction_reads_at_once_and_ms_waits(app) -> None:
+    task_id = await working(app)
+    async with Client(app.server) as client:
+        _, fraction = await timed(client, task_id, "0.5")
+        _, millis = await timed(client, task_id, "300ms")
+    assert fraction < 0.3
+    assert 0.25 <= millis < 2
+
+
+async def test_a_closed_bus_returns_the_task_as_it_read_it(
+    app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from kubed.mcp.bus import Bus
+
+    from tests.fakes import closed
+
+    task_id = await accepted(app)
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    async with Client(app.server) as client, asyncio.timeout(ENDS):
+        read = await read_task(client, task_id, "5")
+    assert (read["task_id"], read["state"]) == (task_id, "submitted")
+
+
+async def test_a_task_that_expires_under_a_wait_is_the_plain_miss(state) -> None:
+    import asyncio
+
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.hub.records import task_key
+
+    app = state(max_wait=1, default_wait=1)
+    task_id = await working(app)
+    store = await app.resolve(Store)
+
+    async def expire_later() -> None:
+        await asyncio.sleep(0.1)
+        await store.delete(task_key(DEFAULT_TENANT, task_id))
+
+    expiry = asyncio.ensure_future(expire_later())
+    async with Client(app.server) as client:
+        error = await miss(client, task_uri(task_id, "5"))
+    await expiry
+    assert (error.code, error.message) == (
+        INVALID_PARAMS,
+        f"Resource not found: '{task_uri(task_id, '5')}'",
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "text"),
+    [
+        (StoreUnavailable(SECRET_URL), "Hotline's store can't be reached; try again."),
+        (StoreConflict(SECRET_URL), "Hotline's store is busy; try again."),
+    ],
+)
+async def test_a_store_failure_under_a_task_read_is_a_fixed_miss(
+    app,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception,
+    text: str,
+) -> None:
+    from kubed.hotline.hub import TaskRecords
+
+    async def fails(*args: Any, **kwargs: Any) -> Any:
+        raise failure
+
+    task_id = await accepted(app)
+    monkeypatch.setattr(TaskRecords, "get", fails)
+    caplog.set_level(logging.DEBUG)
+    async with Client(app.server) as client:
+        error = await miss(client, task_uri(task_id, "5"))
+    assert error.message == f"Resource not found: '{task_uri(task_id, '5')}': {text}"
+    assert "user:pass" not in caplog.text and "db.example.com" not in caplog.text
+
+
+async def test_a_task_read_names_the_agent_tool_in_the_agents_mode(app) -> None:
+    from kubed.hotline.domain import TaskState
+    from kubed.hotline.hub import TaskRecords
+    from tests.fakes import pending
+
+    task_id = await accepted(app)
+    records = await app.resolve(TaskRecords)
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.INPUT_REQUIRED,
+                "pending_inputs": pending("in_1"),
+            }
+        ),
+    )
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": "helper=assistant"}
+    async with over_http(app, headers) as client:
+        read = await read_task(client, task_id)
+    assert read["status_message"] == (
+        f"Waiting for approval: call helper(task_id='{task_id}', "
+        "decision='approve'|'reject')."
+    )
+
+
+# --- A member's own task, through the resource tools (Review Focus 1) ---
+
+
+async def test_a_member_reads_its_task_through_read_resource(app) -> None:
+    """``on_call_tool`` binds the member and strips its key and token; the nested
+    ``resources/read`` must keep that member, or its own task misses."""
+    members = await app.resolve(Members)
+    member = await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
+    mine = await accepted(app, "ops/x")
+    theirs = await accepted(app, ANONYMOUS)
+    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
+    async with over_http(app, headers, url=VSCODE) as client:
+        assert "read_resource" in {t.name for t in await client.list_tools()}
+        read = await client.call_tool("read_resource", {"uri": task_uri(mine)})
+        with pytest.raises(Exception) as missing:
+            await client.call_tool("read_resource", {"uri": task_uri(theirs)})
+        # Directly too, and the member stays bound after a nested read.
+        direct = await read_task(client, mine)
+    assert json.loads(read.content[0].text)["task_id"] == mine
+    assert str(missing.value) == f"Resource not found: '{task_uri(theirs)}'"
+    assert direct["task_id"] == mine
+
+
+async def test_a_member_with_a_wrong_token_reads_no_task(app) -> None:
+    members = await app.resolve(Members)
+    member = await members.register(
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
+    )
+    mine = await accepted(app, "ops/x")
+    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "wrong"}
+    async with over_http(app, headers, url=VSCODE) as client:
+        with pytest.raises(Exception) as through_tool:
+            await client.call_tool("read_resource", {"uri": task_uri(mine)})
+        with pytest.raises(MCPError) as direct:
+            await client.read_resource(task_uri(mine))
+    assert "token" in str(through_tool.value)
+    assert "token" in direct.value.error.message
+
+
+async def test_a_forged_carried_member_reads_no_task(app) -> None:
+    mine = await accepted(app, "ops/x")
+    forged = {"Hotline-Carried-Member": "ops/x"}
+    async with over_http(app, forged, url=VSCODE) as client:
+        with pytest.raises(Exception) as through_tool:
+            await client.call_tool("read_resource", {"uri": task_uri(mine)})
+        error = await miss(client, task_uri(mine))
+    assert str(through_tool.value) == f"Resource not found: '{task_uri(mine)}'"
+    assert error.message == f"Resource not found: '{task_uri(mine)}'"

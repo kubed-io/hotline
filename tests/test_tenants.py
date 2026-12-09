@@ -490,8 +490,8 @@ async def test_a_path_a_task_runs_in_the_carried_tenant(
         assert await records.get(PERSONAL, out["task_id"]) is None
         assert await records.get(DEFAULT_TENANT, out["task_id"]) is None
     async with over_http(app, {"Hotline-Tenant": PERSONAL}) as client:
-        with pytest.raises(ToolError, match="not found"):
-            await client.call_tool("get_task", {"task_id": out["task_id"]})
+        with pytest.raises(Exception, match="not found"):
+            await client.read_resource(f"a2a://tasks/{out['task_id']}")
     keys = [k async for k in store.keys("")]
     assert not [k for k in keys if k.startswith(("task:", "ctx:", "t:personal:"))]
 
@@ -507,10 +507,8 @@ async def test_tools_act_in_the_callers_tenant(
             "send_message", {"to": "assistant", "message": "hi", "wait_seconds": 5}
         )
         task_id = sent.structured_content["task_id"]
-        got = await client.call_tool("get_task", {"task_id": task_id})
         names = await client.call_tool("list_agents", {"status": "all"})
-        read = await client.read_resource(f"task://{task_id}")
-    assert got.structured_content["task_id"] == task_id
+        read = await client.read_resource(f"a2a://tasks/{task_id}")
     assert "wmember" in [a["name"] for a in names.structured_content["agents"]]
     assert task_id in read[0].text
     assert sent.structured_content["message"] == "hi back"
@@ -519,14 +517,17 @@ async def test_tools_act_in_the_callers_tenant(
     assert stored.runner_key is None
     async with over_http(app, {"Hotline-Tenant": PERSONAL}) as client:
         with pytest.raises(ToolError, match="not found"):
-            await client.call_tool("get_task", {"task_id": task_id})
+            await client.call_tool(
+                "send_message",
+                {"to": "assistant", "task_id": task_id, "decision": "cancel"},
+            )
         with pytest.raises(Exception, match="not found"):
-            await client.read_resource(f"task://{task_id}")
+            await client.read_resource(f"a2a://tasks/{task_id}")
         names = await client.call_tool("list_agents", {"status": "all"})
     assert "wmember" not in [a["name"] for a in names.structured_content["agents"]]
     async with over_http(app) as client:
-        with pytest.raises(ToolError, match="not found"):
-            await client.call_tool("get_task", {"task_id": task_id})
+        with pytest.raises(Exception, match="not found"):
+            await client.read_resource(f"a2a://tasks/{task_id}")
 
 
 async def test_a_bad_tenant_is_refused_on_every_mcp_call(app, hub) -> None:
@@ -536,7 +537,7 @@ async def test_a_bad_tenant_is_refused_on_every_mcp_call(app, hub) -> None:
         with pytest.raises(ToolError, match="Hotline-Tenant must be a slug"):
             await client.call_tool("list_agents", {})
         with pytest.raises(Exception, match="Hotline-Tenant must be a slug") as refused:
-            await client.read_resource("task://tsk_1")
+            await client.read_resource("a2a://tasks/tsk_1")
     assert "Bad Tenant" not in str(refused.value)
 
 
