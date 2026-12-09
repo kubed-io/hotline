@@ -131,9 +131,14 @@ def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
     assert {"tasks", "store"} <= base.extras
 
 
+KUBED_MCP_PIN = (
+    "git+https://github.com/kubed-io/quick-mcp@d2f5cd2d2277fd52341439a56742b5581edc1655"
+)
+
+
 def test_requirements_script_keeps_the_base_extras() -> None:
     deps = requirements.runtime(requirements.read(PYPROJECT), [])
-    assert "kubed-mcp[tasks,store]>=0.11,<0.12" in deps
+    assert f"kubed-mcp[tasks,store] @ {KUBED_MCP_PIN}" in deps
 
 
 def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
@@ -142,6 +147,7 @@ def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
     extra = _named(project["optional-dependencies"]["telemetry"], "kubed-mcp")
     assert "telemetry" in extra.extras
     assert extra.specifier == base.specifier
+    assert extra.url == base.url
 
 
 def test_direct_imports_are_declared() -> None:

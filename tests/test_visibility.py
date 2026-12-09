@@ -48,17 +48,20 @@ ENDS = 5.0
 
 @asynccontextmanager
 async def over_http(
-    app: QuickMCP, headers: dict[str, str] | None = None, **options: Any
+    app: QuickMCP,
+    headers: dict[str, str] | None = None,
+    url: str = "http://test/mcp",
+    **options: Any,
 ) -> AsyncIterator[Client]:
-    """A client of ``app`` over in-process HTTP, sending ``headers``: it binds no
-    port, and runs the lifespan with a real Docket."""
+    """A client of ``app`` over in-process HTTP at ``url``, sending ``headers``: it
+    binds no port, and runs the lifespan with a real Docket."""
     asgi = app.server.http_app()
 
     def factory(**kwargs: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
 
     transport = StreamableHttpTransport(
-        "http://test/mcp", headers=headers or {}, httpx_client_factory=factory
+        url, headers=headers or {}, httpx_client_factory=factory
     )
     async with asgi.router.lifespan_context(asgi), Client(transport, **options) as c:
         yield c
@@ -486,6 +489,14 @@ async def test_the_key_in_the_query_lists_nothing(mcp) -> None:
     async with over_http(mcp) as client:
         client.transport.url = "http://test/mcp?member_key=mbr_1"
         assert "check_inbox" not in await listed(client)
+
+
+async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
+    """kubed-mcp 0.12 names the client from ?client= (its DLV-15 vscode row)."""
+    async with over_http(mcp) as plain:
+        assert "read_resource" not in await listed(plain)
+    async with over_http(mcp, url="http://test/mcp?client=vscode") as vscode:
+        assert {"list_resources", "read_resource"} <= set(await listed(vscode))
 
 
 async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
