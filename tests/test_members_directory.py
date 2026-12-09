@@ -1,4 +1,4 @@
-"""Members in the directory, ``list_agents`` and ``GET /agents`` (MBR-1, MBR-18,
+"""Members in the directory, ``a2a://agents`` and ``GET /agents`` (MBR-1, MBR-18,
 HTTP-2)."""
 
 from __future__ import annotations
@@ -401,7 +401,7 @@ async def test_an_agent_outside_the_selection_reads_as_a_ghost(
         texts.append(str(refused.value).replace(asked, "<to>"))
     assert texts[0] == texts[1]
     assert texts[0].endswith(
-        "selection: cluster/cluster-15. Call list_agents to inspect."
+        "selection: cluster/cluster-15. Read a2a://agents to inspect."
     )
 
 
@@ -444,12 +444,19 @@ async def test_a_send_to_a_member_is_mail_not_a_refusal(app, hub: Hub, service) 
     ).tasks == []
 
 
-async def test_list_agents_over_mcp_shows_a_member(app, service) -> None:
+async def test_a2a_agents_shows_a_member(app, service) -> None:
+    import json
+
+    from fastmcp import Client
+
     await join(service)
-    result = await app.server.call_tool("list_agents", {})
-    member = next(a for a in result.structured_content["agents"] if a["name"] == "x")
-    assert member["kind"] == "member"
-    assert member["labels"] == LABELS
+    async with Client(app.server) as client:
+        rows = json.loads(
+            (await client.read_resource("a2a://agents/_index.json"))[0].text
+        )
+    member = next(r for r in rows if r["uri"].endswith("/x"))
+    assert member["_meta"]["io.kubed.hotline/kind"] == "member"
+    assert member["_meta"]["io.kubed.hotline/labels"] == LABELS
 
 
 # --- Tenants (TNT-4) ---

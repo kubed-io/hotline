@@ -20,7 +20,7 @@ class Words:
     context_id: str
     input_id: str
     decision: str
-    list_agents: str
+    inspect: str  # how to inspect the agents: an imperative
     page_token: str
     given: str  # an argument with its value: "{name}" and "{value}"
 
@@ -39,7 +39,7 @@ MCP_WORDS = Words(
     context_id="context_id",
     input_id="input_id",
     decision="decision",
-    list_agents="list_agents",
+    inspect="Read a2a://agents",
     page_token="page_token",
     given="{name}='{value}'",
 )

@@ -333,7 +333,7 @@ async def test_a_member_is_not_told_it_is_anonymous(app) -> None:
     sender = await join(app)
     text = await instructed(app, creds(sender, **{"Hotline-Agent": "liar"}))
     assert "You are" not in text and "anonymous" not in text and "liar" not in text
-    assert "list_agents" in text and "send_message" in text
+    assert "a2a://agents" in text and "send_message" in text
     assert sender.member_token not in text
     # A partial set of member headers is a member's too: nothing is echoed either.
     half = await instructed(app, {KEY_HEADER: sender.member_key, "Hotline-Agent": "x"})

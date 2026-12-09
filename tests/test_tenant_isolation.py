@@ -154,10 +154,8 @@ async def keys_of(store: Store) -> set[str]:
 async def test_each_door_lists_only_its_tenants_agents(app, world, web) -> None:
     for tenant in TENANTS:
         want = NAMES[tenant]
-        # MCP list_agents, a2a://agents, the agents mode's tools, and the cards.
+        # a2a://agents, the agents mode's tools, and the cards.
         async with mcp_in(app, tenant) as client:
-            got = await client.call_tool("list_agents", {"status": "all"})
-            assert names_of(got.structured_content["agents"]) == want
             rows = json.loads(
                 (await client.read_resource("a2a://agents/_index.json"))[0].text
             )
@@ -749,10 +747,10 @@ async def test_an_agent_in_one_tenant_is_unknown_at_every_door_in_the_other(
     assert docket.added == []
     # In work it is listed and sendable.
     async with mcp_in(app, WORK) as client:
-        rows = (
-            await client.call_tool("list_agents", {"status": "all"})
-        ).structured_content
-        assert "wk" in names_of(rows["agents"])
+        rows = json.loads(
+            (await client.read_resource("a2a://agents/_index.json"))[0].text
+        )
+        assert "wk" in {r["uri"].rsplit("/", 1)[1] for r in rows}
         sent = await client.call_tool(
             "send_message", {"to": "wk", "message": "x", "wait_seconds": 0}
         )

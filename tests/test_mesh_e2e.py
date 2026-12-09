@@ -157,7 +157,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
-                    listed = await client.call_tool("list_agents", {"status": "all"})
+                    listed = await client.read_resource("a2a://agents/_index.json")
                     resource = await client.read_resource("a2a://agents/repo/peer")
                 over_http = await served.http.get(
                     "/agents", params={"status": "all"}, headers={TENANT: tenant}
@@ -167,18 +167,22 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                     headers={TENANT: tenant},
                 )
                 seen[tenant] = {
-                    "mcp": listed.structured_content["agents"],
+                    "mcp": json.loads(listed[0].text),
                     "a2a://": json.loads(resource[0].text),
                     "http": over_http.json()["agents"],
                     "card": card.json(),
                 }
     assert peers[WORK][KEY] != peers[PERSONAL][KEY]
     for tenant in TENANTS:
-        for door in ("mcp", "http"):
-            rows = seen[tenant][door]
-            assert {r["name"] for r in rows} == CONFIGURED | {"peer"}, door
-            [peer] = [r for r in rows if r["name"] == "peer"]
-            assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
+        rows = seen[tenant]["http"]
+        assert {r["name"] for r in rows} == CONFIGURED | {"peer"}
+        [peer] = [r for r in rows if r["name"] == "peer"]
+        assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
+        # a2a://agents' rows: named by the address, the labels in _meta.
+        rows = seen[tenant]["mcp"]
+        assert {r["uri"].rsplit("/", 1)[1] for r in rows} == CONFIGURED | {"peer"}
+        [peer] = [r for r in rows if r["name"] == "repo/peer"]
+        assert peer["_meta"]["io.kubed.hotline/labels"] == {"home": tenant}
         for door in ("card", "a2a://"):
             card = seen[tenant][door]
             assert [i["tenant"] for i in card["supportedInterfaces"]] == [tenant]

@@ -1,5 +1,5 @@
-"""The wake in ``GET /agents`` and ``list_agents`` (MAIL-8, HTTP-2), and the card's
-``waiting`` (A2A-19), over HTTP and MCP on both engines. Mail goes in through
+"""The wake in ``GET /agents`` (MAIL-8, HTTP-2), and the card's
+``waiting`` (A2A-19), over HTTP on both engines. Mail goes in through
 ``Hub.send``; the stuck timer is the fake Docket's."""
 
 from __future__ import annotations
@@ -73,10 +73,6 @@ async def test_agents_entries_carry_their_wake(app, web, hub) -> None:
     assert (wake["state"], wake["attempt"], wake["waiting"]) == ("pending", 1, 1)
     assert web_agents["up"]["wake"] is None
     assert web_agents["assistant"]["wake"] is None
-    result = await app.server.call_tool("list_agents", {"status": "all"})
-    over_mcp = by_name(result.structured_content)
-    assert over_mcp["sleeper"]["wake"] == wake
-    assert over_mcp["up"]["wake"] is None
 
 
 async def test_the_plain_listing_holds_no_open_box(app, web, hub) -> None:

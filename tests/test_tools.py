@@ -163,8 +163,7 @@ async def test_send_message_path_b_still_working(mcp_hub, scripted, docket) -> N
     assert out["state"] in ("submitted", "working")
     assert out["status_message"] == STILL_WORKING.format(task_id=out["task_id"])
     assert out["status_message"] == (
-        f"Still working; call get_task(task_id='{out['task_id']}') to poll for "
-        "completion."
+        f"Still working; read a2a://tasks/{out['task_id']}?wait=30 for completion."
     )
     scripted.gate.set()
     await asyncio.gather(*docket.tasks.values())
@@ -192,10 +191,32 @@ async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
         await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Call list_agents to inspect."
+        "Read a2a://agents to inspect."
     )
     assert refused.value.__cause__ is None
     assert refused.value.__suppress_context__
+
+
+async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
+    """MCP-24: MCP's words name the a2a://agents folder, A2A's ``GET /agents``; the
+    one template renders both (``Words.inspect``)."""
+    from kubed.hotline.a2a.errors import WORDS
+    from kubed.hotline.domain import Selection
+
+    app, hub = mcp_hub
+    with pytest.raises(ToolError) as refused:
+        await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
+    assert str(refused.value) == (
+        "Unknown agent 'nobody'. Available agents: assistant. "
+        "Read a2a://agents to inspect."
+    )
+    unknown = await hub.directory.unknown(
+        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS, bound=False
+    )
+    assert unknown.text_for(WORDS) == (
+        "Unknown agent 'nobody'. Available agents: assistant. "
+        "Call GET /agents to inspect."
+    )
 
 
 async def test_a_busy_store_is_a_tool_error_naming_no_value(
@@ -221,12 +242,12 @@ async def test_a_busy_store_is_a_tool_error_naming_no_value(
     [
         (
             StoreUnavailable("the store at store.example.com:6379 can't be reached"),
-            "Hotline's store can't be reached; poll get_task(task_id='{id}').",
+            "Hotline's store can't be reached; read a2a://tasks/{id}.",
         ),
         (
             ConnectionError("Error connecting to queue.example.com:6379."),
             "Hotline couldn't finish the call (ConnectionError); "
-            "poll get_task(task_id='{id}').",
+            "read a2a://tasks/{id}.",
         ),
     ],
 )
@@ -257,16 +278,15 @@ async def test_a_turn_that_cant_be_queued_is_a_tool_error_naming_no_value(
     [
         (
             StoreConflict("hotline:task:tsk_secretkey"),
-            "Hotline's store is busy; poll get_task(task_id='{id}').",
+            "Hotline's store is busy; read a2a://tasks/{id}.",
         ),
         (
             StoreUnavailable("the store at store.example.com:6379 can't be reached"),
-            "Hotline's store can't be reached; poll get_task(task_id='{id}').",
+            "Hotline's store can't be reached; read a2a://tasks/{id}.",
         ),
         (
             RuntimeError("store.example.com went away"),
-            "Hotline couldn't finish the call (RuntimeError); "
-            "poll get_task(task_id='{id}').",
+            "Hotline couldn't finish the call (RuntimeError); read a2a://tasks/{id}.",
         ),
     ],
 )
@@ -317,15 +337,15 @@ async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
     )
     [stored] = page.tasks
     assert str(refused.value) == (
-        f"Hotline's store can't be reached; poll get_task(task_id='{stored.task_id}')."
+        f"Hotline's store can't be reached; read a2a://tasks/{stored.task_id}."
     )
 
 
 async def test_a_store_error_before_a_task_exists_reads_try_again(
     mcp_hub, records, monkeypatch
 ) -> None:
-    """#35 1: a cancel and list_agents never create a task; neither did a send
-    refused before ``accept`` wrote one."""
+    """#35 1: a cancel never creates a task; neither did a send refused before
+    ``accept`` wrote one."""
     app, hub = mcp_hub
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
@@ -346,12 +366,12 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
         )
     assert str(refused.value) == "Hotline's store can't be reached; try again."
 
-    async def cards(*args: Any, **kwargs: Any) -> Any:
+    async def select(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionError("Error connecting to store.example.com:6379.")
 
-    monkeypatch.setattr(hub.directory, "cards", cards)
+    monkeypatch.setattr(hub.directory, "require", select)
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("list_agents", {})
+        await app.server.call_tool("send_message", {"to": "assistant", "message": "x"})
     assert str(refused.value) == (
         "Hotline couldn't take the call (ConnectionError); try again."
     )
@@ -377,8 +397,7 @@ async def test_send_message_declares_optional_task_support(state) -> None:
     tool = await app.get_tool("send_message")
     assert tool.task_config.mode == "optional"
     assert tool.task_config.poll_interval == timedelta(seconds=2.5)
-    for name in ("list_agents",):
-        assert (await app.get_tool(name)).task_config.mode == "forbidden"
+    assert (await app.get_tool("check_inbox")).task_config.mode == "forbidden"
 
 
 # send_message, path A: an MCP task.
@@ -866,11 +885,17 @@ async def test_a_tasked_cancel_cancels_at_once(served_tools, scripted) -> None:
     assert scripted.sent == []
 
 
-async def test_get_task_is_gone(mcp_hub) -> None:
+@pytest.mark.parametrize(
+    ("name", "arguments"), [("get_task", {"task_id": "tsk_1"}), ("list_agents", {})]
+)
+async def test_a_removed_tool_is_gone(
+    mcp_hub, name: str, arguments: dict[str, Any]
+) -> None:
+    """#64: a2a://tasks/ and a2a://agents replace them, with no alias."""
     app, _ = mcp_hub
-    assert "get_task" not in {t.name for t in await app.server.list_tools()}
-    with pytest.raises(Exception, match="get_task"):
-        await app.server.call_tool("get_task", {"task_id": "tsk_1"})
+    assert name not in {t.name for t in await app.server.list_tools()}
+    with pytest.raises(Exception, match=name):
+        await app.server.call_tool(name, arguments)
 
 
 def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -1008,29 +1033,12 @@ async def served_tools(app, scripted: Scripted) -> tuple[Any, Hub]:
 
 # The Hotline-Agents selection (MCP-24) and via (MCP-11).
 
-LIST_AGENTS_SCHEMA: dict[str, Any] = {
-    "additionalProperties": False,
-    "properties": {
-        "status": {
-            "default": "online",
-            "description": "Which agents to list, by status.",
-            "enum": ["online", "busy", "offline", "all"],
-            "type": "string",
-        },
-        "kind": {
-            "anyOf": [{"type": "string"}, {"type": "null"}],
-            "default": None,
-            "description": "Only agents of this kind, such as openai_responses.",
-        },
-    },
-    "type": "object",
-}
 SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "to": {
-            "description": "The agent's address, <namespace>/<name> from list_agents (a "
-            "bare name means default/<name>), or the `from` of a message you took "
+            "description": "The agent's address, <namespace>/<name> from a2a://agents "
+            "(a bare name means default/<name>), or the `from` of a message you took "
             "with check_inbox.",
             "type": "string",
         },
@@ -1057,7 +1065,8 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
                 {"type": "null"},
             ],
             "default": None,
-            "description": "Answer a task that is waiting for approval.",
+            "description": "approve or reject a task waiting for approval, or cancel "
+            "a task.",
         },
         "input_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -1086,20 +1095,6 @@ def scoped(app, scripted: Scripted):
     return app
 
 
-async def test_list_agents_lists_only_the_selection(scoped) -> None:
-    from tests.test_visibility import over_http
-
-    async with over_http(scoped, {"Hotline-Agents": "assistant"}) as client:
-        selected = await client.call_tool("list_agents", {"status": "all"})
-    async with over_http(scoped) as client:
-        every = await client.call_tool("list_agents", {"status": "all"})
-    assert [a["name"] for a in selected.structured_content["agents"]] == ["assistant"]
-    assert [a["name"] for a in every.structured_content["agents"]] == [
-        "assistant",
-        "reviewer",
-    ]
-
-
 async def test_send_message_outside_the_selection_is_unknown(
     scoped, scripted, records
 ) -> None:
@@ -1112,7 +1107,7 @@ async def test_send_message_outside_the_selection_is_unknown(
             await client.call_tool("send_message", {"to": "reviewer", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'reviewer'. Available agents in this session's "
-        "Hotline-Agents selection: assistant. Call list_agents to inspect."
+        "Hotline-Agents selection: assistant. Read a2a://agents to inspect."
     )
     assert scripted.sent == []
     assert (
@@ -1173,7 +1168,6 @@ async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
 
 async def test_the_input_schemas_are_unchanged(mcp) -> None:
     tools = {t.name: t for t in await mcp.server.list_tools()}
-    assert tools["list_agents"].parameters == LIST_AGENTS_SCHEMA
     assert tools["send_message"].parameters == SEND_MESSAGE_SCHEMA
 
 

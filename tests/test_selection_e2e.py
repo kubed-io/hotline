@@ -1,11 +1,12 @@
 """The selection through MCP, end to end (MCP-23 to MCP-27): the agents mode's tools,
-``list_agents``, the ghost text, the ``a2a://`` cards and the refusals, over in-process HTTP
+``a2a://agents``, the ghost text, the ``a2a://`` cards and the refusals, over in-process HTTP
 with the real lifespan and Docket worker. The module takes ``engine``, so it runs on
 the memory engine and, with a Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -82,14 +83,14 @@ async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None
     assert every == ["assistant", "reviewer", "cluster-15"]
 
 
-async def test_list_agents_is_the_selection(app) -> None:
+async def test_a2a_agents_is_the_selection(app) -> None:
     await join(app, "ops", "x")
     await join(app, "ops", "p", team="party")
     url = "http://test/mcp?agents=assistant&agents=label:team=party"
     async with over_http(app, url=url, mode="legacy") as client:
-        result = await client.call_tool("list_agents", {"status": "all"})
-    names = [a["name"] for a in result.structured_content["agents"]]
-    assert sorted(names) == ["assistant", "p"]
+        result = await client.read_resource("a2a://agents/_index.json")
+    names = [row["name"] for row in json.loads(result[0].text)]
+    assert sorted(names) == ["assistant", "ops/p"]
 
 
 async def test_a_member_tool_sends_mail(app) -> None:
@@ -152,7 +153,7 @@ async def test_a_bad_item_is_invalid_params_on_every_request(app, mode: str) -> 
         with pytest.raises(MCPError) as listing:
             await client.list_tools()
         with pytest.raises(MCPError) as called:
-            await client.call_tool("list_agents", {})
+            await client.call_tool("send_message", {"to": "a", "message": "hi"})
         with pytest.raises(MCPError) as read:
             await client.read_resource("a2a://tasks/tsk_1")
     for refused in (listing, called, read):
@@ -233,10 +234,10 @@ async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
     url = "http://test/mcp?agents=label:team=%E2%82%AC"
     async with over_http(app, {MODE: "agents"}, url=url, mode="legacy") as client:
         names = [tool.name for tool in await client.list_tools()]
-        listed = await client.call_tool("list_agents", {"status": "all"})
+        listed = await client.read_resource("a2a://agents/_index.json")
         sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
     assert names == ["euro"]
-    assert [a["name"] for a in listed.structured_content["agents"]] == ["euro"]
+    assert [row["name"] for row in json.loads(listed[0].text)] == ["ops/euro"]
     assert sent.structured_content["agent"] == "ops/euro"
     # Path A: the worker rebuilds the selection from the carry.
     async with over_http(app, {MODE: "agents"}, url=url) as client:

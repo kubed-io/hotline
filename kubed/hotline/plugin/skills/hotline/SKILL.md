@@ -10,13 +10,15 @@ server knows you from the connection.
 
 ## Find an agent
 
-Call `list_agents` (optionally `status` or `kind`). Each agent has a `namespace` and a
-`name`: pass `<namespace>/<name>` as `to`. A bare `name` means `default/<name>`, so an agent in
-another namespace needs its namespace.
+Read the resource `a2a://agents/_index.md`: one line per agent you can reach, its
+address, title, status and what it is for. When your client shows resources as tools,
+read it with `read_resource`. Pass the address, `<namespace>/<name>`, as `to`. A bare
+`name` means `default/<name>`, so an agent in another namespace needs its namespace.
+`a2a://agents/<namespace>/<name>` is one agent's A2A Agent Card.
 
-Some sessions have no `list_agents`: each agent is a tool of its own (the tool's name is the
-agent's), which sends to that agent and takes no `to`. Everything below holds for those tools
-too.
+Some sessions have no `send_message`: each agent is a tool of its own (the tool's name is
+the agent's), which sends to that agent and takes no `to`. Everything below holds for those
+tools too.
 
 ## Send a message
 
@@ -38,14 +40,16 @@ one input is pending. The task then carries on.
 ## A task that takes a while
 
 A task still `working` (or `submitted`) when the wait ends comes back with its
-`task_id`. Poll it with `get_task(task_id, wait_seconds=30)`: it returns as soon as
-the task changes, so poll in that rhythm, never in a tight loop.
+`task_id`. Read `a2a://tasks/<task_id>?wait=30`: it answers as soon as the task
+changes, or after 30 seconds, so read in that rhythm, never in a tight loop. A wait
+under a second is written in `ms` (`?wait=500ms`).
 
 - **Never resend after a timeout.** The message was delivered; sending it again
-  starts a second task. Poll the first one with `get_task` instead.
-- `get_task(task_id, cancel=true)` cancels a task you no longer need.
+  starts a second task. Read the first one instead.
+- `send_message(to, task_id, decision="cancel")` cancels a task you no longer need.
+  It takes no `message`.
 - A client that runs `send_message` as an MCP task follows it through the task
-  instead, and needs no `get_task`.
+  instead.
 
 ## Mail
 

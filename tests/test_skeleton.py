@@ -22,7 +22,7 @@ from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
-from kubed.hotline.views import AgentList, TaskView
+from kubed.hotline.views import TaskView
 
 pytestmark = pytest.mark.unit
 
@@ -36,7 +36,6 @@ async def _tools(mcp) -> dict:
 async def test_the_tools_are_served(mcp) -> None:
     assert sorted(await _tools(mcp)) == [
         "check_inbox",
-        "list_agents",
         "send_message",
     ]
 
@@ -44,7 +43,6 @@ async def test_the_tools_are_served(mcp) -> None:
 @pytest.mark.parametrize(
     ("tool", "properties", "required"),
     [
-        ("list_agents", {"status", "kind"}, set()),
         (
             "send_message",
             {
@@ -87,7 +85,6 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
         for name, tool in (await _tools(mcp)).items()
     }
     assert hints == {
-        "list_agents": (True, False, True, False),
         "send_message": (False, False, False, True),
         "check_inbox": (False, False, False, False),
     }
@@ -95,9 +92,6 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
 
 async def test_a_tools_output_schema_is_its_view(mcp) -> None:
     tools = await _tools(mcp)
-    assert set(tools["list_agents"].output_schema["properties"]) == set(
-        AgentList.model_fields
-    )
     assert set(tools["send_message"].output_schema["properties"]) == set(
         TaskView.model_fields
     )

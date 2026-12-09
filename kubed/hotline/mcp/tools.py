@@ -1,6 +1,7 @@
-"""The tools. Each is its arguments, a call on the hub, and a view of the answer: no
-rule lives here. A task is read at ``a2a://tasks/{task_id}`` (``library.py``), and
-cancelled with ``send_message(..., decision="cancel")``.
+"""The tools: ``send_message``, and ``check_inbox`` for a member. Each is its
+arguments, a call on the hub, and a view of the answer: no rule lives here. The
+agents are read at ``a2a://agents`` and a task at ``a2a://tasks/{task_id}``
+(``library.py``); a task is cancelled with ``send_message(..., decision="cancel")``.
 
 A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
 ``send_message``, which reads ``caller_of()`` in its body because, as an MCP task, its
@@ -47,7 +48,7 @@ from ..domain import (
 )
 from ..hub import Hub, Mail
 from ..hub.hub import MCP_RUNNER, message_id_for
-from ..views import AgentList, AgentView, TaskView
+from ..views import TaskView
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -64,25 +65,15 @@ BEAT_EVERY = 5.0
 STORE_BUSY = "Hotline's store is busy; try again."
 STORE_DOWN = "Hotline's store can't be reached; try again."
 FAILED = "Hotline couldn't take the call ({type}); try again."
-POLL_BUSY = "Hotline's store is busy; poll get_task(task_id='{task_id}')."
-POLL_DOWN = "Hotline's store can't be reached; poll get_task(task_id='{task_id}')."
-POLL_FAILED = (
-    "Hotline couldn't finish the call ({type}); poll get_task(task_id='{task_id}')."
-)
+POLL_BUSY = "Hotline's store is busy; read a2a://tasks/{task_id}."
+POLL_DOWN = "Hotline's store can't be reached; read a2a://tasks/{task_id}."
+POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task_id}."
 
 # MCP-13: a path B send that took longer than the wait.
-STILL_WORKING = (
-    "Still working; call get_task(task_id='{task_id}') to poll for completion."
-)
+STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
-    "list_agents": ToolAnnotations(
-        read_only_hint=True,
-        destructive_hint=False,
-        idempotent_hint=True,
-        open_world_hint=False,
-    ),
     "send_message": ToolAnnotations(
         read_only_hint=False,
         destructive_hint=False,
@@ -312,36 +303,14 @@ async def via_of(hub: Hub, caller: Caller, to: str) -> str:
     return "send_message"
 
 
-async def list_agents(
-    hub: Inject[Hub],
-    caller: Inject[Caller],
-    status: Annotated[
-        Literal["online", "busy", "offline", "all"],
-        Field(description="Which agents to list, by status."),
-    ] = "online",
-    kind: Annotated[
-        str | None,
-        Field(description="Only agents of this kind, such as openai_responses."),
-    ] = None,
-) -> AgentList:
-    """List the agents you can send a message to, each with its name, what it is for
-    and whether it is online. Pass `<namespace>/<name>` as `to` in send_message; a bare
-    name means `default/<name>`."""
-    with refusals():
-        cards = await hub.directory.cards(
-            caller.tenant, status=status, kind=kind, scope=caller.agents
-        )
-    return AgentList(agents=[AgentView.of(card) for card in cards])
-
-
 async def send_message(
     hub: Inject[Hub],
     ctx: Context,
     to: Annotated[
         str,
         Field(
-            description="The agent's address, <namespace>/<name> from list_agents (a "
-            "bare name means default/<name>), or the `from` of a message you took "
+            description="The agent's address, <namespace>/<name> from a2a://agents "
+            "(a bare name means default/<name>), or the `from` of a message you took "
             "with check_inbox."
         ),
     ],
@@ -365,7 +334,10 @@ async def send_message(
     ] = None,
     decision: Annotated[
         Answer | None,
-        Field(description="Answer a task that is waiting for approval."),
+        Field(
+            description="approve or reject a task waiting for approval, or cancel "
+            "a task."
+        ),
     ] = None,
     input_id: Annotated[
         str | None,
@@ -385,8 +357,9 @@ async def send_message(
 ) -> TaskView:
     """Send a message to an agent and get its message, or answer an approval it asked
     for. A send that takes longer than the wait comes back as a task still working:
-    poll it with get_task. A state of input_required lists pending_inputs to answer
-    with another send_message carrying task_id and decision."""
+    read a2a://tasks/<task_id>?wait=30. A state of input_required lists
+    pending_inputs to answer with another send_message carrying task_id and
+    decision; decision='cancel' with task_id cancels a task."""
     if decision == "cancel":
         # Wire checks, before the hub is asked, as NEEDS_MEMBER is. ``wait_seconds``
         # is ignored: a cancel answers at once.
@@ -461,7 +434,7 @@ async def check_inbox(
     return ToolResult(structured_content=taken)  # type: ignore[return-value]
 
 
-TOOLS = (list_agents, send_message, check_inbox)
+TOOLS = (send_message, check_inbox)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:

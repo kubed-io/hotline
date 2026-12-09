@@ -507,9 +507,9 @@ async def test_tools_act_in_the_callers_tenant(
             "send_message", {"to": "assistant", "message": "hi", "wait_seconds": 5}
         )
         task_id = sent.structured_content["task_id"]
-        names = await client.call_tool("list_agents", {"status": "all"})
+        names = await client.read_resource("a2a://agents/_index.md")
         read = await client.read_resource(f"a2a://tasks/{task_id}")
-    assert "wmember" in [a["name"] for a in names.structured_content["agents"]]
+    assert "a2a://agents/ops/wmember" in names[0].text
     assert task_id in read[0].text
     assert sent.structured_content["message"] == "hi back"
     stored = await records.get(WORK, task_id)
@@ -523,8 +523,8 @@ async def test_tools_act_in_the_callers_tenant(
             )
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
-        names = await client.call_tool("list_agents", {"status": "all"})
-    assert "wmember" not in [a["name"] for a in names.structured_content["agents"]]
+        names = await client.read_resource("a2a://agents/_index.md")
+    assert "wmember" not in names[0].text
     async with over_http(app) as client:
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
@@ -535,7 +535,7 @@ async def test_a_bad_tenant_is_refused_on_every_mcp_call(app, hub) -> None:
         with pytest.raises(Exception, match="Hotline-Tenant must be a slug"):
             await client.list_tools()
         with pytest.raises(ToolError, match="Hotline-Tenant must be a slug"):
-            await client.call_tool("list_agents", {})
+            await client.call_tool("send_message", {"to": "a", "message": "hi"})
         with pytest.raises(Exception, match="Hotline-Tenant must be a slug") as refused:
             await client.read_resource("a2a://tasks/tsk_1")
     assert "Bad Tenant" not in str(refused.value)

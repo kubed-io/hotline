@@ -9,10 +9,12 @@ completion of ``a2a://`` run no read middleware: the library's hooks refuse ther
 Its component sits before ``TasksComponent``, whose carry would turn a refusal into an
 internal error.
 
-``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool
-per selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). A
-call of a name the server doesn't register is looked up among the
-selected agents' tools, in every mode, and becomes ``send_message`` with ``to``
+``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool per
+selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). Both
+sending modes list kubed-mcp's resource tools when it delivers them (DLV-6: a client
+with resources off), so ``a2a://`` can be read, and ``check_inbox`` to a connection with
+a member key (MCP-4). A call of a name the server doesn't register is looked up among
+the selected agents' tools, in every mode, and becomes ``send_message`` with ``to``
 bound: a mode changes what is listed, never what can be called.
 
 Every middleware wraps the tasks extension, so on ``tools/call`` this runs before the
@@ -57,6 +59,8 @@ TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
 SEND = "send_message"
 INBOX = "check_inbox"
+# kubed-mcp's resource tools, listed only to a client with resources off (DLV-6).
+RESOURCE_TOOLS = ("list_resources", "read_resource")
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
 REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 
@@ -262,7 +266,9 @@ class HotlineVisibility(Middleware):
             return [tool for tool in tools if tool.name in shown]
         send = next((tool for tool in tools if tool.name == SEND), None)
         listed = [agent_tool(send, s) for s in selected] if send else []
-        listed += [tool for tool in tools if tool.name == INBOX]
+        # What kubed-mcp listed of its resource tools: a task is read through them
+        # when resources are off.
+        listed += [tool for tool in tools if tool.name in (*RESOURCE_TOOLS, INBOX)]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:

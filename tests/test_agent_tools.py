@@ -56,7 +56,7 @@ AGENTS: list[dict[str, Any]] = [
     {"name": "c", "namespace": "ns", "description": "Agent C.", "backend": "main"},
 ]
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
-EVERY = ["list_agents", "send_message"]
+EVERY = ["send_message"]
 BAD = (
     "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
     "a glob or label:KEY[=VALUE], joined with ';'."
@@ -280,19 +280,21 @@ async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
         )
     assert texts[0] == texts[1]
     assert texts[0].endswith(
-        "selection: cluster/cluster-15. Call list_agents to inspect."
+        "selection: cluster/cluster-15. Read a2a://agents to inspect."
     )
     assert not sent.is_error
     assert scripted.sent == []
 
 
-async def test_list_agents_under_a_selection_shows_members(app) -> None:
+async def test_a2a_agents_under_a_selection_shows_members(app) -> None:
+    import json
+
     await (await app.resolve(Members)).register(
         DEFAULT_TENANT, Registration(namespace="ops", name="x")
     )
     async with over_http(app, {"Hotline-Agents": "ops/*"}) as client:
-        result = await client.call_tool("list_agents", {})
-    assert [a["name"] for a in result.structured_content["agents"]] == ["x"]
+        result = await client.read_resource("a2a://agents/_index.json")
+    assert [row["name"] for row in json.loads(result[0].text)] == ["ops/x"]
 
 
 async def test_agents_mode_lists_the_same_to_a_tasks_client(app) -> None:
@@ -365,7 +367,7 @@ async def test_a_stale_agent_tool_is_unknown(app, scripted) -> None:
             await client.call_tool("b", {"message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
-        "selection: a. Call list_agents to inspect."
+        "selection: a. Read a2a://agents to inspect."
     )
     assert scripted.sent == []
 

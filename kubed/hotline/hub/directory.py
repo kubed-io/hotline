@@ -36,9 +36,7 @@ from .members import Member, Members
 logger = logging.getLogger(__name__)
 
 # The unknown-agent refusal, in Words' placeholders.
-UNKNOWN_AGENT = (
-    "Unknown agent '{agent}'. {where}: {listed}. Call {list_agents} to inspect."
-)
+UNKNOWN_AGENT = "Unknown agent '{agent}'. {where}: {listed}. {inspect} to inspect."
 
 # The longest name a tool may have.
 MAX_TOOL = 64

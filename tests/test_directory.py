@@ -181,7 +181,7 @@ async def test_an_unknown_agent_names_the_available_ones(asked: str) -> None:
         await d.card(DEFAULT_TENANT, asked)
     assert str(caught.value) == (
         f"Unknown agent '{asked}'. Available agents: assistant, ops/assistant. "
-        "Call list_agents to inspect."
+        "Read a2a://agents to inspect."
     )
 
 
@@ -190,7 +190,7 @@ async def test_with_no_agent_online_none_is_available() -> None:
     with pytest.raises(UnknownAgent) as caught:
         await d.card(DEFAULT_TENANT, "y")
     assert str(caught.value).endswith(
-        "Available agents: none. Call list_agents to inspect."
+        "Available agents: none. Read a2a://agents to inspect."
     )
 
 
@@ -203,10 +203,17 @@ async def test_require_refuses_an_offline_agent() -> None:
     assert (await d.require(DEFAULT_TENANT, "ops/assistant")).namespace == "ops"
 
 
-async def test_list_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
-    result = await mcp.server.call_tool("list_agents", {})
-    listed = result.structured_content["agents"]
-    assert [(a["namespace"], a["name"]) for a in listed] == [("default", "assistant")]
+async def test_a2a_agents_and_the_roster_serve_the_cards(mcp, http) -> None:
+    from fastmcp import Client
+
+    async with Client(mcp.server) as client:
+        listed = json.loads(
+            (await client.read_resource("a2a://agents/_index.json"))[0].text
+        )
+    assert [row["uri"] for row in listed] == [
+        "a2a://agents/default/assistant",
+        "a2a://agents/default/reviewer",
+    ]
     body = (await http.get("/agents")).json()
     assert [a["name"] for a in body["agents"]] == ["assistant", "reviewer"]
 
@@ -394,7 +401,7 @@ async def test_cards_and_require_are_scoped() -> None:
         await d.require(DEFAULT_TENANT, "b", scope=scope)
     assert str(caught.value) == (
         "Unknown agent 'b'. Available agents in this session's Hotline-Agents "
-        "selection: a. Call list_agents to inspect."
+        "selection: a. Read a2a://agents to inspect."
     )
     with pytest.raises(UnknownAgent):
         await d.card(DEFAULT_TENANT, "b", scope=scope)
@@ -406,7 +413,7 @@ async def test_an_empty_match_selects_nothing() -> None:
     assert await d.select(DEFAULT_TENANT, scope) == []
     with pytest.raises(UnknownAgent) as caught:
         await d.require(DEFAULT_TENANT, "a", scope=scope)
-    assert str(caught.value).endswith("selection: none. Call list_agents to inspect.")
+    assert str(caught.value).endswith("selection: none. Read a2a://agents to inspect.")
 
 
 async def test_members_false_keeps_configured_agents_under_a_selection() -> None:
