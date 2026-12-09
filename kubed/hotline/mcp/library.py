@@ -3,7 +3,9 @@ directory, the cards, the caller's tasks and a member's inbox.
 
 ``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
 folders' indexes and writes a gateway's prefix into its addresses, so nothing here
-prefixes text. It holds resolvers, not parts, as ``HotlineVisibility`` does, so
+prefixes text but ``NO_A2A``, a miss's reason, which kubed-mcp leaves unwritten
+(GW-11). A description ``resources/list`` serves is unwritten too, so it names no
+absolute address. It holds resolvers, not parts, as ``HotlineVisibility`` does, so
 registration builds nothing and ``mcp.override`` still swaps a part.
 
 Each hook reads Hotline's caller (``caller_of()``) and ignores kubed-mcp's, which has
@@ -54,6 +56,7 @@ from ..domain import (
 from ..hub.mail import MESSAGE_ID
 from ..hub.records import SETTLED
 from ..views import TaskView
+from . import hints
 from .tools import STORE_BUSY, STORE_DOWN, via_of
 
 if TYPE_CHECKING:
@@ -91,10 +94,12 @@ TASK_DESCRIPTION = (
     "in ms."
 )
 
+# Relative: kubed-mcp serves a ``resources/list`` description unwritten, so an
+# absolute address here would miss behind a gateway.
 INBOX_DESCRIPTION = (
     "Your mail as a member, oldest first, at most 100 rows: each row is a message's "
-    "sender and task, never its text. Read a2a://inbox/{message_id} for one message, "
-    "or a2a://inbox/_next to take them in order."
+    "sender and task, never its text. Read a row for one message, or _next in this "
+    "folder to take them in order."
 )
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, {id, from, task_id, context_id, text}. Reading it "
@@ -314,7 +319,7 @@ class A2ALibrary(Library):
             hub = await self._hub()
             who = await scoped(hub)
             if resolve is None:
-                raise NotFound(NO_A2A)
+                raise NotFound(hints.written(NO_A2A))
             # A part that is no slug names no agent: the directory isn't asked.
             if not (_slug(namespace) and _slug(name)):
                 raise NotFound()

@@ -1036,10 +1036,9 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "to": {
-            "description": "The agent's address, <namespace>/<name> from "
-            "a2a://agents/_index.md "
-            "(a bare name means default/<name>), or the `from` of a message in "
-            "a2a://inbox.",
+            "description": "The agent's address, <namespace>/<name> as the "
+            "directory lists it (a bare name means default/<name>), or the `from` "
+            "of a message in your inbox.",
             "type": "string",
         },
         "message": {

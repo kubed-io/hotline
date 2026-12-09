@@ -592,7 +592,11 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     assert "Mail" not in texts["agents caller"]
     assert texts["off member"] == texts["off caller"] == OFF
     assert "a2a://inbox/_next" in skill and "a2a://inbox/_index.md" in skill
-    assert "a2a://inbox" in json.dumps(send.parameters)
+    # kubed-mcp writes no input-schema description, so the address is the tool's
+    # description's, and `to` says where a sender comes from in words (#66).
+    assert "your inbox" in json.dumps(send.parameters)
+    assert "a2a://" not in json.dumps(send.parameters)
+    assert "a2a://agents/_index.md" in (send.description or "")
     # A member is never named (MCP-20), which leaves its Mail line the room.
     longest = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
     for mode, write in INSTRUCTIONS.items():

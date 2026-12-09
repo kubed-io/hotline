@@ -108,17 +108,20 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     ``taken`` returns the id of the task the hub accepted, or None before then. With
     an id, the fixed text names it to poll; without one, it reads "try again". A
     ``ToolError`` raised inside, such as a nested ``refusals``', passes unchanged.
+
+    Every text it raises is written in the request's prefix (GW-11): kubed-mcp 0.12
+    writes no ``ToolError`` (quick-mcp#204), and the write is idempotent.
     """
     try:
         yield
     except HotlineError as refused:
-        raise ToolError(str(refused)) from None
+        raise _refused(str(refused)) from None
     except StoreConflict:
         log.warning("a call was refused: the store stayed busy (StoreConflict)")
         task_id = taken() if taken is not None else None
         if task_id is not None:
-            raise ToolError(POLL_BUSY.format(task_id=task_id)) from None
-        raise ToolError(STORE_BUSY) from None
+            raise _refused(POLL_BUSY.format(task_id=task_id)) from None
+        raise _refused(STORE_BUSY) from None
     except ToolError:
         raise
     except Exception as failed:  # noqa: BLE001 - its text may name a host (MCP-22)
@@ -128,11 +131,16 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
         task_id = taken() if taken is not None else None
         if task_id is not None:
             if isinstance(failed, StoreUnavailable):
-                raise ToolError(POLL_DOWN.format(task_id=task_id)) from None
-            raise ToolError(POLL_FAILED.format(type=kind, task_id=task_id)) from None
+                raise _refused(POLL_DOWN.format(task_id=task_id)) from None
+            raise _refused(POLL_FAILED.format(type=kind, task_id=task_id)) from None
         if isinstance(failed, StoreUnavailable):
-            raise ToolError(STORE_DOWN) from None
-        raise ToolError(FAILED.format(type=kind)) from None
+            raise _refused(STORE_DOWN) from None
+        raise _refused(FAILED.format(type=kind)) from None
+
+
+def _refused(text: str) -> ToolError:
+    """The tool error ``refusals`` raises, its addresses in the request's prefix."""
+    return ToolError(hints.written(text))
 
 
 def in_task(ctx: Context) -> bool:
@@ -303,10 +311,11 @@ async def send_message(
     to: Annotated[
         str,
         Field(
-            description="The agent's address, <namespace>/<name> from "
-            "a2a://agents/_index.md "
-            "(a bare name means default/<name>), or the `from` of a message in "
-            "a2a://inbox."
+            # Named with no address: kubed-mcp writes no input-schema description
+            # behind a gateway, so the tool's description names the directory.
+            description="The agent's address, <namespace>/<name> as the directory "
+            "lists it (a bare name means default/<name>), or the `from` of a message "
+            "in your inbox."
         ),
     ],
     message: Annotated[
@@ -351,10 +360,12 @@ async def send_message(
     ] = None,
 ) -> ToolResult:
     """Send a message to an agent and get its message, or answer an approval it asked
-    for. A send that takes longer than the wait comes back as a task still working:
-    read a2a://tasks/<task_id>?wait=30. A state of input_required lists
-    pending_inputs to answer with another send_message carrying task_id and
-    decision; decision='cancel' with task_id cancels a task."""
+    for. The agents you can reach are in a2a://agents/_index.md. A send that takes
+    longer than the wait comes back as a task still working: read
+    a2a://tasks/<task_id>?wait=30. A state of input_required lists pending_inputs to
+    answer with another send_message carrying task_id and decision;
+    decision='cancel' with task_id cancels a task. The result ends with links to
+    what to read next."""
     if decision == "cancel":
         # Wire checks, before the hub is asked. ``wait_seconds`` is ignored: a cancel
         # answers at once.
