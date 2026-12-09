@@ -320,3 +320,85 @@ async def test_the_output_schema_is_the_view_s(mcp) -> None:
     assert schema["title"] == "TaskView"
     assert set(schema["properties"]) == set(TaskView.model_fields)
     assert schema["required"] == TaskView.model_json_schema()["required"]
+
+
+# A send that was accepted never ends in an error because of its hints (controller
+# ruling R1): any link that fails to build leaves the view alone.
+
+
+class LinkFailed(RuntimeError):
+    """A link builder's failure, whose text names a host."""
+
+
+def failing_task_link(task_id: str) -> Any:
+    raise LinkFailed(SECRET_URL)
+
+
+def warned_once(records: list[logging.LogRecord], kind: str) -> None:
+    """One WARNING naming ``kind``, and no record quoting the failure's text."""
+    warned = [x for x in records if x.levelno >= logging.WARNING]
+    [line] = warned
+    assert line.levelno == logging.WARNING and line.exc_info is None
+    assert kind in line.getMessage()
+    for record in records:
+        said = record.getMessage()
+        assert "user:pass" not in said and "db:6379" not in said
+        assert record.exc_info is None
+
+
+@pytest.mark.parametrize("path", ["A", "B"])
+async def test_a_link_that_fails_to_build_leaves_the_view_alone(
+    served,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+) -> None:
+    from kubed.hotline.mcp import hints
+
+    member = await joined_member(served)
+    await joined_member_named(served, "y")
+    await mail_from(served, "alice", "a")
+    monkeypatch.setattr(hints, "task_link", failing_task_link)
+    caplog.set_level(logging.DEBUG)
+    sent = {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+    headers = headers_of(member)
+    if path == "A":
+        async with over_http(served, headers) as client:
+            caplog.clear()
+            task = await call_tool_task(client, "send_message", sent)
+            r = await asyncio.wait_for(task.result(), ENDS)
+            records = list(caplog.records)
+    else:
+        async with over_http(served, {**headers, **OFF}) as client:
+            caplog.clear()
+            r = await client.call_tool("send_message", sent)
+            records = list(caplog.records)
+    assert not r.is_error
+    assert r.structured_content["state"] == "submitted"
+    assert links_of(r) == []
+    assert len(r.content) == 1
+    assert json.loads(r.content[0].text) == r.structured_content
+    warned_once(records, "LinkFailed")
+
+
+async def test_a_cancel_under_a_link_propagates(served, monkeypatch) -> None:
+    """R1 guards every link, and still never swallows cancellation."""
+    from kubed.hotline.mcp import hints
+
+    def cancelled(task_id: str) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(hints, "task_link", cancelled)
+    view = TaskView(
+        task_id="tsk_1",
+        context_id="ctx_1",
+        agent="ops/y",
+        state=TaskState.SUBMITTED,
+        message=None,
+        artifacts=[],
+        pending_inputs=[],
+        status_message=None,
+    )
+    caller = Caller(agent="ops/x", tenant=DEFAULT_TENANT, bound=True)
+    with pytest.raises(asyncio.CancelledError):
+        await hints.links(await served.resolve(Hub), caller, view)

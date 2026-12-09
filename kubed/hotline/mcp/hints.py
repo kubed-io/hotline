@@ -72,8 +72,22 @@ def inbox_link(count: int) -> list[Link]:
 async def links(hub: Hub, caller: Caller, view: TaskView) -> list[Link]:
     """What ``view``'s caller reads next (MCP-33): the task while it is ``submitted``
     or ``working``, then ``_next`` for a proven member with mail ``_next`` has not
-    given. A caller that only names a member is never counted. A count that fails is
-    one WARNING naming its type, and leaves its link out."""
+    given. A caller that only names a member is never counted.
+
+    A hint never fails the send it follows, which the hub has already accepted: a
+    count that fails leaves its link out, and any other failure leaves every link
+    out. Either is one WARNING naming its type, never its text. Cancellation
+    propagates."""
+    try:
+        return await _links(hub, caller, view)
+    except anyio.get_cancelled_exc_class():
+        raise
+    except Exception as exc:  # noqa: BLE001 - a hint never fails the send
+        log.warning("a send's links failed (%s)", type(exc).__name__)
+        return []
+
+
+async def _links(hub: Hub, caller: Caller, view: TaskView) -> list[Link]:
     found: list[Link] = []
     if view.state in (TaskState.SUBMITTED, TaskState.WORKING):
         found += task_link(view.task_id)
