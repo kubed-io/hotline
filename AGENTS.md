@@ -23,7 +23,7 @@ is the overview.
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
-| `kubed/hotline/mcp/` | The MCP front door: tools, resources, visibility, instructions |
+| `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`), visibility, instructions |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
@@ -35,7 +35,7 @@ is the overview.
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
-| `scripts/generate_wiki.py` | A thin wrapper over `kubed.mcp.docs`: renders the wiki's `Tools`, `Configuration` and `Endpoints` pages from the live server |
+| `scripts/generate_wiki.py` | A thin wrapper over `kubed.mcp.docs`: renders the wiki's `Tools`, `Resources`, `Configuration` and `Endpoints` pages from the live server |
 | `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
 | `examples/config.yaml` | An example config that loads. A test holds it |
 | `tests/` | Unit tests, packaging/workflow guards, and wiki staleness checks |
@@ -51,8 +51,8 @@ is the overview.
 3. **Python 3.11 floor:** PRs test on 3.11 and 3.14; `main` and releases sweep 3.11–3.14.
    Avoid 3.12+ syntax.
 4. **Wiki stays in sync:** Whenever tools, configuration or HTTP routes change, run
-   `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Configuration` and `Endpoints`
-   pages. Hand-written prose for generated pages goes in `wiki/notes/<Page>.notes.md` (never
+   `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Resources`, `Configuration`
+   and `Endpoints` pages. Hand-written prose for generated pages goes in `wiki/notes/<Page>.notes.md` (never
    `wiki/notes/<Page>.md`, which shadows the page).
 5. **Changelog discipline:** Only edit `[Unreleased]` in `CHANGELOG.md` (short, user-facing
    lines). Never edit released sections or bump versions by hand. Internal-only PRs use the
@@ -115,13 +115,15 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`run_turn` applies a result only while the task is `working` under its runner**, so a cancel that wrote first wins. It skips an answered turn, and a runner clears its own `runner_key` on every exit through its cleanup; a caller's cancel recovers the rest, such as a store error after the mark.
 - **The hub replaces `pending_inputs`, never merges them.** An answer's write also requires its `input_id` to still be pending.
 - **An ended task keeps no pending inputs:** every write that makes a task terminal sets `pending_inputs: []` (`_ended()`, `Hub.cancel`, `_interrupted`, `stop`, `_end_unrun`).
-- **A `StoreConflict` that outlives kubed-mcp's retries** is the tool error "Hotline's store is busy; try again." before a task exists; once `deliver` has accepted one, its text names the task to poll ("...; poll get_task(task_id='<id>')."), never a second send. Any other failure under `refusals()` is a fixed text too (`StoreUnavailable`'s, or one naming only its type): its own text may name a host.
+- **A `StoreConflict` that outlives kubed-mcp's retries** is the tool error "Hotline's store is busy; try again." before a task exists; once `deliver` has accepted one, its text names the task to read ("...; read a2a://tasks/<id>."), never a second send. Any other failure under `refusals()` is a fixed text too (`StoreUnavailable`'s, or one naming only its type): its own text may name a host.
 - **The hub writes a context only through `claim_context`** (a compare-and-set from the latest task it read, made before the task is created) and `set_cursor`. Never `put_context`: it is a blind write for test setup. A claim is never released: a send cancelled between its claim and its create writes its task ended (`_unclaimed`, shielded, create-if-absent, only while the claim is still its own), so no cleanup can undo another sender's claim.
 - **An agent tool goes through `mcp/tools.py`'s `deliver()`.** `send_message` reads its caller with `caller_of()` in its body, not `Inject[Caller]`: a path A worker has no per-call `Caller`, and there `caller_of()` reads the carried agent while a live request ignores `hotline-carried-*`.
 - **Hotline's `TasksComponent` wraps kubed-mcp's inside `register`, and is last in `main.components()`.** Inside `register` so `hotline schema` loads no FastMCP; last so `HotlineVisibility` runs before kubed-mcp's header carry, which would turn a refusal into an internal error.
 - **A backend failure shows the caller only `the agent's backend failed (<Type>)`.** The traceback is logged, redacted with the agent's secrets (CFG-2).
 - **Docket resolves only while serving.** `Turns` resolves it per use; nothing else takes `Docket` at construction.
-- **Hotline serves no `agent://`:** kubed-mcp's PLUG-72 reserves it for plugins. An agent's card is `card://{namespace}/{name}`, registered by `A2AComponent`.
+- **Hotline serves no `agent://`:** kubed-mcp's PLUG-72 reserves it for plugins. An agent's card is `a2a://agents/{namespace}/{name}`, served by `A2ALibrary` (`mcp/library.py`), which `McpComponent` adds.
+- **A library hook reads `caller_of()`, goes through `answered`, and misses with `NotFound()` for anything out of scope.** It never lets a store error's text out, and it applies the tenant and the selection itself (`scoped`), because folder reads and completions skip `on_read_resource` (quick-mcp#202).
+- **`_identify` keeps a member this request already bound when the request carries no member headers:** a read nested in the `read_resource` tool, whose headers the tool call already stripped.
 - **A2A refusals go through `a2a/errors.py`.** `CODES` maps a `HotlineError` to its JSON-RPC code, `refusals(taken)` renders a refusal with `text_for(WORDS)`, and it gives a store failure #35's fixed texts: "try again" before a task exists, "poll GetTask with id …" after. No JSON-RPC text quotes a header, the version, an unknown method's name, or a params value other than a task or context id, which a refusal names as on MCP. An agent or a method a text names is one the server knows: the configured agent the URL matched, or a method in `UNSUPPORTED`.
 - **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
 - **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
@@ -147,7 +149,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A path B `Hub.send` mints its id before `accept`, and ends its own unrun task on cancellation, shielded** (`_end_unrun`, under `abandon`'s `_unsent` with no runner). One `try` covers `accept`, `accepted` and `start`, never the wait: a queued turn outlives its caller's hang-up.
 - **An end-to-end test fakes nothing inside Hotline.** `tests/served.py`'s `serving` overrides only `httpx2.AsyncClient` (with `client_for(mock.app)`) and runs the app's lifespan, so the real backend runs under the real Docket. Use it with `async with` in the test, never in a fixture: `StreamingASGITransport` opens its task group in the task that enters it.
 - **Replica tests run on Redis only** (`tests/test_replicas.py`): replicas are a Redis deployment, and two memory apps in one loop share everything under one `store.prefix` (Docket keeps one burner-redis per `memory://` URL and loop), which no deployment can do. Every request in one names the same `Hotline-Agent`, because MCP's anonymous caller isn't A2A's.
-- **Every caller of a task wait handles `WatchStopped`** (the bus closed as the server stops), and only `TaskRecords.wait` decides it: a None from the bus in under half the `timeout`, the record unchanged. A stream ends with `POLL_STOPPED`; a send, a redelivery wait and `get_task` return the task as it is. A `timeout` of 0 never raises.
+- **Every caller of a task wait handles `WatchStopped`** (the bus closed as the server stops), and only `TaskRecords.wait` decides it: a None from the bus in under half the `timeout`, the record unchanged. A stream ends with `POLL_STOPPED`; a send, a redelivery wait and an `a2a://tasks/` read's `?wait=` return the task as it is. A `timeout` of 0 never raises.
 - **A measured figure goes in CI's JUnit XML through `record_testsuite_property`**, never `record_property`: CI's `--junit-xml` is xunit2, which drops `record_property`.
 - **Member records live in `hub/member_records.py`.** Only it, and `hub/records.py`, builds a key or reads a record TTL (every key, with its tenant, `t:<tenant>:name:…`); `Members` reads `ttl` and `join_ttl` only to hand them to `set_presence`. A member is keyed by `member_key`, never by its address; its box is `box_name(tenant, member_key)`.
 - **A member's token is stored only as its SHA-256** and travels in `Hotline-Member-Token`, never `Authorization`. No text, log or refusal holds it.
