@@ -41,8 +41,8 @@ def build(engine: dict[str, Any]):
 
 
 class Seen:
-    """Every text an actor was handed: the instructions, each read, and each
-    result's text blocks, link uris and structured content."""
+    """Every text an actor was handed: the instructions, the tool descriptions, each
+    read, and each result's text blocks, link uris and structured content."""
 
     def __init__(self) -> None:
         self.said: list[str] = []
@@ -64,6 +64,11 @@ class Seen:
         self.said += blocks_of(result)
         return result
 
+    async def tools(self, client: Client) -> list[str]:
+        listed = await client.list_tools()
+        self.said += [t.description or "" for t in listed]
+        return [t.name for t in listed]
+
     def told(self, client: Client) -> str:
         said = client.instructions or ""
         self.said.append(said)
@@ -83,14 +88,15 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
             assert DIRECTORY in seen.told(alice)
-            assert [t.name for t in await alice.list_tools()] == ["send_message"]
-            await seen.read(alice, DIRECTORY)
+            assert await seen.tools(alice) == ["send_message"]
+            directory = await seen.read(alice, DIRECTORY)
             [row] = [
                 r
                 for r in await seen.json(alice, DIRECTORY_ROWS)
                 if r["name"] == "ops/helper"
             ]
             assert row["uri"] == f"{PREFIX}a2a://agents/ops/helper"
+            assert row["uri"] in directory
             assert (await seen.json(alice, row["uri"]))["name"] == "helper"
             asked = await seen.send(
                 alice, path, {"to": "ops/helper", "message": "ping", "wait_seconds": 0}
@@ -112,7 +118,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         member = {**gateway, KEY: joined["member_key"], TOKEN: joined["member_token"]}
         async with served.mcp(member) as helper:
             assert CURSOR in seen.told(helper)
-            assert [t.name for t in await helper.list_tools()] == ["send_message"]
+            assert await seen.tools(helper) == ["send_message"]
             rows = await seen.json(helper, INBOX_ROWS)
             assert [r["name"] for r in rows] == ["dev/alice", "dev/bob", "dev/carol"]
             box = [r["uri"] for r in rows]
@@ -126,7 +132,8 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
             again = await seen.json(helper, INBOX_ROWS)
             assert [r["uri"] for r in again] == box
             assert await seen.json(helper, again[0]["uri"]) == lost["message"]
-            await seen.read(helper, INBOX)
+            inbox = await seen.read(helper, INBOX)
+            assert all(uri in inbox for uri in box)
             # The take started the caller's task.
             async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
                 assert (await seen.json(alice, str(link.uri)))["state"] == "working"
@@ -138,8 +145,10 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
                 box[1],
                 1,
             )
-            with pytest.raises(MCPError):
+            with pytest.raises(MCPError) as missed:
                 await helper.read_resource(box[0])
+            assert missed.value.code == -32602
+            assert box[0] in missed.value.message
             assert [r["uri"] for r in await seen.json(helper, INBOX_ROWS)] == box[1:]
             # The member answers the caller; one message still waits, and the link
             # says so.
@@ -178,7 +187,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
             done = await seen.json(alice, f"{link.uri}?wait=10")
     assert (done["state"], done["message"]) == ("completed", "pong")
     # Every address either actor was handed is written once.
-    assert seen.said
+    assert sum(text.count(f"{PREFIX}a2a://") for text in seen.said) > len(box)
     for text in seen.said:
         assert PLAIN.search(text) is None, text
         assert f"{PREFIX}{PREFIX}" not in text, text
