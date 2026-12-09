@@ -584,8 +584,10 @@ async def test_progress_sets_status_message_while_working(
     turn = asyncio.ensure_future(run(guarded, record.task_id, progress=heartbeat))
 
     async def reported() -> bool:
+        # The heartbeat follows the store's write, and on Redis this poll can see
+        # the write before the turn resumes (#96): wait for both.
         stored = await records.get(DEFAULT_TENANT, record.task_id)
-        return stored is not None and stored.status_message is not None
+        return bool(heard) and stored is not None and stored.status_message is not None
 
     await until(reported)
     stored = await records.get(DEFAULT_TENANT, record.task_id)
