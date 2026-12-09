@@ -158,7 +158,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
                     listed = await client.call_tool("list_agents", {"status": "all"})
-                    resource = await client.read_resource("card://repo/peer")
+                    resource = await client.read_resource("a2a://agents/repo/peer")
                 over_http = await served.http.get(
                     "/agents", params={"status": "all"}, headers={TENANT: tenant}
                 )
@@ -168,7 +168,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                 )
                 seen[tenant] = {
                     "mcp": listed.structured_content["agents"],
-                    "card://": json.loads(resource[0].text),
+                    "a2a://": json.loads(resource[0].text),
                     "http": over_http.json()["agents"],
                     "card": card.json(),
                 }
@@ -179,7 +179,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
             assert {r["name"] for r in rows} == CONFIGURED | {"peer"}, door
             [peer] = [r for r in rows if r["name"] == "peer"]
             assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
-        for door in ("card", "card://"):
+        for door in ("card", "a2a://"):
             card = seen[tenant][door]
             assert [i["tenant"] for i in card["supportedInterfaces"]] == [tenant]
             assert labels_on(card) == [{"home": tenant}], door

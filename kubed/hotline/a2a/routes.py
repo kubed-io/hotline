@@ -86,7 +86,7 @@ def register(mcp: QuickMCP) -> None:
         response=wire.AgentCard,
         errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
         parameters=[TENANT, TENANT_QUERY],
-        mcp_resource="card://{namespace}/{name}",
+        mcp_resource="a2a://agents/{namespace}/{name}",
         tags=["a2a"],
         public=True,
     )

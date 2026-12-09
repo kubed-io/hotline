@@ -179,8 +179,8 @@ class Directory:
     ) -> list[AgentCard]:
         """The cards ``scope`` selects (``_chosen``), without their items. Under a
         selection, an agent ``select`` leaves out of the listing (its renamed tool is
-        over 64 characters) is out here too (MCP-25). A clash is not refused: only
-        ``select`` does that, so ``card://`` stays lenient."""
+        over 64 characters) is out here too (MCP-25). A clash is not refused here:
+        only ``select`` refuses one, and a door that must (MCP-23) calls it first."""
         chosen = await self._chosen(tenant, scope, members=members)
         if scope.items is None:
             return [card for card, _ in chosen]

@@ -69,7 +69,7 @@ from kubed.hotline.a2a import wire
 from kubed.hotline.hub import Hub
 from kubed.hotline.main import build, components, create_app
 from kubed.hotline.names import SERVER_NAME
-from tests.conftest import REDIS_HOST
+from tests.conftest import AGENTS, BACKENDS, REDIS_HOST
 from tests.streaming_asgi import StreamingASGITransport
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -900,8 +900,8 @@ async def test_responses_documents_a_json_rpc_400() -> None:
 
 async def test_a_resource_template_segment_matches_no_slash() -> None:
     """A template's ``{namespace}`` matches no ``/``: ``pin://a/b/c`` against
-    ``pin://{namespace}/{name}`` is FastMCP's not-found, -32602 (ruling 6:
-    ``card://a/b/c``)."""
+    ``pin://{namespace}/{name}`` is FastMCP's not-found, -32602 (ruling 6: a
+    multi-slash address names no agent)."""
     mcp = create_app()
 
     @mcp.resource("pin://{namespace}/{name}")
@@ -922,27 +922,58 @@ async def test_a_resource_template_segment_matches_no_slash() -> None:
     )
 
 
-async def test_card_scheme_registers_beside_the_plugin() -> None:
-    """``card://`` isn't one of PLUG-72's reserved schemes: ``create_app()`` carries
-    the ``hotline`` plugin, so ``agent://`` is refused, and ``card://{namespace}/{name}``
-    registers, is listed and reads (MCP-19)."""
+def test_a2a_is_no_reserved_scheme() -> None:
+    """Hotline's library takes ``a2a://`` (MCP-19): kubed-mcp reserves the plugins'
+    schemes and MCP Apps' ``ui://``, not it."""
+    from kubed.mcp.resources import RESERVED_SCHEMES
+
+    assert "a2a" not in RESERVED_SCHEMES
+
+
+async def test_a2a_registers_beside_the_plugin() -> None:
+    """``create_app()`` carries the ``hotline`` plugin, so ``agent://`` is refused
+    (PLUG-72), and the ``a2a://`` library is listed beside it."""
     mcp = create_app()
     with pytest.raises(ValueError, match="reserved for the plugins"):
         mcp.resource("agent://{name}")(lambda name: name)
-
-    @mcp.resource(
-        "card://{namespace}/{name}", name="card", mime_type="application/json"
-    )
-    def card(namespace: str, name: str) -> dict[str, Any]:
-        return {"name": f"{namespace}/{name}"}
-
     async with Client(mcp.server) as client:
-        templates = await client.list_resource_templates()
-        read = (await client.read_resource("card://default/echo"))[0]
+        templates = {t.uri_template for t in await client.list_resource_templates()}
+    assert "a2a://agents/{namespace}/{name}" in templates
 
-    listed = {t.uri_template: t for t in templates}
-    assert listed["card://{namespace}/{name}"].mime_type == "application/json"
-    assert read.text == '{"name": "default/echo"}'
+
+async def test_a_folder_address_with_a_query_is_a_miss() -> None:
+    """RES-25: a library address takes no query, so ``a2a://agents`` has no filters
+    (MCP-7)."""
+    uri = "a2a://agents?status=all"
+    async with Client(create_app().server) as client:
+        with pytest.raises(MCPError) as missing:
+            await client.read_resource(uri)
+    assert missing.value.error.message == (
+        f"Resource not found: '{uri}': a library address takes no query"
+    )
+
+
+async def test_a_completion_runs_the_collection_hook_without_read_middleware() -> None:
+    """kubed-io/quick-mcp#202: ``completion/complete`` runs ``a2a://agents``' hook
+    and no ``on_read_resource``, so Hotline's hooks apply the tenant and the selection
+    themselves (MCP-23). Delete this pin when #202 lands."""
+    seen: list[str] = []
+
+    class Spy(Middleware):
+        async def on_read_resource(self, context: Any, call_next: Any) -> Any:
+            seen.append(str(context.message.uri))
+            return await call_next(context)
+
+    mcp = create_app({"backends": BACKENDS, "agents": AGENTS})
+    mcp.add_middleware(Spy())
+    async with Client(mcp.server) as client:
+        done = await client.complete(
+            {"type": "ref/resource", "uri": "a2a://agents/{namespace}/{name}"},
+            {"name": "name", "value": ""},
+            {"namespace": "default"},
+        )
+    assert list(done.values) == ["assistant", "reviewer"]
+    assert seen == []
 
 
 async def test_a_route_streams_chunk_by_chunk() -> None:

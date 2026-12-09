@@ -228,7 +228,7 @@ paths:
       summary: An agent's A2A Agent Card, by namespace and name.
       tags:
       - a2a
-      x-mcp-resource: card://{namespace}/{name}
+      x-mcp-resource: a2a://agents/{namespace}/{name}
       parameters:
       - name: namespace
         in: path

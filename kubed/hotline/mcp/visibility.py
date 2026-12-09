@@ -2,10 +2,12 @@
 task (MCP-4, MCP-5, MCP-23, MCP-25 to MCP-27).
 
 ``HotlineVisibility`` reads the caller first, on ``tools/list``, ``tools/call`` and a
-``task://`` read, so a bad ``Hotline-*`` header is refused with its own text. A bad
-``Hotline-Agents`` selection, whether its grammar or two items that clash, is invalid
-params on all three, in every mode (MCP-23). Its component sits before
-``TasksComponent``, whose carry would turn a refusal into an internal error.
+``task://`` or ``a2a://`` read, so a bad ``Hotline-*`` header is refused with its own
+text. A bad ``Hotline-Agents`` selection, whether its grammar or two items that clash,
+is invalid params on all of them, in every mode (MCP-23). A folder read and a
+completion of ``a2a://`` run no read middleware: the library's hooks refuse there.
+Its component sits before ``TasksComponent``, whose carry would turn a refusal into an
+internal error.
 
 ``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool
 per selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``), and
@@ -96,8 +98,10 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
     }
 
 
-# What a task:// URI starts with: the one resource that reads the caller.
+# What a task:// URI starts with: the one resource that resolves the member.
 TASK_SCHEME = TASK_URI.split("{", 1)[0]
+# What an a2a:// URI starts with: the library's, which reads the caller too.
+A2A_SCHEME = "a2a://"
 
 
 @contextmanager
@@ -265,14 +269,15 @@ class HotlineVisibility(Middleware):
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
-        task = str(context.message.uri).startswith(TASK_SCHEME)
+        uri = str(context.message.uri)
+        task = uri.startswith(TASK_SCHEME)
         # task:// is the caller's, so a member there is proven; any other resource
-        # reads no caller, and only has the client's carried member removed.
+        # only has the client's carried member removed.
         try:
             await self._identify(strict=task, strip=False, resolve=task)
         except ToolError as refused:
             raise MCPError(INVALID_REQUEST, str(refused)) from None
-        if task:
+        if task or uri.startswith(A2A_SCHEME):
             # A bad header is refused with its own text, not as the caller's
             # dependency failing to resolve.
             caller = _caller(_mcp_refusals)

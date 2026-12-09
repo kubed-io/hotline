@@ -114,10 +114,11 @@ async def _templates(app) -> list[str]:
 
 
 async def test_the_resource_templates(mcp) -> None:
-    """``card://`` only while A2A is served: its URL would be a 404 otherwise."""
-    assert await _templates(mcp) == ["card://{namespace}/{name}", "task://{task_id}"]
+    """The card's template is declared with A2A off too: its read misses then."""
+    templates = ["a2a://agents/{namespace}/{name}", "task://{task_id}"]
+    assert await _templates(mcp) == templates
     off = create_app({"a2a": {"enabled": False}})
-    assert await _templates(off) == ["task://{task_id}"]
+    assert await _templates(off) == templates
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:

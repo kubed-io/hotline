@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate the wiki's Tools, Configuration and Endpoints pages from the live server.
+"""Generate the wiki's Tools, Resources, Configuration and Endpoints pages from the
+live server.
 
 A thin wrapper over `python -m kubed.mcp.docs`, which renders the pages.
 

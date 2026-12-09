@@ -11,6 +11,7 @@ it runs on the memory engine and on Redis.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 import httpx2
 import pytest
 from kubed.mcp import ToolError
+from kubed.mcp.protocol import MCPError
 from kubed.mcp.queue import Inbox
 from kubed.mcp.store import Store
 
@@ -68,7 +70,6 @@ NAMES = {
     PERSONAL: {"assistant", "peer", "asker", "homeonly"},
 }
 ONLY = {WORK: "workonly", PERSONAL: "homeonly"}
-CONFIGURED = {WORK: "assistant, wk", PERSONAL: "assistant"}
 
 
 @pytest.fixture
@@ -153,10 +154,14 @@ async def keys_of(store: Store) -> set[str]:
 async def test_each_door_lists_only_its_tenants_agents(app, world, web) -> None:
     for tenant in TENANTS:
         want = NAMES[tenant]
-        # MCP list_agents, the agents mode's tools, and card://.
+        # MCP list_agents, a2a://agents, the agents mode's tools, and the cards.
         async with mcp_in(app, tenant) as client:
             got = await client.call_tool("list_agents", {"status": "all"})
             assert names_of(got.structured_content["agents"]) == want
+            rows = json.loads(
+                (await client.read_resource("a2a://agents/_index.json"))[0].text
+            )
+            assert {r["uri"].rsplit("/", 1)[1] for r in rows} == want
         async with mcp_in(app, tenant, **{"Hotline-Tools": "agents"}) as client:
             tools = {t.name for t in await client.list_tools()}
         assert {"assistant", "wk"} & tools == {"assistant", "wk"} & want
@@ -181,14 +186,15 @@ async def test_each_door_lists_only_its_tenants_agents(app, world, web) -> None:
                 assert tenant not in card.text and THEIRS[tenant] not in card.text
         async with mcp_in(app, tenant) as client:
             for name in ("workonly", "homeonly"):
-                reading = client.read_resource(f"card://repo/{name}")
+                uri = f"a2a://agents/repo/{name}"
+                reading = client.read_resource(uri)
                 if name in want:
                     assert name in (await reading)[0].text
                 else:
-                    with pytest.raises(Exception, match="Available agents") as lost:
+                    # Another tenant's agent is the plain miss: it names nothing.
+                    with pytest.raises(MCPError) as lost:
                         await reading
-                    shown = str(lost.value).split("Available agents: ", 1)[1]
-                    assert shown.split(".")[0] == CONFIGURED[tenant]
+                    assert lost.value.error.message == f"Resource not found: '{uri}'"
     # The A2A root card is the default agent's, and ``wk`` is in work only.
     root = "/.well-known/agent-card.json"
     work_root = await web.get(root, headers={TENANT: WORK})

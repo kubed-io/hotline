@@ -1,5 +1,5 @@
 """The selection through MCP, end to end (MCP-23 to MCP-27): the agents mode's tools,
-``list_agents``, the ghost text, ``card://`` and the refusals, over in-process HTTP
+``list_agents``, the ghost text, the ``a2a://`` cards and the refusals, over in-process HTTP
 with the real lifespan and Docket worker. The module takes ``engine``, so it runs on
 the memory engine and, with a Redis at hand, on Redis too."""
 
@@ -128,16 +128,18 @@ async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
     assert "cluster/cluster-15" in tools[0]
 
 
-async def test_a_card_outside_the_selection_is_unknown(app) -> None:
+async def test_a_card_outside_the_selection_is_the_plain_miss(app) -> None:
     await join(app, "ops", "x")
     await join(app, "cluster", "cluster-15")
     async with over_http(app, {AGENTS: "*/cluster-*"}, mode="legacy") as client:
         texts = []
         for name in ("x", "ghost"):
-            with pytest.raises(Exception) as unknown:
-                await client.read_resource(f"card://ops/{name}")
+            uri = f"a2a://agents/ops/{name}"
+            with pytest.raises(MCPError) as unknown:
+                await client.read_resource(uri)
+            assert unknown.value.error.message == f"Resource not found: '{uri}'"
             texts.append(str(unknown.value).replace(name, "<name>"))
-        card = await client.read_resource("card://cluster/cluster-15")
+        card = await client.read_resource("a2a://agents/cluster/cluster-15")
     assert texts[0] == texts[1]
     assert "cluster-15" in card[0].text
 
