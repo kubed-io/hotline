@@ -29,7 +29,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub, MemberRecords, Members, Wakes
 from kubed.hotline.hub.mail import Mail
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.member_records import box_name, next_reader
 from kubed.hotline.hub.records import topic
 from kubed.hotline.hub.wakes import lapse_key, stuck_key
 from tests.fakes import FakeDocket, fire_stuck
@@ -660,6 +660,179 @@ async def test_reading_next_until_null_clears_the_wake(
     await leave(service, joined)
     assert len(wakes_on(heard)) == 1
     assert await members.wake(DEFAULT_TENANT, key) is None
+
+
+# --- A presence that ends acknowledges what _next gave (MCP-32, MAIL-8) ---
+
+NEXT = "a2a://inbox/_next"
+SECRET_URL = "redis://user:pass@db:6379"
+ENDINGS = ["leave", "lapse"]
+
+
+def web_of(app: Any) -> Any:
+    """The member routes over in-process HTTP: the hooks' and ``hotline member``'s
+    way in."""
+    import httpx2
+
+    return httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app.server.http_app()),
+        base_url="http://test",
+    )
+
+
+async def woken(hub: Hub, service: Members, members: MemberRecords, *texts: str):
+    """A hookless member whose presence lapsed, and mail for it that sent a wake."""
+    joined = await join(service)
+    await lapse(members, joined)
+    for text in texts:
+        await send(hub, "ops/x", text=text)
+    return joined
+
+
+async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:
+    """The member reads a2a://inbox/_next once and answers its sender over its own MCP
+    connection, then stops: it never reads ``_next`` again."""
+    import json
+
+    from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
+
+    headers = {KEY_HEADER: joined.member_key, TOKEN_HEADER: joined.member_token}
+    async with over_http(app, headers) as client:
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+        given = got["message"]
+        assert given is not None
+        await client.call_tool(
+            "send_message", {"to": given["from"], "message": "ok", "wait_seconds": 0}
+        )
+    return given
+
+
+async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
+    """The presence ends: ``hotline member leave`` (the leave route), or the
+    ``lapse:`` timer of a presence that expired."""
+    from tests.test_visibility import TOKEN_HEADER
+
+    key = joined.member_key
+    if how == "leave":
+        async with web_of(app) as web:
+            left = await web.delete(
+                f"/members/{key}", headers={TOKEN_HEADER: joined.member_token}
+            )
+        assert left.status_code == 204
+    else:
+        await docket.fire(lapse_key(DEFAULT_TENANT, key))
+
+
+async def a_hooks_take(
+    how: str, app: Any, service: Members, joined: Any, monkeypatch: Any
+) -> Any:
+    """A hook's take afterwards (the take route), with nothing held back as too
+    fresh. A member that left takes as the next session to join its name."""
+    from tests.test_visibility import TOKEN_HEADER
+
+    if how == "leave":
+        again = await join(service)
+        assert again.member_key == joined.member_key
+        joined = again
+    monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
+    async with web_of(app) as web:
+        return await web.post(
+            f"/members/{joined.member_key}/inbox/take",
+            json={},
+            headers={TOKEN_HEADER: joined.member_token},
+        )
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+async def test_a_presence_that_ends_acks_what_next_gave(
+    app,
+    hub,
+    docket,
+    wakes,
+    service,
+    inbox,
+    members: MemberRecords,
+    heard,
+    how,
+    monkeypatch,
+) -> None:
+    """MCP-32, MAIL-8: the member read ``_next`` once, answered, and stopped. Its
+    presence ending acknowledges that message, so the box is empty, the wake is
+    cleared, no second wake is sent, and no hook gets the message again."""
+    joined = await woken(hub, service, members, "one")
+    key = joined.member_key
+    assert len(wakes_on(heard)) == 1
+    await read_and_answer(app, joined)
+    assert await members.wake(DEFAULT_TENANT, key) is not None
+    await ends(how, app, docket, joined)
+    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
+    assert await members.wake(DEFAULT_TENANT, key) is None
+    assert len(wakes_on(heard)) == 1
+    taken = await a_hooks_take(how, app, service, joined, monkeypatch)
+    assert taken.status_code == 204
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+async def test_a_presence_that_ends_leaves_a_hooks_take_alone(
+    app,
+    hub,
+    docket,
+    wakes,
+    service,
+    inbox,
+    mail: Mail,
+    members: MemberRecords,
+    heard,
+    how,
+) -> None:
+    """MCP-32: only ``<key>:next``'s holdings go. A message a hook took (the take
+    route's reader, the key) stays in the box, held by the hook, after the end."""
+    joined = await woken(hub, service, members, "one", "two")
+    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.member_key)
+    [hooked] = await mail.take(DEFAULT_TENANT, key, joined.member_token, count=1)
+    given = await read_and_answer(app, joined)
+    assert (hooked["text"], given["text"]) == ("one", "two")
+    await ends(how, app, docket, joined)
+    assert [m["id"] for m in await mail.peek(DEFAULT_TENANT, key)] == [hooked["id"]]
+    assert await inbox.pending(box, key) == [hooked["id"]]
+    assert await inbox.pending(box, next_reader(key)) == []
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+async def test_a_store_failure_in_the_leave_ack_never_blocks_the_end(
+    app,
+    hub,
+    docket,
+    wakes,
+    service,
+    inbox,
+    members: MemberRecords,
+    heard,
+    how,
+    monkeypatch,
+    caplog,
+) -> None:
+    """A store that fails the acknowledgement is one WARNING by type, and the
+    presence ends all the same: the member has left, and the message waits."""
+    from kubed.mcp.store import StoreUnavailable
+
+    async def fails(*args: Any, **kwargs: Any) -> Any:
+        raise StoreUnavailable(SECRET_URL)
+
+    joined = await woken(hub, service, members, "one")
+    key = joined.member_key
+    await read_and_answer(app, joined)
+    caplog.set_level(logging.WARNING)
+    with monkeypatch.context() as patched:
+        patched.setattr(Inbox, "pending", fails)
+        await ends(how, app, docket, joined)
+    [warned] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "StoreUnavailable" in warned.getMessage()
+    assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
+    assert warned.exc_info is None
+    record = await members.get(DEFAULT_TENANT, key)
+    assert record is not None and record.left == (how == "leave")
+    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
 
 
 async def test_taken_unacked_mail_still_wakes(

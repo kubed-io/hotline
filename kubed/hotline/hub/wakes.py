@@ -34,7 +34,7 @@ from ..domain import (
     tenant_key,
     utc_now,
 )
-from .member_records import MemberRecords, box_name
+from .member_records import MemberRecords, box_name, next_reader
 from .records import topic
 from .turns import resolved
 
@@ -392,8 +392,9 @@ class Wakes:
             )
 
     async def absent(self, tenant: str, key: str) -> None:
-        """The member left: its ``lapse:`` timer is cancelled and mail still in its
-        box sends a wake. Never raises, cancellation aside."""
+        """The member left: its ``lapse:`` timer is cancelled, what ``_next`` gave is
+        acknowledged, and mail still in its box sends a wake. Never raises,
+        cancellation aside."""
         try:
             await self._timers.cancel_lapse(tenant, key)
         except asyncio.CancelledError:
@@ -405,8 +406,9 @@ class Wakes:
         await self._ended(tenant, key)
 
     async def lapsed(self, tenant: str, key: str) -> None:
-        """The ``lapse:`` timer fired: a member still not present with mail in its box
-        sends a wake; one that is present again, or has no mail, sends none."""
+        """The ``lapse:`` timer fired: for a member still not present, what ``_next``
+        gave is acknowledged, and mail still in its box sends a wake; one that is
+        present again, or has no mail, sends none."""
         await self._ended(tenant, key)
 
     async def _ended(self, tenant: str, key: str) -> None:
@@ -414,6 +416,7 @@ class Wakes:
             member = await self._records.get(tenant, key)
             if member is None or await self._present(tenant, key):
                 return
+            await self._release_next(tenant, key)
             if await self._inbox.size(box_name(tenant, key)) == 0:
                 return
             agent = f"{member.namespace}/{member.name}"
@@ -424,6 +427,28 @@ class Wakes:
             log.debug("member %s: no Docket here, so no wake", key)
         except Exception as exc:  # noqa: BLE001 - what ended the presence went well
             log.warning("member %s: its wake wasn't sent (%s)", key, type(exc).__name__)
+
+    async def _release_next(self, tenant: str, key: str) -> None:
+        """A presence ended (MCP-32): what ``a2a://inbox/_next`` gave and the member
+        never read past is acknowledged, so its box can empty and its wake clear.
+        Only ``next_reader``'s holdings go, never a hook's take. A store failure is
+        one WARNING by type, and the end goes on; cancellation aside, never raises."""
+        box = box_name(tenant, key)
+        try:
+            held = await self._inbox.pending(box, next_reader(key))
+            if held:
+                await self._inbox.ack(box, held)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
+            log.warning(
+                "a presence that ended didn't acknowledge what a2a://inbox/_next "
+                "gave (%s)",
+                type(exc).__name__,
+            )
+            return
+        if held:
+            await self.emptied(tenant, key)
 
     async def emptied(self, tenant: str, key: str) -> None:
         """An ack ran: a box with nothing left in it has no wake. Never raises,

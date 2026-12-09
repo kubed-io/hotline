@@ -56,6 +56,12 @@ def box_name(tenant: str, member_key: str) -> str:
     return tenant_key(tenant, member_key)
 
 
+def next_reader(key: str) -> str:
+    """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, the
+    hooks' and the member routes' reader, so a ``_next`` read acks only what it gave."""
+    return f"{key}:next"
+
+
 def _ours(tenant: str, value: Any) -> MemberRecord | None:
     """The record ``value`` holds when it is ``tenant``'s, else None: a key built
     for one tenant never holds another's, so a mismatch is a key bug, and reads as

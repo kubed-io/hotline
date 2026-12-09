@@ -29,7 +29,7 @@ from ..domain import (
     TextPart,
     tenant_key,
 )
-from .member_records import box_name
+from .member_records import box_name, next_reader
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
@@ -80,12 +80,6 @@ def _is_wait(value: Any) -> bool:
 def expire_key(tenant: str, task_id: str) -> str:
     """The Docket key of a task's ``expire:`` timer, under its tenant (MAIL-16)."""
     return tenant_key(tenant, f"expire:{task_id}")
-
-
-def next_reader(key: str) -> str:
-    """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, the
-    hooks' and the member routes' reader, so a ``_next`` read acks only what it gave."""
-    return f"{key}:next"
 
 
 def _wire(message_id: str, body: Any) -> dict[str, Any]:
