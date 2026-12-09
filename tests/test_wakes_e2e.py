@@ -220,7 +220,9 @@ async def test_mail_to_an_open_name_wakes_claims_sticks_and_redrives(engine) -> 
 
 
 async def test_a_lapse_wakes_through_the_real_timer(engine) -> None:
-    app = build(engine, {"ttl": 1, "join_ttl": 1, "answer_timeout": 30})
+    # The presence must outlast the join, the send and the check below on a slow
+    # runner (#98), and still lapse well inside ENDS.
+    app = build(engine, {"ttl": 3, "join_ttl": 3, "answer_timeout": 30})
     async with (
         serving(app, OpenAIMock()) as served,
         served.mcp(mode="legacy") as c,
