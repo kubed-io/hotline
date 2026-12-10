@@ -30,8 +30,11 @@ CALLER_MAIL = (
     "task_id.\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
-CONTEXT = (
-    "- context_id: pass a message's context_id to continue it; omit it to start anew.\n"
+CONTEXT = "- context_id: pass a message's to continue it; omit to start anew.\n"
+# The Input line (MCP-20): answer with ``inputs``; a reply without any accepts every
+# pending input (MCP-35).
+INPUT = (
+    "- Input: answer input_required with {call}; a reply without inputs accepts all.\n"
 )
 WORKING = (
     "- A task still working: read a2a://tasks/<task_id>?wait=30, never resend; "
@@ -69,8 +72,7 @@ def _directory(
         "send_message(to=<namespace>/<name>, message=...): its reply is in the "
         "result.\n"
         f"{CONTEXT}"
-        "- Approvals: answer a task in input_required with send_message(to, "
-        "task_id, decision='approve' or 'reject').\n"
+        f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
         f"{_mail(member)}"
         f"{_working(tasks)}"
         "Full guide: skill://hotline/hotline/SKILL.md"
@@ -84,8 +86,7 @@ def _agents(
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Each tool sends to one agent.\n"
         f"{CONTEXT}"
-        "- Approvals: answer a task in input_required with the same tool, passing "
-        "task_id and decision='approve' or 'reject'.\n"
+        f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
         # send_message is callable by name in this mode, so a member is told of it.
         f"{_mail(True) if member else ''}"
         f"{_working(tasks)}"

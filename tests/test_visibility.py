@@ -141,7 +141,19 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
         assert "a2a://tasks/" in written[mode], mode
         assert "cancel_task(task_id)" in written[mode], mode
     assert "a2a://agents/_index.md" in skill and "a2a://tasks/" in skill
-    assert 'decision="cancel"' in skill
+    # MCP-21: the skill teaches inputs, cancel_task and the dismissed task, never decision.
+    flat_skill = " ".join(skill.split())
+    assert "send_message(to, task_id, inputs=" in flat_skill
+    assert "`cancel_task(task_id)`" in flat_skill
+    assert (
+        "A reply with no `inputs`" in flat_skill
+        and "accepts every pending input" in flat_skill
+    )
+    assert (
+        "read `a2a://tasks/<task_id>` and answer with `send_message(to, task_id, inputs)`"
+        in flat_skill
+    )
+    assert "decision" not in skill
     assert tools.STILL_WORKING == (
         "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
     )
@@ -347,7 +359,9 @@ async def test_instructions_per_mode(mcp) -> None:
         "your client's task cancel",
     ):
         assert named in directory
-    assert "decision" in directory
+    assert "inputs={id: value}" in directory
+    assert "a reply without inputs accepts all" in directory
+    assert "decision" not in directory
     assert off == OFF
     assert OFF == (
         "Hotline is driven by a plugin in this session; it calls its tools itself."
@@ -516,7 +530,7 @@ async def test_the_hotline_skill_is_served(mcp) -> None:
     async with Client(mcp.server) as client:
         text = (await client.read_resource("skill://hotline/hotline/SKILL.md"))[0].text
     assert text.startswith("---\nname: hotline\n")
-    for named in ("context_id", "decision", "a2a://agents", "a2a://tasks/"):
+    for named in ("context_id", "inputs", "a2a://agents", "a2a://tasks/"):
         assert named in text
 
 

@@ -1,6 +1,6 @@
 ---
 name: hotline
-description: Message other agents through Hotline. Use when you need another agent to do or answer something, to continue a conversation with one, to approve or reject what one asks to do, or to follow a task that is still working.
+description: Message other agents through Hotline. Use when you need another agent to do or answer something, to continue a conversation with one, to answer what one asks you, or to follow a task that is still working.
 ---
 
 # Hotline
@@ -28,14 +28,32 @@ Call `send_message(to, message)`. The result is a task: `state`, `message`
 - **Continue a conversation:** pass the `context_id` a message returned on your next
   `send_message` to the same agent. Omit it only to start a new conversation.
 - **One message at a time:** a conversation runs one task at once. Wait for its
-  message, or answer its approval, before sending the next message in it.
+  message, or answer its input, before sending the next message in it.
 
-## Answer an approval
+## Answer an input
 
-A task in `input_required` waits on you. Its `pending_inputs` say what the agent
-asks to do. Answer with `send_message(to, task_id, decision)`, where `decision` is
-`approve` or `reject`; add `message` to give a reason, and `input_id` when more than
-one input is pending. The task then carries on.
+A task in `input_required` waits on you. Each of its `pending_inputs` is something the agent
+asks: `input_id`, `kind` (`approval` or `question`), `prompt` and `value_schema`, which says what
+it takes: `true` or `false` for an approval, one of its `options` for a choice, text for an open
+question. The task's `status_message` writes the call.
+
+- Answer with `send_message(to, task_id, inputs={"<input_id>": <value>})`, several inputs in one
+  call. An input you leave out stays pending, and the task comes back in `input_required` with only
+  those.
+- A reply with no `inputs` (just `message`) accepts every pending input: an approval is approved,
+  and a question is answered with the `message`.
+- With `inputs`, `message` is the reason sent with a `false` approval.
+- A value that doesn't fit its schema, or an `input_id` that isn't pending, is refused and nothing
+  is sent.
+
+A client that runs `send_message` as an MCP task is asked by its client instead: the task shows
+the form, and the answer resumes it. A resumed result ends with an `Answered: inputs={...}` line
+saying what the person answered.
+
+If your client cancelled a task because it asked a question it couldn't show (headless Claude
+Code does), the task is still waiting: read `a2a://tasks/<task_id>` and answer with
+`send_message(to, task_id, inputs)`. A task nobody answers fails after `hub.input_timeout`
+(30 minutes by default), and its `status_message` says to send again.
 
 ## A task that takes a while
 
@@ -47,10 +65,11 @@ the task, `a2a://tasks/<task_id>`, while it works.
 
 - **Never resend after a timeout.** The message was delivered; sending it again
   starts a second task. Read the first one instead.
-- `send_message(to, task_id, decision="cancel")` cancels a task you no longer need.
-  It takes no `message`.
-- A client that runs `send_message` as an MCP task follows it through the task
-  instead.
+- `cancel_task(task_id)` cancels a task you no longer need. It is listed to a client without MCP
+  tasks. A client that runs `send_message` as an MCP task cancels it with its own task cancel
+  (`TaskStop` in Claude Code), and follows it through the task instead of reading it.
+- A task cancelled that way while it waits on an input is only dismissed: it stays in
+  `input_required` (see above). `cancel_task` ends it.
 
 ## Mail
 
