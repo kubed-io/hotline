@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Requires `kubed-mcp` 0.13.
+- A message waits in a member's inbox at most `members.message_ttl`, however busy the box: newer mail no longer keeps an older message.
+- `hotline --help` shows the usage of `hotline member` and `hotline hook`, and `hotline hook --help` prints its help.
+
+### Fixed
+
+- The OpenAPI document marks the heartbeat and inbox take bodies as optional.
+- The wiki's Configuration page lists the fields of each backend, agent and namespace entry, and Endpoints lists each route's parameters.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

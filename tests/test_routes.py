@@ -121,6 +121,24 @@ async def test_every_hotline_operation_documents_a_4xx(http) -> None:
     assert missing_4xx(ours) == []
 
 
+async def test_a_body_a_route_reads_empty_is_optional_in_the_document(http) -> None:
+    """A heartbeat and a take read an empty body as the defaults, and say so; every
+    other body is required."""
+    paths = (await http.get("/openapi.json")).json()["paths"]
+    optional = {
+        f"{method.upper()} {path}"
+        for path, item in paths.items()
+        for method, op in item.items()
+        if method in HTTP_METHODS
+        and "requestBody" in op
+        and not op["requestBody"].get("required", False)
+    }
+    assert optional == {
+        "POST /members/{member_key}/heartbeat",
+        "POST /members/{member_key}/inbox/take",
+    }
+
+
 def test_missing_4xx_reads_only_operations() -> None:
     """A path's ``parameters``, ``summary`` and ``servers`` are not operations."""
     paths = {

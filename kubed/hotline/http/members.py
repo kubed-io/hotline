@@ -210,6 +210,7 @@ def register(mcp: QuickMCP) -> None:
         "POST",
         "/members/{member_key}/heartbeat",
         body=Heartbeat,
+        body_required=False,
         responses={204: ("The presence is refreshed.", None)},
         parameters=[MEMBER_TOKEN, TENANT, TENANT_QUERY],
         errors={
@@ -224,8 +225,8 @@ def register(mcp: QuickMCP) -> None:
     async def heartbeat(request: Request) -> Response:
         """Refreshes a member's presence, and may change its title, status or binding.
 
-        The body may be empty. A lapsed presence is revived while the record lives.
-        The token is checked before the body.
+        A lapsed presence is revived while the record lives. The token is checked
+        before the body.
         """
         with refusals() as out:
             tenant = tenant_of(request)
@@ -274,6 +275,7 @@ def register(mcp: QuickMCP) -> None:
         "POST",
         "/members/{member_key}/inbox/take",
         body=TakeRequest,
+        body_required=False,
         responses={
             200: ("The messages taken.", Taken),
             204: ("There is no mail.", None),
@@ -286,9 +288,8 @@ def register(mcp: QuickMCP) -> None:
         """Takes the member's mail, waiting for some when the box is empty.
 
         Up to `count` messages come back, and the call waits up to `wait` seconds when
-        the box is empty. The body may be empty. Mail taken and not acknowledged
-        within 30 seconds is handed over again by a later take. Taking starts each
-        message's task.
+        the box is empty. Mail taken and not acknowledged within 30 seconds is handed
+        over again by a later take. Taking starts each message's task.
         """
         with refusals() as out:
             tenant = tenant_of(request)

@@ -149,13 +149,22 @@ def test_member_take_loads_neither_fastmcp_nor_the_hub() -> None:
     assert ran.returncode == 0, ran.stderr
 
 
-def test_the_dispatcher_sends_hook_here(monkeypatch) -> None:
+def test_hook_is_a_command_of_its_own(monkeypatch) -> None:
     from kubed.hotline import hooks
 
     seen = []
-    monkeypatch.setattr(hooks, "run", lambda argv, env: seen.append(list(argv)) or 0)
+    monkeypatch.setattr(hooks, "handle", lambda event, env: seen.append(event) or 0)
     assert cli(["hook", "claude", "Stop"], {}) == 0
-    assert seen == [["claude", "Stop"]]
+    assert seen == ["Stop"]
+
+
+@pytest.mark.parametrize("argv", [["hook"], ["hook", "claude", "Bogus"]])
+def test_a_bad_hook_command_line_exits_1_with_usage(argv, capsys) -> None:
+    """Never 2, which blocks a ``Stop`` or a prompt."""
+    from kubed.hotline import hooks
+
+    assert cli(argv, {}) == 1
+    assert capsys.readouterr().err.strip() == hooks.USAGE
 
 
 def test_help_lists_the_hook_command(capsys) -> None:

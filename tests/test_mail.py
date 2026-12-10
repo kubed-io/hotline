@@ -137,19 +137,20 @@ async def test_the_expiry_is_scheduled_at_answer_timeout(
 async def test_the_message_is_sent_with_message_ttl(
     hub: Hub, service, monkeypatch
 ) -> None:
+    """The box's expiry and the message's own age are both ``message_ttl``."""
     await join(service)
     seen: list[Any] = []
     real = Inbox.send
 
     async def spy(self: Inbox, box: str, message: Any, **kw: Any) -> str:
-        seen.append(kw.get("ttl"))
+        seen.append((kw.get("ttl"), kw.get("max_age")))
         return await real(self, box, message, **kw)
 
     monkeypatch.setattr(Inbox, "send", spy)
     await hub.send(
         DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
     )
-    assert seen == [TTL]
+    assert seen == [(TTL, TTL)]
 
 
 @pytest.fixture
@@ -175,6 +176,29 @@ async def test_a_message_leaves_its_box_after_message_ttl(
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
     await asyncio.sleep(2.5)
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
+
+
+async def test_a_message_older_than_message_ttl_is_not_taken_from_a_busy_box(
+    app_brief, scripted, docket
+) -> None:
+    """MAIL-5: a later send keeps the box alive, but not an older message in it."""
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app_brief.override(OpenAIResponsesBackend, scripted)
+    app_brief.override(Docket, docket)
+    hub = await app_brief.resolve(Hub)
+    key = await join(await app_brief.resolve(Members))
+    inbox = await app_brief.resolve(Inbox)
+    await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="old"), wait=0
+    )
+    await asyncio.sleep(1.2)
+    await hub.send(
+        DEFAULT_TENANT, "bob", SendRequest(to="ops/x", message="new"), wait=0
+    )
+    assert [m["text"] for m in await waiting(inbox, key)] == ["new"]
 
 
 async def test_a_send_to_an_offline_member_is_mail(

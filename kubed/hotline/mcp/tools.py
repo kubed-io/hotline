@@ -116,8 +116,9 @@ def refusals(taken: Callable[[], str | None] | None = None) -> Iterator[None]:
     an id, the fixed text names it to poll; without one, it reads "try again". A
     ``ToolError`` raised inside, such as a nested ``refusals``', passes unchanged.
 
-    Every text it raises is written in the request's prefix (GW-11): kubed-mcp 0.12
-    writes no ``ToolError`` (quick-mcp#204), and the write is idempotent.
+    Every text it raises is written in the request's prefix (GW-11): kubed-mcp 0.13
+    writes a direct call's ``ToolError`` (GW-17) but no path A one, and the write is
+    idempotent.
     """
     try:
         yield
