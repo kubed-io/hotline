@@ -122,14 +122,17 @@ NEXT = f"{INBOX}/_next"
 
 # The loggers whose records can quote a read's URI (MCP-36): FastMCP's DEBUG line of
 # each read and each call's arguments, its ``Error reading resource '<uri>'``, a
-# provider's failed lookup, and kubed-mcp's failed library read. A read that fails
-# before its take leaves its grant live, so the grant is masked wherever it shows. A
-# filter sees only its own logger's records, so each is named.
+# provider's failed lookup, kubed-mcp's library reads, and ``answered``'s traceback.
+# A read that fails before its take leaves its grant live, so the grant is masked
+# wherever it shows. A filter sees only its own logger's records, so each is named as
+# its module logs, never by its module path: kubed-mcp's ``_libraries`` logs on
+# ``kubed.mcp.resources``.
 GRANT_LOGGERS = (
     "fastmcp.server.server",
     "fastmcp.server.mixins.mcp_operations",
     "fastmcp.server.providers.aggregate",
-    "kubed.mcp._libraries",
+    "kubed.mcp.resources",
+    log.name,
 )
 MASKED_GRANT = "nxt_***"
 

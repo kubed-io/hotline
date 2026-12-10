@@ -888,6 +888,28 @@ async def test_a_read_renews_the_presence(engine) -> None:
     assert revived == "online"
 
 
+async def test_every_logger_that_quotes_a_read_masks_its_grant(
+    engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The masked loggers are the ones that write: kubed-mcp's library reads log on
+    its module's logger, and Hotline's ``answered`` on its own. A grant written to
+    either in a served app reaches no handler."""
+    from kubed.mcp import _libraries
+
+    from kubed.hotline.mcp import library
+
+    grant = "nxt_" + "ab" * 16
+    names = (_libraries.log.name, library.log.name)
+    async with serving(build(engine), OpenAIMock()):
+        with caplog.at_level(logging.DEBUG):
+            for name in names:
+                logging.getLogger(name).warning(
+                    "a read of a2a://inbox/%s failed", grant
+                )
+    lines = [r.getMessage() for r in caplog.records if r.name in names]
+    assert lines == ["a read of a2a://inbox/nxt_*** failed"] * 2
+
+
 async def test_a_live_grant_reaches_no_log(
     engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
