@@ -865,4 +865,8 @@ Ruled overnight by the controller under Dr K's approved night plan. Q1 to Q9 are
 
 The provisional contract on #102 is replaced by the plan's "What must change" list. It's posted on #102, and the plugin session (cluster-30) has been told.
 
+**Added during the build (2026-12-10, controller):**
+- **`leave` refuses a runner-joined member.** `leave` by `member_id` refuses, with BOUND's text, a member a runner joined and bound to that session, as `join` already does. A SessionEnd never leaves a runner-joined member (AGENTS.md); the runner's job owns it. Batch C adds the one-line check in `leave_member` and a test.
+- **`next` is `null` until Task 6.** Batch B left `join` returning `next: null`, with the `next` test marked `xfail(strict=True)`. Task 6 fills `Members.grant`, sets `next` in `membership._view` and `join`, and removes the xfail. `join` holds the `Joined` answer, so `grant` takes what it needs from that.
+
 Execution: batches A to D, one implementer at a time. A may be Sonnet; C must be Opus. Then an Opus final review, a fix wave, a PR into `issue-83`, and a merge when CI is green.
