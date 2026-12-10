@@ -1117,6 +1117,47 @@ async def test_a_heartbeats_title_renames_a_registered_session(engine) -> None:
     assert [m["text"] for m in taken.json()["messages"]] == ["before"]
 
 
+async def test_two_renames_at_once_leave_one_name_held(engine) -> None:
+    """Two joins of one session at once, with different titles: the name its record
+    ends with is held, and the other is free again."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", title="Start")
+        await asyncio.gather(
+            join(client, namespace="cluster", member_id="claude:s-1", title="Alpha"),
+            join(client, namespace="cluster", member_id="claude:s-1", title="Beta"),
+        )
+        listed = await names_in(client)
+        [held] = {"cluster/alpha", "cluster/beta"} & listed
+        [free] = {"cluster/alpha", "cluster/beta"} - {held}
+        other = await join(
+            client,
+            namespace="cluster",
+            member_id="claude:s-2",
+            title=free.removeprefix("cluster/").title(),
+        )
+    assert "cluster/start" not in listed
+    assert other["address"] == free
+
+
+@pytest.mark.parametrize(
+    ("namespace", "title"),
+    [("default", "Assistant"), ("cluster", "Join"), ("cluster", "Leave")],
+)
+async def test_a_rename_to_a_reserved_name_takes_the_suffix(
+    engine, namespace: str, title: str
+) -> None:
+    """A configured agent's name, or a Hotline tool's, is never a member's: a rename
+    whose title gives one takes the next derived name (MBR-1, MAIL-15)."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace=namespace, member_id="claude:s-1", title="Start")
+        got = await join(
+            client, namespace=namespace, member_id="claude:s-1", title=title
+        )
+    slug = title.lower()
+    assert got["name"].startswith(f"{slug}-")
+    assert len(got["name"]) == len(slug) + 5
+
+
 async def test_a_heartbeats_title_never_renames_an_alias(engine) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         reg = await served.http.post(

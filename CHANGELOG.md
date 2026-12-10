@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A session's address follows its title: a new title renames it, and its mail comes along.
+- A member registered with an alias before this release reads as not aliased: a heartbeat's title may rename it.
 
 ## [0.5.0] - 2026-12-10
 
