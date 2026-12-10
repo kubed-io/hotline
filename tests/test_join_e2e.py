@@ -44,6 +44,9 @@ SKILL = "skill://hotline/hotline/SKILL.md"
 # MCP-36's one-use read address.
 ADDRESS = re.compile(r"a2a://inbox/nxt_[0-9a-f]{32}")
 GRANT = re.compile(r"nxt_[0-9a-f]{32}")
+# The tools as a text names them (`join`, `join(namespace)`) and the argument: the
+# plain words stay free for prose ("an input you leave out").
+NAMES_A_MEMBER_TOOL = re.compile(r"`(join|leave)\b|\bmember_id\b")
 
 
 def build(engine: dict[str, Any], members: dict[str, Any] | None = None):
@@ -212,7 +215,7 @@ async def test_join_and_leave_are_listed_and_the_instructions_name_neither(
                 [skill] = await client.read_resource(SKILL)
             assert {"join", "leave"} <= names, mode
             assert text, mode
-            assert not re.search(r"\b(join|leave|member_id)\b", text + skill.text), mode
+            assert not NAMES_A_MEMBER_TOOL.search(text + skill.text), mode
         async with served.mcp({"Hotline-Tools": "off"}) as client:
             assert await client.list_tools() == []
 
