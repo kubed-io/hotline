@@ -79,6 +79,7 @@ class Directory:
             labels=dict(record.labels),
             wake=None if member.wake is None else WakeView.of(member.wake),
             accepts=record.accepts,
+            given_title=record.title,
         )
 
     def open_card(
@@ -121,6 +122,7 @@ class Directory:
             skills=list(skills),
             capabilities=kind.capabilities.model_copy(update={"streaming": True}),
             accepts=entry.accepts,
+            given_title=title,
             metadata=(
                 {"backend_streaming": resolved.stream} if "stream" in fields else {}
             ),

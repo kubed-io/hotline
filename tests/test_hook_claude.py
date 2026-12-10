@@ -595,18 +595,26 @@ def test_heartbeats_at_most_once_a_minute(member: Hook, setup: Setup) -> None:
     assert member.state().beat_at == start + 122
 
 
-def test_a_new_title_is_sent_with_the_next_heartbeat(
-    member: Hook, setup: Setup
+def test_a_new_title_moves_the_session_to_its_slug(
+    member: Hook, setup: Setup, docket
 ) -> None:
-    member.now += 5  # not due: only the new title brings a heartbeat
-    code, _ = member.run("UserPromptSubmit", session_title="renamed")
+    """A rename works as if the session had that name the whole time (MBR-1): the
+    session registers again at once, is told its new address, and mail sent to the
+    old one before is still its own."""
+    key = member.state().member_key
+    task_id = mail_to(setup, docket)
+    member.now += 5  # not due: only the new title brings the call
+    code, out = member.run("UserPromptSubmit", session_title="renamed")
     assert code == 0
     if setup.mode == "http":
-        assert [p for _, p in member.requests if p.endswith("/heartbeat")]
-    record = setup.record("cluster", "cluster-15")
-    assert record.title == "renamed"
-    assert member.state().address == ME
-    assert [m.name for m in roster(setup)] == ["cluster-15"]
+        assert [p for _, p in member.requests if p.endswith("/register")]
+    context = specific(out)["additionalContext"]
+    assert claude.MOVED.format(address="cluster/renamed") in context
+    assert f"(task {task_id})" in context
+    record = setup.record("cluster", "renamed")
+    assert (record.title, record.member_key) == ("renamed", key)
+    assert member.state().address == "cluster/renamed"
+    assert [m.name for m in roster(setup)] == ["renamed"]
 
 
 # --- Quiet failure, and SessionEnd (Task 6) ---

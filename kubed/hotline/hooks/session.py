@@ -199,6 +199,9 @@ class MemberSession:
         return [YOU_ARE.format(address=address)]
 
     async def _beat(self, cwd: Path, title: str | None) -> list[str]:
+        if not self.joined and title and title != self.state.title:
+            # A new title is a new address (MBR-1): registering again says which.
+            return await self._register(cwd, title, moved=True)
         key, token = self._credentials()
         change = Heartbeat(title=title if title != self.state.title else None)
         try:

@@ -95,6 +95,9 @@ class MemberRecord(BaseModel):
     member_id: str | None = None
     harness: str | None = None
     joined: bool = Field(False, description="Made by a join, not a self-registration.")
+    aliased: bool = Field(
+        False, description="Named by an alias: a heartbeat's title never renames it."
+    )
     left: bool = False
     title: str = ""
     status: MemberStatus = "online"

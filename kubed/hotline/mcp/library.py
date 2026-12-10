@@ -294,8 +294,9 @@ def inbox_entry(message: dict[str, Any]) -> Entry:
 
 def agent_entry(card: AgentCard) -> Entry:
     """One ``a2a://agents`` row (Decided 8): named by the address ``to`` takes, its
-    status, kind, labels and wake in ``_meta``. A member's wake (MAIL-8) is in its
-    description too, as ``GET /agents`` shows it in ``wake``."""
+    status, kind, labels, wake and title (``""`` when none) in ``_meta``. A member's
+    wake (MAIL-8) is in its description too, as ``GET /agents`` shows it in
+    ``wake``."""
     words = " ".join(card.description.split())
     state = (
         card.status if card.wake is None else f"{card.status}, wake {card.wake.state}"
@@ -309,6 +310,7 @@ def agent_entry(card: AgentCard) -> Entry:
             f"{META}/status": card.status,
             f"{META}/kind": card.kind,
             f"{META}/labels": dict(card.labels),
+            f"{META}/title": card.given_title,
             f"{META}/wake": None
             if card.wake is None
             else card.wake.model_dump(mode="json"),

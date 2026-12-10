@@ -93,6 +93,7 @@ async def test_the_folder_lists_every_agent_with_its_status(app) -> None:
         "io.kubed.hotline/status": "offline",
         "io.kubed.hotline/kind": "openai_responses",
         "io.kubed.hotline/labels": {},
+        "io.kubed.hotline/title": "reviewer",
         "io.kubed.hotline/wake": None,
     }
 
@@ -125,6 +126,7 @@ async def test_a_rows_name_is_the_address_to_send_to() -> None:
         "io.kubed.hotline/status": "online",
         "io.kubed.hotline/kind": "member",
         "io.kubed.hotline/labels": {"team": "party"},
+        "io.kubed.hotline/title": "",
         "io.kubed.hotline/wake": None,
     }
 

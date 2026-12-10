@@ -27,7 +27,7 @@ from kubed.hotline.hub.members import BOUND
 from kubed.hotline.hub.wakes import Wakes
 from kubed.hotline.main import create_app
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, config, serving
+from tests.served import AGENTS, ENDS, config, serving
 
 SECRET_URL = "redis://user:pass@db:6379"
 OFF = {"Hotline-Tasks": "off"}
@@ -1021,3 +1021,150 @@ async def test_no_selection_item_makes_an_agent_tool_of_a_member_tools_name(
     assert listing.value.error.message == (
         f"Hotline-Agents item 1 '{item.format(name=name)}' {TOOL_NAME}."
     )
+
+
+# --- a session's address follows its title (MBR-1, MBR-24) ---
+
+TITLE = "io.kubed.hotline/title"
+
+
+async def names_in(client: Client) -> set[str]:
+    return {r["name"] for r in await read(client, "a2a://agents/_index.json")}
+
+
+async def test_a_retitled_session_is_renamed_and_keeps_its_mail(engine) -> None:
+    """A rename works as if the session had that name the whole time: mail sent to
+    the old name before it is the new name's, and the old name is gone."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(
+            client, namespace="cluster", member_id="claude:s-1", title="Fix the docs"
+        )
+        await mail_to(client, "cluster/fix-the-docs", "before")
+        b = await join(
+            client, namespace="cluster", member_id="claude:s-1", title="Ship the docs"
+        )
+        got = await read(client, b["next"])
+        listed = await names_in(client)
+        free = await join(
+            client, namespace="cluster", member_id="claude:s-2", title="Fix the docs"
+        )
+    assert a["address"] == "cluster/fix-the-docs"
+    assert (b["member_key"], b["address"]) == (a["member_key"], "cluster/ship-the-docs")
+    assert got["message"]["text"] == "before"
+    assert "cluster/ship-the-docs" in listed
+    assert "cluster/fix-the-docs" not in listed
+    assert free["address"] == "cluster/fix-the-docs"  # released, no redirect
+
+
+async def test_a_suffixed_name_stays_while_its_title_does(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        first = await join(
+            client, namespace="cluster", member_id="claude:s-2", title="Docs"
+        )
+        await call(client, "leave", member_id="claude:s-1")
+        again = await join(
+            client, namespace="cluster", member_id="claude:s-2", title="Docs"
+        )
+    assert first["name"].startswith("docs-")
+    assert again["address"] == first["address"]
+
+
+async def test_no_title_or_an_alias_keeps_the_name_it_gives(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:s-1", title="A")
+        untitled = await join(client, namespace="cluster", member_id="claude:s-1")
+        unusable = await join(
+            client, namespace="cluster", member_id="claude:s-1", title="!!!"
+        )
+        aliased = await join(
+            client,
+            namespace="cluster",
+            member_id="claude:s-1",
+            name="x",
+            title="Something else",
+        )
+    assert a["address"] == untitled["address"] == unusable["address"] == "cluster/a"
+    assert aliased["address"] == "cluster/x"
+
+
+async def test_a_heartbeats_title_renames_a_registered_session(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        reg = await served.http.post(
+            "/members/register",
+            json={
+                "member_id": "claude:s-1",
+                "harness": "claude",
+                "namespace": "cluster",
+                "title": "Old work",
+            },
+        )
+        got = reg.json()
+        await mail_to(client, "cluster/old-work", "before")
+        beat = await served.http.post(
+            f"/members/{got['member_key']}/heartbeat",
+            json={"title": "New work"},
+            headers={"Hotline-Member-Token": got["member_token"]},
+        )
+        listed = await names_in(client)
+        taken = await served.http.post(
+            f"/members/{got['member_key']}/inbox/take",
+            json={},
+            headers={"Hotline-Member-Token": got["member_token"]},
+        )
+    assert beat.status_code == 204
+    assert "cluster/new-work" in listed and "cluster/old-work" not in listed
+    assert [m["text"] for m in taken.json()["messages"]] == ["before"]
+
+
+async def test_a_heartbeats_title_never_renames_an_alias(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        reg = await served.http.post(
+            "/members/register",
+            json={
+                "member_id": "claude:s-1",
+                "harness": "claude",
+                "namespace": "cluster",
+                "alias": "mine",
+                "title": "Old work",
+            },
+        )
+        got = reg.json()
+        beat = await served.http.post(
+            f"/members/{got['member_key']}/heartbeat",
+            json={"title": "New work"},
+            headers={"Hotline-Member-Token": got["member_token"]},
+        )
+        listed = await names_in(client)
+    assert beat.status_code == 204
+    assert "cluster/mine" in listed and "cluster/new-work" not in listed
+
+
+async def test_a_runner_joined_member_keeps_its_name_whatever_its_title(
+    engine,
+) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        got = await runner_bound(served, "claude:s-1")
+        beat = await served.http.post(
+            f"/members/{got['member_key']}/heartbeat",
+            json={"title": "Another title"},
+            headers={"Hotline-Member-Token": got["member_token"]},
+        )
+        listed = await names_in(client)
+    assert beat.status_code == 204
+    assert "cluster/job" in listed and "cluster/another-title" not in listed
+
+
+async def test_every_agents_row_carries_its_title(engine) -> None:
+    agents = [{**AGENTS[0], "title": "The Assistant"}, *AGENTS[1:]]
+    app = create_app({**config(engine), "agents": agents, "members": {}})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", title="Docs")
+        await join(client, namespace="cluster", member_id="claude:s-2", name="bare")
+        rows = await read(client, "a2a://agents/_index.json")
+    titles = {r["name"]: r["_meta"][TITLE] for r in rows}
+    assert titles["cluster/docs"] == "Docs"
+    assert titles["cluster/bare"] == ""
+    assert titles["assistant"] == "The Assistant"
+    assert titles["worker"] == "worker"  # a configured title defaults to the name
+    assert all(TITLE in r["_meta"] for r in rows)

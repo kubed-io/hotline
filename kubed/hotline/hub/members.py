@@ -319,16 +319,19 @@ class Members:
             await self._records.revert_open(tenant, namespace, name, key)
         return None
 
-    def _derived(self, reg: Registration, key: str) -> Iterator[str]:
+    @staticmethod
+    def _derived(
+        title: str, harness: str | None, namespace: str, key: str
+    ) -> Iterator[str]:
         """Names for a session with no alias: from its title, else
         ``<harness>-<namespace>``; a taken one gets the next four hex digits of the
         key appended."""
-        base = slug_of(reg.title)
+        base = slug_of(title)
         parts = [key[4 + 4 * i : 8 + 4 * i] for i in range(SLICES)]
         if base:
             yield base
         else:
-            base = f"{reg.harness}-{reg.namespace}"
+            base = f"{harness}-{namespace}"
         for part in parts:
             base = f"{base[: NAME_MAX - 5].rstrip('-')}-{part}"
             yield base
@@ -368,12 +371,17 @@ class Members:
                 adopted = await self._records.adoptable(tenant, namespace, first_name)
         key = old.member_key if old is not None else adopted or new_id("mbr")
         adopted_name = first_name if adopted is not None else None
+        derived = self._derived(reg.title, reg.harness, namespace, key)
         if reg.alias is not None:
             names: Iterator[str] = iter([reg.alias])
-        elif old is not None and old.namespace == namespace:
-            names = _chain([old.name], self._derived(reg, key))
+        elif (
+            old is not None
+            and old.namespace == namespace
+            and _keeps(old.name, reg.title, key)
+        ):
+            names = _chain([old.name], derived)
         else:
-            names = self._derived(reg, key)
+            names = derived
         if old is None:
             first = next(names)
             names = _chain([first], names)
@@ -418,12 +426,17 @@ class Members:
             won = chosen = got
 
             def replace(rec: MemberRecord) -> MemberRecord:
+                # An alias names it; so does one it kept for want of a title.
+                aliased = reg.alias is not None or (
+                    not slug_of(reg.title) and rec.aliased and rec.name == chosen
+                )
                 return rec.model_copy(
                     update={
                         "name": chosen,
                         "namespace": namespace,
                         "harness": reg.harness,
                         "joined": False,
+                        "aliased": aliased,
                         "left": False,
                         "title": reg.title,
                         "status": reg.status,
@@ -665,6 +678,8 @@ class Members:
             raise MemberForbidden("the member token is superseded, or it has left")
         if bound is not None and record.member_id not in (None, bound):
             await self._records.release_member_id(tenant, record.member_id, key)
+        if change.title is not None:
+            updated = await self._retitle(updated)
         ttl = self._settings.ttl
         if not await self._records.set_presence(tenant, key, record.token_hash, ttl):
             # Another token's presence is there: a join took the name over since the
@@ -686,6 +701,56 @@ class Members:
             return
         await self._records.refresh(updated)
         await self._wakes.present(tenant, key, ttl)
+
+    async def _retitle(self, record: MemberRecord) -> MemberRecord:
+        """A heartbeat's title renames a session it no longer names (MBR-1), as a
+        registration with that title would: the first free derived name is claimed,
+        written while the record still has the name it had, and the old name
+        released. A member that joined, or that an alias named, keeps its name, and
+        so does one that finds no free name. Returns the record as it is after."""
+        if (
+            record.joined
+            or record.aliased
+            or record.member_id is None
+            or _keeps(record.name, record.title, record.member_key)
+        ):
+            return record
+        tenant, key, namespace, before = (
+            record.tenant,
+            record.member_key,
+            record.namespace,
+            record.name,
+        )
+        by = record.token_hash
+        for name in self._derived(record.title, record.harness, namespace, key):
+            if self._reserved(tenant, namespace, name):
+                continue
+            holder = await self._records.claim_name(tenant, namespace, name, key, by=by)
+            if holder == key:
+                break
+        else:
+            return record  # no free name: it keeps the one it has
+        updated, applied = await self._update_if(
+            tenant,
+            key,
+            lambda old: (
+                old.token_hash == by
+                and not old.left
+                and (old.namespace, old.name) == (namespace, before)
+            ),
+            lambda old: old.model_copy(update={"name": name}),
+        )
+        if updated is None or not applied:
+            # A registration or a leave landed since: the name claimed for a record
+            # that doesn't carry it is let go, or it would stay held.
+            if updated is None or (updated.namespace, updated.name) != (
+                namespace,
+                name,
+            ):
+                await self._records.release_name(tenant, namespace, name, key)
+            return record if updated is None else updated
+        await self._records.release_name(tenant, namespace, before, key, by=by)
+        return updated
 
     async def leave(self, tenant: str, key: str, token: str | None) -> None:
         """Ends the presence and marks the record ``left``; a second leave changes
@@ -857,6 +922,13 @@ def _a_member_id(member_id: str) -> bool:
     return len(member_id) <= MAX_MEMBER_ID and not (
         has_control(member_id) or any(c.isspace() for c in member_id)
     )
+
+
+def _keeps(name: str, title: str, key: str) -> bool:
+    """Whether a session named ``name`` keeps it with ``title`` (MBR-1): a title
+    with no slug names nothing, and a name the title derives, its suffixed ones
+    included, is already the title's."""
+    return not slug_of(title) or name in Members._derived(title, None, "", key)
 
 
 def _chain(first: list[str], rest: Iterator[str]) -> Iterator[str]:
