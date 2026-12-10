@@ -118,8 +118,8 @@ reads its mail and `ack` clears it. `send` answers: there is no reply, an answer
 
 Decided, not built yet:
 
-- **Claude Code: zero new tools.** The hotline plugin will extend the ones Claude already has:
-  `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
+- **Claude Code: one new tool.** The hotline plugin adds a wrapped `send_message` that sends as
+  the chat; its hooks join the chat and bring its mail in (issue #19).
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---

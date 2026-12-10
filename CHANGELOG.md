@@ -24,11 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tool call proves its member with a `member_id` argument.
 - An inbox read is proven by a one-use address, `a2a://inbox/nxt_…`, that `join` and each read give.
 - `members.record_ttl` (7 days): an idle open chat stays addressable that long.
+- The `a2a://inbox/_next` answer gains `next`, the address to read next.
 
 ### Changed
 
-- Every proven MCP call renews the member's presence.
+- Every proven MCP call renews the member's presence, so a read proven by the member's headers renews it and clears its wake.
 - `members.message_ttl` defaults to `members.record_ttl`.
+- A config whose `members.message_ttl`, `members.ttl` or `members.join_ttl` is above `members.record_ttl` no longer loads.
+- No member or configured agent can be named `join` or `leave`.
 
 ## [0.3.0] - 2026-12-09
 
