@@ -6,7 +6,9 @@ TTL.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from kubed.mcp.store import Store
@@ -60,6 +62,15 @@ def next_reader(key: str) -> str:
     """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, the
     hooks' and the member routes' reader, so a ``_next`` read acks only what it gave."""
     return f"{key}:next"
+
+
+def _age(at: Any, now: datetime) -> float:
+    """Seconds since a presence's ``at``; one that doesn't parse is as old as can be,
+    so a renewal writes it over."""
+    try:
+        return (now - datetime.fromisoformat(at)).total_seconds()
+    except (TypeError, ValueError):
+        return math.inf
 
 
 def _ours(tenant: str, value: Any) -> MemberRecord | None:
@@ -373,6 +384,33 @@ class MemberRecords:
             wrote.clear()
             held = None if stored is None else stored.get("token_hash")
             wrote.append(takeover or stored is None or held in (token_hash, stale))
+            if not wrote[0]:
+                return Store.KEEP
+            return {"at": utc_now(), "token_hash": token_hash}
+
+        await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
+        return bool(wrote and wrote[0])
+
+    async def renew_presence(
+        self, tenant: str, key: str, token_hash: str, ttl: int, every: int
+    ) -> bool:
+        """A proof's renewal (MBR-26): writes the presence for ``token_hash`` only
+        when there is none (it lapsed), or when ``token_hash`` holds it and its
+        ``at`` is ``every`` seconds old or more. A presence another hash holds is a
+        newer join's, and left alone. A compare-and-set, so racing proofs write it
+        once. True when it wrote."""
+        wrote: list[bool] = []
+        now = datetime.now(UTC)
+
+        def write(stored: Any) -> Any:
+            wrote.clear()
+            wrote.append(
+                stored is None
+                or (
+                    stored.get("token_hash") == token_hash
+                    and _age(stored.get("at"), now) >= every
+                )
+            )
             if not wrote[0]:
                 return Store.KEEP
             return {"at": utc_now(), "token_hash": token_hash}

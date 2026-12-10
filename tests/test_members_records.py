@@ -121,6 +121,43 @@ async def test_a_stale_hash_is_written_over_or_dropped_only_when_held(members) -
     assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") is None
 
 
+async def aged_presence(store: Any, key: str, token_hash: str, at: str) -> None:
+    await store.update(
+        module.presence_key(DEFAULT_TENANT, key),
+        lambda _: {"at": at, "token_hash": token_hash},
+        create=True,
+        ttl=60,
+    )
+
+
+async def test_renew_presence_writes_a_lapsed_or_old_one_only(members, store) -> None:
+    """MBR-26: a renewal writes a presence that is gone, or its own a minute old and
+    more; never a fresh one, and never another hash's."""
+    renew = members.renew_presence
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # lapsed: written
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # fresh: kept
+    await aged_presence(store, "mbr_1", "h1", "2026-01-01T00:00:00.000000Z")
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # old: written
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)
+    await aged_presence(store, "mbr_1", "h2", "2026-01-01T00:00:00.000000Z")
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # a newer join's
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") == "h2"
+    await aged_presence(store, "mbr_1", "h1", "not a time")
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # unreadable: old
+
+
+async def test_racing_renewals_write_once(members, racy) -> None:
+    """Review Focus 5: proofs that race on a lapsed presence write it once."""
+    async with asyncio.timeout(ENDS):
+        wrote = await asyncio.gather(
+            *(
+                members.renew_presence(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)
+                for _ in range(5)
+            )
+        )
+    assert sorted(wrote) == [False] * 4 + [True]
+
+
 async def test_claim_name_gives_one_key(members) -> None:
     k1, k2 = await live(members, 2)
     assert await members.claim_name(DEFAULT_TENANT, "ops", "a", k1) == k1

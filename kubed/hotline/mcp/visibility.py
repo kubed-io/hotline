@@ -211,6 +211,21 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
+def _member_id_of(context: Any) -> tuple[Any, Any]:
+    """The call without its ``member_id`` argument, and the argument (None when there
+    is none). ``join`` and ``leave`` keep theirs: it is what they act on. The
+    arguments are copied, never edited."""
+    message = context.message
+    arguments = message.arguments
+    if message.name in MEMBER_TOOLS or not arguments or "member_id" not in arguments:
+        return context, None
+    kept = dict(arguments)
+    member_id = kept.pop("member_id")
+    return context.copy(message=message.model_copy(update={"arguments": kept})), (
+        member_id
+    )
+
+
 def _bind_member(
     address: str | None, *, key: str | None = None, strip: bool = True
 ) -> None:
@@ -313,10 +328,13 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        # A session's proof (MBR-26), out of the arguments before anything reads
+        # them, so no tool sees it: ``join`` and ``leave`` take it as their own.
+        context, member_id = _member_id_of(context)
         # The member, once for the call, before any caller is read from it. Its key
         # is bound beside its address, for a read the call nests (``read_resource``
         # of the inbox), and the key and token headers are stripped.
-        await self._identify(strict=True, strip=True, resolve=True)
+        await self._identify(strict=True, strip=True, resolve=True, member_id=member_id)
         caller = _caller(refusals)
         directory = await self._directory()
         if caller.agents.items is not None:
@@ -333,15 +351,23 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def _identify(
-        self, *, strict: bool, strip: bool, resolve: bool = True
+        self,
+        *,
+        strict: bool,
+        strip: bool,
+        resolve: bool = True,
+        member_id: Any = None,
     ) -> None:
         """The member of this MCP call, from its key and token, resolved here on the
         live request because a path A worker has no request to read them from and the
         carry is not async. The address is ``Caller.agent`` on every tool
         (``caller_of``). ``strict``: a bad key or token, or a member that left, is
         refused here, before any task is made, and never falls back to
-        ``Hotline-Agent``; otherwise it is simply no member. No member headers: no
-        member. The client's own carried member is removed on every call.
+        ``Hotline-Agent``; otherwise it is simply no member. No member headers: the
+        tool call's ``member_id`` argument proves it instead (MBR-26), and with
+        neither there is no member. The headers win over the argument. Every proof
+        renews the presence (``Members.prove``). The client's own carried member is
+        removed on every call.
 
         A request that carries neither member header but already has a member bound
         keeps it: a read nested in a tool call (``read_resource``), whose headers
@@ -352,12 +378,15 @@ class HotlineVisibility(Middleware):
         if key is None and token is None and bound_member() is not None:
             return
         address = None
-        if resolve and self._members is not None and (key, token) != (None, None):
+        headers = (key, token) != (None, None)
+        if resolve and self._members is not None and (headers or member_id is not None):
+            proof = (
+                {"key": key, "token": token} if headers else {"member_id": member_id}
+            )
             try:
                 with refusals():
-                    address = await (await self._members()).identify(
-                        tenant_of(), key, token
-                    )
+                    record = await (await self._members()).prove(tenant_of(), **proof)
+                address, key = f"{record.namespace}/{record.name}", record.member_key
             except ToolError:
                 if strict:
                     raise

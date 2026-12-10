@@ -13,6 +13,7 @@ Two rules keep a name to one key under a race, whatever the store:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -43,8 +44,14 @@ from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
 from .member_records import MemberRecords
 from .wakes import Wakes
 
+log = logging.getLogger(__name__)
+
 # What a left member is told by every call that needs it present (MBR-3).
 LEFT = "the member has left"
+
+# Seconds a proof leaves a presence unwritten after its last write (MBR-26): many
+# calls within a minute write it once, as the hooks' heartbeat does (MBR-8).
+RENEW_EVERY = 60
 
 # Each pass of a join or a registration sees what the last one lost to, so the passes
 # end; only a store that keeps answering StoreConflict (many writers of one record)
@@ -496,6 +503,74 @@ class Members:
         if record.left:
             raise MemberForbidden(LEFT)
         return f"{record.namespace}/{record.name}"
+
+    async def prove(
+        self,
+        tenant: str,
+        *,
+        key: str | None = None,
+        token: str | None = None,
+        member_id: str | None = None,
+    ) -> MemberRecord:
+        """The record of the member a request proves, renewed (MBR-26): by ``key``
+        and ``token`` when either is given (``identify``'s refusals), else by a
+        session's ``member_id``, its credential (MBR-1). A ``member_id`` that names
+        no member is ``MemberNotFound``, and one whose member has left
+        ``MemberForbidden``. A runner-joined member bound to the session is
+        ``NameTaken(BOUND)``: only the runner's token proves it, as a join by that
+        ``member_id`` is refused. No text quotes what was sent."""
+        if key is not None or token is not None:
+            if key is None:
+                raise MemberNotFound("no such member")
+            record = await self.authorise(tenant, key, token)
+        else:
+            record = await self._of_member_id(tenant, member_id)
+            if record.joined and not record.left:
+                raise NameTaken(BOUND)
+        if record.left:
+            raise MemberForbidden(LEFT)
+        await self.renew(record)
+        return record
+
+    async def _of_member_id(self, tenant: str, member_id: object) -> MemberRecord:
+        """The record the session ``member_id`` holds; anything not a session's
+        ``member_id`` reaches no store."""
+        if not (isinstance(member_id, str) and _a_member_id(member_id)):
+            raise MemberNotFound("no such member")
+        key = await self._records.key_of_member_id(tenant, member_id)
+        record = None if key is None else await self._records.get(tenant, key)
+        if record is None or record.member_id != member_id:
+            raise MemberNotFound("no such member")
+        return record
+
+    async def renew(self, record: MemberRecord) -> None:
+        """Renews the presence of a member a request just proved (MBR-26): written
+        only when it is gone (a lapse) or ``RENEW_EVERY`` seconds old and held by the
+        record's token, and the lapse timer moved only then (``Wakes.present``). The
+        record is never written, so it lives ``record_ttl`` from its last join.
+
+        It never raises, cancellation aside: a failure is one WARNING naming its
+        type, and the call that proved the member goes on."""
+        tenant, key = record.tenant, record.member_key
+        ttl = self._settings.join_ttl if record.joined else self._settings.ttl
+        try:
+            wrote = await self._records.renew_presence(
+                tenant, key, record.token_hash, ttl, RENEW_EVERY
+            )
+            if not wrote:
+                return
+            # A leave or a join may have landed since the proof: this token's
+            # presence must not stay beside a record that is left or another's.
+            now = await self._records.get(tenant, key)
+            if now is None or now.left or now.token_hash != record.token_hash:
+                await self._records.drop_presence(tenant, key, record.token_hash)
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the proven call goes on
+            log.warning("a member's presence wasn't renewed (%s)", type(exc).__name__)
+            return
+        await self._wakes.present(tenant, key, ttl)
 
     async def heartbeat(
         self, tenant: str, key: str, token: str | None, change: Heartbeat

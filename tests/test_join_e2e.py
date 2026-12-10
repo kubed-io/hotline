@@ -8,19 +8,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp_tasks.client import call_tool_task
+from kubed.mcp.logs import HELD_LOGGERS
+from kubed.mcp.store import Store, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Mail, MemberRecords
+from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
+from kubed.hotline.hub.wakes import Wakes
 from kubed.hotline.main import create_app
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
+
+SECRET_URL = "redis://user:pass@db:6379"
+OFF = {"Hotline-Tasks": "off"}
+# The test's own MCP client, which logs every message it sends at DEBUG.
+CLIENT_LOGGERS = ("mcp.client", "fastmcp.client")
+# FastMCP's DEBUG line of every call's arguments, which kubed-mcp holds at INFO in a
+# served app (its HELD_LOGGERS). A test configures no logging, so the hold isn't
+# applied here, and the line shows whenever another test left the logger open.
+ARGUMENTS_LOGGER = "fastmcp.server.mixins.mcp_operations"
 
 pytestmark = pytest.mark.unit
 
@@ -319,3 +334,354 @@ async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
         row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/job")
     assert str(refused.value) == BOUND
     assert row["_meta"][STATUS] == "online"
+
+
+# --- a tool call proven by member_id, and renewal (MBR-26) ---
+
+
+async def froms(app: Any, member_key: str) -> list[str | None]:
+    """Who each message in the member's box is from, oldest first."""
+    mail = await app.resolve(Mail)
+    return [m["from"] for m in await mail.peek(DEFAULT_TENANT, member_key)]
+
+
+@pytest.mark.parametrize("path", ["A", "B"])
+async def test_a_send_with_member_id_goes_out_as_the_member(engine, path: str) -> None:
+    """Path A's worker carries the member the live request proved."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served:
+        async with served.mcp() as client:
+            await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+            ops = await join(
+                client, namespace="cluster", member_id="claude:s-2", name="ops"
+            )
+        sent = {
+            "to": "cluster/ops",
+            "message": "hi",
+            "wait_seconds": 0,
+            "member_id": "claude:s-1",
+        }
+        if path == "A":
+            async with served.mcp() as client:
+                task = await call_tool_task(client, "send_message", sent)
+                async with asyncio.timeout(ENDS):
+                    done = (await task.result()).structured_content
+        else:
+            async with served.mcp(OFF) as client:
+                done = await call(client, "send_message", **sent)
+        got = await froms(app, ops["member_key"])
+    assert done["state"] == "submitted"
+    assert got == ["cluster/docs"]
+
+
+async def test_a_send_without_member_id_is_the_connection_caller(engine) -> None:
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        ops = await join(
+            client, namespace="cluster", member_id="claude:s-2", name="ops"
+        )
+        await call(
+            client, "send_message", to="cluster/ops", message="hi", wait_seconds=0
+        )
+        got = await froms(app, ops["member_key"])
+    assert got == ["anonymous"]
+
+
+@pytest.mark.parametrize(
+    ("member_id", "text"),
+    [
+        ("claude:never", "no such member"),
+        ("never", "no such member"),
+        ("a b:c", "no such member"),
+        (7, "no such member"),
+        ("claude:s-1", "the member has left"),
+    ],
+)
+async def test_an_unknown_or_left_member_id_is_refused(
+    engine, member_id: Any, text: str
+) -> None:
+    """Refused as a bad header proof is (MCP-34), before ``send_message`` runs: no
+    fallback to the connection's caller, and nothing is sent."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        ops = await join(
+            client, namespace="cluster", member_id="claude:s-2", name="ops"
+        )
+        await call(client, "leave", member_id="claude:s-1")
+        with pytest.raises(ToolError) as refused:
+            await call(
+                client,
+                "send_message",
+                to="cluster/ops",
+                message="x",
+                wait_seconds=0,
+                member_id=member_id,
+            )
+        got = await froms(app, ops["member_key"])
+    assert str(refused.value) == text
+    assert got == []
+
+
+async def test_a_runner_joined_member_is_never_proven_by_member_id(engine) -> None:
+    """Its ``member_id`` is no credential: only the runner's token proves it, as a
+    ``join`` by that ``member_id`` is refused (MBR-1, MBR-16)."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await runner_bound(served, "claude:r-1")
+        ops = await join(
+            client, namespace="cluster", member_id="claude:s-2", name="ops"
+        )
+        with pytest.raises(ToolError) as refused:
+            await call(
+                client,
+                "send_message",
+                to="cluster/ops",
+                message="x",
+                wait_seconds=0,
+                member_id="claude:r-1",
+            )
+        got = await froms(app, ops["member_key"])
+    assert str(refused.value) == BOUND
+    assert got == []
+
+
+async def test_headers_win_over_a_member_id_argument(engine) -> None:
+    """Review Focus 4: the headers decide, and the argument never reaches
+    ``send_message``'s validation, even one that names no member."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served:
+        async with served.mcp() as client:
+            await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+            ops = await join(
+                client, namespace="cluster", member_id="claude:s-2", name="ops"
+            )
+        registered = await served.http.post(
+            "/members/register",
+            json={
+                "member_id": "claude:h-1",
+                "harness": "claude",
+                "namespace": "cluster",
+                "alias": "hdr",
+            },
+        )
+        me = registered.json()
+        proof = {
+            "Hotline-Member-Key": me["member_key"],
+            "Hotline-Member-Token": me["member_token"],
+        }
+        async with served.mcp(proof) as client:
+            for member_id in ("claude:s-1", "claude:never", 7):
+                await call(
+                    client,
+                    "send_message",
+                    to="cluster/ops",
+                    message="x",
+                    wait_seconds=0,
+                    member_id=member_id,
+                )
+        got = await froms(app, ops["member_key"])
+    assert got == ["cluster/hdr"] * 3
+
+
+async def status_of(client: Client, address: str) -> str:
+    row = agents_row(await read(client, "a2a://agents/_index.json"), address)
+    return row["_meta"][STATUS]
+
+
+async def test_a_proven_call_revives_a_lapsed_presence(engine) -> None:
+    app = build(engine, {"ttl": 1, "join_ttl": 1, "record_ttl": 60})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        async with asyncio.timeout(ENDS):
+            while await status_of(client, "cluster/docs") != "offline":
+                await asyncio.sleep(0.1)
+        await call(
+            client,
+            "send_message",
+            to="cluster/docs",
+            message="note to self",
+            wait_seconds=0,
+            member_id="claude:s-1",
+        )
+        revived = await status_of(client, "cluster/docs")
+    assert revived == "online"
+
+
+async def aged(app: Any, member_key: str) -> None:
+    """The member's presence, as a renewal finds it a minute and more after it was
+    written."""
+    records = await app.resolve(MemberRecords)
+    store = await app.resolve(Store)
+    record = await records.get(DEFAULT_TENANT, member_key)
+    assert record is not None
+    old = {"at": "2026-01-01T00:00:00.000000Z", "token_hash": record.token_hash}
+    await store.update(
+        presence_key(DEFAULT_TENANT, member_key),
+        lambda _: old,
+        create=True,
+        ttl=300,
+    )
+
+
+async def test_renewal_writes_once_a_minute(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review Focus 5: many proven calls within a minute write the presence once and
+    arm one lapse timer, however they interleave."""
+    app = build(engine)
+    wrote: list[bool] = []
+    noted: list[str] = []
+    renew, present = MemberRecords.renew_presence, Wakes.present
+
+    async def spy_renew(self: Any, *args: Any, **kwargs: Any) -> bool:
+        got = await renew(self, *args, **kwargs)
+        wrote.append(got)
+        return got
+
+    async def spy_present(self: Any, tenant: str, key: str, ttl: int) -> None:
+        noted.append(key)
+        await present(self, tenant, key, ttl)
+
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        docs = await join(
+            client, namespace="cluster", member_id="claude:s-1", name="docs"
+        )
+        await aged(app, docs["member_key"])
+        monkeypatch.setattr(MemberRecords, "renew_presence", spy_renew)
+        monkeypatch.setattr(Wakes, "present", spy_present)
+        sent = {
+            "to": "cluster/docs",
+            "message": "x",
+            "wait_seconds": 0,
+            "member_id": "claude:s-1",
+        }
+        await asyncio.gather(*(call(client, "send_message", **sent) for _ in range(5)))
+        await call(client, "send_message", **sent)
+    assert sorted(wrote) == [False] * 5 + [True]
+    assert noted == [docs["member_key"]]
+
+
+async def test_a_fresh_presence_is_not_written_again(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A join's presence is under a minute old: a proven call writes nothing."""
+    app = build(engine)
+    wrote: list[bool] = []
+    renew = MemberRecords.renew_presence
+
+    async def spy(self: Any, *args: Any, **kwargs: Any) -> bool:
+        got = await renew(self, *args, **kwargs)
+        wrote.append(got)
+        return got
+
+    monkeypatch.setattr(MemberRecords, "renew_presence", spy)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        await call(
+            client,
+            "send_message",
+            to="cluster/docs",
+            message="x",
+            wait_seconds=0,
+            member_id="claude:s-1",
+        )
+    assert wrote == [False]
+
+
+async def test_a_renewal_that_fails_never_fails_the_call(
+    engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def fails(self: Any, *args: Any, **kwargs: Any) -> bool:
+        raise StoreUnavailable(SECRET_URL)
+
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        monkeypatch.setattr(MemberRecords, "renew_presence", fails)
+        with caplog.at_level(logging.DEBUG):
+            done = await call(
+                client,
+                "send_message",
+                to="cluster/docs",
+                message="x",
+                wait_seconds=0,
+                member_id="claude:s-1",
+            )
+    renewal = [r for r in caplog.records if r.name == "kubed.hotline.hub.members"]
+    assert done["state"] == "submitted"
+    assert [(r.levelname, r.getMessage()) for r in renewal] == [
+        ("WARNING", "a member's presence wasn't renewed (StoreUnavailable)")
+    ]
+    assert "user:pass" not in caplog.text
+
+
+async def test_a_member_id_reaches_no_log(
+    engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``member_id`` is the session's credential: it is never logged, whether the
+    call is proven or refused."""
+    secret = "claude:sess-0f3e9a"
+    app = build(engine)
+    with caplog.at_level(logging.DEBUG):
+        async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+            await join(client, namespace="cluster", member_id=secret, name="docs")
+            await call(
+                client,
+                "send_message",
+                to="cluster/docs",
+                message="x",
+                wait_seconds=0,
+                member_id=secret,
+            )
+            await call(client, "leave", member_id=secret)
+            with pytest.raises(ToolError):
+                await call(
+                    client,
+                    "send_message",
+                    to="cluster/docs",
+                    message="x",
+                    wait_seconds=0,
+                    member_id=secret,
+                )
+    # The test's client logs what it sends: only the server's lines count.
+    served_lines = [
+        logging.Formatter().format(r)
+        for r in caplog.records
+        if not r.name.startswith(CLIENT_LOGGERS) and r.name != ARGUMENTS_LOGGER
+    ]
+    assert served_lines
+    assert HELD_LOGGERS[ARGUMENTS_LOGGER] >= logging.INFO
+    assert not [line for line in served_lines if "sess-0f3e9a" in line]
+
+
+async def test_a_nested_inbox_read_reads_only_the_proven_members_box(engine) -> None:
+    """Review Focus 1: two chats behind one connection config. ``read_resource``
+    with one's ``member_id`` reads its box and never the other's; with none, or an
+    unknown one, there is no box at all."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await join(client, namespace="cluster", member_id="claude:b", name="b")
+        for to in ("cluster/a", "cluster/b"):
+            await call(
+                client, "send_message", to=to, message=f"for {to}", wait_seconds=0
+            )
+
+        async def nested(**proof: Any) -> Any:
+            arguments = {"uri": "a2a://inbox/_next", **proof}
+            async with asyncio.timeout(ENDS):
+                got = await client.call_tool("read_resource", arguments)
+            return json.loads(got.content[0].text)
+
+        a = await nested(member_id="claude:a")
+        b = await nested(member_id="claude:b")
+        with pytest.raises(ToolError) as bare:
+            await nested()
+        with pytest.raises(ToolError) as unknown:
+            await nested(member_id="claude:c")
+    assert a["message"]["text"] == "for cluster/a"
+    assert b["message"]["text"] == "for cluster/b"
+    assert str(bare.value) == "Resource not found: 'a2a://inbox/_next'"
+    assert str(unknown.value) == "no such member"

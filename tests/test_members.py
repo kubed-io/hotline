@@ -1190,6 +1190,18 @@ async def test_a_register_inside_its_sessions_bind_registers_beside_it(
     )
 
 
+async def test_a_renewal_that_a_leave_overtook_leaves_no_presence(
+    service: Members, members
+) -> None:
+    """A proof read the record, then a leave landed before its renewal: the
+    renewal's write is taken back, so a left member never shows online (MBR-26)."""
+    reg = await service.register(DEFAULT_TENANT, session("claude:in", title="Work"))
+    record = await members.get(DEFAULT_TENANT, reg.member_key)
+    await service.leave(DEFAULT_TENANT, reg.member_key, reg.member_token)
+    await service.renew(record)
+    assert await members.present(DEFAULT_TENANT, [reg.member_key]) == [False]
+
+
 @pytest.mark.parametrize("key", ["a b", "\x00", "k" * 5000, "mbr_" + "a" * 31])
 async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
     with pytest.raises(MemberNotFound) as lost:
