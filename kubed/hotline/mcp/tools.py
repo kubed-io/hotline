@@ -40,7 +40,7 @@ from kubed.mcp import Context, Inject, ToolError, ToolResult
 from kubed.mcp.protocol import TaskConfig, ToolAnnotations, types
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
-from pydantic import Field
+from pydantic import Field, StrictBool, StrictStr
 
 from ..backends import Answer
 from ..backends.sanitize import redact
@@ -453,7 +453,7 @@ async def send_message(
         Field(description="The task waiting on input that this answers."),
     ] = None,
     inputs: Annotated[
-        dict[str, bool | str] | None,
+        dict[str, StrictBool | StrictStr] | None,
         Field(
             description="Answers to a task's pending inputs, by input_id: true or "
             "false for an approval, an option or text for a question. Only with "

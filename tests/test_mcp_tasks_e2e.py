@@ -251,6 +251,34 @@ async def test_send_message_takes_no_decision(engine) -> None:
     assert len(seen) == 1
 
 
+async def test_a_value_that_doesnt_fit_is_refused(engine) -> None:
+    """MCP-35 at the MCP door: ``inputs`` is strict, as A2A's is, so a ``1`` is no
+    approval. Refused, nothing is written or sent."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp(mode="legacy") as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            sent = await client.call_tool(
+                "send_message", {"to": "deployer", "message": "deploy"}
+            )
+            asked = sent.structured_content
+            [pending] = asked["pending_inputs"]
+            answer = {
+                "to": "deployer",
+                "task_id": asked["task_id"],
+                "inputs": {pending["input_id"]: 1},
+            }
+            with pytest.raises(ToolError):
+                await client.call_tool("send_message", answer)
+            record = await stored(app, asked["task_id"])
+        seen = posts(mock)
+    assert record.state == TaskState.INPUT_REQUIRED
+    assert [m.role for m in record.messages].count("user") == 1
+    assert len(seen) == 1
+
+
 # cancel_task (MCP-8), listed to a client without MCP tasks (MCP-4).
 
 
