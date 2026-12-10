@@ -150,6 +150,7 @@ class McpComponent(Component):
         from .caller import Caller, caller_of
         from .hub import Directory, Hub, Mail, Members
         from .mcp import tools
+        from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
         from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
@@ -174,6 +175,8 @@ class McpComponent(Component):
                 lambda: mcp.resolve(Directory), lambda: mcp.resolve(Members)
             )
         )
+        # A parked task's tasks/cancel reaches the hub only through its park index.
+        mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
 

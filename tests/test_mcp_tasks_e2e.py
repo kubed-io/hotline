@@ -20,6 +20,8 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import ToolTask, call_tool_task
 from fastmcp_tasks.client_models import (
+    CancelTaskRequest,
+    CancelTaskRequestParams,
     ClientGetTaskResult,
     UpdateTaskRequest,
     UpdateTaskRequestParams,
@@ -668,13 +670,161 @@ async def test_an_unanswered_input_fails_on_path_a(engine) -> None:
     assert told(result) == []
 
 
-async def _tasks(app: QuickMCP) -> list[TaskRecord]:
-    """The anonymous caller's tasks with ``assistant``, newest first."""
+async def _tasks(app: QuickMCP, agent: str = "assistant") -> list[TaskRecord]:
+    """The anonymous caller's tasks with ``agent``, newest first."""
     from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery
     from kubed.hotline.hub import Hub
 
     hub = await app.resolve(Hub)
     page = await hub.list_tasks(
-        DEFAULT_TENANT, "default/anonymous", TaskQuery(agent="assistant")
+        DEFAULT_TENANT, "default/anonymous", TaskQuery(agent=agent)
     )
     return page.tasks
+
+
+# tasks/cancel (MCP-17, STA-13). A task parked at an input is only dismissed (Dr K,
+# 2026-12-10: headless Claude Code cancels a task that asks, and tasks/cancel says
+# no why): it keeps waiting, and an answer, cancel_task or the input timeout ends
+# it. A task that moved on since it parked, and mail, are cancelled.
+
+
+async def cancel(client: Any, task_id: str) -> None:
+    """``tasks/cancel`` of the MCP task ``task_id``, from ``client``: any tasks
+    client may send it, not only the one that made the task."""
+    request = CancelTaskRequest(params=CancelTaskRequestParams(task_id=task_id))
+    await client.session.send_request(request, types.Result)
+
+
+async def parked_deploy(app: QuickMCP, client: Any) -> tuple[ToolTask, TaskRecord]:
+    """``deployer``'s send, as an MCP task parked at its approval."""
+    task = await call_tool_task(
+        client, "send_message", {"to": "deployer", "message": "deploy"}
+    )
+    await until_asked(task)
+    [record] = await _tasks(app, "deployer")
+    return task, record
+
+
+def held_answer(record: TaskRecord) -> dict[str, Any]:
+    """``record``'s approval answered by name, its turn held by the mock until its
+    ``gate`` is set."""
+    [pending] = record.pending_inputs
+    return {
+        "to": "deployer",
+        "task_id": record.task_id,
+        "inputs": {pending.input_id: True},
+        "message": "gated",
+        "wait_seconds": 0,
+    }
+
+
+async def test_tasks_cancel_dismisses_a_parked_task(engine) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            task, parked = await parked_deploy(app, client)
+            await task.cancel()
+            status = await task.status()
+            kept = await stored(app, parked.task_id)
+            # As a headless caller would: read the task, then answer it by name.
+            [pending] = kept.pending_inputs
+            answer = {
+                "to": "deployer",
+                "task_id": parked.task_id,
+                "inputs": {pending.input_id: True},
+            }
+            done = (await plain.call_tool("send_message", answer)).structured_content
+        seen = posts(mock)
+    assert status.status == "cancelled"
+    assert (kept.state, kept.pending_inputs, kept.status_message) == (
+        TaskState.INPUT_REQUIRED,
+        parked.pending_inputs,
+        parked.status_message,
+    )
+    assert (done["state"], done["message"]) == ("completed", "deployed")
+    assert len(seen) == 2
+
+
+async def test_tasks_cancel_cancels_a_task_answered_since_it_parked(engine) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            task, parked = await parked_deploy(app, client)
+            answered = await plain.call_tool("send_message", held_answer(parked))
+            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            await task.cancel()
+            record = await settles(app, parked.task_id, TaskState.CANCELLED)
+        seen = posts(mock)
+    assert answered.structured_content["state"] == "working"
+    assert (record.status_message, record.pending_inputs) == (
+        "cancelled by the caller",
+        [],
+    )
+    assert len(seen) == 2
+
+
+async def test_tasks_cancel_of_another_tenant_changes_nothing(engine) -> None:
+    """Review Focus 3: another tenant's tasks/cancel finds no park, and an MCP task
+    Hotline never parked has none."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp({"Hotline-Tenant": "other"}) as other,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            task, parked = await parked_deploy(app, client)
+            await plain.call_tool("send_message", held_answer(parked))
+            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            await cancel(other, task.task_id)
+            working = await stored(app, parked.task_id)
+            mock.gate.set()
+            done = await settles(app, parked.task_id, TaskState.COMPLETED)
+            plain_task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "hi"}
+            )
+            out = (await plain_task.result()).structured_content
+            await cancel(client, plain_task.task_id)
+            unparked = await stored(app, out["task_id"])
+    assert working.state == TaskState.WORKING
+    assert done.messages[-1].parts[0].text == "deployed"
+    assert unparked.state == TaskState.COMPLETED
+
+
+async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
+    """MAIL-3: a path A send to a member, cancelled while it waits, cancels the mail
+    task; its message stays in the box."""
+    from kubed.hotline.domain import DEFAULT_TENANT
+    from kubed.hotline.hub import Hub
+    from tests.test_mail_e2e import join, take
+
+    app = create_app({**config(engine), "members": {"answer_timeout": 30}})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        joined = await join(served, "default", "helper")
+        hub = await app.resolve(Hub)
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client,
+                "send_message",
+                {"to": "helper", "message": "ping", "wait_seconds": 30},
+            )
+
+            async def posted() -> bool:
+                return await hub.unread(DEFAULT_TENANT, "default/helper") > 0
+
+            await until(posted, timeout=ENDS)
+            [sent] = await _tasks(app, "helper")
+            await task.cancel()
+            record = await settles(app, sent.task_id, TaskState.CANCELLED)
+            [message] = await take(served, joined)
+    assert record.status_message == "cancelled by the caller"
+    assert (message["task_id"], message["text"]) == (sent.task_id, "ping")

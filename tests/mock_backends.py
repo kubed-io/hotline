@@ -250,10 +250,10 @@ class OpenAIMock(_Mock):
         self.require_auth = require_auth
         self.stuck = stuck
         self.arrived = anyio.Event()
-        # An input of "gated" waits on ``gate`` and is counted in ``waiting`` while it
-        # does: a test holds a turn running until it sets ``gate``. An anyio Event
-        # can't be reset, so once ``gate`` is set every later "gated" input passes
-        # straight through.
+        # An input of "gated", or an approval answered with the reason "gated", waits
+        # on ``gate`` and is counted in ``waiting`` while it does: a test holds a turn
+        # running until it sets ``gate``. An anyio Event can't be reset, so once
+        # ``gate`` is set every later "gated" input passes straight through.
         self.gate = anyio.Event()
         self.waiting = 0
         self.released = False
@@ -335,7 +335,12 @@ class OpenAIMock(_Mock):
             return _error(404, "conversation_not_found")
         response_id = self._next_id()
         self._chain[response_id] = self._chain.get(previous, 0) + 1
-        if given == "gated":
+        # An approval answered with the reason "gated" waits the same way: a test
+        # holds an answered task working.
+        gated_answer = isinstance(given, list) and any(
+            isinstance(i, dict) and i.get("reason") == "gated" for i in given
+        )
+        if given == "gated" or gated_answer:
             self.waiting += 1
             try:
                 with self._holding():

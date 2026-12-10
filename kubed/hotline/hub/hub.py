@@ -1497,12 +1497,73 @@ class Hub:
             TaskNotFound: as ``get``.
             TaskNotCancelable: it is already terminal.
         """
+        record = await self._cancel(tenant, caller, task_id, agent, dismiss=False)
+        if record is None:  # never without ``dismiss``
+            raise TaskNotCancelable(f"Task '{task_id}' is already cancelled.")
+        return record
+
+    async def cancel_parked(self, tenant: str, mcp_task_id: str) -> TaskRecord | None:
+        """``tasks/cancel`` of an MCP task path A parked at an input (MCP-17,
+        STA-13), heard through ``TaskCancels``: the park index names the task, and
+        it is acted on as the caller the index recorded.
+
+        A task still waiting on its input is only dismissed: it stays
+        ``input_required`` with its pending inputs. ``tasks/cancel`` says no why, and
+        a headless client cancels a task that asks (Dr K, 2026-12-10); an answer,
+        ``cancel_task`` or ``hub.input_timeout`` ends it. A task that moved on since
+        it parked (answered another way, and working) is cancelled as ``cancel``
+        does. An MCP task with no index in ``tenant`` (another tenant's, or never
+        parked) changes nothing, and nor does an ended or missing task.
+
+        Returns the task cancelled, or None when nothing was.
+        """
+        found = await self._records.parked(tenant, mcp_task_id)
+        if found is None:
+            return None
+        task_id, caller = found
+        try:
+            return await self._cancel(tenant, caller, task_id, None, dismiss=True)
+        except (TaskNotCancelable, TaskNotFound):
+            return None
+
+    async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
+        """A path A wait on mail, cancelled (MCP-17, MAIL-3): the mail task is
+        cancelled as ``cancel`` does, unless the hub is stopping (a stop ends the
+        wait, not the mail). Its message stays in its box. Never raises: a task
+        already ended or missing is left, and any other failure is one warning naming
+        its type."""
+        if self._stopping:
+            return
+        try:
+            await self.cancel(tenant, caller, task_id)
+        except (TaskNotCancelable, TaskNotFound):
+            return
+        except Exception as exc:  # noqa: BLE001 - the caller's cancellation goes on
+            log.warning(
+                "task %s: a cancelled wait's mail wasn't cancelled (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def _cancel(
+        self,
+        tenant: str,
+        caller: str,
+        task_id: str,
+        agent: str | None,
+        *,
+        dismiss: bool,
+    ) -> TaskRecord | None:
+        """``cancel``'s compare-and-set and its runner's reach. With ``dismiss``, a
+        task in ``input_required`` is left as it is, and None returned."""
         await self.get(tenant, caller, task_id, agent=agent)
         wrote = False
 
         def cancel(old: TaskRecord) -> TaskRecord | None:
             nonlocal wrote
-            wrote = old.state not in TERMINAL_STATES
+            wrote = old.state not in TERMINAL_STATES and not (
+                dismiss and old.state == TaskState.INPUT_REQUIRED
+            )
             if not wrote:
                 return None
             # The runner_key stays: the runner clears its own.
@@ -1519,6 +1580,8 @@ class Hub:
             await self._records.update(tenant, task_id, cancel),
         )
         if not wrote:
+            if record.state not in TERMINAL_STATES:
+                return None  # dismissed: it still waits on its input
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
         await self._reach_runner(record)
         return record

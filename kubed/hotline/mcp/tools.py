@@ -253,8 +253,17 @@ async def deliver(
                     if a.mail:
                         # Mail runs no turn, and a worker is never held for an
                         # unanswered one: the wait is bounded, as path B's is. A
-                        # hang-up ends only the wait: the message stays in its box.
-                        return _answer(await hub.settle(a.record, wait_seconds), via)
+                        # cancel of the wait (``tasks/cancel``) cancels the mail
+                        # task, shielded; its message stays in its box (MAIL-3).
+                        try:
+                            settled = await hub.settle(a.record, wait_seconds)
+                        except anyio.get_cancelled_exc_class():
+                            with anyio.CancelScope(shield=True):
+                                await hub.withdraw(
+                                    a.record.tenant, caller.agent, a.record.task_id
+                                )
+                            raise
+                        return _answer(settled, via)
                 record, stopped = await _waited(hub, caller, record)
                 if stopped:
                     return _answer(record, via)
