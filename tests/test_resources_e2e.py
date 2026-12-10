@@ -180,6 +180,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
                 "uri": None,
                 "remaining": 0,
                 "inbox": INBOX,
+                "next": CURSOR,  # read by headers, the cursor's next is itself
             }
             assert await seen.json(helper, INBOX_ROWS) == []
 

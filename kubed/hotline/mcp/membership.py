@@ -19,8 +19,9 @@ from kubed.mcp.protocol import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 
 from ..caller import Caller
-from ..domain import InvalidRequest, MemberRecord, Registration
+from ..domain import InvalidRequest, MemberRecord, Registration, hash_token
 from ..hub import Members
+from . import hints
 from .tools import refusals
 
 if TYPE_CHECKING:
@@ -63,16 +64,17 @@ def _view(
     name: str,
     member_key: str,
     presence: Literal["online", "offline"],
+    grant: str | None = None,
 ) -> MembershipView:
+    """The view; ``next`` is ``grant``'s read address (MCP-36), written in the
+    request's prefix (GW-11), or null."""
     return MembershipView(
         namespace=namespace,
         name=name,
         address=f"{namespace}/{name}",
         member_key=member_key,
         presence=presence,
-        # MCP-36's read address (``hints.written`` of ``Members.grant``'s): a blank
-        # until #102's Task 6 builds it.
-        next=None,
+        next=None if grant is None else hints.written(f"a2a://inbox/{grant}"),
     )
 
 
@@ -132,8 +134,12 @@ async def join(
         except ValidationError as refused:
             raise _invalid(refused) from None
         joined = await members.register(caller.tenant, reg)
+        # The first read address, for this join's token: an earlier join's go stale.
+        grant = await members.grant(
+            caller.tenant, joined.member_key, hash_token(joined.member_token)
+        )
     joined_namespace, joined_name = joined.address.split("/", 1)
-    return _view(joined_namespace, joined_name, joined.member_key, "online")
+    return _view(joined_namespace, joined_name, joined.member_key, "online", grant)
 
 
 async def leave(

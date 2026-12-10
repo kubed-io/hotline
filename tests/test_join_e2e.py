@@ -17,6 +17,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.logs import HELD_LOGGERS
+from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import Store, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT
@@ -40,6 +41,9 @@ ARGUMENTS_LOGGER = "fastmcp.server.mixins.mcp_operations"
 pytestmark = pytest.mark.unit
 
 SKILL = "skill://hotline/hotline/SKILL.md"
+# MCP-36's one-use read address.
+ADDRESS = re.compile(r"a2a://inbox/nxt_[0-9a-f]{32}")
+GRANT = re.compile(r"nxt_[0-9a-f]{32}")
 
 
 def build(engine: dict[str, Any], members: dict[str, Any] | None = None):
@@ -87,11 +91,10 @@ async def test_join_registers_the_session_and_says_who_it_is(engine) -> None:
     assert "member_token" not in got
 
 
-@pytest.mark.xfail(strict=True, reason="MCP-36's read address is #102's Task 6")
 async def test_join_gives_the_first_read_address(engine) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         got = await join(client, namespace="cluster", member_id="claude:s-1")
-    assert re.fullmatch(r"a2a://inbox/_next/nxt_[0-9a-f]{32}", got["next"])
+    assert ADDRESS.fullmatch(got["next"])
 
 
 async def test_join_is_idempotent_per_member_id(engine) -> None:
@@ -685,3 +688,239 @@ async def test_a_nested_inbox_read_reads_only_the_proven_members_box(engine) -> 
     assert b["message"]["text"] == "for cluster/b"
     assert str(bare.value) == "Resource not found: 'a2a://inbox/_next'"
     assert str(unknown.value) == "no such member"
+
+
+# --- the one-use read address (MCP-36) ---
+
+
+def plain(uri: str) -> str:
+    return f"Resource not found: '{uri}'"
+
+
+async def mail_to(client: Client, to: str, *texts: str) -> None:
+    for text in texts:
+        await call(client, "send_message", to=to, message=text, wait_seconds=0)
+
+
+async def missed(client: Client, uri: str) -> str:
+    """The text a read of ``uri`` misses with."""
+    with pytest.raises(MCPError) as raised:
+        await client.read_resource(uri)
+    return raised.value.error.message
+
+
+async def test_the_chain_reads_the_chats_own_mail(engine) -> None:
+    """Review Focus 1: two chats behind one connection config each read only their
+    own box by following ``next``, and a null message still gives the next."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        b = await join(client, namespace="cluster", member_id="claude:b", name="b")
+        await mail_to(client, "cluster/a", "for a")
+        await mail_to(client, "cluster/b", "for b")
+        first = await read(client, a["next"])
+        then = await read(client, first["next"])
+        theirs = await read(client, b["next"])
+    assert first["message"]["text"] == "for a"
+    assert (first["uri"], first["remaining"]) == (
+        f"a2a://inbox/{first['message']['id']}",
+        0,
+    )
+    assert first["inbox"] == "a2a://inbox/_index.md"
+    assert ADDRESS.fullmatch(first["next"]) and first["next"] != a["next"]
+    assert then["message"] is None and ADDRESS.fullmatch(then["next"])
+    assert theirs["message"]["text"] == "for b"
+
+
+async def test_the_chain_carries_the_prefix(engine) -> None:
+    """Behind a gateway, ``next`` is written in the request's prefix as ``uri`` is
+    (GW-11), and the prefixed address reads."""
+    prefixed = {"Hotline-Resource-Prefix": "hl+"}
+    async with (
+        serving(build(engine), OpenAIMock()) as served,
+        served.mcp(prefixed) as client,
+    ):
+        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "hi")
+        first = await read(client, got["next"])
+    assert got["next"].startswith("hl+a2a://inbox/nxt_")
+    assert ADDRESS.fullmatch(got["next"].removeprefix("hl+"))
+    assert first["message"]["text"] == "hi"
+    assert first["uri"].startswith("hl+a2a://inbox/")
+    assert ADDRESS.fullmatch(first["next"].removeprefix("hl+"))
+
+
+async def test_a_read_address_is_spent_by_its_read(engine) -> None:
+    """Review Focus 2: a retry of a read address (or a copy from a trace) is the
+    plain miss, and the next good read acknowledges what the first gave."""
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "one", "two")
+        once = await read(client, a["next"])
+        again = await missed(client, a["next"])
+        then = await read(client, once["next"])
+        left = [
+            m["text"]
+            for m in await (await app.resolve(Mail)).peek(
+                DEFAULT_TENANT, a["member_key"]
+            )
+        ]
+    assert once["message"]["text"] == "one"
+    assert again == plain(a["next"])
+    assert then["message"]["text"] == "two"
+    assert left == ["two"]
+
+
+async def test_two_reads_of_one_address_at_once_one_wins(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "one", "two")
+        async with asyncio.timeout(ENDS):
+            got = await asyncio.gather(
+                client.read_resource(a["next"]),
+                client.read_resource(a["next"]),
+                return_exceptions=True,
+            )
+    won = [json.loads(g[0].text) for g in got if not isinstance(g, BaseException)]
+    lost = [g for g in got if isinstance(g, BaseException)]
+    assert len(won) == 1 and won[0]["message"]["text"] == "one"
+    assert [type(e) for e in lost] == [MCPError]
+    assert lost[0].error.message == plain(a["next"])
+
+
+async def test_a_join_ends_the_older_addresses(engine) -> None:
+    """Review Focus 3: a join while an older address is unread."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        old = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        new = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "hi")
+        stale = await missed(client, old["next"])
+        got = await read(client, new["next"])
+    assert stale == plain(old["next"])
+    assert got["message"]["text"] == "hi"
+
+
+async def test_no_proof_is_never_another_chats_inbox(engine) -> None:
+    """No proof, a malformed, unknown, spent, left member's or another tenant's
+    address: each is the plain miss, and none takes the chat's mail."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "for a")
+        gone = await join(client, namespace="cluster", member_id="claude:c", name="c")
+        await mail_to(client, "cluster/c", "for c")
+        await call(client, "leave", member_id="claude:c")
+        async with served.mcp({"Hotline-Tenant": "other"}) as elsewhere:
+            theirs = await join(
+                elsewhere, namespace="cluster", member_id="claude:a", name="a"
+            )
+            await mail_to(elsewhere, "cluster/a", "other tenant")
+        spent = await read(
+            client,
+            (await join(client, namespace="cluster", member_id="claude:d", name="d"))[
+                "next"
+            ],
+        )
+        uris = [
+            "a2a://inbox/_next",
+            "a2a://inbox/nxt_" + "0" * 32,
+            "a2a://inbox/nxt_bogus",
+            a["next"].upper().replace("A2A://INBOX/", "a2a://inbox/"),
+            gone["next"],
+            theirs["next"],
+        ]
+        misses = {uri: await missed(client, uri) for uri in uris}
+        # The chat's own address still reads its mail: no miss took it.
+        own = await read(client, a["next"])
+    assert spent["message"] is None
+    assert misses == {uri: plain(uri) for uri in uris}
+    assert own["message"]["text"] == "for a"
+
+
+async def test_a_grant_is_stored_only_as_its_hash(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store holds ``t:<tenant>:grant:<sha256>`` → ``{member_key, token_hash}``,
+    for ``record_ttl``, and no key or value holds the grant itself."""
+    import hashlib
+
+    from kubed.hotline.hub.member_records import grant_key
+
+    ttls: dict[str, Any] = {}
+    update = Store.update
+
+    async def spy(self: Store, key: str, *args: Any, **kwargs: Any) -> Any:
+        if ":grant:" in key:
+            ttls[key] = kwargs.get("ttl")
+        return await update(self, key, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "update", spy)
+    app = build(engine, {"record_ttl": 7777})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        store = await app.resolve(Store)
+        records = await app.resolve(MemberRecords)
+        record = await records.get(DEFAULT_TENANT, got["member_key"])
+        grant = got["next"].removeprefix("a2a://inbox/")
+        key = grant_key(DEFAULT_TENANT, grant)
+        held = await store.get(key)
+        keys = [k async for k in store.keys("")]
+        values = await store.get_many(keys)
+    digest = hashlib.sha256(grant.encode()).hexdigest()
+    assert key == f"t:{DEFAULT_TENANT}:grant:{digest}"
+    assert record is not None
+    assert held == {"member_key": got["member_key"], "token_hash": record.token_hash}
+    assert ttls == {key: 7777}
+    assert grant not in json.dumps([keys, values])
+
+
+async def test_a_read_renews_the_presence(engine) -> None:
+    app = build(engine, {"ttl": 1, "join_ttl": 1, "record_ttl": 60})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        async with asyncio.timeout(ENDS):
+            while await status_of(client, "cluster/a") != "offline":
+                await asyncio.sleep(0.1)
+        await read(client, got["next"])
+        revived = await status_of(client, "cluster/a")
+    assert revived == "online"
+
+
+async def test_a_live_grant_reaches_no_log(
+    engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read whose store fails before it takes the grant leaves the grant live:
+    FastMCP's ``Error reading resource '<uri>'`` and its DEBUG lines are masked, so
+    no server log line holds it. The grant still reads afterwards."""
+    take = MemberRecords.take_grant
+
+    async def fails(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise StoreUnavailable(SECRET_URL)
+
+    app = build(engine)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
+        await mail_to(client, "cluster/a", "hi")
+        grant = GRANT.search(got["next"]).group()
+        monkeypatch.setattr(MemberRecords, "take_grant", fails)
+        with caplog.at_level(logging.DEBUG):
+            for name in (ARGUMENTS_LOGGER, "fastmcp", "kubed", "mcp"):
+                logging.getLogger(name).setLevel(logging.DEBUG)
+            try:
+                down = await missed(client, got["next"])
+            finally:
+                for name in (ARGUMENTS_LOGGER, "fastmcp", "kubed", "mcp"):
+                    logging.getLogger(name).setLevel(logging.NOTSET)
+        monkeypatch.setattr(MemberRecords, "take_grant", take)
+        after = await read(client, got["next"])
+    served_lines = [
+        logging.Formatter().format(r)
+        for r in caplog.records
+        if not r.name.startswith(CLIENT_LOGGERS)
+    ]
+    assert down == f"{plain(got['next'])}: Hotline's store can't be reached; try again."
+    assert served_lines
+    assert not [line for line in served_lines if grant in line]
+    # The miss was logged, its address masked.
+    assert [line for line in served_lines if "inbox/nxt_***" in line]
+    assert "user:pass" not in caplog.text
+    assert after["message"]["text"] == "hi"

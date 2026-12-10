@@ -351,6 +351,20 @@ class Mail:
         """
         await self._active(tenant, key, token)
 
+    async def redeem(self, tenant: str, grant: str) -> tuple[str, str]:
+        """Spends the read address's ``grant`` (MCP-36) and mints the next one: the
+        member's key, whose box the read is, and the next grant, before ``next``
+        takes anything. A failure after the take spends the grant all the same.
+
+        Raises:
+            MemberNotFound: ``Members.redeem``'s plain miss.
+        """
+        record = await self._members.redeem(tenant, grant)
+        following = await self._members.grant(
+            tenant, record.member_key, record.token_hash
+        )
+        return record.member_key, following
+
     async def peek(
         self, tenant: str, key: str, *, count: int = INBOX_ROWS
     ) -> list[dict[str, Any]]:

@@ -5,6 +5,7 @@ TTL.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from collections.abc import Callable
@@ -36,6 +37,13 @@ def name_key(tenant: str, namespace: str, name: str) -> str:
 
 def member_id_key(tenant: str, member_id: str) -> str:
     return tenant_key(tenant, f"mid:{member_id}")
+
+
+def grant_key(tenant: str, grant: str) -> str:
+    """A one-use read address's entry (MCP-36), by the grant's SHA-256: the grant
+    itself is never stored."""
+    digest = hashlib.sha256(grant.encode()).hexdigest()
+    return tenant_key(tenant, "grant:" + digest)
 
 
 def member_index_key(tenant: str) -> str:
@@ -417,6 +425,34 @@ class MemberRecords:
 
         await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
         return bool(wrote and wrote[0])
+
+    async def put_grant(
+        self, tenant: str, grant: str, member_key: str, token_hash: str
+    ) -> None:
+        """Stores a read address's grant, by its hash, for the member and the token
+        it was given to, living ``record_ttl`` (MCP-36)."""
+        entry = {"member_key": member_key, "token_hash": token_hash}
+        await self._store.update(
+            grant_key(tenant, grant),
+            lambda _old: entry,
+            create=True,
+            ttl=self._record_ttl,
+        )
+
+    async def take_grant(self, tenant: str, grant: str) -> dict[str, Any] | None:
+        """Deletes the grant's entry and returns it, or None when there is none: a
+        compare-and-delete, so of two takes of one grant only one gets it."""
+        taken: list[dict[str, Any]] = []
+
+        def take(stored: Any) -> Any:
+            taken.clear()
+            if stored is None:
+                return Store.KEEP
+            taken.append(stored)
+            return Store.DELETE
+
+        await self._store.update(grant_key(tenant, grant), take, create=True)
+        return taken[0] if taken else None
 
     async def drop_presence(
         self, tenant: str, key: str, token_hash: str, *, stale: str | None = None

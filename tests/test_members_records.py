@@ -158,6 +158,41 @@ async def test_racing_renewals_write_once(members, racy) -> None:
     assert sorted(wrote) == [False] * 4 + [True]
 
 
+def test_a_grant_is_keyed_by_its_hash_under_its_tenant() -> None:
+    import hashlib
+
+    grant = "nxt_" + "ab" * 16
+    digest = hashlib.sha256(grant.encode()).hexdigest()
+    assert module.grant_key("acme", grant) == f"t:acme:grant:{digest}"
+    assert grant not in module.grant_key("acme", grant)
+
+
+async def test_a_grant_is_taken_once(members) -> None:
+    grant = "nxt_" + "cd" * 16
+    await members.put_grant(DEFAULT_TENANT, grant, "mbr_1", "h1")
+    assert await members.take_grant("other", grant) is None
+    assert await members.take_grant(DEFAULT_TENANT, grant) == {
+        "member_key": "mbr_1",
+        "token_hash": "h1",
+    }
+    assert await members.take_grant(DEFAULT_TENANT, grant) is None
+
+
+async def test_a_grant_is_redeemed_once(members, racy) -> None:
+    """Two takes of one grant at once: exactly one gets it."""
+    grant = "nxt_" + "ef" * 16
+    await members.put_grant(DEFAULT_TENANT, grant, "mbr_1", "h1")
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            members.take_grant(DEFAULT_TENANT, grant),
+            members.take_grant(DEFAULT_TENANT, grant),
+        )
+    assert sorted(got, key=lambda g: g is None) == [
+        {"member_key": "mbr_1", "token_hash": "h1"},
+        None,
+    ]
+
+
 async def test_claim_name_gives_one_key(members) -> None:
     k1, k2 = await live(members, 2)
     assert await members.claim_name(DEFAULT_TENANT, "ops", "a", k1) == k1
