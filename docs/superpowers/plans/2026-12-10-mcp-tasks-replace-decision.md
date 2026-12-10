@@ -946,5 +946,15 @@ Dr K approved the plan with every recommendation as written: "yes i approve".
 - **Q9:** the form's `decline` answers every pending approval `false`; `cancel` re-asks.
 - **Q11:** not built in #100. Filed as kubed-io/quick-mcp#208; `cancel_task` is listed by the existing standard.
 
+**Amended later on 2026-12-10 (Dr K):**
+- **Q1 is revised: a cancel on a task paused at an input dismisses it.** `tasks/cancel` on a task parked at an input leaves the A2A task `input_required`, with its pending inputs, and doesn't cancel it. Headless Claude Code auto-cancels at an input, and Hotline can't tell that from a deliberate `TaskStop`, because `tasks/cancel` carries no reason. Dr K: "letting it time out is fine".
+  - A parked task ends by an answer (`send_message(task_id, inputs)`), by `cancel_task`, or by `hub.input_timeout`.
+  - `tasks/cancel` on a working task, or on a mail wait, still cancels (Task 7).
+  - So headless callers need no `Hotline-Tasks: off`.
+- **The instructions and skill (Task 8) say:** if your client cancelled a task because it asked a question it couldn't show, read `a2a://tasks/{task_id}` and answer with `send_message(task_id, inputs)`.
+- **A resumed task's result says what the person answered (Task 6),** so the model sees the decision as well as the agent's reply.
+- **Task 8 also sweeps** BCK-30 (`backends.md`) and RSB-7 (`responses-binding.md`), which still name `decision`, and MCP-20's 740/788-character figures.
+- **MCP-9 as batch A wrote it** stands: a send needs `message`, or `task_id` with `inputs`.
+
 Execution: one implementer per batch, A to E, one commit per task. Opus builds B to D (the answer model, the surface, and path A). A, plus the docs in E, may go to Sonnet if the tasks are mechanical. Then an Opus final review, a fix wave, and a PR to main.
 
