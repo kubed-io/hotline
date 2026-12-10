@@ -39,7 +39,7 @@ from ..domain import (
     token_matches,
     utc_now,
 )
-from ..domain.members import HARNESS, NAME_MAX, SLUG
+from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
 from .member_records import MemberRecords
 from .wakes import Wakes
 
@@ -570,6 +570,45 @@ class Members:
         record = await self.authorise(tenant, key, token)
         if record.left:
             return
+        await self._leave(record)
+
+    async def leave_member(self, tenant: str, member_id: str) -> MemberRecord:
+        """``leave`` of the session ``member_id`` names, with no token: the session's
+        ``member_id`` is its proof (MBR-25). Returns the record, left; one that had
+        left already is returned as it is. A join of the session that lands in
+        between is left too: it came first.
+
+        Raises:
+            MemberNotFound: no member holds ``member_id`` (one that isn't a
+                ``member_id`` reaches no store), or its record is gone.
+        """
+        if not _a_member_id(member_id):
+            raise MemberNotFound("no such member")
+        for _ in range(ATTEMPTS):
+            key = await self._records.key_of_member_id(tenant, member_id)
+            record = None if key is None else await self._records.get(tenant, key)
+            if record is None or record.member_id != member_id:
+                raise MemberNotFound("no such member")
+            if record.left:
+                return record
+            try:
+                left = await self._leave(record)
+            except MemberForbidden:
+                continue  # a join gave it a new token since the read: again
+            if left is None:
+                raise MemberNotFound("no such member")
+            return left
+        raise StoreConflict("the directory is busy; try again")
+
+    async def _leave(self, record: MemberRecord) -> MemberRecord | None:
+        """Marks ``record`` left and ends its presence, while its token is still
+        the one ``record`` holds. Returns the record as written, or None when it is
+        gone.
+
+        Raises:
+            MemberForbidden: another token has the record now.
+        """
+        tenant, key = record.tenant, record.member_key
         updated, applied = await self._update_if(
             tenant,
             key,
@@ -577,7 +616,7 @@ class Members:
             lambda old: old.model_copy(update={"left": True}),
         )
         if updated is None:
-            return
+            return None
         if not applied:
             raise MemberForbidden("the member token is superseded")
         # Racing joins can leave an older token's presence (#52): it goes too while
@@ -592,6 +631,7 @@ class Members:
         await self._records.refresh(updated)
         # Where a presence ends: mail still in the box wakes (MAIL-7, MAIL-16).
         await self._wakes.absent(tenant, key)
+        return updated
 
     # -- read ---------------------------------------------------------------
 
@@ -678,6 +718,18 @@ class Members:
         present = await self._records.present(tenant, [r.member_key for r in live])
         wakes = await self._records.wakes(tenant, [r.member_key for r in live])
         return [Member(r, p, w) for r, p, w in zip(live, present, wakes, strict=True)]
+
+
+def _a_member_id(member_id: str) -> bool:
+    """Whether ``member_id`` has a session's shape (MBR-1, MBR-24): anything else is
+    no member, and never reaches the store."""
+    try:
+        Members.harness_of(member_id)
+    except InvalidRequest:
+        return False
+    return len(member_id) <= MAX_MEMBER_ID and not (
+        has_control(member_id) or any(c.isspace() for c in member_id)
+    )
 
 
 def _chain(first: list[str], rest: Iterator[str]) -> Iterator[str]:

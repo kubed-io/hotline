@@ -88,8 +88,8 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
             assert DIRECTORY in seen.told(alice)
-            # ``join`` is a client plugin's, which hides it from its model.
-            assert await seen.tools(alice) == ["send_message", "join"]
+            # ``join`` and ``leave`` are a client plugin's, which hides them.
+            assert await seen.tools(alice) == ["send_message", "join", "leave"]
             directory = await seen.read(alice, DIRECTORY)
             [row] = [
                 r
@@ -119,7 +119,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         member = {**gateway, KEY: joined["member_key"], TOKEN: joined["member_token"]}
         async with served.mcp(member) as helper:
             assert CURSOR in seen.told(helper)
-            assert await seen.tools(helper) == ["send_message", "join"]
+            assert await seen.tools(helper) == ["send_message", "join", "leave"]
             rows = await seen.json(helper, INBOX_ROWS)
             assert [r["name"] for r in rows] == ["dev/alice", "dev/bob", "dev/carol"]
             box = [r["uri"] for r in rows]

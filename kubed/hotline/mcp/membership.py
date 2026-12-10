@@ -19,7 +19,7 @@ from kubed.mcp.protocol import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 
 from ..caller import Caller
-from ..domain import InvalidRequest, Registration
+from ..domain import InvalidRequest, MemberRecord, Registration
 from ..hub import Members
 from .tools import refusals
 
@@ -136,7 +136,19 @@ async def join(
     return _view(joined_namespace, joined_name, joined.member_key, "online")
 
 
-TOOLS = (join,)
+async def leave(
+    members: Inject[Members],
+    caller: Inject[Caller],
+    member_id: Annotated[str, MEMBER_ID],
+) -> MembershipView:
+    """Go offline now. The member keeps its name and still takes mail; a join by the
+    same member_id brings it back. For a client plugin's hooks."""
+    with refusals():
+        record: MemberRecord = await members.leave_member(caller.tenant, member_id)
+    return _view(record.namespace, record.name, record.member_key, "offline")
+
+
+TOOLS = (join, leave)
 
 
 def register(mcp: QuickMCP) -> None:

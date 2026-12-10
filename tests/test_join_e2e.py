@@ -15,6 +15,8 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Mail, MemberRecords
 from kubed.hotline.main import create_app
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
@@ -180,15 +182,109 @@ async def test_a_bad_label_or_accepts_is_refused_with_its_fixed_text(engine) -> 
     assert "a b" not in str(accepts.value)
 
 
-async def test_join_is_listed_and_the_instructions_name_it_never(engine) -> None:
+async def test_join_and_leave_are_listed_and_the_instructions_name_neither(
+    engine,
+) -> None:
     async with serving(build(engine), OpenAIMock()) as served:
         for mode in ("directory", "agents"):
             async with served.mcp({"Hotline-Tools": mode}) as client:
                 names = {t.name for t in await client.list_tools()}
                 text = client.instructions or ""
                 [skill] = await client.read_resource(SKILL)
-            assert "join" in names, mode
+            assert {"join", "leave"} <= names, mode
             assert text, mode
             assert not re.search(r"\b(join|leave|member_id)\b", text + skill.text), mode
         async with served.mcp({"Hotline-Tools": "off"}) as client:
             assert await client.list_tools() == []
+
+
+# --- leave (MBR-25) ---
+
+STATUS = "io.kubed.hotline/status"
+
+
+async def test_leave_is_offline_now_and_keeps_the_record(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        got = await join(
+            client, namespace="cluster", member_id="claude:s-1", name="docs"
+        )
+        left = await call(client, "leave", member_id="claude:s-1")
+        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/docs")
+        sent = await call(
+            client, "send_message", to="cluster/docs", message="hi", wait_seconds=0
+        )
+    assert left == {**got, "presence": "offline", "next": None}
+    assert row["_meta"][STATUS] == "offline"
+    assert sent["state"] == "submitted"  # mail is still accepted
+
+
+async def test_leave_acks_what_next_gave_and_wakes_for_the_rest(engine) -> None:
+    """#65's ack-on-leave and MAIL-7's wake, through ``leave``: the message ``_next``
+    gave is acked, the other stays, and the box's wake is pending."""
+    app = build(engine, {"answer_timeout": 30})
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        got = await join(
+            client, namespace="cluster", member_id="claude:s-1", name="docs"
+        )
+        # The same session over HTTP, for a token to read with until MCP-36's read
+        # address: the same member, its key kept.
+        again = await served.http.post(
+            "/members/register",
+            json={
+                "member_id": "claude:s-1",
+                "harness": "claude",
+                "namespace": "cluster",
+                "alias": "docs",
+            },
+        )
+        assert again.status_code == 200, again.text
+        token = again.json()["member_token"]
+        assert again.json()["member_key"] == got["member_key"]
+        for sender, text in (("dev/alice", "one"), ("dev/bob", "two")):
+            async with served.mcp({"Hotline-Agent": sender}) as them:
+                await call(
+                    them,
+                    "send_message",
+                    to="cluster/docs",
+                    message=text,
+                    wait_seconds=0,
+                )
+        proof = {"Hotline-Member-Key": got["member_key"], "Hotline-Member-Token": token}
+        async with served.mcp(proof) as member:
+            given = await read(member, "a2a://inbox/_next")
+        await call(client, "leave", member_id="claude:s-1")
+        mail = await app.resolve(Mail)
+        records = await app.resolve(MemberRecords)
+        rest = await mail.peek(DEFAULT_TENANT, got["member_key"])
+        wake = await records.wake(DEFAULT_TENANT, got["member_key"])
+    assert given["message"]["text"] == "one"
+    assert [m["text"] for m in rest] == ["two"]
+    assert wake is not None and wake.state == "pending"
+
+
+async def test_leaving_twice_changes_nothing(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        left = await call(client, "leave", member_id="claude:s-1")
+        again = await call(client, "leave", member_id="claude:s-1")
+        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/docs")
+    assert again == left
+    assert row["_meta"][STATUS] == "offline"
+
+
+@pytest.mark.parametrize("unknown", ["claude:never", "never", "claude:", "a b:c"])
+async def test_leave_of_no_member_is_refused(engine, unknown: str) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        with pytest.raises(ToolError) as refused:
+            await call(client, "leave", member_id=unknown)
+    assert str(refused.value) == "no such member"
+
+
+async def test_a_join_after_leave_revives_the_same_member(engine) -> None:
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        await call(client, "leave", member_id="claude:s-1")
+        b = await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
+        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/docs")
+    assert (b["member_key"], b["presence"]) == (a["member_key"], "online")
+    assert row["_meta"][STATUS] == "online"

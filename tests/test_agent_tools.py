@@ -56,7 +56,7 @@ AGENTS: list[dict[str, Any]] = [
     {"name": "c", "namespace": "ns", "description": "Agent C.", "backend": "main"},
 ]
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
-EVERY = ["join", "send_message"]
+EVERY = ["join", "leave", "send_message"]
 BAD = (
     "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
     "a glob or label:KEY[=VALUE], joined with ';'."

@@ -40,7 +40,7 @@ from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-EVERY = ["join", "send_message"]
+EVERY = ["join", "leave", "send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -94,7 +94,7 @@ async def test_the_directory_mode_lists_send_message(served) -> None:
 
 async def test_the_agents_mode_lists_the_agent_tools(served) -> None:
     async with over_http(served, AGENTS_MODE) as client:
-        assert await listed(client) == ["assistant", "join"]
+        assert await listed(client) == ["assistant", "join", "leave"]
 
 
 async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> None:
@@ -103,6 +103,7 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
     async with over_http(served, url=VSCODE) as client:
         assert await listed(client) == [
             "join",
+            "leave",
             "list_resources",
             "read_resource",
             "send_message",
@@ -111,6 +112,7 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
         assert await listed(client) == [
             "assistant",
             "join",
+            "leave",
             "list_resources",
             "read_resource",
         ]
