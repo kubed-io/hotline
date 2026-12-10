@@ -847,6 +847,22 @@ answers as the member.
      re-joins as a new key.
    - Move to the shared Redis when the plugin goes live for more than Dr K.
 
-## Controller rulings
+## Controller rulings (2026-12-10)
 
-*(Room for the controller's rulings on Questions 1 to 9.)*
+Ruled overnight by the controller under Dr K's approved night plan. Q1 to Q9 are taken as recommended.
+- **Q1.** The member is proven on every request:
+  - a `member_id` argument on tool calls;
+  - one-use inbox read addresses `a2a://inbox/_next/<grant>`, stored hashed, chained through `next`.
+  - 2026-07-28 has no MCP session to bind to (Found).
+- **Q2.** `message_ttl` follows `record_ttl` (unset means `record_ttl`; if set, at most `record_ttl`).
+- **Q3.** `record_ttl` is at least `max(ttl, join_ttl)`. Closed chats show offline for up to 7 days.
+- **Q4.** Renewal is at most once per 60 s, on any proof, with no record write.
+- **Q5.** No takeover of a left member's name in #102.
+- **Q6.** `Hotline-Tools: off` still lists nothing. The plugin uses the `directory` or `agents` mode.
+- **Q7.** The plugin drops the `session` label. Hotline refuses a label whose value equals the caller's `member_id` session id, as defence in depth (one small task, in Task 3).
+- **Q8.** Add `- name: cluster` to the deployed config at deploy time. It's harmless, and `join` doesn't need it.
+- **Q9.** Accept the memory store for now. Switching the deployment to Redis is a follow-up for Dr K.
+
+The provisional contract on #102 is replaced by the plan's "What must change" list. It's posted on #102, and the plugin session (cluster-30) has been told.
+
+Execution: batches A to D, one implementer at a time. A may be Sonnet; C must be Opus. Then an Opus final review, a fix wave, a PR into `issue-83`, and a merge when CI is green.
