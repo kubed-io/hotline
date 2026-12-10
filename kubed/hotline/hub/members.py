@@ -39,7 +39,7 @@ from ..domain import (
     token_matches,
     utc_now,
 )
-from ..domain.members import NAME_MAX, SLUG
+from ..domain.members import HARNESS, NAME_MAX, SLUG
 from .member_records import MemberRecords
 from .wakes import Wakes
 
@@ -64,6 +64,9 @@ SLICES = 8  # a member key is 32 hex digits: eight slices of four
 BOUND = (
     "This session is bound to a joined member; it heartbeats with that member's token."
 )
+
+# MBR-24: a ``member_id`` a session joins over MCP with. It quotes nothing sent.
+MEMBER_ID_SHAPE = "member_id is <harness>:<session id>, the harness a lowercase slug"
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,23 @@ class Members:
         self._wakes = wakes
 
     # -- register and join --------------------------------------------------
+
+    @staticmethod
+    def harness_of(member_id: str) -> str:
+        """The harness ``member_id`` names: its part before the first ``:`` (MBR-24).
+
+        Raises:
+            InvalidRequest: no ``:``, an empty session id, or a harness that isn't a
+                lowercase slug; the text quotes nothing.
+        """
+        harness, colon, session = member_id.partition(":")
+        if not (colon and session and re.fullmatch(HARNESS, harness)):
+            raise InvalidRequest(MEMBER_ID_SHAPE)
+        return harness
+
+    async def grant(self, record: MemberRecord) -> str:
+        """A new one-use read address's grant for ``record``'s current token."""
+        raise NotImplementedError("MCP-36: kubed-io/hotline#102")
 
     async def register(self, tenant: str, reg: Registration) -> Joined:
         """A join without a ``member_id``, a session registering itself with one."""

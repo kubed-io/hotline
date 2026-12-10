@@ -34,7 +34,7 @@ from kubed.hotline.hub import Hub, Members, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.agent_tools import agent_tool, describe
 from tests.conftest import BACKENDS
-from tests.fakes import Scripted, completed, pending
+from tests.fakes import Scripted, agent_tools, completed, pending
 
 pytestmark = pytest.mark.unit
 
@@ -56,7 +56,7 @@ AGENTS: list[dict[str, Any]] = [
     {"name": "c", "namespace": "ns", "description": "Agent C.", "backend": "main"},
 ]
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
-EVERY = ["send_message"]
+EVERY = ["join", "send_message"]
 BAD = (
     "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
     "a glob or label:KEY[=VALUE], joined with ';'."
@@ -205,7 +205,7 @@ async def test_an_agent_tool_is_send_message_without_to(app) -> None:
 
 async def test_agents_mode_lists_the_selected_tools(app) -> None:
     async with over_http(app, SELECTED, mode="legacy") as client:
-        tools = {tool.name: tool for tool in await client.list_tools()}
+        tools = {tool.name: tool for tool in agent_tools(await client.list_tools())}
     assert sorted(tools) == ["a", "b"]
     for name in ("a", "b"):
         assert tools[name].execution.task_support == "optional"
@@ -225,7 +225,7 @@ async def test_repeated_query_selections_are_or_when_served(app) -> None:
     one list."""
     url = "http://test/mcp?tools=agents&agents=a&agents=ns/b,ns/c"
     async with over_http(app, url=url) as client:
-        names = sorted(tool.name for tool in await client.list_tools())
+        names = sorted(tool.name for tool in agent_tools(await client.list_tools()))
     assert names == ["a", "b", "c"]
 
 
@@ -245,12 +245,12 @@ async def test_a_selection_lists_members_as_tools(app) -> None:
         if agents:
             headers["Hotline-Agents"] = agents
         async with over_http(app, headers) as client:
-            tools = {tool.name: tool for tool in await client.list_tools()}
+            tools = {tool.name: tool for tool in agent_tools(await client.list_tools())}
         assert sorted(tools) == listed
     assert tools["a"].description.endswith("conversation.")
     headers = {"Hotline-Tools": "agents", "Hotline-Agents": "ops/*"}
     async with over_http(app, headers) as client:
-        (member,) = await client.list_tools()
+        (member,) = agent_tools(await client.list_tools())
     assert "Skills:" not in member.description
     assert member.description == (
         "A live session.\nSends a message to ops/x through Hotline; pass "
@@ -299,14 +299,17 @@ async def test_a2a_agents_under_a_selection_shows_members(app) -> None:
 
 async def test_agents_mode_lists_the_same_to_a_tasks_client(app) -> None:
     async with over_http(app, SELECTED) as client:
-        assert [tool.name for tool in await client.list_tools()] == ["a", "b"]
+        assert [tool.name for tool in agent_tools(await client.list_tools())] == [
+            "a",
+            "b",
+        ]
 
 
 async def test_agents_mode_with_every_agent_lists_each(app) -> None:
     """No selection: every configured agent; two named ``b`` or ``c`` in one namespace
     need nothing more."""
     async with over_http(app, {"Hotline-Tools": "agents"}, mode="legacy") as client:
-        names = [tool.name for tool in await client.list_tools()]
+        names = [tool.name for tool in agent_tools(await client.list_tools())]
     assert names == ["a", "b", "c"]
 
 
@@ -425,7 +428,7 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
     ]
     url = "http://test/mcp?tools=agents&agents=r%3Da&agent=foo"
     async with over_http(app, url=url) as client:
-        names = [tool.name for tool in await client.list_tools()]
+        names = [tool.name for tool in agent_tools(await client.list_tools())]
         task = await call_tool_task(client, "r", {"message": "deploy"})
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
@@ -511,10 +514,10 @@ async def test_no_list_changed_is_sent(app, scripted) -> None:
 
     scripted.results = [completed("hi back")]
     async with over_http(app, SELECTED, message_handler=handler) as client:
-        first = [tool.name for tool in await client.list_tools()]
+        first = [tool.name for tool in agent_tools(await client.list_tools())]
         task = await call_tool_task(client, "a", {"message": "hi"})
         await asyncio.wait_for(task.result(), ENDS)
-        again = [tool.name for tool in await client.list_tools()]
+        again = [tool.name for tool in agent_tools(await client.list_tools())]
         await asyncio.sleep(0.05)
     assert first == again == ["a", "b"]
     assert not [m for m in seen if isinstance(m, types.ToolListChangedNotification)]

@@ -36,6 +36,8 @@ MAX_LABEL_VALUE = 256
 MAX_TITLE = 200
 MAX_MEMBER_ID = 200
 NAME_MAX = 64
+# MBR-24: a label never holds the registering session's id.
+SESSION_LABEL = "a label value is never the session id"
 
 
 def slug_of(text: str) -> str:
@@ -204,6 +206,11 @@ class Registration(BaseModel):
             raise ValueError("name is for a join; a registering session takes alias")
         if not self.member_id.startswith(f"{self.harness}:"):
             raise ValueError("member_id starts with the harness and a colon")
+        # The session id is the session's credential, and labels are public (MBR-18):
+        # a label that repeats it would publish it (MBR-24).
+        session = self.member_id.partition(":")[2]
+        if session and session in self.labels.values():
+            raise ValueError(SESSION_LABEL)
         return self
 
 
