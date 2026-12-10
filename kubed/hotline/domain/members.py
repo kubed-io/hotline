@@ -207,9 +207,10 @@ class Registration(BaseModel):
         if not self.member_id.startswith(f"{self.harness}:"):
             raise ValueError("member_id starts with the harness and a colon")
         # The session id is the session's credential, and labels are public (MBR-18):
-        # a label that repeats it would publish it (MBR-24).
-        session = self.member_id.partition(":")[2]
-        if session and session in self.labels.values():
+        # a label that holds it, in any case, would publish it (MBR-24). The whole
+        # ``member_id`` holds it too.
+        session = self.member_id.partition(":")[2].casefold()
+        if session and any(session in v.casefold() for v in self.labels.values()):
             raise ValueError(SESSION_LABEL)
         return self
 

@@ -211,14 +211,19 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
+# What ``_member_id_of`` answers for a call that sends no ``member_id``. A null one
+# is sent, so it is a proof that fails, never this.
+NO_MEMBER_ID = object()
+
+
 def _member_id_of(context: Any) -> tuple[Any, Any]:
-    """The call without its ``member_id`` argument, and the argument (None when there
-    is none). ``join`` and ``leave`` keep theirs: it is what they act on. The
-    arguments are copied, never edited."""
+    """The call without its ``member_id`` argument, and the argument
+    (``NO_MEMBER_ID`` when there is none). ``join`` and ``leave`` keep theirs: it is
+    what they act on. The arguments are copied, never edited."""
     message = context.message
     arguments = message.arguments
     if message.name in MEMBER_TOOLS or not arguments or "member_id" not in arguments:
-        return context, None
+        return context, NO_MEMBER_ID
     kept = dict(arguments)
     member_id = kept.pop("member_id")
     return context.copy(message=message.model_copy(update={"arguments": kept})), (
@@ -356,7 +361,7 @@ class HotlineVisibility(Middleware):
         strict: bool,
         strip: bool,
         resolve: bool = True,
-        member_id: Any = None,
+        member_id: Any = NO_MEMBER_ID,
     ) -> None:
         """The member of this MCP call, from its key and token, resolved here on the
         live request because a path A worker has no request to read them from and the
@@ -379,7 +384,8 @@ class HotlineVisibility(Middleware):
             return
         address = None
         headers = (key, token) != (None, None)
-        if resolve and self._members is not None and (headers or member_id is not None):
+        sent = member_id is not NO_MEMBER_ID
+        if resolve and self._members is not None and (headers or sent):
             proof = (
                 {"key": key, "token": token} if headers else {"member_id": member_id}
             )

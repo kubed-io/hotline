@@ -143,15 +143,19 @@ async def test_a_member_id_without_a_harness_is_refused(engine, bad: str) -> Non
     )
 
 
-async def test_a_label_holding_the_session_id_is_refused(engine) -> None:
-    """Labels are public, and the session id is the session's credential (MBR-24)."""
+@pytest.mark.parametrize(
+    "value", ["s-1", "claude:s-1", "https://example.com/chats/s-1", "S-1"]
+)
+async def test_a_label_holding_the_session_id_is_refused(engine, value: str) -> None:
+    """Labels are public, and the session id is the session's credential (MBR-24): a
+    value that is it, the whole ``member_id``, or holds it in any case is refused."""
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         with pytest.raises(ToolError) as refused:
             await join(
                 client,
                 namespace="cluster",
                 member_id="claude:s-1",
-                labels={"session": "s-1"},
+                labels={"session": value},
             )
         rows = await read(client, "a2a://agents/_index.json")
         # A session's registration over HTTP is the same registration.
@@ -161,7 +165,7 @@ async def test_a_label_holding_the_session_id_is_refused(engine) -> None:
                 "member_id": "claude:s-1",
                 "harness": "claude",
                 "namespace": "cluster",
-                "labels": {"session": "s-1"},
+                "labels": {"session": value},
             },
         )
         # Another value, the harness's included, is a label like any other.
@@ -169,7 +173,7 @@ async def test_a_label_holding_the_session_id_is_refused(engine) -> None:
             client,
             namespace="cluster",
             member_id="claude:s-1",
-            labels={"by": "claude", "of": "s-10"},
+            labels={"by": "claude", "of": "s-2"},
         )
     assert str(refused.value) == "Value error, a label value is never the session id"
     assert "s-1" not in json.dumps(rows)
@@ -401,6 +405,9 @@ async def test_a_send_without_member_id_is_the_connection_caller(engine) -> None
         ("never", "no such member"),
         ("a b:c", "no such member"),
         (7, "no such member"),
+        # Present but null is a bad proof, never no proof: a plugin bug that sends
+        # null must not send as the connection's caller.
+        (None, "no such member"),
         ("claude:s-1", "the member has left"),
     ],
 )
@@ -687,10 +694,13 @@ async def test_a_nested_inbox_read_reads_only_the_proven_members_box(engine) -> 
             await nested()
         with pytest.raises(ToolError) as unknown:
             await nested(member_id="claude:c")
+        with pytest.raises(ToolError) as null:
+            await nested(member_id=None)
     assert a["message"]["text"] == "for cluster/a"
     assert b["message"]["text"] == "for cluster/b"
     assert str(bare.value) == "Resource not found: 'a2a://inbox/_next'"
     assert str(unknown.value) == "no such member"
+    assert str(null.value) == "no such member"
 
 
 # --- the one-use read address (MCP-36) ---
