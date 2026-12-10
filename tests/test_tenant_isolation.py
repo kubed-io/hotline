@@ -422,10 +422,9 @@ async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another
     task_id = await send_work(app, web, world, "mcp", WORK)
     unknown = UNKNOWN_TASK.format(task_id)
     other = {TENANT: PERSONAL, AGENT: "alice"}
-    cancel = {"to": "repo/peer", "task_id": task_id, "decision": "cancel"}
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError) as refused:
-            await client.call_tool("send_message", cancel)
+            await client.call_tool("cancel_task", {"task_id": task_id})
         assert unknown in str(refused.value)
         with pytest.raises(Exception, match="not found") as missed:
             await client.read_resource(f"a2a://tasks/{task_id}")

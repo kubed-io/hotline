@@ -31,6 +31,7 @@ from kubed.hotline.config import (
     address,
     canonical,
     display,
+    execution_ttl,
 )
 from kubed.hotline.main import cli, components, create_app
 
@@ -372,6 +373,7 @@ ITEMS = [
     ("HUB_POLL_INTERVAL", "--hub-poll-interval", "hub", "poll_interval", "0.5", 0.5),
     ("HUB_DEFAULT_WAIT", "--hub-default-wait", "hub", "default_wait", "0", 0.0),
     ("HUB_MAX_WAIT", "--hub-max-wait", "hub", "max_wait", "45", 45.0),
+    ("HUB_INPUT_TIMEOUT", "--hub-input-timeout", "hub", "input_timeout", "30", 30),
     ("A2A_ENABLED", "--a2a-enabled", "a2a", "enabled", "false", False),
     (
         "A2A_PUBLIC_URL",
@@ -392,6 +394,7 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
         "poll_interval": 1.0,
         "default_wait": 30.0,
         "max_wait": 90.0,
+        "input_timeout": 1800,
     }
     assert config.a2a.model_dump() == {
         "enabled": True,
@@ -404,10 +407,11 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
 def test_each_item_reads_its_env_var_and_its_flag(
     env: str, arg: str, section: str, field: str, raw: str, value: Any
 ) -> None:
-    # hub.task_ttl must stay over members.answer_timeout (CFG-13), so a small
-    # task_ttl is loaded with a smaller answer_timeout beside it.
-    beside = {"MEMBERS_ANSWER_TIMEOUT": "1"}
-    assert getattr(getattr(load(environ={env: raw, **beside}), section), field) == value
+    # hub.task_ttl must stay over members.answer_timeout (CFG-13) and
+    # hub.input_timeout (CFG-6), so a small task_ttl is loaded with smaller ones
+    # beside it.
+    beside = {"MEMBERS_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
+    assert getattr(getattr(load(environ={**beside, env: raw}), section), field) == value
     assert getattr(getattr(load([arg, raw], beside), section), field) == value
 
 
@@ -464,6 +468,28 @@ def test_max_wait_below_default_wait_fails(hub: dict) -> None:
 def test_max_wait_may_equal_default_wait() -> None:
     config = create_app({"hub": {"default_wait": 45, "max_wait": 45}}).config
     assert (config.hub.default_wait, config.hub.max_wait) == (45, 45)
+
+
+def test_input_timeout_defaults_to_half_an_hour() -> None:
+    assert HubSettings().input_timeout == 1800
+
+
+@pytest.mark.parametrize("bad", [0, 3001])
+def test_input_timeout_is_bounded(bad) -> None:
+    with pytest.raises(ValidationError):
+        HubSettings(input_timeout=bad)
+
+
+def test_input_timeout_is_under_task_ttl() -> None:
+    with pytest.raises(
+        ValidationError, match="task_ttl must be greater than input_timeout"
+    ):
+        HubSettings(task_ttl=600, input_timeout=600)
+
+
+def test_execution_ttl_covers_a_parked_task() -> None:
+    assert execution_ttl(HubSettings(input_timeout=1800)) == 2100
+    assert execution_ttl(HubSettings(input_timeout=60)) == 900
 
 
 def test_an_address_is_namespace_and_name() -> None:

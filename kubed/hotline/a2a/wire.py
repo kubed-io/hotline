@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from pydantic.alias_generators import to_camel
 
 PROTOCOL_VERSION = "1.0"
@@ -194,12 +194,12 @@ class StreamResponse(Wire):
     artifact_update: TaskArtifactUpdateEvent | None = None
 
 
-class Decision(Wire):
-    """The data part that answers a pending input (A2A-9)."""
+class Inputs(Wire):
+    """The data part that answers a task's pending inputs, by ``inputId`` (A2A-9):
+    a boolean for an approval, a string for a question. Its keys are the inputs'
+    own ids, never aliased."""
 
-    decision: Literal["approve", "reject"]
-    input_id: str | None = None
-    message: str | None = None
+    inputs: dict[str, StrictBool | StrictStr]
 
 
 # --- JSON-RPC 2.0 ---

@@ -7,7 +7,7 @@ it is written on a wire is each surface's.
 from __future__ import annotations
 
 from .cards import AgentCapabilities, AgentCard, AgentSkill, AgentStatus
-from .commands import Decision, SendRequest, TaskQuery
+from .commands import SendRequest, TaskQuery
 from .content import (
     Artifact,
     DataPart,
@@ -22,7 +22,6 @@ from .errors import (
     AgentOffline,
     ContextBusy,
     ContextNotFound,
-    DecisionRequired,
     Given,
     HotlineError,
     InvalidRequest,
@@ -113,8 +112,6 @@ __all__ = [
     "ContextNotFound",
     "ContextRecord",
     "DataPart",
-    "Decision",
-    "DecisionRequired",
     "Given",
     "Heartbeat",
     "HotlineError",

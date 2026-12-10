@@ -40,7 +40,9 @@ from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-EVERY = ["join", "leave", "send_message"]
+EVERY = ["cancel_task", "join", "leave", "send_message"]
+# What a tasks client is shown in the directory mode: it cancels with tasks/cancel.
+TASKS_CLIENT = ["join", "leave", "send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -88,8 +90,9 @@ AGENTS_MODE = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
 
 
 async def test_the_directory_mode_lists_send_message(served) -> None:
+    """A tasks client cancels with tasks/cancel: it isn't listed cancel_task."""
     async with over_http(served) as client:
-        assert await listed(client) == EVERY
+        assert await listed(client) == TASKS_CLIENT
 
 
 async def test_the_agents_mode_lists_the_agent_tools(served) -> None:
@@ -147,9 +150,21 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
     assert "a2a://agents/_index.md" in written["directory"]
     for mode in ("directory", "agents"):
         assert "a2a://tasks/" in written[mode], mode
-        assert "decision='cancel'" in written[mode], mode
+        assert "cancel_task(task_id)" in written[mode], mode
     assert "a2a://agents/_index.md" in skill and "a2a://tasks/" in skill
-    assert 'decision="cancel"' in skill
+    # MCP-21: the skill teaches inputs, cancel_task and the dismissed task, never decision.
+    flat_skill = " ".join(skill.split())
+    assert "send_message(to, task_id, inputs=" in flat_skill
+    assert "`cancel_task(task_id)`" in flat_skill
+    assert (
+        "A reply with no `inputs`" in flat_skill
+        and "accepts every pending input" in flat_skill
+    )
+    assert (
+        "read `a2a://tasks/<task_id>` and answer with `send_message(to, task_id, inputs)`"
+        in flat_skill
+    )
+    assert "decision" not in skill
     assert tools.STILL_WORKING == (
         "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
     )
@@ -182,10 +197,7 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
             "read_resource", {"uri": "a2a://agents/_index.json"}
         )
         with pytest.raises(ToolError) as missing:
-            await client.call_tool(
-                "send_message",
-                {"to": "assistant", "task_id": "tsk_1", "decision": "cancel"},
-            )
+            await client.call_tool("cancel_task", {"task_id": "tsk_1"})
         with pytest.raises(ToolError) as unknown:
             await client.call_tool("send_message", {"to": "nobody", "message": "hi"})
     rows = json.loads(result.content[0].text)
@@ -197,23 +209,27 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
     )
 
 
-async def test_a_tasks_client_is_shown_the_same_tools(mcp) -> None:
-    """With ``get_task`` gone, a tasks client is shown what any client is: a task is
-    read at ``a2a://tasks/`` whoever polls it."""
-    for headers in ({}, {"Hotline-Tasks": "auto"}, {"Hotline-Tasks": "off"}):
+async def test_a_tasks_client_is_not_shown_cancel_task(mcp) -> None:
+    """``cancel_task`` stands in for ``tasks/cancel`` (MCP-4): a tasks client, one
+    declaring the extension with ``Hotline-Tasks: auto``, isn't shown it; a client
+    without the extension, or with ``Hotline-Tasks: off``, is."""
+    for headers in ({}, {"Hotline-Tasks": "auto"}):
         async with over_http(mcp, headers) as client:
-            assert await listed(client) == EVERY
+            assert await listed(client) == TASKS_CLIENT
         async with over_http(mcp, headers, mode="legacy") as client:
+            assert await listed(client) == EVERY
+    for options in ({}, {"mode": "legacy"}):
+        async with over_http(mcp, {"Hotline-Tasks": "off"}, **options) as client:
             assert await listed(client) == EVERY
     # On stdio too: the caller is the default, and the client declares tasks.
     async with Client(mcp.server) as client:
-        assert await listed(client) == EVERY
+        assert await listed(client) == TASKS_CLIENT
 
 
 def test_the_listings_per_mode() -> None:
-    names = ("send_message", "read_resource")
+    names = ("send_message", "cancel_task", "read_resource")
     assert LISTINGS["directory"](names, False) == names
-    assert LISTINGS["directory"](names, True) == names
+    assert LISTINGS["directory"](names, True) == ("send_message", "read_resource")
     assert LISTINGS["off"](names, False) == ()
     assert LISTINGS["off"](names, True) == ()
 
@@ -351,10 +367,12 @@ async def test_instructions_per_mode(mcp) -> None:
         "send_message",
         "context_id",
         "a2a://tasks/<task_id>?wait=30",
-        "decision='cancel'",
+        "your client's task cancel",
     ):
         assert named in directory
-    assert "decision" in directory
+    assert "inputs={id: value}" in directory
+    assert "a reply without inputs accepts all" in directory
+    assert "decision" not in directory
     assert off == OFF
     assert OFF == (
         "Hotline is driven by a plugin in this session; it calls its tools itself."
@@ -423,7 +441,7 @@ async def test_agents_instructions_name_no_tool(mcp, headers) -> None:
         "'alice'",
         "Each tool sends to one agent.",
         "a2a://tasks/<task_id>?wait=30",
-        "decision='cancel'",
+        "your client's task cancel",
     ):
         assert held in text
     assert "list_agents" not in text and "get_task" not in text
@@ -523,7 +541,7 @@ async def test_the_hotline_skill_is_served(mcp) -> None:
     async with Client(mcp.server) as client:
         text = (await client.read_resource("skill://hotline/hotline/SKILL.md"))[0].text
     assert text.startswith("---\nname: hotline\n")
-    for named in ("context_id", "decision", "a2a://agents", "a2a://tasks/"):
+    for named in ("context_id", "inputs", "a2a://agents", "a2a://tasks/"):
         assert named in text
 
 
@@ -591,7 +609,7 @@ async def test_check_inbox_is_gone(mcp) -> None:
         agents = await listed(c)
         with pytest.raises(ToolError) as no_agent:
             await c.call_tool("check_inbox", {})
-    assert shown == EVERY
+    assert shown == TASKS_CLIENT
     assert "check_inbox" not in agents and "read_resource" in agents
     assert str(unknown.value) == "Unknown tool: 'check_inbox'"
     assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
@@ -737,7 +755,7 @@ async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
             await client.call_tool("read_resource", index)
     # tools/list only shapes: it is simply no member there.
     async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        assert await listed(client) == EVERY
+        assert await listed(client) == TASKS_CLIENT
     async with over_http(mcp, {**creds, TENANT: "work"}) as client:
         await client.call_tool("read_resource", index)
 

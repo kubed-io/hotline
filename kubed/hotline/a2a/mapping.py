@@ -18,8 +18,8 @@ from . import wire
 ROLE: dict[str, wire.RoleName] = {"user": "ROLE_USER", "agent": "ROLE_AGENT"}
 # What the status of a task waiting on its caller says, so an A2A client can answer.
 AWAITING = (
-    "Waiting for approval: send a message with this taskId and a data part "
-    "{decision: approve | reject, inputId}."
+    "Waiting for input: send a message with this taskId and a data part "
+    "{inputs: {<inputId>: <value>}}; a reply without one accepts them all."
 )
 JSON = "application/json"
 MAIL_EXTENSION = "https://github.com/kubed-io/hotline/wiki/Mail"
@@ -123,6 +123,8 @@ def status_of(record: TaskRecord) -> wire.Message | None:
                     "kind": pending.kind,
                     "prompt": pending.prompt,
                     "options": list(pending.options),
+                    "required": pending.required,
+                    "valueSchema": pending.value_schema(),
                 },
                 media_type=JSON,
             )

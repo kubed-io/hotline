@@ -176,7 +176,7 @@ async def test_the_agents_mode_reaches_the_backend(app) -> None:
             out = sent.structured_content
             record = await stored(app, out["task_id"])
         seen = posts(mock)
-    assert names == ["assistant"]
+    assert names == ["assistant", "cancel_task"]
     assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert record.agent == "default/assistant"
     assert len(seen) == 1
@@ -194,8 +194,7 @@ async def test_an_approval_round_trip_over_mcp(app, queued) -> None:
             answer: dict[str, Any] = {
                 "to": "deployer",
                 "task_id": asked["task_id"],
-                "input_id": pending["input_id"],
-                "decision": "approve",
+                "inputs": {pending["input_id"]: True},
             }
             done = (await client.call_tool("send_message", answer)).structured_content
             record = await stored(app, asked["task_id"])

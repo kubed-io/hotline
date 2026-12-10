@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -172,9 +172,9 @@ class Scripted(Backend):
     """A backend that plays ``results`` in order, one per ``send`` or ``answer``.
 
     Each call is recorded first: ``sent`` holds the texts, ``answered`` the
-    ``(input_id, approve, reason)`` of each answer, ``cancelled`` the task ids. Then
-    the call waits on ``gate`` when given, and raises ``raises`` when given. Installed
-    with ``app.override(OpenAIResponsesBackend, scripted)``.
+    ``(input_id, value, reason)`` of each input an answer answers, ``cancelled`` the
+    task ids. Then the call waits on ``gate`` when given, and raises ``raises`` when
+    given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
     """
 
     kind = "scripted"
@@ -214,13 +214,12 @@ class Scripted(Backend):
         self,
         agent: Any,
         task: BackendTask,
-        input_id: str,
-        approve: bool,
+        answers: Mapping[str, bool | str],
         reason: str | None,
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        self.answered.append((input_id, approve, reason))
+        self.answered.extend((key, value, reason) for key, value in answers.items())
         return await self._next()
 
     async def cancel(self, agent: Any, task: BackendTask) -> None:

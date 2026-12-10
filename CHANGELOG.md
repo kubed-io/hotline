@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A config whose `members.message_ttl`, `members.ttl` or `members.join_ttl` is above `members.record_ttl` no longer loads.
 - No member or configured agent can be named `join` or `leave`.
 - A `Hotline-Agents` item can't give an agent tool the name `join` or `leave`, by alias or by name.
+- `send_message` answers a task waiting on input with `inputs`, several at once; each pending input shows the value it takes.
+- `cancel_task` cancels a task, for clients without MCP tasks.
+- A task run as an MCP task pauses at an input, where the client asks, and resumes when it answers; a cancel there only dismisses the question, and the result says what was answered.
+- A task waiting on an answer fails after `hub.input_timeout` (default 30 minutes).
+
+### Changed
+
+- **BREAKING:** `send_message` takes `inputs` in place of `decision` and `input_id`, and a reply without `inputs` accepts every pending input; A2A answers with an `{inputs}` data part.
 
 ## [0.3.0] - 2026-12-09
 

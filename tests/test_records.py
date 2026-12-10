@@ -150,7 +150,7 @@ async def test_records_expire(state) -> None:
     from kubed.hotline.hub import TaskRecords
 
     records = await state(
-        task_ttl=2, context_ttl=1, members={"answer_timeout": 1}
+        task_ttl=2, context_ttl=1, input_timeout=1, members={"answer_timeout": 1}
     ).resolve(TaskRecords)
     t = task()
     await records.create(t)
@@ -168,7 +168,9 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
 
     from kubed.hotline.hub import TaskRecords
 
-    app = state(task_ttl=2, context_ttl=1, members={"answer_timeout": 1})
+    app = state(
+        task_ttl=2, context_ttl=1, input_timeout=1, members={"answer_timeout": 1}
+    )
     records = await app.resolve(TaskRecords)
     store = await app.resolve(Store)
     t = task()

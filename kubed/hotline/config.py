@@ -82,12 +82,37 @@ class HubSettings(BaseModel):
         env="HUB_MAX_WAIT",
         arg="--hub-max-wait",
     )
+    input_timeout: int = Item(
+        1800,
+        gt=0,
+        le=3000,
+        doc="Seconds a task waits in input_required for an answer before it fails; "
+        "under task_ttl.",
+        env="HUB_INPUT_TIMEOUT",
+        arg="--hub-input-timeout",
+    )
 
     @model_validator(mode="after")
     def _max_wait_covers_default_wait(self) -> HubSettings:
         if self.max_wait < self.default_wait:
             raise ValueError("max_wait must be at least default_wait")
         return self
+
+    @model_validator(mode="after")
+    def _task_ttl_outlives_input_timeout(self) -> HubSettings:
+        if self.task_ttl <= self.input_timeout:
+            raise ValueError("task_ttl must be greater than input_timeout")
+        return self
+
+
+# What an MCP task outlives its input timeout by (STA-16): its park index's margin too.
+PARK_MARGIN = 300
+
+
+def execution_ttl(hub: HubSettings) -> float:
+    """An MCP task's TTL, kubed-mcp's ``execution_ttl`` (CFG-5): kubed-mcp's default of
+    900 seconds, or longer, so a task parked at an input outlives ``input_timeout``."""
+    return max(900, hub.input_timeout + PARK_MARGIN)
 
 
 @config("a2a")

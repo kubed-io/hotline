@@ -1,10 +1,12 @@
-"""The tool: ``send_message``. It is its arguments, a call on the hub, and a view of
-the answer: no rule lives here. The agents are read at ``a2a://agents``, a task at
-``a2a://tasks/{task_id}`` and a member's mail at ``a2a://inbox`` (``library.py``); a
-task is cancelled with ``send_message(..., decision="cancel")``.
+"""The tools: ``send_message`` and ``cancel_task``. Each is its arguments, a call on
+the hub, and a view of the answer: no rule lives here. The agents are read at
+``a2a://agents``, a task at ``a2a://tasks/{task_id}`` and a member's mail at
+``a2a://inbox`` (``library.py``). A task waiting on input is answered with
+``send_message(..., task_id, inputs)`` (MCP-35), and cancelled with ``cancel_task``
+or, by a tasks client, MCP ``tasks/cancel`` (MCP-17).
 
-A tool has no identity argument: the caller is ``Inject[Caller]`` (MCP-2), except in
-``send_message``, which reads ``caller_of()`` in its body because, as an MCP task, its
+A tool has no identity argument: the caller is the request's (MCP-2), read with
+``caller_of()`` in the body. In ``send_message`` that is required: as an MCP task, its
 body runs on the Docket worker, outside any call, where kubed-mcp resolves only what
 lives until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the
 caller the carry snapshotted (MCP-16).
@@ -14,13 +16,14 @@ changed here changes ``tools/list``, the wiki's Tools page and nothing else.
 
 ``send_message`` runs one of two ways (MCP-12, MCP-13). Called as an MCP task, its
 execution is the turn's runner: it accepts and runs the turn inline, and queues
-nothing (path A, QUE-10). Called plainly, it accepts, queues the turn on Docket and
-waits up to ``wait_seconds`` (path B).
+nothing (path A, QUE-10); at an input it parks, asking one form that ``tasks/update``
+answers (``inputs.py``, MCP-15). Called plainly, it accepts, queues the turn on Docket
+and waits up to ``wait_seconds`` (path B).
 
 Either way its result is the ``TaskView`` JSON, then the links to what to read next
-(``hints.py``, MCP-33); ``structuredContent`` is the view alone. ``deliver`` and
-``cancel_task`` return the view, so an agent tool, rewritten to ``send_message``,
-ends the same way.
+(``hints.py``, MCP-33); ``structuredContent`` is the view alone. ``deliver`` returns
+the view, so an agent tool, rewritten to ``send_message``, ends the same way, and so
+does ``cancel_task``.
 """
 
 from __future__ import annotations
@@ -30,30 +33,34 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, cast
 
 import anyio
 from kubed.mcp import Context, Inject, ToolError, ToolResult
-from kubed.mcp.protocol import TaskConfig, ToolAnnotations
+from kubed.mcp.protocol import TaskConfig, ToolAnnotations, types
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.mcp.tasks import heartbeat
-from pydantic import Field
+from pydantic import Field, StrictBool, StrictStr
 
+from ..backends import Answer
 from ..backends.sanitize import redact
 from ..caller import Caller, caller_of, carried_task
 from ..config import HubSettings, address, display
 from ..domain import (
     HotlineError,
+    InvalidRequest,
     SendRequest,
+    TaskNotAcceptingInput,
     TaskRecord,
     TaskState,
     WatchStopped,
     new_id,
 )
 from ..hub import Hub
-from ..hub.hub import MCP_RUNNER, message_id_for
+from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
+from . import inputs as forms  # ``inputs`` is send_message's argument
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -86,13 +93,13 @@ ANNOTATIONS: dict[str, ToolAnnotations] = {
         idempotent_hint=False,
         open_world_hint=True,
     ),
+    "cancel_task": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
 }
-
-# MCP-8: a decision, or a cancel (a controller ruling of 2026-12-09). A2A cancels with
-# its own CancelTask, so ``domain.Decision`` stays approve | reject.
-Answer = Literal["approve", "reject", "cancel"]
-CANCEL_NEEDS_TASK = "decision='cancel' requires task_id."
-CANCEL_ONLY = "decision='cancel' takes no message, input_id or context_id."
 
 
 @contextmanager
@@ -156,9 +163,10 @@ async def deliver(
     *,
     wait_seconds: float | None,
     via: str,
-) -> TaskView:
+    told: Callable[[dict[str, Answer]], None] | None = None,
+) -> TaskView | types.InputRequiredResult:
     """``send_message``'s whole body, for any tool that sends: ``via`` is the tool's
-    name, which the view tells the caller to answer an approval with.
+    name, which the view tells the caller to answer an input with.
 
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
@@ -168,11 +176,20 @@ async def deliver(
     wait comes back with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
 
+    Path A parks at an input (MCP-15): a task that ends in ``input_required`` is
+    ``Hub.park``ed and the call returns ``forms.ask``'s form, which fastmcp-tasks
+    holds as the MCP task's ``inputRequests``. ``tasks/update`` re-runs this body
+    from the top: the leg reads the task from ``request_state``, accepts the form's
+    answer under ``forms.answer_id`` and runs its turn, then parks again or ends.
+    A resumed task's result is given to ``told`` with the inputs that answered the
+    ask it resumed.
+
     A failure once the hub has accepted the request is a tool error naming the task
     to poll (``refusals``), never one inviting a second send.
 
     Path A cancelled before its turn's claim, or on it, abandons the task
     (``Hub.abandon``, shielded), so it never holds its conversation until it expires.
+    A resumed leg abandons only its own answer, by that answer's message id.
 
     Raises:
         ToolError: a refusal or a failure, with the text the caller reads.
@@ -195,61 +212,68 @@ async def deliver(
             # id.
             request_id = carried_task() or new_id("tsk")
             runner = MCP_RUNNER + request_id
-            seen = seen or request_id
+            parked_on = forms.resumed(ctx)
+            seen = seen or (parked_on[0] if parked_on else None) or request_id
             # The heartbeat alone reports, with MCP-14's text: a backend's partial
             # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
-                try:
-                    a = await hub.accept(
-                        caller.tenant,
-                        caller.agent,
-                        request,
-                        task_id=request_id,
-                        scope=caller.agents,
-                        bound=caller.bound,
-                    )
-                    accepted(a.record)
-                    if not a.mail:
-                        record = await hub.run_turn(
-                            a.record.tenant, a.record.task_id, a.turn, runner=runner
-                        )
-                except anyio.get_cancelled_exc_class():
-                    # An answer's task is the one it names; a new task's is the
-                    # carried id. A cancel after the claim is ``run_turn``'s own, and
-                    # abandon then finds the task ended.
-                    with anyio.CancelScope(shield=True):
-                        await _abandon(
-                            hub,
-                            caller.tenant,
-                            request.task_id or request_id,
-                            runner,
-                            message_id_for(request_id),
-                        )
-                    raise
-                if a.mail:
-                    # Mail runs no turn, and a worker is never held for an
-                    # unanswered one: the wait is bounded, as path B's is. A
-                    # hang-up ends only the wait: the message stays in its box.
-                    return _answer(await hub.settle(a.record, wait_seconds), via)
-                # Another runner holds the turn (a redelivery): wait for its end.
-                # Not abandoned when cancelled: the turn is that runner's.
-                while record.state == TaskState.WORKING:
+                if parked_on is not None:
+                    record = await _resume(hub, caller, ctx, *parked_on, runner)
+                    accepted(record)
+                else:
                     try:
-                        record = await hub.wait(
+                        a = await hub.accept(
                             caller.tenant,
                             caller.agent,
-                            record.task_id,
-                            after=record.version,
-                            timeout=hub.settings.max_wait,
+                            request,
+                            task_id=request_id,
+                            scope=caller.agents,
+                            bound=caller.bound,
                         )
-                    except WatchStopped:
-                        # The server is stopping: the task to poll, as it is.
-                        log.warning(
-                            "task %s: the bus closed under a redelivered turn's "
-                            "wait; returning the task as it is",
-                            record.task_id,
-                        )
-                        return _answer(record, via)
+                        accepted(a.record)
+                        if not a.mail:
+                            record = await hub.run_turn(
+                                a.record.tenant,
+                                a.record.task_id,
+                                a.turn,
+                                runner=runner,
+                            )
+                    except anyio.get_cancelled_exc_class():
+                        # An answer's task is the one it names; a new task's is the
+                        # carried id. A cancel after the claim is ``run_turn``'s own,
+                        # and abandon then finds the task ended.
+                        with anyio.CancelScope(shield=True):
+                            await _abandon(
+                                hub,
+                                caller.tenant,
+                                request.task_id or request_id,
+                                runner,
+                                message_id_for(request_id),
+                            )
+                        raise
+                    if a.mail:
+                        # Mail runs no turn, and a worker is never held for an
+                        # unanswered one: the wait is bounded, as path B's is. A
+                        # cancel of the wait (``tasks/cancel``) cancels the mail
+                        # task, shielded; its message stays in its box (MAIL-3).
+                        try:
+                            settled = await hub.settle(a.record, wait_seconds)
+                        except anyio.get_cancelled_exc_class():
+                            with anyio.CancelScope(shield=True):
+                                await hub.withdraw(
+                                    a.record.tenant, caller.agent, a.record.task_id
+                                )
+                            raise
+                        return _answer(settled, via)
+                record, stopped = await _waited(hub, caller, record)
+                if stopped:
+                    return _answer(record, via)
+            if await hub.park(caller.tenant, ctx.task_id or request_id, record):
+                return forms.ask(record)
+            if parked_on is not None and told is not None:
+                answers = forms.answers_of(record, parked_on[1])
+                if answers:
+                    told(answers)
             return TaskView.of(record, via=via)
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
             record = await hub.send(
@@ -262,6 +286,97 @@ async def deliver(
                 bound=caller.bound,
             )
     return _answer(record, via)
+
+
+async def _resume(
+    hub: Hub, caller: Caller, ctx: Context, task_id: str, turn: int, runner: str
+) -> TaskRecord:
+    """A leg ``tasks/update`` re-ran (Decided 7): the parked task, with the form's
+    answer to the ask at ``turn`` accepted and its turn run.
+
+    The answer is what the task lists pending of it (``forms.answered``); with
+    nothing to answer (a ``cancel``, or a task that ended) the task is returned as
+    it is. The answer's id is ``forms.answer_id``: a leg run again finds its own
+    answer's turn and runs it as ``runner``, whose claim makes that a no-op once it
+    ran. Otherwise a task no longer waiting at ``turn`` (answered another way, or a
+    stale leg of an earlier ask) is returned as it is, and one that is has the
+    answer accepted and its turn run. A refusal because the task moved on since it
+    was read returns it as it is now; one that still holds (a value its input
+    doesn't take) is raised. Cancelled before the turn's claim, it abandons the
+    answer.
+    """
+    record = await hub.get(caller.tenant, caller.agent, task_id)
+    answers = forms.answered(ctx, record)
+    if not answers:
+        return record
+    request_id = forms.answer_id(ctx.task_id or "", turn, answers)
+    mine = turn_of(record, message_id_for(request_id))
+    if mine is not None:  # this leg, run again: its answer is in
+        return await _run_answer(hub, caller.tenant, task_id, mine, runner, request_id)
+    if record.state != TaskState.INPUT_REQUIRED or record.turn != turn:
+        return record
+    answer = SendRequest(to=record.agent, task_id=task_id, inputs=answers)
+    try:
+        a = await hub.accept(
+            caller.tenant,
+            caller.agent,
+            answer,
+            task_id=request_id,
+            scope=caller.agents,
+            bound=caller.bound,
+        )
+    except (InvalidRequest, TaskNotAcceptingInput):
+        now = await hub.get(caller.tenant, caller.agent, task_id)
+        still = now.state == TaskState.INPUT_REQUIRED and now.turn == turn
+        if still and forms.answered(ctx, now) == answers:
+            raise
+        return now
+    except anyio.get_cancelled_exc_class():
+        with anyio.CancelScope(shield=True):
+            await _abandon(
+                hub, caller.tenant, task_id, runner, message_id_for(request_id)
+            )
+        raise
+    return await _run_answer(hub, caller.tenant, task_id, a.turn, runner, request_id)
+
+
+async def _run_answer(
+    hub: Hub, tenant: str, task_id: str, turn: int, runner: str, request_id: str
+) -> TaskRecord:
+    """``run_turn`` of a resumed leg's answer. Cancelled before the claim, it
+    abandons that answer, by its message id."""
+    try:
+        return await hub.run_turn(tenant, task_id, turn, runner=runner)
+    except anyio.get_cancelled_exc_class():
+        with anyio.CancelScope(shield=True):
+            await _abandon(hub, tenant, task_id, runner, message_id_for(request_id))
+        raise
+
+
+async def _waited(
+    hub: Hub, caller: Caller, record: TaskRecord
+) -> tuple[TaskRecord, bool]:
+    """``record`` once no runner works it: another runner holds the turn (a
+    redelivery), so its end is waited for, never abandoned when cancelled: the turn
+    is that runner's. True with the task as it is when the bus closed under the
+    wait (the server stopping)."""
+    while record.state == TaskState.WORKING:
+        try:
+            record = await hub.wait(
+                caller.tenant,
+                caller.agent,
+                record.task_id,
+                after=record.version,
+                timeout=hub.settings.max_wait,
+            )
+        except WatchStopped:
+            log.warning(
+                "task %s: the bus closed under a redelivered turn's wait; "
+                "returning the task as it is",
+                record.task_id,
+            )
+            return record, True
+    return record, False
 
 
 def _answer(record: TaskRecord, via: str) -> TaskView:
@@ -290,7 +405,7 @@ async def _abandon(
 
 
 async def via_of(hub: Hub, caller: Caller, to: str) -> str:
-    """The tool a task result tells the model to answer an approval with (MCP-11).
+    """The tool a task result tells the model to answer an input with (MCP-11).
 
     In the ``agents`` mode, the tool of the selected agent ``to`` names: the one the
     model sees, even when it sent by name. Otherwise, and for an agent with no tool,
@@ -321,8 +436,9 @@ async def send_message(
     message: Annotated[
         str | None,
         Field(
-            description="The text to send. Required unless decision is given; with "
-            "a decision, the reason given to the agent."
+            description="The text to send. Required unless task_id is given. On a "
+            "task waiting on input, the reason sent with a false approval, or with no "
+            "inputs the answer to every pending input."
         ),
     ] = None,
     context_id: Annotated[
@@ -334,20 +450,14 @@ async def send_message(
     ] = None,
     task_id: Annotated[
         str | None,
-        Field(description="The task a decision answers. Only with decision."),
+        Field(description="The task waiting on input that this answers."),
     ] = None,
-    decision: Annotated[
-        Answer | None,
+    inputs: Annotated[
+        dict[str, StrictBool | StrictStr] | None,
         Field(
-            description="approve or reject a task waiting for approval, or cancel "
-            "a task."
-        ),
-    ] = None,
-    input_id: Annotated[
-        str | None,
-        Field(
-            description="Which pending input the decision answers. Needed only when "
-            "the task has more than one."
+            description="Answers to a task's pending inputs, by input_id: true or "
+            "false for an approval, an option or text for a question. Only with "
+            "task_id."
         ),
     ] = None,
     wait_seconds: Annotated[
@@ -358,55 +468,56 @@ async def send_message(
             "task that is still working. Defaults to the server's.",
         ),
     ] = None,
-) -> ToolResult:
-    """Send a message to an agent and get its message, or answer an approval it asked
-    for. The agents you can reach are in a2a://agents/_index.md. A send that takes
-    longer than the wait comes back as a task still working: read
-    a2a://tasks/<task_id>?wait=30. A state of input_required lists pending_inputs to
-    answer with another send_message carrying task_id and decision;
-    decision='cancel' with task_id cancels a task. The result ends with links to
+) -> ToolResult | types.InputRequiredResult:
+    """Send a message to an agent and get its message. The agents you can reach are
+    in a2a://agents/_index.md. A send that takes longer than the wait comes back as a
+    task still working: read a2a://tasks/<task_id>?wait=30. A state of input_required
+    lists pending_inputs: reply with task_id and inputs. The result ends with links to
     what to read next."""
-    if decision == "cancel":
-        # Wire checks, before the hub is asked. ``wait_seconds`` is ignored: a cancel
-        # answers at once.
-        if task_id is None:
-            raise ToolError(CANCEL_NEEDS_TASK)
-        if message is not None or input_id is not None or context_id is not None:
-            raise ToolError(CANCEL_ONLY)
-        with refusals():
-            caller = caller_of()
-            via = await via_of(hub, caller, to)
-            view = await cancel_task(hub, caller, to, task_id, via)
-        return hints.result(view, await hints.links(hub, caller, view))
-    request = SendRequest(
-        to=to,
-        message=message,
-        context_id=context_id,
-        task_id=task_id,
-        decision=decision,
-        input_id=input_id,
-    )
     with refusals():
         caller = caller_of()
         via = await via_of(hub, caller, to)
-        view = await deliver(
-            hub, caller, ctx, request, wait_seconds=wait_seconds, via=via
+        request = SendRequest(
+            to=to,
+            message=message,
+            context_id=context_id,
+            task_id=task_id,
+            inputs=inputs,
         )
-    return hints.result(view, await hints.links(hub, caller, view))
+        answered: list[dict[str, Answer]] = []
+        view = await deliver(
+            hub,
+            caller,
+            ctx,
+            request,
+            wait_seconds=wait_seconds,
+            via=via,
+            told=answered.append,
+        )
+    if isinstance(view, types.InputRequiredResult):
+        return view  # path A parked: fastmcp-tasks asks the form (MCP-15)
+    said = [types.TextContent(type="text", text=forms.said(a)) for a in answered]
+    return hints.result(view, [*said, *await hints.links(hub, caller, view)])
 
 
 async def cancel_task(
-    hub: Hub, caller: Caller, to: str, task_id: str, via: str
-) -> TaskView:
-    """Cancels the caller's task ``task_id`` of agent ``to`` (MCP-8): the task as it
-    was written cancelled. ``Hub.cancel``'s refusals (``Task '<id>' not found.`` for
-    a task that is not the caller's or not ``to``'s, or one already ended) pass to
-    ``refusals``."""
-    record = await hub.cancel(caller.tenant, caller.agent, task_id, agent=to)
-    return TaskView.of(record, via=via)
+    hub: Inject[Hub],
+    task_id: Annotated[
+        str,
+        Field(description="The task to cancel: a task_id a send returned."),
+    ],
+) -> ToolResult:
+    """Cancel one of your tasks."""
+    with refusals():
+        caller = caller_of()
+        # Whichever agent it is with (MCP-8): ``Hub.cancel``'s refusals, such as
+        # ``Task '<id>' not found.`` or one already ended, pass to ``refusals``.
+        record = await hub.cancel(caller.tenant, caller.agent, task_id)
+        view = TaskView.of(record)
+    return hints.result(view, await hints.links(hub, caller, view))
 
 
-TOOLS = (send_message,)
+TOOLS = (send_message, cancel_task)
 
 
 def _hub_settings(mcp: QuickMCP) -> HubSettings:
@@ -417,13 +528,16 @@ def _hub_settings(mcp: QuickMCP) -> HubSettings:
 
 def register(mcp: QuickMCP) -> None:
     """The tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
-    tasks client to poll every ``hub.poll_interval`` seconds. It returns a
+    tasks client to poll every ``hub.poll_interval`` seconds. Each returns a
     ``ToolResult``, so its output schema is given: the view's (MCP-11)."""
     poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:
         task = None
-        extra: dict[str, Any] = {}
         if tool is send_message:
             task = TaskConfig(mode="optional", poll_interval=poll)
-            extra["output_schema"] = TaskView.model_json_schema(mode="serialization")
-        mcp.tool(tool, annotations=ANNOTATIONS[tool.__name__], task=task, **extra)
+        mcp.tool(
+            tool,
+            annotations=ANNOTATIONS[tool.__name__],
+            task=task,
+            output_schema=TaskView.model_json_schema(mode="serialization"),
+        )

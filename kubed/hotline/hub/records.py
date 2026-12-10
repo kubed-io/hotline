@@ -18,7 +18,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from ..backends.base import TurnResult
-from ..config import HubSettings, MembersSettings, canonical
+from ..config import PARK_MARGIN, HubSettings, MembersSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -98,6 +98,12 @@ def pair_key(tenant: str, caller: str, agent: str) -> str:
 def answer_key(tenant: str, message_id: str) -> str:
     """The key remembering which task an answering message completed."""
     return tenant_key(tenant, f"ans:{message_id}")
+
+
+def mcp_task_key(tenant: str, mcp_task_id: str) -> str:
+    """The park index of an MCP task parked at an input (MCP-15, STA-13): the
+    Hotline task it waits on, and whose."""
+    return tenant_key(tenant, f"mcp:{mcp_task_id}")
 
 
 def caller_index_key(tenant: str, caller: str) -> str:
@@ -304,6 +310,36 @@ class TaskRecords:
         """The task the answering message ``message_id`` completed, if remembered."""
         value = await self._store.get(answer_key(tenant, message_id))
         return value if isinstance(value, str) else None
+
+    async def park(
+        self, tenant: str, mcp_task_id: str, task_id: str, caller: str
+    ) -> None:
+        """Notes that the MCP task ``mcp_task_id`` is parked on ``caller``'s task
+        ``task_id``, for ``hub.input_timeout`` + ``PARK_MARGIN``. Never cleared: a
+        later ``tasks/cancel`` of the same MCP task still finds it (STA-13). An id no
+        key can hold is not noted."""
+        if not is_key_safe(mcp_task_id):
+            return
+        parked = {"task_id": task_id, "caller": caller}
+        await self._store.update(
+            mcp_task_key(tenant, mcp_task_id),
+            lambda _old: parked,
+            create=True,
+            ttl=self._settings.input_timeout + PARK_MARGIN,
+        )
+
+    async def parked(self, tenant: str, mcp_task_id: str) -> tuple[str, str] | None:
+        """The ``(task_id, caller)`` the MCP task ``mcp_task_id`` parked on in
+        ``tenant``, if noted; None for an id no key can hold."""
+        if not is_key_safe(mcp_task_id):
+            return None
+        value = await self._store.get(mcp_task_key(tenant, mcp_task_id))
+        if not isinstance(value, dict):
+            return None
+        task_id, caller = value.get("task_id"), value.get("caller")
+        if isinstance(task_id, str) and isinstance(caller, str):
+            return task_id, caller
+        return None
 
     async def claim_pair(
         self, tenant: str, caller: str, agent: str, task_id: str

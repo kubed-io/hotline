@@ -256,10 +256,7 @@ async def test_a_forged_carried_member_reads_no_task(app) -> None:
     task_id = sent.structured_content["task_id"]
     async with over_http(app, FORGED) as client:
         with pytest.raises(ToolError):
-            await client.call_tool(
-                "send_message",
-                {"to": "ops/y", "task_id": task_id, "decision": "cancel"},
-            )
+            await client.call_tool("cancel_task", {"task_id": task_id})
         with pytest.raises(Exception):  # noqa: B017 - the resource read
             await client.read_resource(f"a2a://tasks/{task_id}")
 
@@ -278,18 +275,13 @@ async def test_a_member_reads_and_cancels_its_own_tasks(app) -> None:
         task_id = sent.structured_content["task_id"]
         read = await client.read_resource(f"a2a://tasks/{task_id}")
         assert json.loads(read[0].text)["task_id"] == task_id
-        gone = await client.call_tool(
-            "send_message", {"to": "ops/y", "task_id": task_id, "decision": "cancel"}
-        )
+        gone = await client.call_tool("cancel_task", {"task_id": task_id})
         assert gone.structured_content["state"] == "cancelled"
     async with over_http(app, creds(other)) as client:
         with pytest.raises(MCPError, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
         with pytest.raises(ToolError, match="not found"):
-            await client.call_tool(
-                "send_message",
-                {"to": "ops/y", "task_id": task_id, "decision": "cancel"},
-            )
+            await client.call_tool("cancel_task", {"task_id": task_id})
 
 
 # No token anywhere else.

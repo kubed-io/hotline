@@ -58,7 +58,11 @@ class Artifact(BaseModel):
 
 
 class PendingInput(BaseModel):
-    """Something the agent waits on the caller for. A task can carry several."""
+    """Something the agent waits on the caller for. A task can carry several (DOM-7).
+
+    ``options`` are a choice's values, empty for an approval or an open question. The
+    value an answer gives is described by ``value_schema()``, derived, never stored.
+    """
 
     model_config = STRICT
 
@@ -66,4 +70,14 @@ class PendingInput(BaseModel):
     kind: Literal["approval", "question"]
     prompt: str
     options: list[str] = Field(default_factory=list)
+    required: bool = True
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def value_schema(self) -> dict[str, Any]:
+        """The JSON Schema of this input's value: a boolean for an approval, one of
+        ``options`` for a choice, a string for an open question."""
+        if self.kind == "approval":
+            return {"type": "boolean", "title": self.prompt}
+        if self.options:
+            return {"type": "string", "enum": list(self.options), "title": self.prompt}
+        return {"type": "string", "title": self.prompt}

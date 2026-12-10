@@ -13,7 +13,10 @@ internal error.
 selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). Both
 sending modes list kubed-mcp's resource tools when it delivers them (DLV-6: a client
 with resources off), so ``a2a://`` can be read, a member's inbox included, and both
-list ``join`` and ``leave``, which a client plugin hides from its model (MCP-4). A
+list ``join`` and ``leave``, which a client plugin hides from its model (MCP-4), and
+``cancel_task`` to a client that isn't a tasks client: a tool that stands in for a
+client capability is listed only to a client without it, as DLV-6 and
+selenium-flow's ``HideApps`` list theirs. A
 call of a name the server doesn't register is looked up among the selected agents'
 tools, in every mode, and becomes ``send_message`` with ``to`` bound: a mode changes
 what is listed, never what can be called.
@@ -64,12 +67,18 @@ CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
 SEND = "send_message"
 # kubed-mcp's resource tools, listed only to a client with resources off (DLV-6).
 RESOURCE_TOOLS = ("list_resources", "read_resource")
+# Hotline's tools that stand in for MCP tasks' own ``tasks/cancel``: listed only to a
+# client that isn't a tasks client (MCP-4), and callable by name by any.
+TASK_TOOLS = ("cancel_task",)
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
 REGISTERED = frozenset(tool.__name__ for tool in TOOLS + membership.TOOLS)
 
 
 def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
-    """Every tool."""
+    """Every tool, but ``TASK_TOOLS`` for a tasks client, which cancels with
+    ``tasks/cancel``."""
+    if tasks_client:
+        return tuple(name for name in names if name not in TASK_TOOLS)
     return names
 
 
@@ -307,6 +316,8 @@ class HotlineVisibility(Middleware):
         # What kubed-mcp listed of its resource tools: a task is read through them
         # when resources are off.
         listed += [tool for tool in tools if tool.name in RESOURCE_TOOLS]
+        if not tasks_client:
+            listed += [tool for tool in tools if tool.name in TASK_TOOLS]
         # A client plugin's ``join`` and ``leave``, which it hides from its model.
         listed += [tool for tool in tools if tool.name in MEMBER_TOOLS]
         return listed

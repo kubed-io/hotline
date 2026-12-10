@@ -69,8 +69,9 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     headers = {MODE: "agents", AGENTS: "*/cluster-*,label:team=party"}
     async with over_http(app, headers, mode="legacy") as client:
         names = [tool.name for tool in agent_tools(await client.list_tools())]
-    # Newest first; the configured agents are not selected.
-    assert names == ["cluster-16", "p", "cluster-15"]
+    # Newest first; the configured agents are not selected. A client without tasks
+    # is listed cancel_task too (MCP-4).
+    assert names == ["cluster-16", "p", "cluster-15", "cancel_task"]
 
 
 async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
@@ -80,8 +81,8 @@ async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
         every = [tool.name for tool in agent_tools(await client.list_tools())]
     # R1: no selection keeps the configured agents; any item, even */*, reaches members.
-    assert none == ["assistant", "reviewer"]
-    assert every == ["assistant", "reviewer", "cluster-15"]
+    assert none == ["assistant", "reviewer", "cancel_task"]
+    assert every == ["assistant", "reviewer", "cluster-15", "cancel_task"]
 
 
 async def test_a2a_agents_is_the_selection(app) -> None:
@@ -212,9 +213,9 @@ async def test_a_selection_follows_a_new_name(app) -> None:
         await members.leave(DEFAULT_TENANT, old.member_key, old.member_token)
         await join(app, "cluster", "cluster-16")
         after = [tool.name for tool in agent_tools(await client.list_tools())]
-    assert before == ["cluster-15"]
+    assert before == ["cluster-15", "cancel_task"]
     # The left member's record lives, so it stays selected (MCP-23).
-    assert after == ["cluster-16", "cluster-15"]
+    assert after == ["cluster-16", "cluster-15", "cancel_task"]
 
 
 async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
@@ -226,8 +227,8 @@ async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
         # The exact item still names the configured agent (offline here), never
         # MCP-24's stale tool.
         text = await refusal(client, "reviewer", {"message": "hi"})
-    assert before == ["reviewer"]
-    assert after == ["reviewer", "ops__reviewer"]
+    assert before == ["reviewer", "cancel_task"]
+    assert after == ["reviewer", "ops__reviewer", "cancel_task"]
     assert text == "Agent 'reviewer' is currently offline."
 
 
@@ -239,7 +240,7 @@ async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
         names = [tool.name for tool in agent_tools(await client.list_tools())]
         listed = await client.read_resource("a2a://agents/_index.json")
         sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
-    assert names == ["euro"]
+    assert names == ["euro", "cancel_task"]
     assert [row["name"] for row in json.loads(listed[0].text)] == ["ops/euro"]
     assert sent.structured_content["agent"] == "ops/euro"
     # Path A: the worker rebuilds the selection from the carry.

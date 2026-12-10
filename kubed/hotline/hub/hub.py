@@ -24,7 +24,7 @@ import math
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 import anyio
@@ -32,6 +32,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreConflict
 
 from ..backends import (
+    Answer,
     BackendRegistry,
     Line,
     Progress,
@@ -47,11 +48,11 @@ from ..domain import (
     ContextNotFound,
     ContextRecord,
     DataPart,
-    DecisionRequired,
     Given,
     InvalidRequest,
     Message,
     Part,
+    PendingInput,
     Selection,
     SendRequest,
     TaskNotAcceptingInput,
@@ -69,6 +70,7 @@ from ..domain import (
     utc_now,
 )
 from .directory import Directory
+from .inputs import InputTimers
 from .mail import Mail
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
@@ -100,6 +102,7 @@ SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 NOT_POSTED = "the mail couldn't be posted; send again"
 SUPERSEDED = "superseded by a newer message"
+NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -145,20 +148,17 @@ def _age(timestamp: str) -> float:
     return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
 
-NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
-DECISION_NEEDS_TASK = (
-    "{decision} requires {task_id} for an input_required approval task."
-)
+NO_MESSAGE = "{send} needs a message, or {inputs} with {task_id}."
+INPUTS_NEED_TASK = "{inputs} requires {task_id}: it answers a task's pending inputs."
 NO_INPUT = (
     "Task '{task}' is {state} and takes no input. "
     "Send with {context} to start a new turn."
 )
-NOT_ONE_PENDING = (
-    "Task '{task}' has pending inputs {pending}: pass {input_id}, one of them."
+# MCP-35's refusals: a key that isn't pending, a value its input doesn't take.
+NOT_THOSE_INPUTS = (
+    "Task '{task}' has pending inputs {pending}: pass {inputs} with those keys."
 )
-ANSWER_WITH_DECISION = (
-    "Task '{task}' is waiting on input {pending}: answer it with {decision}."
-)
+BAD_INPUT_VALUE = "Input '{input}' takes {takes}."
 NO_CONTEXT = (
     "Context '{context}' not found for agent '{agent}'; "
     "omit {context_id} to start a new conversation."
@@ -175,9 +175,56 @@ def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
     )
 
 
-def _not_pending(record: TaskRecord) -> InvalidRequest:
+def _not_those(record: TaskRecord) -> InvalidRequest:
     pending = ", ".join(p.input_id for p in record.pending_inputs)
-    return InvalidRequest.worded(NOT_ONE_PENDING, task=record.task_id, pending=pending)
+    return InvalidRequest.worded(NOT_THOSE_INPUTS, task=record.task_id, pending=pending)
+
+
+def _bad_value(pending: PendingInput) -> InvalidRequest:
+    if pending.kind == "approval":
+        takes = "true or false"
+    elif pending.options:
+        takes = "one of " + ", ".join(f"'{option}'" for option in pending.options)
+    else:
+        takes = "text"
+    return InvalidRequest.worded(BAD_INPUT_VALUE, input=pending.input_id, takes=takes)
+
+
+def _fits(pending: PendingInput, value: Answer) -> bool:
+    """``value`` is one ``pending.value_schema()`` takes: a bool for an approval,
+    one of the options for a choice, non-empty text for an open question."""
+    if pending.kind == "approval":
+        return isinstance(value, bool)
+    if not isinstance(value, str):
+        return False
+    return value in pending.options if pending.options else value != ""
+
+
+def _answers(record: TaskRecord, request: SendRequest) -> dict[str, Answer]:
+    """What ``request`` answers on ``record``, a task in ``input_required``, by
+    MCP-35's rule. With ``inputs``, every key must be pending and every value must
+    fit; an input left out stays pending. Without, a reply accepts every pending
+    input: an approval is ``true``, a question the ``message``.
+
+    Raises:
+        InvalidRequest: ``NOT_THOSE_INPUTS`` or ``BAD_INPUT_VALUE``.
+    """
+    pending = {p.input_id: p for p in record.pending_inputs}
+    if request.inputs is not None:
+        if not request.inputs or any(key not in pending for key in request.inputs):
+            raise _not_those(record)
+        for key, value in request.inputs.items():
+            if not _fits(pending[key], value):
+                raise _bad_value(pending[key])
+        return dict(request.inputs)
+    text = request.message or ""
+    answers: dict[str, Answer] = {}
+    for p in record.pending_inputs:
+        value: Answer = True if p.kind == "approval" else text
+        if not _fits(p, value):
+            raise _bad_value(p)
+        answers[p.input_id] = value
+    return answers
 
 
 def _secrets_of(line: Line) -> list[str]:
@@ -227,22 +274,24 @@ def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
     )
 
 
-def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
-    """User message number ``number``'s text, and its decision's data when it is an
-    answer."""
+def _turn_input(
+    record: TaskRecord, number: int
+) -> tuple[str, dict[str, Answer] | None]:
+    """User message number ``number``'s text, and its ``inputs`` when it is an
+    answer (MCP-35)."""
     message = [m for m in record.messages if m.role == "user"][number - 1]
     text = "\n".join(p.text for p in message.parts if isinstance(p, TextPart))
-    decision = next(
+    inputs = next(
         (
-            p.data
+            p.data["inputs"]
             for p in message.parts
             if isinstance(p, DataPart)
             and isinstance(p.data, dict)
-            and "decision" in p.data
+            and isinstance(p.data.get("inputs"), dict)
         ),
         None,
     )
-    return text, decision
+    return text, inputs
 
 
 def _context_busy(context_id: str, task_id: str, state: TaskState) -> ContextBusy:
@@ -263,6 +312,7 @@ class Hub:
         bus: Bus,
         mail: Mail,
         wakes: Wakes,
+        inputs: InputTimers,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -272,6 +322,7 @@ class Hub:
         self._bus = bus
         self._mail = mail
         self._wakes = wakes
+        self._inputs = inputs
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -348,9 +399,7 @@ class Hub:
         # the sender needn't be an agent at all. A configured agent never sent mail,
         # so a send to one asks the store nothing for it.
         answers = (
-            request.task_id is None
-            and request.decision is None
-            and bool(request.message)
+            request.task_id is None and request.inputs is None and bool(request.message)
         )
         try:
             card = await self.directory.require(
@@ -372,10 +421,10 @@ class Hub:
                 return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
-        if not request.message and request.decision is None:
+        if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
-        if request.decision is not None and request.task_id is None:
-            raise InvalidRequest.worded(DECISION_NEEDS_TASK)
+        if request.inputs is not None and request.task_id is None:
+            raise InvalidRequest.worded(INPUTS_NEED_TASK)
         if queued:
             await self._turns.ready()
         if request.task_id is not None:
@@ -580,7 +629,9 @@ class Hub:
         request: SendRequest,
         message_id: str,
     ) -> Accepted:
-        """A request naming a task: the answer to one of its pending inputs."""
+        """A request naming a task: the answer to its pending inputs (MCP-35). Every
+        check is made before anything is written: a wrong key or value writes and
+        sends nothing."""
         task_id = request.task_id or ""
         record = (
             await self._records.get(tenant, task_id) if is_key_safe(task_id) else None
@@ -592,19 +643,8 @@ class Hub:
             return Accepted(record, turn)
         if record.state != TaskState.INPUT_REQUIRED:
             raise _no_input(record)
-        pending = [p.input_id for p in record.pending_inputs]
-        if request.decision is None:
-            raise DecisionRequired.worded(
-                ANSWER_WITH_DECISION, task=task_id, pending=", ".join(pending)
-            )
-        input_id = request.input_id
-        if input_id is None and len(pending) == 1:
-            input_id = pending[0]
-        if input_id is None or input_id not in pending:
-            raise _not_pending(record)
-        parts: list[Part] = [
-            DataPart(data={"input_id": input_id, "decision": request.decision})
-        ]
+        inputs = _answers(record, request)
+        parts: list[Part] = [DataPart(data={"inputs": inputs})]
         if request.message:
             parts.append(TextPart(text=request.message))
         answer = Message(
@@ -616,7 +656,7 @@ class Hub:
                 return None  # the same answer, redelivered, got here first
             if old.state != TaskState.INPUT_REQUIRED:
                 return None
-            if input_id not in {p.input_id for p in old.pending_inputs}:
+            if not set(inputs) <= {p.input_id for p in old.pending_inputs}:
                 return None  # answered, or replaced, since it was read
             return old.model_copy(
                 update={
@@ -631,7 +671,7 @@ class Hub:
             raise TaskNotFound(f"Task '{task_id}' not found.")
         turn = turn_of(updated, message_id)
         if turn is None and updated.state == TaskState.INPUT_REQUIRED:
-            raise _not_pending(updated)
+            raise _not_those(updated)
         if turn is None:
             raise _no_input(updated)
         return Accepted(updated, turn)
@@ -1049,14 +1089,10 @@ class Hub:
         try:
             line = await self._line(marked.agent)
             secrets = _secrets_of(line)
-            text, decision = _turn_input(marked, number)
-            if decision is not None:
+            text, inputs = _turn_input(marked, number)
+            if inputs is not None:
                 result = await line.answer(
-                    marked,
-                    decision["input_id"],
-                    decision["decision"] == "approve",
-                    text or None,
-                    progress=report,
+                    marked, inputs, text or None, progress=report
                 )
             else:
                 result = await line.send(marked, text, progress=report)
@@ -1099,6 +1135,10 @@ class Hub:
             else redact(result.status_message, secrets)
         )
 
+        if result.state == TaskState.INPUT_REQUIRED:
+            # Armed before the write, so a crash after it still ends the wait (STA-16).
+            await self._arm_input(record.tenant, task_id, number)
+
         def apply(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
                 return _released(old, runner)  # a cancel won
@@ -1130,6 +1170,50 @@ class Hub:
                     secrets,
                 )
         return applied
+
+    async def _arm_input(self, tenant: str, task_id: str, turn: int) -> None:
+        """Arms the input timeout of ``turn``'s wait, best effort (STA-16): a failure
+        is one warning naming its type, and the turn's result is written all the
+        same."""
+        when = datetime.now(UTC) + timedelta(seconds=self.settings.input_timeout)
+        try:
+            await self._inputs.schedule(tenant, task_id, turn, when)
+        except Exception as exc:  # noqa: BLE001 - the timeout is best effort (STA-16)
+            log.warning(
+                "task %s: its input timeout wasn't armed (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def input_lapsed(
+        self, tenant: str, task_id: str, turn: int
+    ) -> TaskRecord | None:
+        """``input:<task_id>:<turn>`` fired (STA-16): a task still ``input_required``
+        at ``turn`` waited ``hub.input_timeout`` unanswered. It is failed with
+        ``NO_INPUT_ANSWER`` and no pending inputs, by compare-and-set, and then its
+        backend is told to cancel, best effort; the backend is sent no rejection. A
+        task that moved on (answered, ended, or at a later turn) or is missing is
+        left as it is. Returns the task as written, or None when nothing was."""
+        wrote = False
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = old.state == TaskState.INPUT_REQUIRED and old.turn == turn
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.FAILED,
+                    "status_message": NO_INPUT_ANSWER,
+                    "pending_inputs": [],
+                }
+            )
+
+        stored = await self._records.update(tenant, task_id, fail)
+        if not (wrote and stored is not None):
+            return None
+        await self._cancel_backend(stored, "its backend's cancel failed")
+        return stored
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
@@ -1413,12 +1497,71 @@ class Hub:
             TaskNotFound: as ``get``.
             TaskNotCancelable: it is already terminal.
         """
+        return await self._cancel(tenant, caller, task_id, agent, dismiss=False)
+
+    async def cancel_parked(self, tenant: str, mcp_task_id: str) -> TaskRecord | None:
+        """``tasks/cancel`` of an MCP task path A parked at an input (MCP-17,
+        STA-13), heard through ``TaskCancels``: the park index names the task, and
+        it is acted on as the caller the index recorded.
+
+        A task still waiting on its input is only dismissed: it stays
+        ``input_required`` with its pending inputs. ``tasks/cancel`` says no why, and
+        a headless client cancels a task that asks (Dr K, 2026-12-10); an answer,
+        ``cancel_task`` or ``hub.input_timeout`` ends it. A task that moved on since
+        it parked (answered another way, and working) is cancelled as ``cancel``
+        does. An MCP task with no index in ``tenant`` (another tenant's, or never
+        parked) changes nothing, and nor does an ended or missing task.
+
+        Returns the task cancelled, or None when nothing was.
+        """
+        found = await self._records.parked(tenant, mcp_task_id)
+        if found is None:
+            return None
+        task_id, caller = found
+        try:
+            record = await self._cancel(tenant, caller, task_id, None, dismiss=True)
+        except (TaskNotCancelable, TaskNotFound):
+            return None
+        return record if record.state == TaskState.CANCELLED else None
+
+    async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
+        """A path A wait on mail, cancelled (MCP-17, MAIL-3): the mail task is
+        cancelled as ``cancel`` does, unless the hub is stopping (a stop ends the
+        wait, not the mail). Its message stays in its box. Never raises: a task
+        already ended or missing is left, and any other failure is one warning naming
+        its type."""
+        if self._stopping:
+            return
+        try:
+            await self.cancel(tenant, caller, task_id)
+        except (TaskNotCancelable, TaskNotFound):
+            return
+        except Exception as exc:  # noqa: BLE001 - the caller's cancellation goes on
+            log.warning(
+                "task %s: a cancelled wait's mail wasn't cancelled (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def _cancel(
+        self,
+        tenant: str,
+        caller: str,
+        task_id: str,
+        agent: str | None,
+        *,
+        dismiss: bool,
+    ) -> TaskRecord:
+        """``cancel``'s compare-and-set and its runner's reach. With ``dismiss``, a
+        task in ``input_required`` is left as it is, and returned as it is."""
         await self.get(tenant, caller, task_id, agent=agent)
         wrote = False
 
         def cancel(old: TaskRecord) -> TaskRecord | None:
             nonlocal wrote
-            wrote = old.state not in TERMINAL_STATES
+            wrote = old.state not in TERMINAL_STATES and not (
+                dismiss and old.state == TaskState.INPUT_REQUIRED
+            )
             if not wrote:
                 return None
             # The runner_key stays: the runner clears its own.
@@ -1435,6 +1578,8 @@ class Hub:
             await self._records.update(tenant, task_id, cancel),
         )
         if not wrote:
+            if record.state not in TERMINAL_STATES:
+                return record  # dismissed: it still waits on its input
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
         await self._reach_runner(record)
         return record
@@ -1467,6 +1612,24 @@ class Hub:
 
         stored = await self._records.update(tenant, task_id, end)
         return stored if wrote else None
+
+    async def park(self, tenant: str, mcp_task_id: str, record: TaskRecord) -> bool:
+        """Whether path A parks its MCP task ``mcp_task_id`` on ``record`` (MCP-15):
+        only a task in ``input_required`` with pending inputs. When it does, the
+        park index notes it (``TaskRecords.park``), so ``tasks/cancel`` of that MCP
+        task reaches the hub. The index is best effort: a store that fails to note it
+        is one warning naming its type, and the task parks all the same."""
+        if record.state != TaskState.INPUT_REQUIRED or not record.pending_inputs:
+            return False
+        try:
+            await self._records.park(tenant, mcp_task_id, record.task_id, record.caller)
+        except Exception as exc:  # noqa: BLE001 - the index is best effort
+            log.warning(
+                "task %s: its park wasn't noted (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
+        return True
 
     async def _reach_runner(self, record: TaskRecord) -> None:
         """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a

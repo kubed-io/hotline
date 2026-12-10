@@ -282,8 +282,9 @@ async def test_the_sdk_answers_an_approval(http, hub, docket, scripted) -> None:
         for p in asked.status.message.parts
         if p.WhichOneof("content") == "data"
     ]
-    decision: dict[str, Any] = {"decision": "approve", "inputId": data["inputId"]}
-    answer = user(Part(data=data_of(decision)), task_id=asked.id)
+    assert data["valueSchema"] == {"type": "boolean", "title": "May I?"}
+    answers: dict[str, Any] = {"inputs": {data["inputId"]: True}}
+    answer = user(Part(data=data_of(answers)), task_id=asked.id)
 
     done = task_in(await send(client, answer))
     assert done.id == asked.id
