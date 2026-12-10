@@ -36,6 +36,12 @@ MAX_LABEL_VALUE = 256
 MAX_TITLE = 200
 MAX_MEMBER_ID = 200
 NAME_MAX = 64
+# MBR-24: a label never holds the registering session's id.
+SESSION_LABEL = "a label value is never the session id"
+# The membership tools, listed beside the agent tools in the ``agents`` mode (MCP-4):
+# no agent or member takes either name, or its tool would be shadowed (MAIL-15).
+MEMBER_TOOLS = ("join", "leave")
+TOOL_NAME = "that name belongs to a Hotline tool"
 
 
 def slug_of(text: str) -> str:
@@ -204,6 +210,12 @@ class Registration(BaseModel):
             raise ValueError("name is for a join; a registering session takes alias")
         if not self.member_id.startswith(f"{self.harness}:"):
             raise ValueError("member_id starts with the harness and a colon")
+        # The session id is the session's credential, and labels are public (MBR-18):
+        # a label that holds it, in any case, would publish it (MBR-24). The whole
+        # ``member_id`` holds it too.
+        session = self.member_id.partition(":")[2].casefold()
+        if session and any(session in v.casefold() for v in self.labels.values()):
+            raise ValueError(SESSION_LABEL)
         return self
 
 

@@ -83,13 +83,16 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
     seen = Seen()
     gateway = {**GATEWAY, **(OFF if path == "B" else {})}
     # With tasks off, cancel_task stands in for tasks/cancel (MCP-4).
-    tools = ["send_message"] if path == "A" else ["send_message", "cancel_task"]
+    tools = ["send_message", "join", "leave"]
+    if path == "B":
+        tools = ["send_message", "cancel_task", "join", "leave"]
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
         joined = await join(served, "ops", "helper")
         # The caller finds the member in the directory its instructions name, reads
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
             assert DIRECTORY in seen.told(alice)
+            # ``join`` and ``leave`` are a client plugin's, which hides them.
             assert await seen.tools(alice) == tools
             directory = await seen.read(alice, DIRECTORY)
             [row] = [
@@ -181,6 +184,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
                 "uri": None,
                 "remaining": 0,
                 "inbox": INBOX,
+                "next": CURSOR,  # read by headers, the cursor's next is itself
             }
             assert await seen.json(helper, INBOX_ROWS) == []
 

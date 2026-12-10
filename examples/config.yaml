@@ -22,6 +22,7 @@ members:
   ttl: 300               # seconds a member's presence lasts after its last heartbeat
   join_ttl: 3600         # seconds a joined member's first presence lasts
   answer_timeout: 3600   # seconds a mail task waits for an answer (< hub.task_ttl)
+  record_ttl: 604800     # seconds a member's record lives after its last write
   message_ttl: 43200     # seconds a message waits in the inbox, whatever its task did
   namespaces:
   - name: ops

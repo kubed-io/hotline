@@ -43,6 +43,8 @@ from .errors import (
 )
 from .ids import new_id, utc_now
 from .members import (
+    MEMBER_TOOLS,
+    TOOL_NAME,
     Acked,
     AckRequest,
     Heartbeat,
@@ -94,7 +96,9 @@ __all__ = [
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
     "MCP_WORDS",
+    "MEMBER_TOOLS",
     "TERMINAL_STATES",
+    "TOOL_NAME",
     "AckRequest",
     "Acked",
     "AgentCapabilities",

@@ -54,6 +54,7 @@ from ..domain import (
     WatchStopped,
 )
 from ..hub.mail import MESSAGE_ID
+from ..hub.members import GRANT
 from ..hub.records import SETTLED
 from ..views import TaskView
 from . import hints
@@ -113,7 +114,52 @@ NEXT_DESCRIPTION = (
     "at once and takes no ?wait=."
 )
 # The inbox's folder by the address that reads: ``a2a://inbox`` itself is a miss.
-INBOX_INDEX = "a2a://inbox/_index.md"
+INBOX = "a2a://inbox"
+INBOX_INDEX = f"{INBOX}/_index.md"
+# The cursor, read by the member's headers: its own next address.
+NEXT = f"{INBOX}/_next"
+
+
+# The loggers whose records can quote a read's URI (MCP-36): FastMCP's DEBUG line of
+# each read and each call's arguments, its ``Error reading resource '<uri>'``, a
+# provider's failed lookup, kubed-mcp's library reads, and ``answered``'s traceback.
+# A read that fails before its take leaves its grant live, so the grant is masked
+# wherever it shows. A filter sees only its own logger's records, so each is named as
+# its module logs, never by its module path: kubed-mcp's ``_libraries`` logs on
+# ``kubed.mcp.resources``.
+GRANT_LOGGERS = (
+    "fastmcp.server.server",
+    "fastmcp.server.mixins.mcp_operations",
+    "fastmcp.server.providers.aggregate",
+    "kubed.mcp.resources",
+    log.name,
+)
+MASKED_GRANT = "nxt_***"
+
+
+def _masked(text: str) -> str:
+    return GRANT.sub(MASKED_GRANT, text)
+
+
+def mask_grants(record: logging.LogRecord) -> bool:
+    """A log filter: every grant in a record's message and traceback written
+    ``nxt_***``. It never drops a record. A traceback that masking changed is kept as
+    text only, so no handler renders the exception again."""
+    try:
+        message = record.getMessage()
+    except Exception:  # noqa: BLE001 - a broken record is the handler's to report
+        return True
+    masked = _masked(message)
+    if masked != message:
+        record.msg, record.args = masked, None
+    if record.exc_info or record.exc_text:
+        text = record.exc_text or logging.Formatter().formatException(
+            record.exc_info  # type: ignore[arg-type]
+        )
+        masked = _masked(text)
+        if masked != text:
+            record.exc_text, record.exc_info = masked, None
+    return True
 
 
 class HookFailed(Exception):
@@ -202,6 +248,23 @@ def parsed(message: dict[str, Any]) -> dict[str, Any] | None:
         )
         return None
     return found.model_dump(mode="json", by_alias=True)
+
+
+def cursor(
+    given: dict[str, Any] | None, remaining: int, following: str
+) -> dict[str, Any]:
+    """A ``_next`` answer (MCP-32): the message given, its address, how many more,
+    the folder, and ``next``, the address to read after it (MCP-36). kubed-mcp writes
+    each address in the request's prefix."""
+    # An entry that is no message is a miss: the next read acks it.
+    message = None if given is None else wired(given)
+    return {
+        "message": message,
+        "uri": None if message is None else f"{INBOX}/{message['id']}",
+        "remaining": remaining,
+        "inbox": INBOX_INDEX,
+        "next": following,
+    }
 
 
 def wired(message: dict[str, Any]) -> dict[str, Any]:
@@ -384,6 +447,10 @@ class A2ALibrary(Library):
         mime_type=JSON,
     )
     async def message(self, caller: Any, message_id: str) -> dict[str, Any]:
+        if GRANT.fullmatch(message_id):
+            # A one-use read address, not a message (MCP-36): ids never collide.
+            return await self._granted(message_id)
+
         async def read() -> dict[str, Any]:
             # An id no box can hold names no message: the member isn't asked.
             if not MESSAGE_ID.fullmatch(message_id):
@@ -412,13 +479,21 @@ class A2ALibrary(Library):
             hub, mail = await self._hub(), await self._mail()
             who, key = await inbox_key(hub, mail)
             given, remaining = await mail.next(who.tenant, key)
-            # An entry that is no message is a miss: the next read acks it.
-            message = None if given is None else wired(given)
-            return {
-                "message": message,
-                "uri": None if message is None else f"a2a://inbox/{message['id']}",
-                "remaining": remaining,
-                "inbox": INBOX_INDEX,
-            }
+            return cursor(given, remaining, NEXT)
+
+        return await answered(read())
+
+    async def _granted(self, grant: str) -> dict[str, Any]:
+        """A read by a one-use address (MCP-36): the grant is the proof, and the read
+        spends it before anything else. Then ``_next``'s read of the member's box,
+        whose ``next`` is the following address. A malformed, spent, stale or other
+        tenant's grant, or a member that has left, is the plain miss."""
+
+        async def read() -> dict[str, Any]:
+            hub, mail = await self._hub(), await self._mail()
+            who = await scoped(hub)
+            key, following = await mail.redeem(who.tenant, grant)
+            given, remaining = await mail.next(who.tenant, key)
+            return cursor(given, remaining, f"{INBOX}/{following}")
 
         return await answered(read())

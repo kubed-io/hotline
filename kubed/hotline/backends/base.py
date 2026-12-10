@@ -52,6 +52,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from ..domain import (
+    MEMBER_TOOLS,
     AgentCapabilities,
     AgentSkill,
     Artifact,
@@ -297,6 +298,17 @@ class AgentEntry(BaseModel):
             return data  # the field's own check names it
         return {**kept, "settings": {**given, **settings}}
 
+    @field_validator("name")
+    @classmethod
+    def _no_member_tools_name(cls, name: str) -> str:
+        """``join`` and ``leave`` are listed beside the agent tools (MCP-4): an agent
+        of either name could never be called by its tool (CFG-9)."""
+        if name in MEMBER_TOOLS:
+            raise ValueError(
+                "an agent is never named join or leave: those are Hotline's tools"
+            )
+        return name
+
     @field_validator("accepts")
     @classmethod
     def _accepts_is_a_selection(cls, accepts: str | None) -> str | None:
@@ -379,7 +391,8 @@ class Backend(ABC, Generic[A]):
 
     A failure the agent or the network caused is a ``TurnResult`` in ``failed`` with
     a ``status_message``, never an exception. The hub removes URL userinfo and the
-    entry's secrets from every ``status_message`` before it is stored (BCK-15).
+    entry's secrets from every ``status_message``, message, pending input and
+    artifact before it is stored (BCK-15).
     """
 
     kind: ClassVar[str]

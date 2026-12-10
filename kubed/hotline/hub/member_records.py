@@ -5,8 +5,11 @@ TTL.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from kubed.mcp.store import Store
@@ -36,6 +39,13 @@ def member_id_key(tenant: str, member_id: str) -> str:
     return tenant_key(tenant, f"mid:{member_id}")
 
 
+def grant_key(tenant: str, grant: str) -> str:
+    """A one-use read address's entry (MCP-36), by the grant's SHA-256: the grant
+    itself is never stored."""
+    digest = hashlib.sha256(grant.encode()).hexdigest()
+    return tenant_key(tenant, "grant:" + digest)
+
+
 def member_index_key(tenant: str) -> str:
     """The tenant's roster."""
     return tenant_key(tenant, "idx:members")
@@ -60,6 +70,15 @@ def next_reader(key: str) -> str:
     """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, the
     hooks' and the member routes' reader, so a ``_next`` read acks only what it gave."""
     return f"{key}:next"
+
+
+def _age(at: Any, now: datetime) -> float:
+    """Seconds since a presence's ``at``; one that doesn't parse is as old as can be,
+    so a renewal writes it over."""
+    try:
+        return (now - datetime.fromisoformat(at)).total_seconds()
+    except (TypeError, ValueError):
+        return math.inf
 
 
 def _ours(tenant: str, value: Any) -> MemberRecord | None:
@@ -91,8 +110,7 @@ class MemberRecords:
 
     @property
     def _record_ttl(self) -> int:
-        s = self._settings
-        return max(s.ttl, s.join_ttl) + s.message_ttl
+        return self._settings.record_ttl
 
     async def get(self, tenant: str, key: str) -> MemberRecord | None:
         value = await self._store.get(member_key_of(tenant, key))
@@ -284,7 +302,7 @@ class MemberRecords:
 
     async def claim_open(self, tenant: str, namespace: str, name: str, key: str) -> str:
         """An open name's box: the claim for ``key`` with no record, living
-        ``message_ttl``. Written only while there is no claim; returns the holder
+        ``mail_ttl``. Written only while there is no claim; returns the holder
         (``key`` when written), so two racing callers agree on one."""
         seen: list[str] = []
 
@@ -297,14 +315,14 @@ class MemberRecords:
             name_key(tenant, namespace, name),
             write,
             create=True,
-            ttl=self._settings.message_ttl,
+            ttl=self._settings.mail_ttl,
         )
         return seen[0]
 
     async def touch_open(
         self, tenant: str, namespace: str, name: str, key: str
     ) -> bool:
-        """Gives the claim ``message_ttl`` more, while it names ``key``, and only
+        """Gives the claim ``mail_ttl`` more, while it names ``key``, and only
         while no record carries ``key``: a member's claim keeps its own TTL. False
         when the claim names another key or is gone."""
         claim = name_key(tenant, namespace, name)
@@ -317,11 +335,11 @@ class MemberRecords:
             held.append(stored["key"] == key)
             return {"key": key} if held[0] else Store.KEEP
 
-        await self._store.update(claim, write, ttl=self._settings.message_ttl)
+        await self._store.update(claim, write, ttl=self._settings.mail_ttl)
         if not (held and held[0]):
             return False
         # A join may adopt the key between the check and the write: the claim then
-        # has message_ttl for a moment, until this renews it.
+        # has mail_ttl for a moment, until this renews it.
         if await self.get(tenant, key) is not None:
             await self._renew(claim, key)
         return True
@@ -330,7 +348,7 @@ class MemberRecords:
         self, tenant: str, namespace: str, name: str, key: str
     ) -> None:
         """Puts a claim an adopting join or registration wrote back to an open
-        name's box (record-less, ``message_ttl``), after that adoption failed.
+        name's box (record-less, ``mail_ttl``), after that adoption failed.
         Only while the claim still names ``key`` and no record carries it."""
         await self.touch_open(tenant, namespace, name, key)
 
@@ -380,6 +398,62 @@ class MemberRecords:
 
         await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
         return bool(wrote and wrote[0])
+
+    async def renew_presence(
+        self, tenant: str, key: str, token_hash: str, ttl: int, every: int
+    ) -> bool:
+        """A proof's renewal (MBR-26): writes the presence for ``token_hash`` only
+        when there is none (it lapsed), or when ``token_hash`` holds it and its
+        ``at`` is ``every`` seconds old or more. A presence another hash holds is a
+        newer join's, and left alone. A compare-and-set, so racing proofs write it
+        once. True when it wrote."""
+        wrote: list[bool] = []
+        now = datetime.now(UTC)
+
+        def write(stored: Any) -> Any:
+            wrote.clear()
+            wrote.append(
+                stored is None
+                or (
+                    stored.get("token_hash") == token_hash
+                    and _age(stored.get("at"), now) >= every
+                )
+            )
+            if not wrote[0]:
+                return Store.KEEP
+            return {"at": utc_now(), "token_hash": token_hash}
+
+        await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
+        return bool(wrote and wrote[0])
+
+    async def put_grant(
+        self, tenant: str, grant: str, member_key: str, token_hash: str
+    ) -> None:
+        """Stores a read address's grant, by its hash, for the member and the token
+        it was given to, living ``join_ttl`` (MCP-36): a client joins again long
+        before, so an unread grant never waits a week."""
+        entry = {"member_key": member_key, "token_hash": token_hash}
+        await self._store.update(
+            grant_key(tenant, grant),
+            lambda _old: entry,
+            create=True,
+            ttl=self._settings.join_ttl,
+        )
+
+    async def take_grant(self, tenant: str, grant: str) -> dict[str, Any] | None:
+        """Deletes the grant's entry and returns it, or None when there is none: a
+        compare-and-delete, so of two takes of one grant only one gets it."""
+        taken: list[dict[str, Any]] = []
+
+        def take(stored: Any) -> Any:
+            taken.clear()
+            if stored is None:
+                return Store.KEEP
+            taken.append(stored)
+            return Store.DELETE
+
+        await self._store.update(grant_key(tenant, grant), take, create=True)
+        return taken[0] if taken else None
 
     async def drop_presence(
         self, tenant: str, key: str, token_hash: str, *, stale: str | None = None
@@ -439,7 +513,7 @@ class MemberRecords:
         """A compare-and-set on a box's wake, the only way one is written. ``change``
         gets the stored record (None when there is none) and returns the new one, or
         None to keep what is stored. It may run more than once. Returns what is
-        stored after. A write lives ``message_ttl`` from now and puts the box first
+        stored after. A write lives ``mail_ttl`` from now and puts the box first
         in ``idx:wakes``."""
         seen: list[WakeRecord | None] = []
         wrote: list[bool] = []
@@ -457,7 +531,7 @@ class MemberRecords:
             return new.model_dump(mode="json")
 
         await self._store.update(
-            wake_key(tenant, key), write, create=True, ttl=self._settings.message_ttl
+            wake_key(tenant, key), write, create=True, ttl=self._settings.mail_ttl
         )
         if wrote and wrote[0]:
             await self._index_wake(tenant, key)
@@ -481,7 +555,7 @@ class MemberRecords:
             wake_index_key(tenant),
             write,
             create=True,
-            ttl=self._settings.message_ttl,
+            ttl=self._settings.mail_ttl,
         )
 
     async def wake_listing(self, tenant: str) -> list[str]:

@@ -226,10 +226,19 @@ class MembersSettings(BaseModel):
         env="MEMBERS_ANSWER_TIMEOUT",
         arg="--members-answer-timeout",
     )
-    message_ttl: int = Item(
-        43200,
+    record_ttl: int = Item(
+        604800,
         gt=0,
-        doc="Seconds a message waits in a member's inbox, whatever became of its task.",
+        doc="Seconds a member's record lives after its last write: an idle open chat "
+        "stays addressable this long.",
+        env="MEMBERS_RECORD_TTL",
+        arg="--members-record-ttl",
+    )
+    message_ttl: int | None = Item(
+        None,
+        gt=0,
+        doc="Seconds a message waits in a member's inbox, whatever became of its task; "
+        "unset, record_ttl.",
         env="MEMBERS_MESSAGE_TTL",
         arg="--members-message-ttl",
     )
@@ -241,6 +250,18 @@ class MembersSettings(BaseModel):
     )
 
     @model_validator(mode="after")
+    def _a_record_outlives_its_presence(self) -> MembersSettings:
+        if self.record_ttl < max(self.ttl, self.join_ttl):
+            raise ValueError("record_ttl must be at least ttl and join_ttl")
+        return self
+
+    @model_validator(mode="after")
+    def _mail_never_outlives_the_record(self) -> MembersSettings:
+        if self.message_ttl is not None and self.message_ttl > self.record_ttl:
+            raise ValueError("message_ttl must be at most record_ttl")
+        return self
+
+    @model_validator(mode="after")
     def _namespace_names_are_unique(self) -> MembersSettings:
         seen: set[str] = set()
         for entry in self.namespaces:
@@ -248,6 +269,12 @@ class MembersSettings(BaseModel):
                 raise ValueError(f"two namespaces are named {entry.name}")
             seen.add(entry.name)
         return self
+
+    @property
+    def mail_ttl(self) -> int:
+        """Seconds a box, its wake and an open name's claim live: ``message_ttl``,
+        else ``record_ttl``."""
+        return self.record_ttl if self.message_ttl is None else self.message_ttl
 
     def wake_for(self, namespace: str) -> WakeSettings:
         """The listed entry's wake settings, else the defaults."""

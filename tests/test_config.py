@@ -27,6 +27,7 @@ from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
+    MembersSettings,
     address,
     canonical,
     display,
@@ -162,6 +163,17 @@ def test_a_title_given_is_kept() -> None:
 @pytest.mark.parametrize("name", ["Assistant", "-a", "a-", "a_b", "x" * 65, ""])
 def test_a_name_off_the_slug_rule_fails(name: str) -> None:
     with pytest.raises(ValueError, match=r"agents\[0\]\.name"):
+        agents({**AGENT, "name": name})
+
+
+@pytest.mark.parametrize("name", ["join", "leave"])
+def test_an_agent_named_as_a_member_tool_fails(name: str) -> None:
+    """``join`` and ``leave`` are listed beside the agent tools (MCP-4), so an agent
+    of either name could never be called by its tool."""
+    with pytest.raises(
+        ValueError,
+        match="an agent is never named join or leave: those are Hotline's tools",
+    ):
         agents({**AGENT, "name": name})
 
 
@@ -793,3 +805,24 @@ def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
     config = load(["--config-file", str(EXAMPLE)])
     listed = [a for a in config.agents if a.tenants]
     assert len(listed) == 1 and listed[0].tenants
+
+
+def test_record_ttl_defaults_to_a_week() -> None:
+    assert MembersSettings().record_ttl == 604800
+
+
+def test_mail_follows_the_record_unless_set() -> None:
+    assert MembersSettings(record_ttl=86400).mail_ttl == 86400
+    assert MembersSettings(record_ttl=86400, message_ttl=3600).mail_ttl == 3600
+
+
+def test_a_record_outlives_its_presence() -> None:
+    with pytest.raises(
+        ValidationError, match="record_ttl must be at least ttl and join_ttl"
+    ):
+        MembersSettings(record_ttl=600, join_ttl=3600)
+
+
+def test_mail_never_outlives_the_record() -> None:
+    with pytest.raises(ValidationError, match="message_ttl must be at most record_ttl"):
+        MembersSettings(record_ttl=3600, message_ttl=7200)

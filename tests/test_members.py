@@ -284,7 +284,7 @@ async def test_a_configured_agents_name_is_taken(service) -> None:
 
 
 async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 60})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 62, "message_ttl": 60})
     service = await app.resolve(Members)
     got = await service.register(DEFAULT_TENANT, join())
     await service.heartbeat(
@@ -315,7 +315,7 @@ async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
 async def test_heartbeat_on_an_expired_record_is_not_found(
     state, members: MemberRecords
 ) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     got = await service.register(DEFAULT_TENANT, join())
@@ -410,7 +410,7 @@ async def test_leave(service, members) -> None:
 
 
 async def test_roster_is_newest_first_and_skips_expired_records(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     old = await service.register(DEFAULT_TENANT, join("old"))
     async with asyncio.timeout(ENDS):
@@ -732,6 +732,81 @@ async def test_a_join_inside_a_leave_keeps_its_presence(
     assert await holder(store, new.member_key) == hash_token(new.member_token)
 
 
+async def consistent(
+    service: Members, members: MemberRecords, key: str, grant: str
+) -> bool:
+    """The member ended one way or the other, with nothing stray: online, its
+    presence its record's token's and the join's grant good; or left, with no
+    presence and the grant a miss. True when online."""
+    record = await members.get(DEFAULT_TENANT, key)
+    assert record is not None
+    holding = await members.presence_holder(DEFAULT_TENANT, key)
+    if record.left:
+        assert holding is None
+        with pytest.raises(MemberNotFound):
+            await service.redeem(DEFAULT_TENANT, grant)
+        return False
+    assert holding == record.token_hash
+    assert (await service.redeem(DEFAULT_TENANT, grant)).member_key == key
+    return True
+
+
+async def joined_again(service: Members, member_id: str) -> tuple[Joined, str]:
+    """A join by ``member_id`` as the MCP ``join`` makes it: the registration, then
+    the first read address's grant for its token."""
+    got = await service.register(DEFAULT_TENANT, session(member_id))
+    grant = await service.grant(
+        DEFAULT_TENANT, got.member_key, hash_token(got.member_token)
+    )
+    return got, grant
+
+
+async def test_a_leave_between_a_joins_write_and_its_presence_leaves_none(
+    service, members
+) -> None:
+    """``leave`` by ``member_id`` reads the newest record, so it can land after a
+    join's write and before that join's presence (MBR-25): the member is left, and
+    the join's presence must not outlive it."""
+    first = await service.register(DEFAULT_TENANT, session())
+    around(
+        members,
+        "set_presence",
+        lambda: service.leave_member(DEFAULT_TENANT, "claude:s1"),
+    )
+    got, grant = await joined_again(service, "claude:s1")
+    assert got.member_key == first.member_key
+    assert not await consistent(service, members, first.member_key, grant)
+
+
+@pytest.mark.usefixtures("racy")
+@pytest.mark.parametrize(
+    ("join_waits", "leave_waits"),
+    [(0, n) for n in range(0, 48, 4)] + [(n, 0) for n in range(4, 24, 4)],
+)
+async def test_a_leave_racing_a_join_of_one_member_id_ends_consistent(
+    service, members, join_waits: int, leave_waits: int
+) -> None:
+    """Review Focus 3's other side: a ``leave`` and a ``join`` by one ``member_id``
+    at once, at many interleavings. Either may win; either way nothing is left
+    behind."""
+    first = await service.register(DEFAULT_TENANT, session())
+
+    async def after(waits: int, call: Any) -> Any:
+        for _ in range(waits):
+            await asyncio.sleep(0)
+        return await call()
+
+    async with asyncio.timeout(ENDS):
+        (got, grant), _ = await asyncio.gather(
+            after(join_waits, lambda: joined_again(service, "claude:s1")),
+            after(
+                leave_waits, lambda: service.leave_member(DEFAULT_TENANT, "claude:s1")
+            ),
+        )
+    assert got.member_key == first.member_key
+    await consistent(service, members, first.member_key, grant)
+
+
 async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(
     service, members
 ) -> None:
@@ -984,7 +1059,7 @@ async def test_an_explicit_configured_alias_is_refused_before_any_write(
 
 
 async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     dead = await service.register(DEFAULT_TENANT, join("dead"))
@@ -1190,6 +1265,18 @@ async def test_a_register_inside_its_sessions_bind_registers_beside_it(
     )
 
 
+async def test_a_renewal_that_a_leave_overtook_leaves_no_presence(
+    service: Members, members
+) -> None:
+    """A proof read the record, then a leave landed before its renewal: the
+    renewal's write is taken back, so a left member never shows online (MBR-26)."""
+    reg = await service.register(DEFAULT_TENANT, session("claude:in", title="Work"))
+    record = await members.get(DEFAULT_TENANT, reg.member_key)
+    await service.leave(DEFAULT_TENANT, reg.member_key, reg.member_token)
+    await service.renew(record)
+    assert await members.present(DEFAULT_TENANT, [reg.member_key]) == [False]
+
+
 @pytest.mark.parametrize("key", ["a b", "\x00", "k" * 5000, "mbr_" + "a" * 31])
 async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
     with pytest.raises(MemberNotFound) as lost:
@@ -1260,6 +1347,14 @@ async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> No
         await default.box_for(DEFAULT_TENANT, "default", "reviewer") is None
     )  # disabled too
     assert await default.find(DEFAULT_TENANT, "default", "assistant") is None
+
+
+@pytest.mark.parametrize("name", ["join", "leave"])
+async def test_open_box_is_none_for_a_member_tools_name(state, name: str) -> None:
+    """Nobody can join as ``join`` or ``leave`` (MAIL-15), so no box waits for it."""
+    service = await state(members=OPEN).resolve(Members)
+    assert await service.box_for(DEFAULT_TENANT, "ops", name) is None
+    assert not await service.would_box(DEFAULT_TENANT, "ops", name)
 
 
 async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:

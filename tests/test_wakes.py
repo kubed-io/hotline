@@ -631,8 +631,9 @@ async def test_reading_next_until_null_clears_the_wake(
     app, hub, docket, wakes, service, inbox, members: MemberRecords, heard
 ) -> None:
     """MCP-32, MAIL-8: a member woken for its mail reads a2a://inbox/_next until its
-    message is null. The null read acknowledges the last message, so the box is
-    empty, the wake is cleared, and the leave after it sends no second wake."""
+    message is null. Its first read proves it here and renews its presence (MBR-26),
+    which clears the wake; the null read acknowledges the last message, so the box
+    is empty and the leave after it sends no second wake."""
     import json
 
     from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
@@ -654,8 +655,8 @@ async def test_reading_next_until_null_clears_the_wake(
             wake = await members.wake(DEFAULT_TENANT, key)
             states.append(None if wake is None else wake.state)
     assert [r["message"] and r["message"]["text"] for r in read] == ["one", "two", None]
-    # The wake holds while a message given is unacknowledged, and the null read ends it.
-    assert states == ["pending", "pending", None]
+    # The member is present from its first read: no wake stands while it reads.
+    assert states == [None, None, None]
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
     await leave(service, joined)
     assert len(wakes_on(heard)) == 1
@@ -709,7 +710,8 @@ async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:
 
 async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
     """The presence ends: ``hotline member leave`` (the leave route), or the
-    ``lapse:`` timer of a presence that expired."""
+    ``lapse:`` timer of a presence that expired. The member's read renewed its
+    presence (MBR-26), so a lapse is that presence expiring too."""
     from tests.test_visibility import TOKEN_HEADER
 
     key = joined.member_key
@@ -720,6 +722,7 @@ async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
             )
         assert left.status_code == 204
     else:
+        await lapse(await app.resolve(MemberRecords), joined)
         await docket.fire(lapse_key(DEFAULT_TENANT, key))
 
 
@@ -763,7 +766,8 @@ async def test_a_presence_that_ends_acks_what_next_gave(
     key = joined.member_key
     assert len(wakes_on(heard)) == 1
     await read_and_answer(app, joined)
-    assert await members.wake(DEFAULT_TENANT, key) is not None
+    # The read renewed the presence (MBR-26): the member is here, so no wake stands.
+    assert await members.wake(DEFAULT_TENANT, key) is None
     await ends(how, app, docket, joined)
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
     assert await members.wake(DEFAULT_TENANT, key) is None
