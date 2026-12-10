@@ -20,7 +20,7 @@ from kubed.mcp.logs import HELD_LOGGERS
 from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import Store, StoreUnavailable
 
-from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.domain import DEFAULT_TENANT, TOOL_NAME
 from kubed.hotline.hub import Mail, MemberRecords
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
@@ -997,3 +997,27 @@ async def test_a_live_grant_reaches_no_log(
     assert [line for line in served_lines if "inbox/nxt_***" in line]
     assert "user:pass" not in caplog.text
     assert after["message"]["text"] == "hi"
+
+
+@pytest.mark.parametrize("name", ["join", "leave"])
+@pytest.mark.parametrize(
+    "item",
+    ["{name}=cluster/x", "{name}=ops/{name}", "{name}", "cluster/{name}"],
+)
+async def test_no_selection_item_makes_an_agent_tool_of_a_member_tools_name(
+    engine, name: str, item: str
+) -> None:
+    """An alias, or an exact item naming an open box, of ``join`` or ``leave`` would
+    list an agent tool shadowing the membership tool (MCP-4): the selection is refused
+    in MCP-23's text for a bad item, with MAIL-15's reason, on every request."""
+    app = build(engine, {"namespaces": [{"name": "cluster", "mailbox": "open"}]})
+    headers = {"Hotline-Tools": "agents", "Hotline-Agents": item.format(name=name)}
+    async with (
+        serving(app, OpenAIMock()) as served,
+        served.mcp(headers, mode="legacy") as client,
+    ):
+        with pytest.raises(MCPError) as listing:
+            await client.list_tools()
+    assert listing.value.error.message == (
+        f"Hotline-Agents item 1 '{item.format(name=name)}' {TOOL_NAME}."
+    )
