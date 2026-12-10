@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Added
 
 - `join` and `leave` MCP tools for client plugins: a session joins by its `member_id`, and leaves offline with its record kept.
