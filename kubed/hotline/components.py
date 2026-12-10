@@ -24,7 +24,14 @@ from typing import TYPE_CHECKING, Any
 from kubed.mcp import Component
 from pydantic import BaseModel
 
-from .config import A2ASettings, HotlineConfig, HubSettings, MembersSettings, display
+from .config import (
+    A2ASettings,
+    HotlineConfig,
+    HubSettings,
+    MembersSettings,
+    display,
+    execution_ttl,
+)
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -109,6 +116,7 @@ class HubComponent(Component):
         from .hub import (
             Directory,
             Hub,
+            InputTimers,
             Mail,
             MailTimers,
             TaskRecords,
@@ -121,6 +129,7 @@ class HubComponent(Component):
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
         mcp.singleton(WakeTimers, lambda: WakeTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(InputTimers, lambda: InputTimers(lambda: mcp.resolve(Docket)))
         mcp.singleton(Wakes)
         mcp.singleton(Mail)
         mcp.singleton(Directory)
@@ -141,6 +150,7 @@ class McpComponent(Component):
         from .caller import Caller, caller_of
         from .hub import Directory, Hub, Mail, Members
         from .mcp import tools
+        from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
         from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
@@ -165,6 +175,8 @@ class McpComponent(Component):
                 lambda: mcp.resolve(Directory), lambda: mcp.resolve(Members)
             )
         )
+        # A parked task's tasks/cancel reaches the hub only through its park index.
+        mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
 
@@ -198,8 +210,13 @@ class TasksComponent(Component):
         from .caller import carried
         from .hub.work import WORK, stop_hub
 
+        hub = getattr(mcp.config, "hub")  # noqa: B009 - a section key
         tasks.TasksComponent(
-            concurrency=20, work=WORK, before_drain=(stop_hub,), carry=carried
+            concurrency=20,
+            execution_ttl=execution_ttl(hub),
+            work=WORK,
+            before_drain=(stop_hub,),
+            carry=carried,
         ).register(mcp, section)
 
 

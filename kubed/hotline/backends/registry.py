@@ -14,6 +14,7 @@ from ..domain import AgentCapabilities
 from .base import (
     PLACEHOLDER,
     AgentEntry,
+    Answer,
     Backend,
     BackendConfig,
     BackendTask,
@@ -123,14 +124,13 @@ class Line:
     async def answer(
         self,
         task: BackendTask,
-        input_id: str,
-        approve: bool,
+        answers: Mapping[str, Answer],
         reason: str | None,
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
         return await self.backend.answer(
-            self.agent, task, input_id, approve, reason, progress=progress
+            self.agent, task, answers, reason, progress=progress
         )
 
     async def cancel(self, task: BackendTask) -> None:

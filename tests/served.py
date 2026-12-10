@@ -1,6 +1,6 @@
 """The end-to-end harness: Hotline's real composition served in process, its lifespan
 and Docket worker running, and its ``openai_responses`` backend reaching an
-``OpenAIMock``.
+``OpenAIMock``, or an ``N8nMock`` with ``n8n_config``.
 
 The only override is the backend's HTTP client (``httpx2.AsyncClient``). Imported as
 ``tests.served`` by every end-to-end and replica test, with the read they share.
@@ -23,7 +23,7 @@ from kubed.mcp import QuickMCP
 from kubed.hotline.caller import ANONYMOUS
 from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord
 from kubed.hotline.hub import Hub
-from tests.mock_backends import OpenAIMock, Seen, client_for
+from tests.mock_backends import N8nMock, OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
 
 # Every bounded wait of an end-to-end test, and the hub's waits: none is an assertion
@@ -90,6 +90,36 @@ def config(store: dict[str, Any], **hub: Any) -> dict[str, Any]:
     }
 
 
+# ``assistant`` as an n8n standalone Agent behind its webhook channel, as ``N8nMock``
+# serves it: two approvals for "send an email" (BCK-7, BCK-11).
+N8N_BACKENDS: list[dict[str, Any]] = [
+    {
+        "name": "n8n",
+        "kind": "openai_responses",
+        "url": "http://n8n.example.com/agent-webhook/assistant/responses",
+        "continuity": "conversation",
+        "approvals_url": "http://n8n.example.com/agent-webhook/assistant/approvals",
+        "auth": {"type": "bearer", "token": "n8n-token"},
+    }
+]
+N8N_AGENTS: list[dict[str, Any]] = [
+    {
+        "name": "assistant",
+        "description": "An n8n agent that asks before it sends an email.",
+        "backend": "n8n",
+    }
+]
+
+
+def n8n_config(store: dict[str, Any], **hub: Any) -> dict[str, Any]:
+    """``config``, with ``assistant`` on n8n (``N8nMock``) and no other agent."""
+    return {
+        **config(store, **hub),
+        "backends": N8N_BACKENDS,
+        "agents": N8N_AGENTS,
+    }
+
+
 @dataclass
 class Served:
     """An app being served: its ASGI app, and a client of it at ``http://test``."""
@@ -117,7 +147,11 @@ class Served:
 
 @asynccontextmanager
 async def serving(
-    app: QuickMCP, mock: OpenAIMock, *, streaming: bool = False, release: bool = True
+    app: QuickMCP,
+    mock: OpenAIMock | N8nMock,
+    *,
+    streaming: bool = False,
+    release: bool = True,
 ) -> AsyncIterator[Served]:
     """Serves ``app`` with its backend reaching ``mock``, streaming the mock's
     responses when ``streaming``.
@@ -127,11 +161,11 @@ async def serving(
     backend's client is entered first, so it outlives the lifespan's worker; then the
     lifespan; then ``Served.http``.
 
-    Leaving it releases whatever ``mock`` still holds (``OpenAIMock.release``), so a
-    turn left running ends rather than keep Docket's worker waiting on it; the
-    lifespan's exit is bounded by ``ENDS``, so a turn that still won't end fails the
-    test with ``TimeoutError`` rather than hang it. Assert on what the mock saw
-    inside the block: release lets a held request answer.
+    Leaving it releases whatever ``mock`` still holds (``OpenAIMock.release``; an
+    ``N8nMock`` holds nothing), so a turn left running ends rather than keep Docket's
+    worker waiting on it; the lifespan's exit is bounded by ``ENDS``, so a turn that
+    still won't end fails the test with ``TimeoutError`` rather than hang it. Assert
+    on what the mock saw inside the block: release lets a held request answer.
 
     With ``release=False`` leaving it releases nothing, and the caller releases
     ``mock`` itself: a replica stopped mid-test leaves what the backend holds held,

@@ -91,11 +91,9 @@ async def read(app, headers: dict[str, str], task_id: str) -> Any:
         return await read_in(client, task_id)
 
 
-async def cancel(app, headers: dict[str, str], task_id: str, to: str) -> Any:
+async def cancel(app, headers: dict[str, str], task_id: str) -> Any:
     async with over_http(app, headers) as client:
-        got = await client.call_tool(
-            "send_message", {"to": to, "task_id": task_id, "decision": "cancel"}
-        )
+        got = await client.call_tool("cancel_task", {"task_id": task_id})
     return got.structured_content
 
 
@@ -126,7 +124,7 @@ async def test_a_bare_name_and_its_default_address_are_one_caller(app) -> None:
         assert got["task_id"] == task_id
     await unseen(app, {AGENT: "bob"}, task_id)
     await unseen(app, {AGENT: "ops/alice"}, task_id)
-    gone = await cancel(app, {AGENT: "default/alice"}, task_id, to="ops/bob")
+    gone = await cancel(app, {AGENT: "default/alice"}, task_id)
     assert gone["state"] == "cancelled"
     assert (await read(app, {AGENT: "alice"}, task_id))["state"] == "cancelled"
 

@@ -1,13 +1,16 @@
 """The server's instructions, written for the caller that asked (MCP-20).
 
 kubed-mcp calls ``instructions`` inside each ``initialize`` and ``server/discover``,
-so ``caller_of()`` reads that request's headers.
+so ``caller_of()`` reads that request's headers, and gives it what the request
+resolved: its ``extensions`` say whether the client declares MCP tasks.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+
+from kubed.mcp.protocol import TasksExtension
 
 from ..caller import Caller, caller_of, member_of
 from ..config import address, display
@@ -27,13 +30,24 @@ CALLER_MAIL = (
     "task_id.\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
-CONTEXT = (
-    "- context_id: pass a message's context_id to continue it; omit it to start anew.\n"
+CONTEXT = "- context_id: pass a message's to continue it; omit to start anew.\n"
+# The Input line (MCP-20): answer with ``inputs``; a reply without any accepts every
+# pending input (MCP-35).
+INPUT = (
+    "- Input: answer input_required with {call}; a reply without inputs accepts all.\n"
 )
 WORKING = (
     "- A task still working: read a2a://tasks/<task_id>?wait=30, never resend; "
-    "cancel it with decision='cancel'.\n"
+    "cancel it with {cancel}.\n"
 )
+# How the WORKING line cancels: a tasks client with its own ``tasks/cancel``, any
+# other with ``cancel_task``, which is listed to it (MCP-4).
+TOOL_CANCEL = "cancel_task(task_id)"
+CLIENT_CANCEL = "your client's task cancel"
+
+
+def _working(tasks: bool) -> str:
+    return WORKING.format(cancel=CLIENT_CANCEL if tasks else TOOL_CANCEL)
 
 
 def _who(caller: Caller, named: bool) -> str:
@@ -49,36 +63,40 @@ def _mail(member: bool) -> str:
     return MEMBER_MAIL if member else CALLER_MAIL
 
 
-def _directory(caller: Caller, named: bool = True, member: bool = False) -> str:
+def _directory(
+    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
+) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Read a2a://agents/_index.md for who you can reach, then "
         "send_message(to=<namespace>/<name>, message=...): its reply is in the "
         "result.\n"
         f"{CONTEXT}"
-        "- Approvals: answer a task in input_required with send_message(to, "
-        "task_id, decision='approve' or 'reject').\n"
+        f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
         f"{_mail(member)}"
-        f"{WORKING}"
+        f"{_working(tasks)}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _agents(caller: Caller, named: bool = True, member: bool = False) -> str:
+def _agents(
+    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
+) -> str:
     return (
         f"Hotline lets you message other agents.{_who(caller, named)}\n"
         "Each tool sends to one agent.\n"
         f"{CONTEXT}"
-        "- Approvals: answer a task in input_required with the same tool, passing "
-        "task_id and decision='approve' or 'reject'.\n"
+        f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
         # send_message is callable by name in this mode, so a member is told of it.
         f"{_mail(True) if member else ''}"
-        f"{WORKING}"
+        f"{_working(tasks)}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _off(caller: Caller, named: bool = True, member: bool = False) -> str:
+def _off(
+    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
+) -> str:
     return OFF
 
 
@@ -92,10 +110,14 @@ INSTRUCTIONS: dict[str, Callable[..., str]] = {
 }
 
 
-def instructions(_delivery: Any) -> str | None:
+def instructions(delivery: Any) -> str | None:
     """The instructions for the caller of this handshake. A bad ``Hotline-*`` header
     gives None, the server's built instructions: the caller's first listing or call
-    is refused with the header named."""
+    is refused with the header named.
+
+    ``delivery`` is kubed-mcp's ``Resolved`` for the handshake: a client whose
+    ``extensions`` hold the tasks extension, with ``Hotline-Tasks: auto``, is a tasks
+    client, and cancels with its own task cancel (MCP-20)."""
     try:
         caller = caller_of()
     except InvalidRequest:
@@ -105,4 +127,8 @@ def instructions(_delivery: Any) -> str | None:
     # One with the key header is told of its inbox.
     key, token = member_of()
     named = (key, token) == (None, None)
-    return INSTRUCTIONS[caller.tools](caller, named, member=key is not None)
+    extensions = getattr(delivery, "extensions", None) or frozenset()
+    tasks = caller.tasks == "auto" and TasksExtension.identifier in extensions
+    return INSTRUCTIONS[caller.tools](
+        caller, named, member=key is not None, tasks=tasks
+    )

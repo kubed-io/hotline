@@ -158,6 +158,9 @@ class N8nMock(_Mock):
 
     PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
 
+    # The approvals an "email" input asks.
+    calls: tuple[str, ...] = ("call-1", "call-2")
+
     def __init__(self) -> None:
         super().__init__()
         self._turns: dict[str, int] = {}
@@ -173,6 +176,9 @@ class N8nMock(_Mock):
                 ),
             ]
         )
+
+    def release(self) -> None:
+        """Nothing to let go: no handler is ever held. ``serving`` calls it."""
 
     def _refused(self, request: Request) -> Response | None:
         if request.headers.get("authorization") != "Bearer n8n-token":
@@ -199,25 +205,26 @@ class N8nMock(_Mock):
         self._turns[conversation] += 1
         if "email" in str(body.get("input")):
             output = [_message("I need approval.")]
-            for call in ("call-1", "call-2"):
+            for call in self.calls:
                 self._pending[call] = conversation
-                output.append(
-                    {
-                        "type": "approval_request",
-                        "id": call,
-                        "name": "send_email",
-                        "display_name": "Send email",
-                        "arguments": {"to": "ana@example.com"},
-                        "supports_session_approval": True,
-                        "url": f"{self.PUBLIC}/run-1/{call}",
-                    }
-                )
+                output.append(self._asks(call))
         else:
             turn = self._turns[conversation]
             output = [_message(f"turn {turn} of {conversation}")]
         return JSONResponse(
             _response(self._next_id(), output, conversation={"id": conversation})
         )
+
+    def _asks(self, call: str) -> dict[str, Any]:
+        return {
+            "type": "approval_request",
+            "id": call,
+            "name": "send_email",
+            "display_name": "Send email",
+            "arguments": {"to": "ana@example.com"},
+            "supports_session_approval": True,
+            "url": f"{self.PUBLIC}/run-1/{call}",
+        }
 
     async def _approval(self, request: Request) -> Response:
         body = await self._seen(request)
@@ -238,6 +245,30 @@ class N8nMock(_Mock):
         )
 
 
+class ReAsk(N8nMock):
+    """n8n whose agent asks ``call-1`` alone, then asks ``call-1`` again once its
+    first answer is in: a model that numbers its tool calls per run reuses an id."""
+
+    calls = ("call-1",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked_again = False
+
+    async def _approval(self, request: Request) -> Response:
+        call = request.path_params["call"]
+        conversation = self._pending.get(call)
+        answered = await super()._approval(request)
+        if self.asked_again or call != "call-1" or conversation is None:
+            return answered
+        self.asked_again = True
+        self._pending[call] = conversation
+        output = [_message("once more"), self._asks(call)]
+        return JSONResponse(
+            _response(self._next_id(), output, conversation={"id": conversation})
+        )
+
+
 class OpenAIMock(_Mock):
     """An OpenAI-style Responses endpoint. Build it inside a test: it holds an
     event, which needs a running loop."""
@@ -247,10 +278,10 @@ class OpenAIMock(_Mock):
         self.require_auth = require_auth
         self.stuck = stuck
         self.arrived = anyio.Event()
-        # An input of "gated" waits on ``gate`` and is counted in ``waiting`` while it
-        # does: a test holds a turn running until it sets ``gate``. An anyio Event
-        # can't be reset, so once ``gate`` is set every later "gated" input passes
-        # straight through.
+        # An input of "gated", or an approval answered with the reason "gated", waits
+        # on ``gate`` and is counted in ``waiting`` while it does: a test holds a turn
+        # running until it sets ``gate``. An anyio Event can't be reset, so once
+        # ``gate`` is set every later "gated" input passes straight through.
         self.gate = anyio.Event()
         self.waiting = 0
         self.released = False
@@ -332,7 +363,12 @@ class OpenAIMock(_Mock):
             return _error(404, "conversation_not_found")
         response_id = self._next_id()
         self._chain[response_id] = self._chain.get(previous, 0) + 1
-        if given == "gated":
+        # An approval answered with the reason "gated" waits the same way: a test
+        # holds an answered task working.
+        gated_answer = isinstance(given, list) and any(
+            isinstance(i, dict) and i.get("reason") == "gated" for i in given
+        )
+        if given == "gated" or gated_answer:
             self.waiting += 1
             try:
                 with self._holding():
@@ -363,15 +399,22 @@ class OpenAIMock(_Mock):
                 why = (answer or {}).get("reason", "")
                 output = [_message(f"not deployed: {why}")]
             return JSONResponse(_response(response_id, output))
-        if given == "deploy" and "tools" in body:
-            item = {
-                "type": "mcp_approval_request",
-                "id": f"mcpr_{self._count}",
-                "name": "deploy",
-                "arguments": '{"env": "prod"}',
-                "server_label": "ops",
-            }
-            return JSONResponse(_response(response_id, [item]))
+        if given in ("deploy", "deploy twice") and "tools" in body:
+            # "deploy twice" asks two approvals: ``mcpr_<n>`` and ``mcpr_<n>b``.
+            ids = [f"mcpr_{self._count}"]
+            if given == "deploy twice":
+                ids.append(f"mcpr_{self._count}b")
+            items = [
+                {
+                    "type": "mcp_approval_request",
+                    "id": item_id,
+                    "name": "deploy",
+                    "arguments": '{"env": "prod"}',
+                    "server_label": "ops",
+                }
+                for item_id in ids
+            ]
+            return JSONResponse(_response(response_id, items))
         turn = self._chain[response_id]
         inside = {"conversation": {"id": conversation}} if conversation else {}
         output = [_message(f"turn {turn}")]

@@ -125,9 +125,7 @@ async def test_pending_inputs_are_replaced(hub, records, scripted) -> None:
     answer = await hub.accept(
         DEFAULT_TENANT,
         "alice",
-        SendRequest(
-            to="assistant", task_id=record.task_id, decision="approve", input_id="a"
-        ),
+        SendRequest(to="assistant", task_id=record.task_id, inputs={"a": True}),
     )
     assert answer.turn == 2
     second = await run(hub, record.task_id, 2)
@@ -220,7 +218,7 @@ async def test_a_redelivered_answer_after_its_send_fails_without_resending(
     tid = record.task_id
     await run(hub, tid)
     request_id = carried()
-    request = SendRequest(to="assistant", task_id=tid, decision="approve")
+    request = SendRequest(to="assistant", task_id=tid, inputs={"call-1": True})
     runner = "mcp:" + request_id
     first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=request_id)
     assert first.turn == 2
@@ -544,7 +542,7 @@ async def test_an_unknown_input_fails_the_turn(hub, records, scripted) -> None:
     await hub.accept(
         DEFAULT_TENANT,
         "alice",
-        SendRequest(to="assistant", task_id=record.task_id, decision="reject"),
+        SendRequest(to="assistant", task_id=record.task_id, inputs={"call-1": False}),
     )
     scripted.raises = UnknownInputError("call-1")
     done = await run(hub, record.task_id, 2)
@@ -861,7 +859,7 @@ async def test_a_stale_runner_never_reclaims_an_answered_task(
     answered = await hub.accept(
         DEFAULT_TENANT,
         "alice",
-        SendRequest(to="assistant", task_id=tid, decision="approve"),
+        SendRequest(to="assistant", task_id=tid, inputs={"call-1": True}),
     )
     stale = await run(hub, tid, 1)
     assert stale == answered.record

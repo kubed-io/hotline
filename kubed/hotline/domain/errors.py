@@ -18,8 +18,7 @@ class Words:
     send: str  # the send operation
     task_id: str
     context_id: str
-    input_id: str
-    decision: str
+    inputs: str  # the answers to a task's pending inputs
     inspect: str  # how to inspect the agents: an imperative
     page_token: str
     given: str  # an argument with its value: "{name}" and "{value}"
@@ -37,8 +36,7 @@ MCP_WORDS = Words(
     send="send_message",
     task_id="task_id",
     context_id="context_id",
-    input_id="input_id",
-    decision="decision",
+    inputs="inputs",
     inspect="Read a2a://agents/_index.md",
     page_token="page_token",
     given="{name}='{value}'",
@@ -90,8 +88,8 @@ def _render(template: str, values: dict[str, str | Given], words: Words) -> str:
 
 
 class InvalidRequest(HotlineError):
-    """The arguments don't make a request: neither a message nor a decision, a
-    decision with no task, an input that isn't pending."""
+    """The arguments don't make a request: neither a message nor inputs, inputs with
+    no task, an input that isn't pending, a value its input doesn't take."""
 
 
 class InvalidSelection(InvalidRequest):
@@ -125,15 +123,11 @@ class ContextBusy(HotlineError):
 
 
 class TaskNotAcceptingInput(HotlineError):
-    """The task is terminal or working, so it takes no message and no decision."""
+    """The task is terminal or working, so it takes no message and no inputs."""
 
 
 class TaskTerminal(TaskNotAcceptingInput):
     """The task is terminal: it will never take input again."""
-
-
-class DecisionRequired(HotlineError):
-    """The task waits on a pending input, so it takes only a decision."""
 
 
 class TaskNotCancelable(HotlineError):

@@ -1,5 +1,5 @@
 """The MCP tools: the view (MCP-11, DOM-10), ``send_message`` on both paths (MCP-12
-to MCP-17) and a cancel, a ``send_message`` decision (MCP-8).
+to MCP-17) and its answer with ``inputs`` (MCP-35), and ``cancel_task`` (MCP-8).
 
 Path B runs a turn on a ``FakeDocket`` wired to the hub. Path A runs under the
 in-process client (Task 1's findings), with the lifespan and a real Docket, and
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from datetime import timedelta
 from typing import Any
 
@@ -112,12 +111,12 @@ def test_the_view_tells_how_to_answer() -> None:
         status_message="the backend's own text",
     )
     assert TaskView.of(waiting).status_message == (
-        "Waiting for approval: call send_message(to='assistant', task_id='tsk_1', "
-        "decision='approve'|'reject')."
+        "Waiting for input: call send_message(to='assistant', task_id='tsk_1', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
     assert TaskView.of(waiting, via="reviewer").status_message == (
-        "Waiting for approval: call reviewer(task_id='tsk_1', "
-        "decision='approve'|'reject')."
+        "Waiting for input: call reviewer(task_id='tsk_1', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
     assert [p.input_id for p in TaskView.of(waiting).pending_inputs] == ["in_1"]
 
@@ -182,7 +181,7 @@ async def test_send_message_path_b_input_required(mcp_hub, scripted, docket) -> 
     out = result.structured_content
     assert out["state"] == "input_required"
     assert [p["input_id"] for p in out["pending_inputs"]] == ["in_1"]
-    assert out["status_message"].startswith("Waiting for approval: call send_message(")
+    assert out["status_message"].startswith("Waiting for input: call send_message(")
 
 
 async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
@@ -356,14 +355,7 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
 
     monkeypatch.setattr(records, "get", get)
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool(
-            "send_message",
-            {
-                "to": "assistant",
-                "task_id": accepted.record.task_id,
-                "decision": "cancel",
-            },
-        )
+        await app.server.call_tool("cancel_task", {"task_id": accepted.record.task_id})
     assert str(refused.value) == "Hotline's store can't be reached; try again."
 
     async def select(*args: Any, **kwargs: Any) -> Any:
@@ -470,6 +462,10 @@ class Beats:
     """Stands for an MCP task's ``Context``: records each progress report's text."""
 
     is_background_task = True
+    # A call's first leg: nothing asked yet (MCP-15).
+    task_id = "mcp-task-1"
+    request_state = None
+    input_responses = None
 
     def __init__(self) -> None:
         self.texts: list[str | None] = []
@@ -533,8 +529,9 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
     assert enqueued == []
 
 
-async def test_path_a_input_required_ends_the_leg(served, scripted) -> None:
-    """MCP-15: the task's result is the ``input_required`` view."""
+async def test_path_a_input_required_parks_the_leg(served, scripted) -> None:
+    """MCP-15: the leg ends asking one form, its properties the pending inputs, and
+    the MCP task waits in ``input_required``."""
     app, enqueued = served
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
@@ -543,14 +540,15 @@ async def test_path_a_input_required_ends_the_leg(served, scripted) -> None:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
-        result = await asyncio.wait_for(task.result(), ENDS)
-    out = result.structured_content
-    assert out["state"] == "input_required"
-    assert [p["input_id"] for p in out["pending_inputs"]] == ["in_1"]
-    assert out["status_message"] == (
-        f"Waiting for approval: call send_message(to='assistant', "
-        f"task_id='{out['task_id']}', decision='approve'|'reject')."
-    )
+        status = await task.wait(state="input_required", timeout=ENDS)
+        stored = await only_task(app)
+    [form] = status.input_requests.values()
+    assert form["method"] == "elicitation/create"
+    assert form["params"]["requestedSchema"]["properties"] == {
+        "in_1": stored.pending_inputs[0].value_schema()
+    }
+    assert form["params"]["message"].endswith(f"(task {stored.task_id})")
+    assert stored.state == TaskState.INPUT_REQUIRED
     assert enqueued == []
 
 
@@ -565,18 +563,19 @@ async def test_path_a_answers_an_approval_inline(served, scripted) -> None:
         first = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
-        asked = (await asyncio.wait_for(first.result(), ENDS)).structured_content
+        await first.wait(state="input_required", timeout=ENDS)
+        asked = await only_task(app)
         second = await call_tool_task(
             client,
             "send_message",
             {
                 "to": "assistant",
-                "task_id": asked["task_id"],
-                "decision": "approve",
+                "task_id": asked.task_id,
+                "inputs": {"in_1": True},
             },
         )
         out = (await asyncio.wait_for(second.result(), ENDS)).structured_content
-    assert out["task_id"] == asked["task_id"]
+    assert out["task_id"] == asked.task_id
     assert (out["state"], out["message"]) == ("completed", "deployed")
     assert scripted.answered == [("in_1", True, None)]
     assert enqueued == []
@@ -752,17 +751,17 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
     assert enqueued == []
 
 
-# Cancel: a decision (MCP-8, a controller ruling of 2026-12-09).
+# cancel_task (MCP-8): any of the caller's tasks, whichever agent it is with.
 
 
-async def test_cancel_is_a_decision(mcp_hub, scripted) -> None:
+async def test_cancel_task_cancels(mcp_hub, scripted) -> None:
     app, hub = mcp_hub
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
-    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
-    result = await app.server.call_tool("send_message", cancel)
+    cancel = {"task_id": task_id}
+    result = await app.server.call_tool("cancel_task", cancel)
     out = result.structured_content
     assert (out["task_id"], out["state"], out["status_message"]) == (
         task_id,
@@ -771,36 +770,7 @@ async def test_cancel_is_a_decision(mcp_hub, scripted) -> None:
     )
     assert scripted.cancelled == [task_id]
     with pytest.raises(ToolError, match=rf"^Task '{task_id}' is already cancelled\.$"):
-        await app.server.call_tool("send_message", cancel)
-
-
-async def test_cancel_ignores_wait_seconds(mcp_hub) -> None:
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    cancel = {
-        "to": "assistant",
-        "task_id": accepted.record.task_id,
-        "decision": "cancel",
-        "wait_seconds": 30,
-    }
-    started = time.monotonic()
-    result = await app.server.call_tool("send_message", cancel)
-    assert result.structured_content["state"] == "cancelled"
-    assert time.monotonic() - started < 1
-
-
-async def test_cancel_names_the_tasks_agent(mcp_hub) -> None:
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    task_id = accepted.record.task_id
-    cancel = {"to": "reviewer", "task_id": task_id, "decision": "cancel"}
-    with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
-        await app.server.call_tool("send_message", cancel)
-    assert (await hub.get(DEFAULT_TENANT, ANONYMOUS, task_id)).state == "submitted"
+        await app.server.call_tool("cancel_task", cancel)
 
 
 async def test_cancel_refuses_another_callers_task(mcp_hub) -> None:
@@ -809,48 +779,12 @@ async def test_cancel_refuses_another_callers_task(mcp_hub) -> None:
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
-    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
     with pytest.raises(ToolError, match=rf"^Task '{task_id}' not found\.$"):
-        await app.server.call_tool("send_message", cancel)
+        await app.server.call_tool("cancel_task", {"task_id": task_id})
 
 
-@pytest.mark.parametrize(
-    "extra", [{"message": "x"}, {"input_id": "in_1"}, {"context_id": "ctx_1"}]
-)
-async def test_cancel_takes_only_to_and_task_id(
-    mcp_hub, scripted, extra: dict[str, Any]
-) -> None:
-    from kubed.hotline.mcp.tools import CANCEL_ONLY
-
-    app, hub = mcp_hub
-    accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
-    )
-    task_id = accepted.record.task_id
-    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel", **extra}
-    with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", cancel)
-    assert str(refused.value) == CANCEL_ONLY
-    assert CANCEL_ONLY == (
-        "decision='cancel' takes no message, input_id or context_id."
-    )
-    assert (await hub.get(DEFAULT_TENANT, ANONYMOUS, task_id)).state == "submitted"
-    assert scripted.cancelled == []
-
-
-async def test_cancel_needs_a_task_id(mcp_hub) -> None:
-    from kubed.hotline.mcp.tools import CANCEL_NEEDS_TASK
-
-    app, _ = mcp_hub
-    with pytest.raises(ToolError) as refused:
-        await app.server.call_tool(
-            "send_message", {"to": "assistant", "decision": "cancel"}
-        )
-    assert str(refused.value) == CANCEL_NEEDS_TASK
-    assert CANCEL_NEEDS_TASK == "decision='cancel' requires task_id."
-
-
-async def test_an_agent_tool_cancels(served_tools, scripted) -> None:
+async def test_cancel_task_cancels_in_the_agents_mode(served_tools, scripted) -> None:
+    """Callable by name in every mode, listed or not (MCP-4)."""
     from tests.test_visibility import over_http
 
     app, hub = served_tools
@@ -860,15 +794,14 @@ async def test_an_agent_tool_cancels(served_tools, scripted) -> None:
     task_id = accepted.record.task_id
     headers = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
     async with over_http(app, headers) as client:
-        result = await client.call_tool(
-            "assistant", {"task_id": task_id, "decision": "cancel"}
-        )
+        result = await client.call_tool("cancel_task", {"task_id": task_id})
     assert result.structured_content["state"] == "cancelled"
     assert scripted.cancelled == [task_id]
 
 
-async def test_a_tasked_cancel_cancels_at_once(served_tools, scripted) -> None:
-    """As an MCP task (path A) too, a cancel is a cancel: no turn is accepted."""
+async def test_a_tasks_client_cancels_by_name(served_tools, scripted) -> None:
+    """A tasks client isn't listed ``cancel_task``, but its call by name cancels at
+    once: no turn is accepted."""
     from tests.test_visibility import over_http
 
     app, hub = served_tools
@@ -876,10 +809,9 @@ async def test_a_tasked_cancel_cancels_at_once(served_tools, scripted) -> None:
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
-    cancel = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
     async with over_http(app) as client:
-        task = await call_tool_task(client, "send_message", cancel)
-        out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+        called = await client.call_tool("cancel_task", {"task_id": task_id})
+        out = called.structured_content
     assert (out["task_id"], out["state"]) == (task_id, "cancelled")
     assert scripted.sent == []
 
@@ -953,8 +885,7 @@ async def test_a_lone_surrogate_in_a_cancel_never_reaches_the_hub(
     }
     call = (
         b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
-        b'{"name":"send_message","arguments":{"to":"assistant",'
-        b'"decision":"cancel","task_id":' + task_id + b"}}}"
+        b'{"name":"cancel_task","arguments":{"task_id":' + task_id + b"}}}"
     )
     transport = httpx2.ASGITransport(app=asgi)
     async with (
@@ -980,9 +911,8 @@ async def test_a_cancel_of_an_id_no_key_can_hold_is_not_found(
     """Dr K on PR #39: MCP-9's not-found text, never the store's ValueError as
     "couldn't take the call" with a traceback logged."""
     app, _ = mcp_hub
-    arguments = {"to": "assistant", "task_id": task_id, "decision": "cancel"}
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", arguments)
+        await app.server.call_tool("cancel_task", {"task_id": task_id})
     assert str(refused.value) == f"Task '{task_id}' not found."
     assert errors_logged(caplog) == []
 
@@ -992,7 +922,7 @@ async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
     mcp_hub, caplog, task_id: str
 ) -> None:
     app, _ = mcp_hub
-    arguments = {"to": "assistant", "task_id": task_id, "decision": "approve"}
+    arguments = {"to": "assistant", "task_id": task_id, "inputs": {"in_1": True}}
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
         await app.server.call_tool("send_message", arguments)
     assert str(refused.value) == f"Task '{task_id}' not found."
@@ -1044,8 +974,9 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "message": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
-            "description": "The text to send. Required unless decision is given; "
-            "with a decision, the reason given to the agent.",
+            "description": "The text to send. Required unless task_id is given. On a "
+            "task waiting on input, the reason sent with a false approval, or with no "
+            "inputs the answer to every pending input.",
         },
         "context_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -1056,22 +987,22 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "task_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
-            "description": "The task a decision answers. Only with decision.",
+            "description": "The task waiting on input that this answers.",
         },
-        "decision": {
+        "inputs": {
             "anyOf": [
-                {"enum": ["approve", "reject", "cancel"], "type": "string"},
+                {
+                    "additionalProperties": {
+                        "anyOf": [{"type": "boolean"}, {"type": "string"}]
+                    },
+                    "type": "object",
+                },
                 {"type": "null"},
             ],
             "default": None,
-            "description": "approve or reject a task waiting for approval, or cancel "
-            "a task.",
-        },
-        "input_id": {
-            "anyOf": [{"type": "string"}, {"type": "null"}],
-            "default": None,
-            "description": "Which pending input the decision answers. Needed only "
-            "when the task has more than one.",
+            "description": "Answers to a task's pending inputs, by input_id: true or "
+            "false for an approval, an option or text for a question. Only with "
+            "task_id.",
         },
         "wait_seconds": {
             "anyOf": [{"minimum": 0, "type": "number"}, {"type": "null"}],
@@ -1160,8 +1091,8 @@ async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
         )
     out = result.structured_content
     assert out["status_message"] == (
-        f"Waiting for approval: call assistant(task_id='{out['task_id']}', "
-        "decision='approve'|'reject')."
+        f"Waiting for input: call assistant(task_id='{out['task_id']}', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
 
 

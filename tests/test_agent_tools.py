@@ -56,7 +56,7 @@ AGENTS: list[dict[str, Any]] = [
     {"name": "c", "namespace": "ns", "description": "Agent C.", "backend": "main"},
 ]
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
-EVERY = ["send_message"]
+EVERY = ["cancel_task", "send_message"]
 BAD = (
     "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
     "a glob or label:KEY[=VALUE], joined with ';'."
@@ -206,7 +206,8 @@ async def test_an_agent_tool_is_send_message_without_to(app) -> None:
 async def test_agents_mode_lists_the_selected_tools(app) -> None:
     async with over_http(app, SELECTED, mode="legacy") as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    assert sorted(tools) == ["a", "b"]
+    # A client without tasks is listed cancel_task too (MCP-4).
+    assert sorted(tools) == ["a", "b", "cancel_task"]
     for name in ("a", "b"):
         assert tools[name].execution.task_support == "optional"
         assert "to" not in tools[name].input_schema["properties"]
@@ -307,7 +308,7 @@ async def test_agents_mode_with_every_agent_lists_each(app) -> None:
     need nothing more."""
     async with over_http(app, {"Hotline-Tools": "agents"}, mode="legacy") as client:
         names = [tool.name for tool in await client.list_tools()]
-    assert names == ["a", "b", "c"]
+    assert names == ["a", "b", "c", "cancel_task"]
 
 
 async def test_directory_and_off_are_unchanged(app) -> None:
@@ -321,7 +322,7 @@ async def test_directory_and_off_are_unchanged(app) -> None:
         tasks_client = sorted(tool.name for tool in await client.list_tools())
     assert directory == scoped == EVERY
     assert off == []
-    assert tasks_client == EVERY
+    assert tasks_client == ["send_message"]
 
 
 # tools/call of an agent tool (MCP-4, MCP-27).
@@ -418,8 +419,9 @@ async def test_a_tasks_client_gets_a_create_task_result(app, scripted) -> None:
 
 async def test_the_query_form_survives_path_a(app, scripted) -> None:
     """Review Focus 3, kagent's URL: the worker keeps the mode, the selection and the
-    caller, so the approval names the agent tool. The selection is an alias, ``r=a``:
-    only the carried selection names ``r`` (with every agent, ``via`` is ``a``)."""
+    caller, so the agent tool reaches its agent as its caller. The selection is an
+    alias, ``r=a``: only the carried selection names ``r``. At the input the leg
+    parks with its form (MCP-15)."""
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
     ]
@@ -427,14 +429,14 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
     async with over_http(app, url=url) as client:
         names = [tool.name for tool in await client.list_tools()]
         task = await call_tool_task(client, "r", {"message": "deploy"})
-        out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+        status = await task.wait(state="input_required", timeout=ENDS)
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "default/foo", out["task_id"])
+        page = await hub.list_tasks(DEFAULT_TENANT, "default/foo", TaskQuery(agent="a"))
+        [mine] = page.tasks
+    [form] = status.input_requests.values()
     assert names == ["r"]
-    assert out["state"] == "input_required"
-    assert out["status_message"] == (
-        f"Waiting for approval: call r(task_id='{out['task_id']}', "
-        "decision='approve'|'reject')."
+    assert form["params"]["message"] == (
+        f"a asks: {mine.pending_inputs[0].prompt}. (task {mine.task_id})"
     )
     assert mine.caller == "default/foo"
     assert mine.agent == "default/a"
@@ -459,16 +461,16 @@ async def test_a_task_read_names_the_agent_tool_in_its_approval(app, scripted) -
         task_id = sent.structured_content["task_id"]
         polled = await read(client, task_id)
     assert polled["status_message"] == (
-        f"Waiting for approval: call r(task_id='{task_id}', "
-        "decision='approve'|'reject')."
+        f"Waiting for input: call r(task_id='{task_id}', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
     async with over_http(app, mode="legacy") as client:
         sent = await client.call_tool("send_message", {"to": "a", "message": "x"})
         task_id = sent.structured_content["task_id"]
         polled = await read(client, task_id)
     assert polled["status_message"] == (
-        f"Waiting for approval: call send_message(to='a', task_id='{task_id}', "
-        "decision='approve'|'reject')."
+        f"Waiting for input: call send_message(to='a', task_id='{task_id}', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
 
 

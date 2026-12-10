@@ -393,6 +393,16 @@
           "minimum": 0,
           "title": "Max Wait",
           "type": "number"
+        },
+        "input_timeout": {
+          "arg": "--hub-input-timeout",
+          "default": 1800,
+          "description": "Seconds a task waits in input_required for an answer before it fails; under task_ttl.",
+          "env": "HUB_INPUT_TIMEOUT",
+          "exclusiveMinimum": 0,
+          "maximum": 3000,
+          "title": "Input Timeout",
+          "type": "integer"
         }
       },
       "title": "HubSettings",

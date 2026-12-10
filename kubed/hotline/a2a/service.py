@@ -50,8 +50,8 @@ log = logging.getLogger(__name__)
 
 # SendMessage's refusals of the message it reads (A2A-9).
 NOT_A_USER = "message.role must be ROLE_USER."
-ONLY_TEXT_AND_DECISION = "SendMessage reads text parts and one decision data part."
-ONE_DECISION = "SendMessage takes one decision part."
+ONLY_TEXT_AND_INPUTS = "SendMessage reads text parts and one inputs data part."
+ONE_INPUTS = "SendMessage takes one inputs data part."
 
 # A stream's longest silence, in seconds: then it sends a keep-alive (A2A-10).
 KEEPALIVE = 15.0
@@ -70,47 +70,41 @@ def request_of(agent: str, params: wire.SendMessageRequest) -> SendRequest:
     """SendMessage's message as the hub's ``SendRequest`` to ``agent`` (A2A-9).
 
     Its text parts, joined with newlines, are the message. A data part holding an
-    object with ``decision`` answers a pending input: its ``inputId`` is the input,
-    and its ``message``, else the text, the reason. An empty ``contextId``,
-    ``taskId`` or decision ``message`` is unset, as in A2A's protobuf. ``messageId``
-    is read and ignored: the hub mints the stored message's id.
+    object with ``inputs`` answers the task's pending inputs by ``inputId``, and the
+    text is the reason; without one, a reply answers every pending input (MCP-35).
+    An empty ``contextId`` or ``taskId`` is unset, as in A2A's protobuf.
+    ``messageId`` is read and ignored: the hub mints the stored message's id.
 
     Raises:
-        InvalidRequest: the role isn't ``ROLE_USER``, a part is neither text nor a
-            decision, a second decision, or a decision that isn't valid.
+        InvalidRequest: the role isn't ``ROLE_USER``, a part is neither text nor an
+            inputs part, a second inputs part, or one that isn't valid.
     """
     message = params.message
     if message.role != "ROLE_USER":
         raise InvalidRequest(NOT_A_USER)
     texts: list[str] = []
-    decision: wire.Decision | None = None
+    inputs: wire.Inputs | None = None
     for i, part in enumerate(message.parts):
         if part.text is not None and part.data is None:
             texts.append(part.text)
         elif (
-            part.text is None
-            and isinstance(part.data, dict)
-            and "decision" in part.data
+            part.text is None and isinstance(part.data, dict) and "inputs" in part.data
         ):
-            if decision is not None:
-                raise InvalidRequest(ONE_DECISION)
+            if inputs is not None:
+                raise InvalidRequest(ONE_INPUTS)
             try:
-                decision = wire.Decision.model_validate(part.data)
+                inputs = wire.Inputs.model_validate(part.data)
             except ValidationError as invalid:
                 where = ("message", "parts", i, "data")
                 raise InvalidRequest(invalid_params(invalid, under=where)) from None
         else:
-            raise InvalidRequest(ONLY_TEXT_AND_DECISION)
-    text = "\n".join(texts) or None
-    if decision is not None and decision.message:
-        text = decision.message
+            raise InvalidRequest(ONLY_TEXT_AND_INPUTS)
     return SendRequest(
         to=agent,
-        message=text,
+        message="\n".join(texts) or None,
         context_id=message.context_id or None,
         task_id=message.task_id or None,
-        decision=None if decision is None else decision.decision,
-        input_id=None if decision is None else decision.input_id,
+        inputs=None if inputs is None else dict(inputs.inputs),
     )
 
 

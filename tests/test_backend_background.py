@@ -372,7 +372,7 @@ async def test_a_429_on_an_approval_answer_fails_without_polling(monkeypatch) ->
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
         result = await OpenAIResponsesBackend(client).answer(
-            agent, task, "call-1", True, None
+            agent, task, {"call-1": True}, None
         )
     assert (result.state, result.status_message) == (
         TaskState.FAILED,

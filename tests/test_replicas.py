@@ -41,8 +41,10 @@ from a2a.types import (
 )
 from a2a.types import TaskState as A2AState
 from fastmcp import Client
+from fastmcp_tasks import client_models as tasks_wire
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
+from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
 from kubed.hotline.hub import Hub, MemberRecords
@@ -489,8 +491,7 @@ async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
             answer: dict[str, Any] = {
                 "to": "deployer",
                 "task_id": asked["task_id"],
-                "input_id": pending["input_id"],
-                "decision": "approve",
+                "inputs": {pending["input_id"]: True},
             }
             done = (await on_b.call_tool("send_message", answer)).structured_content
             record = await stored(a.app, asked["task_id"], CALLER)
@@ -510,6 +511,51 @@ async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
     ]
     assert answered["approve"] is True
     assert answered["approval_request_id"] == pending["input_id"]
+
+
+async def test_a_task_parked_on_a_hears_tasks_cancel_on_b(shared) -> None:
+    """MCP-17, STA-13: B's ``tasks/cancel`` reads the park index A wrote. While the
+    task waits on its input it is only dismissed; answered since, it is cancelled."""
+    mock = OpenAIMock()
+    async with (
+        replicas(shared, mock) as (a, b),
+        a.mcp() as on_a,
+        b.mcp() as tasks_on_b,
+        b.mcp(mode="legacy") as on_b,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                on_a, "send_message", {"to": "deployer", "message": "deploy"}
+            )
+            await task.wait(state="input_required", timeout=ENDS)
+            page = await a.hub.list_tasks(
+                DEFAULT_TENANT, CALLER, TaskQuery(agent="deployer")
+            )
+            [parked] = page.tasks
+            cancel = tasks_wire.CancelTaskRequest(
+                params=tasks_wire.CancelTaskRequestParams(task_id=task.task_id)
+            )
+            await tasks_on_b.session.send_request(cancel, types.Result)
+            kept = await stored(b.app, parked.task_id, CALLER)
+            [pending] = kept.pending_inputs
+            answer: dict[str, Any] = {
+                "to": "deployer",
+                "task_id": parked.task_id,
+                "inputs": {pending.input_id: True},
+                "message": "gated",
+                "wait_seconds": 0,
+            }
+            await on_b.call_tool("send_message", answer)
+            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            await tasks_on_b.session.send_request(cancel, types.Result)
+            record = await stored(a.app, parked.task_id, CALLER)
+        seen = posts(mock)
+    assert kept.state == TaskState.INPUT_REQUIRED
+    assert (record.state, record.status_message) == (
+        TaskState.CANCELLED,
+        "cancelled by the caller",
+    )
+    assert len(seen) == 2
 
 
 async def test_a_conversation_continues_across_replicas(shared) -> None:

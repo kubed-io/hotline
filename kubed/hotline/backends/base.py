@@ -367,6 +367,10 @@ class UnknownInputError(LookupError):
     """``answer`` was given an ``input_id`` the task has no pending input for."""
 
 
+# An answer to one pending input: a bool for an approval, a string for a question.
+Answer = bool | str
+
+
 A = TypeVar("A", bound=BackendConfig)
 
 
@@ -407,19 +411,21 @@ class Backend(ABC, Generic[A]):
         self,
         agent: A,
         task: BackendTask,
-        input_id: str,
-        approve: bool,
+        answers: Mapping[str, Answer],
         reason: str | None,
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        """One answer to one pending input. A backend that never returns
-        ``input_required`` leaves this as it is.
+        """The answers to one or more pending inputs, by ``input_id`` in the caller's
+        order, and ``reason``, the caller's text or None (BCK-1). Inputs left out
+        stay pending. A backend that never returns ``input_required`` leaves this as
+        it is.
 
         Raises:
-            UnknownInputError: ``input_id`` isn't pending on ``task``.
+            UnknownInputError: an ``input_id`` in ``answers`` isn't pending on
+                ``task``, raised before any request.
         """
-        raise UnknownInputError(input_id)
+        raise UnknownInputError(next(iter(answers), ""))
 
     async def cancel(self, agent: A, task: BackendTask) -> None:
         """Best effort: stops what the backend can stop, and never raises (BCK-16).

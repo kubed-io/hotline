@@ -50,7 +50,12 @@ async def take(served: Served, joined: dict[str, str]) -> list[dict[str, Any]]:
 
 
 async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
-    app: QuickMCP = build(engine, {"answer_timeout": 1, "message_ttl": 30}, task_ttl=60)
+    app: QuickMCP = build(
+        engine,
+        {"answer_timeout": 1, "message_ttl": 30},
+        task_ttl=60,
+        input_timeout=30,
+    )
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         joined = await join(served, "default", "idle")
         async with asyncio.timeout(ENDS):

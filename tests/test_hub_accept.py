@@ -21,7 +21,6 @@ from kubed.hotline.domain import (
     ContextNotFound,
     ContextRecord,
     DataPart,
-    DecisionRequired,
     InvalidRequest,
     Message,
     PendingInput,
@@ -214,21 +213,26 @@ async def test_an_offline_agent_is_refused(hub) -> None:
     assert str(refused.value) == "Agent 'reviewer' is currently offline."
 
 
-async def test_neither_message_nor_decision_is_refused(hub) -> None:
+@pytest.mark.parametrize(
+    "fields", [{}, {"task_id": "tsk_x"}], ids=["nothing", "a-task-alone"]
+)
+async def test_neither_message_nor_inputs_is_refused(
+    hub, fields: dict[str, str]
+) -> None:
     with pytest.raises(InvalidRequest) as refused:
-        await hub.accept(DEFAULT_TENANT, "alice", SendRequest(to="assistant"))
-    assert str(refused.value) == (
-        "send_message needs a message, or a decision with task_id."
-    )
+        await hub.accept(DEFAULT_TENANT, "alice", SendRequest(to="assistant", **fields))
+    assert str(refused.value) == "send_message needs a message, or inputs with task_id."
 
 
-async def test_a_decision_without_a_task_is_refused(hub) -> None:
+async def test_inputs_without_a_task_are_refused(hub) -> None:
     with pytest.raises(InvalidRequest) as refused:
         await hub.accept(
-            DEFAULT_TENANT, "alice", SendRequest(to="assistant", decision="approve")
+            DEFAULT_TENANT,
+            "alice",
+            SendRequest(to="assistant", inputs={"call-1": True}),
         )
     assert str(refused.value) == (
-        "decision requires task_id for an input_required approval task."
+        "inputs requires task_id: it answers a task's pending inputs."
     )
 
 
@@ -245,7 +249,7 @@ async def test_another_callers_or_agents_task_is_not_found(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert str(refused.value) == "Task 'tsk_x' not found."
 
@@ -269,7 +273,7 @@ async def test_a_terminal_or_working_task_takes_no_input(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert str(refused.value) == (
         f"Task 'tsk_x' is {now.value} and takes no input. "
@@ -286,7 +290,7 @@ async def test_a_message_to_a_finished_task_is_task_terminal(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert isinstance(refused.value, TaskNotAcceptingInput)
     assert str(refused.value) == (
@@ -301,27 +305,97 @@ async def test_a_message_to_a_working_task_is_not_terminal(hub, records) -> None
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert not isinstance(refused.value, TaskTerminal)
 
 
-async def test_input_required_needs_a_decision(hub, records) -> None:
-    await records.create(
-        task(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
+def question(input_id: str, *options: str) -> PendingInput:
+    return PendingInput(
+        input_id=input_id, kind="question", prompt="Which?", options=list(options)
     )
-    with pytest.raises(DecisionRequired) as refused:
+
+
+async def test_a_bare_reply_accepts_every_pending_input(hub, records) -> None:
+    """MCP-35: a reply without inputs answers each pending input, an approval with
+    true and a question with the message."""
+    await records.create(
+        task(
+            state=TaskState.INPUT_REQUIRED,
+            pending_inputs=[*pending("call-1", "call-2"), question("q")],
+        )
+    )
+    accepted = await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", task_id="tsk_x", message="hi"),
+    )
+    assert accepted.record.state == TaskState.WORKING
+    assert accepted.record.messages[-1].parts == [
+        DataPart(data={"inputs": {"call-1": True, "call-2": True, "q": "hi"}}),
+        TextPart(text="hi"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("message", "accepted"), [("y", True), ("z", False)], ids=["an-option", "not-one"]
+)
+async def test_a_bare_reply_answers_a_choice_only_with_an_option(
+    hub, records, message: str, accepted: bool
+) -> None:
+    await records.create(
+        task(state=TaskState.INPUT_REQUIRED, pending_inputs=[question("q", "x", "y")])
+    )
+    request = SendRequest(to="assistant", task_id="tsk_x", message=message)
+    if accepted:
+        taken = await hub.accept(DEFAULT_TENANT, "alice", request)
+        assert taken.record.messages[-1].parts[0] == DataPart(
+            data={"inputs": {"q": "y"}}
+        )
+        return
+    with pytest.raises(InvalidRequest) as refused:
+        await hub.accept(DEFAULT_TENANT, "alice", request)
+    assert str(refused.value) == "Input 'q' takes one of 'x', 'y'."
+
+
+@pytest.mark.parametrize(
+    ("inputs", "text"),
+    [
+        ({"call-1": "yes"}, "Input 'call-1' takes true or false."),
+        ({"call-1": True, "c": "z"}, "Input 'c' takes one of 'x', 'y'."),
+        ({"c": True}, "Input 'c' takes one of 'x', 'y'."),
+        ({"q": ""}, "Input 'q' takes text."),
+        ({"q": False}, "Input 'q' takes text."),
+    ],
+)
+async def test_a_value_that_doesnt_fit_is_refused(
+    hub, records, inputs: dict, text: str
+) -> None:
+    """MCP-35: every value must fit its input's schema, checked before anything is
+    written."""
+    await records.create(
+        task(
+            state=TaskState.INPUT_REQUIRED,
+            pending_inputs=[*pending("call-1"), question("c", "x", "y"), question("q")],
+        )
+    )
+    with pytest.raises(InvalidRequest) as refused:
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", message="hi"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs=inputs),
         )
-    assert str(refused.value) == (
-        "Task 'tsk_x' is waiting on input call-1: answer it with decision."
-    )
+    assert str(refused.value) == text
+    got = await records.get(DEFAULT_TENANT, "tsk_x")
+    assert got is not None and len(got.messages) == 1
 
 
-async def test_two_pending_inputs_need_an_input_id(hub, records) -> None:
+@pytest.mark.parametrize(
+    "inputs", [{"call-9": False}, {"call-1": True, "call-9": False}, {}]
+)
+async def test_an_input_that_isnt_pending_is_refused(
+    hub, records, inputs: dict
+) -> None:
     await records.create(
         task(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1", "call-2"))
     )
@@ -329,28 +403,13 @@ async def test_two_pending_inputs_need_an_input_id(hub, records) -> None:
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs=inputs),
         )
     assert str(refused.value) == (
-        "Task 'tsk_x' has pending inputs call-1, call-2: pass input_id, one of them."
+        "Task 'tsk_x' has pending inputs call-1, call-2: pass inputs with those keys."
     )
-
-
-async def test_an_input_id_that_isnt_pending_is_refused(hub, records) -> None:
-    await records.create(
-        task(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
-    )
-    with pytest.raises(InvalidRequest) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(
-                to="assistant", task_id="tsk_x", decision="reject", input_id="call-9"
-            ),
-        )
-    assert str(refused.value) == (
-        "Task 'tsk_x' has pending inputs call-1: pass input_id, one of them."
-    )
+    got = await records.get(DEFAULT_TENANT, "tsk_x")
+    assert got is not None and len(got.messages) == 1
 
 
 async def test_a_missing_context_is_refused(hub) -> None:
@@ -375,7 +434,7 @@ async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id=task_id, decision="approve"),
+            SendRequest(to="assistant", task_id=task_id, inputs={"call-1": True}),
         )
     assert str(refused.value) == f"Task '{task_id}' not found."
     assert asked == []
@@ -422,7 +481,7 @@ async def test_a_busy_context_is_refused(hub, records) -> None:
 # An answer.
 
 
-async def test_an_answer_makes_the_task_working_with_its_decision(hub, records) -> None:
+async def test_an_answer_makes_the_task_working_with_its_inputs(hub, records) -> None:
     await records.create(
         task(
             state=TaskState.INPUT_REQUIRED,
@@ -434,7 +493,10 @@ async def test_an_answer_makes_the_task_working_with_its_decision(hub, records) 
         DEFAULT_TENANT,
         "alice",
         SendRequest(
-            to="assistant", task_id="tsk_x", decision="approve", message="go ahead"
+            to="assistant",
+            task_id="tsk_x",
+            inputs={"call-1": True},
+            message="go ahead",
         ),
     )
     assert accepted.turn == 2
@@ -443,13 +505,13 @@ async def test_an_answer_makes_the_task_working_with_its_decision(hub, records) 
     answer = record.messages[-1]
     assert answer.role == "user"
     assert answer.parts == [
-        DataPart(data={"input_id": "call-1", "decision": "approve"}),
+        DataPart(data={"inputs": {"call-1": True}}),
         TextPart(text="go ahead"),
     ]
     assert await records.get(DEFAULT_TENANT, "tsk_x") == record
 
 
-async def test_an_answer_without_a_message_carries_only_the_decision(
+async def test_an_answer_without_a_message_carries_only_its_inputs(
     hub, records
 ) -> None:
     await records.create(
@@ -458,12 +520,10 @@ async def test_an_answer_without_a_message_carries_only_the_decision(
     accepted = await hub.accept(
         DEFAULT_TENANT,
         "alice",
-        SendRequest(
-            to="assistant", task_id="tsk_x", decision="reject", input_id="call-2"
-        ),
+        SendRequest(to="assistant", task_id="tsk_x", inputs={"call-2": False}),
     )
     assert accepted.record.messages[-1].parts == [
-        DataPart(data={"input_id": "call-2", "decision": "reject"})
+        DataPart(data={"inputs": {"call-2": False}})
     ]
 
 
@@ -490,7 +550,7 @@ async def test_an_answer_that_finds_the_task_moved_on_is_refused(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
 
 
@@ -532,7 +592,7 @@ async def test_a_redelivered_answer_is_found_by_its_message(hub, records) -> Non
     await records.create(
         task(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("call-1"))
     )
-    request = SendRequest(to="assistant", task_id="tsk_x", decision="approve")
+    request = SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True})
     rid = carried()
     first = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=rid)
     assert first.record.state == TaskState.WORKING
@@ -820,10 +880,10 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
         await hub.accept(
             DEFAULT_TENANT,
             "alice",
-            SendRequest(to="assistant", task_id="tsk_x", decision="approve"),
+            SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert str(refused.value) == (
-        "Task 'tsk_x' has pending inputs call-2: pass input_id, one of them."
+        "Task 'tsk_x' has pending inputs call-2: pass inputs with those keys."
     )
     got = await records.get(DEFAULT_TENANT, "tsk_x")
     assert got is not None

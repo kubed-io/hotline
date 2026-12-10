@@ -51,9 +51,14 @@ async def lapse(tenant: str, member_key: str, wakes: Inject[Wakes]) -> None:
     await wakes.lapsed(tenant, member_key)
 
 
+async def input_lapse(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:
+    """A task's ``input:`` timer (STA-16): ``Hub.input_lapsed``, in its tenant."""
+    await hub.input_lapsed(tenant, task_id, turn)
+
+
 async def stop_hub(hub: Inject[Hub]) -> None:
     """Before kubed-mcp drains the worker: the hub's last word (STA-14)."""
     await hub.stop()
 
 
-WORK = (turn, expire_mail, wake_stuck, wake_webhook, lapse)
+WORK = (turn, expire_mail, wake_stuck, wake_webhook, lapse, input_lapse)

@@ -25,8 +25,8 @@ from tests.test_hub_cancel import hang_up, held, hung_up
 
 pytestmark = pytest.mark.unit
 
-ONLY = "SendMessage reads text parts and one decision data part."
-ONE_DECISION = "SendMessage takes one decision part."
+ONLY = "SendMessage reads text parts and one inputs data part."
+ONE_INPUTS = "SendMessage takes one inputs data part."
 
 
 def message(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -41,8 +41,9 @@ def message(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
     }
 
 
-def decision(**data: Any) -> dict[str, Any]:
-    return {"data": data, "mediaType": "application/json"}
+def inputs(answers: dict[str, Any]) -> dict[str, Any]:
+    """An inputs data part answering ``answers`` (A2A-9)."""
+    return {"data": {"inputs": answers}, "mediaType": "application/json"}
 
 
 @pytest.fixture
@@ -203,30 +204,30 @@ async def test_a_send_stops_at_input_required(http, hub, docket, scripted) -> No
     assert [d["inputId"] for d in data] == ["call-1"]
 
 
-async def test_an_answer_without_a_decision_names_the_decision_part(
+async def test_a_reply_without_inputs_accepts_every_input(
     http, hub, docket, scripted
 ) -> None:
+    """A2A-9, MCP-35: on a task waiting on input, a text-only reply is the answer."""
     wire(docket, hub)
-    scripted.results = [asking("call-1")]
+    scripted.results = [asking("a", "b"), completed("done")]
     first = task_in(await rpc(http, "SendMessage", message()))
     params = message({"text": "yes"}, taskId=first["id"])
-    assert error_of(await rpc(http, "SendMessage", params)) == (
-        -32602,
-        f"Task '{first['id']}' is waiting on input call-1: "
-        "answer it with a decision data part.",
-    )
+    task = task_in(await rpc(http, "SendMessage", params))
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert scripted.answered == [("a", True, "yes"), ("b", True, "yes")]
 
 
-async def test_a_decision_for_an_input_not_pending_names_input_id(
+async def test_inputs_not_pending_name_the_inputs_part(
     http, hub, docket, scripted
 ) -> None:
     wire(docket, hub)
     scripted.results = [asking("a", "b")]
     first = task_in(await rpc(http, "SendMessage", message()))
-    params = message(decision(decision="approve"), taskId=first["id"])
+    params = message(inputs({"c": True}), taskId=first["id"])
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32602,
-        f"Task '{first['id']}' has pending inputs a, b: pass inputId, one of them.",
+        f"Task '{first['id']}' has pending inputs a, b: pass an inputs data part "
+        "with those keys.",
     )
 
 
@@ -234,42 +235,32 @@ async def test_a_decision_for_an_input_not_pending_names_input_id(
     ("given", "answered"),
     [
         pytest.param(
-            [{"data": {"decision": "approve", "inputId": "call-1"}}],
+            [{"data": {"inputs": {"call-1": True}}}],
             ("call-1", True, None),
             id="approve",
         ),
         pytest.param(
-            [decision(decision="reject", inputId="call-1", message="ok")],
-            ("call-1", False, "ok"),
-            id="its-message",
-        ),
-        pytest.param(
-            [{"text": "too risky"}, decision(decision="reject")],
+            [{"text": "too risky"}, inputs({"call-1": False})],
             ("call-1", False, "too risky"),
             id="the-text",
         ),
         pytest.param(
-            [{"text": "ignored"}, decision(decision="approve", message="ok")],
-            ("call-1", True, "ok"),
-            id="its-message-first",
+            [{"text": "too"}, inputs({"call-1": False}), {"text": "risky"}],
+            ("call-1", False, "too\nrisky"),
+            id="the-texts-joined",
         ),
         pytest.param(
-            [{"text": "too risky"}, decision(decision="reject", message="")],
-            ("call-1", False, "too risky"),
-            id="an-empty-message-is-unset",
-        ),
-        pytest.param(
-            [decision(decision="approve", message="")],
-            ("call-1", True, None),
-            id="an-empty-message-and-no-text",
+            [{"text": "fine"}],
+            ("call-1", True, "fine"),
+            id="no-inputs-part",
         ),
     ],
 )
-async def test_a_decision_part_answers(
+async def test_an_inputs_part_answers(
     http, hub, docket, scripted, given: list[dict], answered: tuple
 ) -> None:
-    """A decision's ``message`` is the reason; without one, or with an empty one
-    (unset, as an empty id is), the joined text parts are, or None."""
+    """The text parts, joined, are the reason; with no inputs part a reply accepts
+    every pending input (A2A-9)."""
     wire(docket, hub)
     scripted.results = [asking("call-1"), completed("done")]
     first = task_in(await rpc(http, "SendMessage", message()))
@@ -315,14 +306,14 @@ async def test_a_hung_up_answer_reads_as_finished(
     assert first["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
     with monkeypatch.context() as patch:
         reached = hung_up(patch, hub)
-        answer = SendRequest(to="assistant", task_id=first["id"], decision="approve")
+        answer = SendRequest(to="assistant", task_id=first["id"], inputs={"in_1": True})
         send = asyncio.ensure_future(
             hub.send(DEFAULT_TENANT, "default/a2a", answer, wait=0)
         )
         await hang_up(send, reached)
     stored = await records.get(DEFAULT_TENANT, first["id"])
     assert stored is not None and stored.state == TaskState.CANCELLED
-    params = message(decision(decision="approve"), taskId=first["id"])
+    params = message(inputs({"in_1": True}), taskId=first["id"])
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32004,
         f"Task '{first['id']}' is cancelled and takes no input. "
@@ -392,28 +383,29 @@ async def test_an_empty_context_or_task_id_is_unset(
             message({"url": "https://files.example.com/a.txt"}), ONLY, id="url"
         ),
         pytest.param(message({"raw": "aGVsbG8="}), ONLY, id="raw"),
-        pytest.param(message({"data": {"answer": 42}}), ONLY, id="no-decision"),
+        pytest.param(message({"data": {"answer": 42}}), ONLY, id="no-inputs"),
         pytest.param(message({"data": "approve"}), ONLY, id="data-not-an-object"),
         pytest.param(
-            message({"text": "hi", "data": {"decision": "approve"}}),
+            message({"text": "hi", "data": {"inputs": {"a": True}}}),
             ONLY,
             id="text-and-data",
         ),
         pytest.param(
-            message(decision(decision="approve"), decision(decision="reject")),
-            ONE_DECISION,
-            id="two-decisions",
+            message(inputs({"a": True}), inputs({"b": False})),
+            ONE_INPUTS,
+            id="two-inputs-parts",
         ),
         # The hub's own texts (MCP-9), in A2A's words.
         pytest.param(
             {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": []}},
-            "SendMessage needs a message, or a decision with message.taskId.",
+            "SendMessage needs a message, or an inputs data part with message.taskId.",
             id="no-parts",
         ),
         pytest.param(
-            message(decision(decision="approve", inputId="call-1")),
-            "a decision data part requires message.taskId for an input_required approval task.",
-            id="a-decision-without-a-task-id",
+            message(inputs({"call-1": True})),
+            "an inputs data part requires message.taskId: it answers a task's "
+            "pending inputs.",
+            id="inputs-without-a-task-id",
         ),
     ],
 )
@@ -427,11 +419,22 @@ async def test_message_parts_are_checked(
     assert await tasks_of(hub) == []
 
 
-async def test_a_bad_decision_is_32602_with_its_errors(http, hub, docket) -> None:
-    params = message(decision(decision="SECRETVAL"), taskId="tsk_1")
+@pytest.mark.parametrize(
+    ("data", "where"),
+    [
+        ({"inputs": "SECRETVAL"}, "message.parts.0.data.inputs:"),
+        ({"inputs": {"call-1": ["SECRETVAL"]}}, "message.parts.0.data.inputs.call-1"),
+        ({"inputs": {"call-1": 1}}, "message.parts.0.data.inputs.call-1"),
+    ],
+    ids=["not-an-object", "a-list", "a-number"],
+)
+async def test_a_bad_inputs_part_is_32602_with_its_errors(
+    http, hub, docket, data: dict, where: str
+) -> None:
+    params = message({"data": data}, taskId="tsk_1")
     code, text = error_of(await rpc(http, "SendMessage", params))
     assert code == -32602
-    assert text.startswith("Invalid params: message.parts.0.data.decision:")
+    assert text.startswith(f"Invalid params: {where}")
     assert "SECRETVAL" not in text
     assert docket.added == []
 
