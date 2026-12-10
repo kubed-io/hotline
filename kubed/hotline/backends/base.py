@@ -52,6 +52,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from ..domain import (
+    MEMBER_TOOLS,
     AgentCapabilities,
     AgentSkill,
     Artifact,
@@ -296,6 +297,17 @@ class AgentEntry(BaseModel):
         if not isinstance(given, Mapping):
             return data  # the field's own check names it
         return {**kept, "settings": {**given, **settings}}
+
+    @field_validator("name")
+    @classmethod
+    def _no_member_tools_name(cls, name: str) -> str:
+        """``join`` and ``leave`` are listed beside the agent tools (MCP-4): an agent
+        of either name could never be called by its tool (CFG-9)."""
+        if name in MEMBER_TOOLS:
+            raise ValueError(
+                "an agent is never named join or leave: those are Hotline's tools"
+            )
+        return name
 
     @field_validator("accepts")
     @classmethod

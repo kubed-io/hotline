@@ -25,6 +25,8 @@ from kubed.mcp.store import StoreConflict
 from ..backends import BackendRegistry
 from ..config import MembersSettings
 from ..domain import (
+    MEMBER_TOOLS,
+    TOOL_NAME,
     Heartbeat,
     InvalidRequest,
     Joined,
@@ -174,6 +176,11 @@ class Members:
                 return got
         raise conflict or StoreConflict("the directory is busy; try again")
 
+    def _reserved(self, tenant: str, namespace: str, name: str) -> bool:
+        """A name no member takes: a membership tool's (MCP-4) or a configured
+        agent's (MAIL-15)."""
+        return name in MEMBER_TOOLS or self._configured(tenant, namespace, name)
+
     def _configured(self, tenant: str, namespace: str, name: str) -> bool:
         return any(
             a.namespace == namespace and a.name == name
@@ -220,6 +227,8 @@ class Members:
     ) -> Joined | None:
         namespace, name = reg.namespace, reg.name
         assert name is not None  # a join's name is required by Registration
+        if name in MEMBER_TOOLS:
+            raise NameTaken(TOOL_NAME)
         if self._configured(tenant, namespace, name):
             raise NameTaken("that name belongs to a configured agent")
 
@@ -327,6 +336,8 @@ class Members:
         member_id = reg.member_id
         assert member_id is not None and reg.harness is not None
         namespace = reg.namespace
+        if reg.alias in MEMBER_TOOLS:
+            raise NameTaken(TOOL_NAME)
         if reg.alias is not None and self._configured(tenant, namespace, reg.alias):
             raise NameTaken("that name belongs to a configured agent")
         held = await self._records.key_of_member_id(tenant, member_id)
@@ -345,7 +356,7 @@ class Members:
             # An open name's box has a key already: the registration takes it (MAIL-6).
             # Only the first name tried can: later derived names hang off the key.
             first_name = reg.alias or slug_of(reg.title)
-            if first_name and not self._configured(tenant, namespace, first_name):
+            if first_name and not self._reserved(tenant, namespace, first_name):
                 adopted = await self._records.adoptable(tenant, namespace, first_name)
         key = old.member_key if old is not None else adopted or new_id("mbr")
         adopted_name = first_name if adopted is not None else None
@@ -472,7 +483,7 @@ class Members:
         """The first name that is free; None when an alias is held by an open box a
         new registration could adopt, so the caller looks again."""
         for name in names:
-            if self._configured(tenant, reg.namespace, name):
+            if self._reserved(tenant, reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
             holder = await self._records.claim_name(
                 tenant, reg.namespace, name, key, by=by
@@ -777,8 +788,8 @@ class Members:
         """The member key whose box takes mail for ``namespace/name``, or None when
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
         online or not. In an ``open`` namespace a well-formed name no configured
-        agent holds and no member has gets a key with no record, living
-        ``mail_ttl`` and renewed by each call; a later join adopts it."""
+        agent or membership tool holds and no member has gets a key with no record,
+        living ``mail_ttl`` and renewed by each call; a later join adopts it."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return None  # no key is built from what is not a slug
         opened = any(
@@ -795,7 +806,7 @@ class Members:
                 if await self._records.touch_open(tenant, namespace, name, key):
                     return key
                 continue
-            if not opened or self._configured(tenant, namespace, name):
+            if not opened or self._reserved(tenant, namespace, name):
                 return None
             fresh = new_id("mbr")
             if await self._records.claim_open(tenant, namespace, name, fresh) == fresh:
@@ -815,7 +826,7 @@ class Members:
             for e in self._settings.namespaces
         )
         return opened and (
-            key is not None or not self._configured(tenant, namespace, name)
+            key is not None or not self._reserved(tenant, namespace, name)
         )
 
     async def roster(self, tenant: str) -> list[Member]:

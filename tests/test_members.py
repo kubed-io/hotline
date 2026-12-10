@@ -1274,6 +1274,14 @@ async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> No
     assert await default.find(DEFAULT_TENANT, "default", "assistant") is None
 
 
+@pytest.mark.parametrize("name", ["join", "leave"])
+async def test_open_box_is_none_for_a_member_tools_name(state, name: str) -> None:
+    """Nobody can join as ``join`` or ``leave`` (MAIL-15), so no box waits for it."""
+    service = await state(members=OPEN).resolve(Members)
+    assert await service.box_for(DEFAULT_TENANT, "ops", name) is None
+    assert not await service.would_box(DEFAULT_TENANT, "ops", name)
+
+
 async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:
     service = await state(members=OPEN).resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")

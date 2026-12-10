@@ -165,6 +165,17 @@ def test_a_name_off_the_slug_rule_fails(name: str) -> None:
         agents({**AGENT, "name": name})
 
 
+@pytest.mark.parametrize("name", ["join", "leave"])
+def test_an_agent_named_as_a_member_tool_fails(name: str) -> None:
+    """``join`` and ``leave`` are listed beside the agent tools (MCP-4), so an agent
+    of either name could never be called by its tool."""
+    with pytest.raises(
+        ValueError,
+        match="an agent is never named join or leave: those are Hotline's tools",
+    ):
+        agents({**AGENT, "name": name})
+
+
 def test_an_agent_must_name_a_configured_backend() -> None:
     with pytest.raises(
         ValueError,

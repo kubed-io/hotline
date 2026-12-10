@@ -19,6 +19,10 @@ from kubed.mcp.protocol import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 
 from ..caller import Caller
+
+# Listed beside the agent tools in the ``agents`` mode (MCP-4); no agent or member
+# takes either name, so the tuple lives in ``domain``, which the config reads too.
+from ..domain import MEMBER_TOOLS as MEMBER_TOOLS
 from ..domain import InvalidRequest, MemberRecord, Registration, hash_token
 from ..hub import Members
 from . import hints
@@ -26,9 +30,6 @@ from .tools import refusals
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
-
-# Listed beside the agent tools in the ``agents`` mode (MCP-4).
-MEMBER_TOOLS = ("join", "leave")
 
 # MCP-6: both change the directory, neither destroys anything, and the same call twice
 # leaves it as once.

@@ -133,6 +133,42 @@ async def test_a_configured_agents_name_is_refused(engine) -> None:
             )
 
 
+@pytest.mark.parametrize("name", ["join", "leave"])
+async def test_a_member_tools_name_is_refused(engine, name: str) -> None:
+    """``join`` and ``leave`` are listed beside the agent tools (MCP-4): a member
+    named either would be shadowed by them, so neither is a member's name. A name
+    derived from a title skips it."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        with pytest.raises(ToolError) as joined:
+            await join(client, namespace="cluster", member_id="claude:s-1", name=name)
+        registered = await served.http.post(
+            "/members/register",
+            json={
+                "member_id": "claude:s-1",
+                "harness": "claude",
+                "namespace": "cluster",
+                "alias": name,
+            },
+        )
+        # A runner's join: a name and no member_id (MBR-15).
+        runner = await served.http.post(
+            "/members/register", json={"namespace": "cluster", "name": name}
+        )
+        derived = await join(
+            client, namespace="cluster", member_id="claude:s-2", title=name.title()
+        )
+        listed = {t.name for t in await client.list_tools()}
+    assert str(joined.value) == "that name belongs to a Hotline tool"
+    for refused in (registered, runner):
+        assert (refused.status_code, refused.json()["detail"]) == (
+            409,
+            "that name belongs to a Hotline tool",
+        )
+    assert derived["name"].startswith(f"{name}-")
+    assert len(derived["name"]) == len(name) + 5
+    assert {"join", "leave"} <= listed
+
+
 @pytest.mark.parametrize("bad", ["s-1", ":s-1", "claude:", "Claude:s-1"])
 async def test_a_member_id_without_a_harness_is_refused(engine, bad: str) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:

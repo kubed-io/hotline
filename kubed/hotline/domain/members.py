@@ -38,6 +38,10 @@ MAX_MEMBER_ID = 200
 NAME_MAX = 64
 # MBR-24: a label never holds the registering session's id.
 SESSION_LABEL = "a label value is never the session id"
+# The membership tools, listed beside the agent tools in the ``agents`` mode (MCP-4):
+# no agent or member takes either name, or its tool would be shadowed (MAIL-15).
+MEMBER_TOOLS = ("join", "leave")
+TOOL_NAME = "that name belongs to a Hotline tool"
 
 
 def slug_of(text: str) -> str:
