@@ -380,6 +380,8 @@ class Members:
             and _keeps(old.name, reg.title, key)
         ):
             names = _chain([old.name], derived)
+        elif old is not None and old.namespace == namespace:
+            names = _chain(derived, [old.name])  # no free name: it keeps its own
         else:
             names = derived
         if old is None:

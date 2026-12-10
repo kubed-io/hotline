@@ -22,6 +22,7 @@ from kubed.mcp.store import Store, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, TOOL_NAME
 from kubed.hotline.hub import Mail, MemberRecords
+from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
 from kubed.hotline.hub.wakes import Wakes
@@ -1137,6 +1138,21 @@ async def test_two_renames_at_once_leave_one_name_held(engine) -> None:
         )
     assert "cluster/start" not in listed
     assert other["address"] == free
+
+
+async def test_a_rename_with_no_free_name_keeps_the_old_one(
+    engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every name the new title derives is taken: the session keeps the name it
+    already has (MBR-1), as a heartbeat's rename does."""
+    monkeypatch.setattr(members_module, "SLICES", 0)  # the slug alone, no suffixes
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        a = await join(client, namespace="cluster", member_id="claude:s-1", title="A")
+        await join(client, namespace="cluster", member_id="claude:s-2", title="Docs")
+        again = await join(
+            client, namespace="cluster", member_id="claude:s-1", title="Docs"
+        )
+    assert (again["member_key"], again["address"]) == (a["member_key"], "cluster/a")
 
 
 @pytest.mark.parametrize(

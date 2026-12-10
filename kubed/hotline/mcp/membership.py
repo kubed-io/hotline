@@ -119,7 +119,8 @@ async def join(
     ] = None,
 ) -> MembershipView:
     """Register this session as a member of the directory, or find it again: the same
-    member_id is the same member, key and name. For a client plugin's hooks."""
+    member_id is the same member and key; the name follows the title. For a client
+    plugin's hooks."""
     with refusals():
         harness = Members.harness_of(member_id)
         try:
