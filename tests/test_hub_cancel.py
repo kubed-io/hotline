@@ -785,6 +785,10 @@ class Background:
     """Stands for an MCP task's ``Context``: path A, and nothing reported."""
 
     is_background_task = True
+    # A call's first leg: nothing asked yet (MCP-15).
+    task_id = "mcp-task-1"
+    request_state = None
+    input_responses = None
 
     async def report_progress(self, *args: Any, **kwargs: Any) -> None:
         return None

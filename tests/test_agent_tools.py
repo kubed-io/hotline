@@ -419,8 +419,9 @@ async def test_a_tasks_client_gets_a_create_task_result(app, scripted) -> None:
 
 async def test_the_query_form_survives_path_a(app, scripted) -> None:
     """Review Focus 3, kagent's URL: the worker keeps the mode, the selection and the
-    caller, so the approval names the agent tool. The selection is an alias, ``r=a``:
-    only the carried selection names ``r`` (with every agent, ``via`` is ``a``)."""
+    caller, so the agent tool reaches its agent as its caller. The selection is an
+    alias, ``r=a``: only the carried selection names ``r``. At the input the leg
+    parks with its form (MCP-15)."""
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
     ]
@@ -428,14 +429,14 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
     async with over_http(app, url=url) as client:
         names = [tool.name for tool in await client.list_tools()]
         task = await call_tool_task(client, "r", {"message": "deploy"})
-        out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
+        status = await task.wait(state="input_required", timeout=ENDS)
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "default/foo", out["task_id"])
+        page = await hub.list_tasks(DEFAULT_TENANT, "default/foo", TaskQuery(agent="a"))
+        [mine] = page.tasks
+    [form] = status.input_requests.values()
     assert names == ["r"]
-    assert out["state"] == "input_required"
-    assert out["status_message"] == (
-        f"Waiting for input: call r(task_id='{out['task_id']}', "
-        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
+    assert form["params"]["message"] == (
+        f"a asks: {mine.pending_inputs[0].prompt}. (task {mine.task_id})"
     )
     assert mine.caller == "default/foo"
     assert mine.agent == "default/a"

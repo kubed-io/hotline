@@ -462,6 +462,10 @@ class Beats:
     """Stands for an MCP task's ``Context``: records each progress report's text."""
 
     is_background_task = True
+    # A call's first leg: nothing asked yet (MCP-15).
+    task_id = "mcp-task-1"
+    request_state = None
+    input_responses = None
 
     def __init__(self) -> None:
         self.texts: list[str | None] = []
@@ -525,8 +529,9 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
     assert enqueued == []
 
 
-async def test_path_a_input_required_ends_the_leg(served, scripted) -> None:
-    """MCP-15: the task's result is the ``input_required`` view."""
+async def test_path_a_input_required_parks_the_leg(served, scripted) -> None:
+    """MCP-15: the leg ends asking one form, its properties the pending inputs, and
+    the MCP task waits in ``input_required``."""
     app, enqueued = served
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
@@ -535,15 +540,15 @@ async def test_path_a_input_required_ends_the_leg(served, scripted) -> None:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
-        result = await asyncio.wait_for(task.result(), ENDS)
-    out = result.structured_content
-    assert out["state"] == "input_required"
-    assert [p["input_id"] for p in out["pending_inputs"]] == ["in_1"]
-    assert out["status_message"] == (
-        f"Waiting for input: call send_message(to='assistant', "
-        f"task_id='{out['task_id']}', inputs={{'in_1': true|false}}); "
-        "a reply without inputs accepts them all."
-    )
+        status = await task.wait(state="input_required", timeout=ENDS)
+        stored = await only_task(app)
+    [form] = status.input_requests.values()
+    assert form["method"] == "elicitation/create"
+    assert form["params"]["requestedSchema"]["properties"] == {
+        "in_1": stored.pending_inputs[0].value_schema()
+    }
+    assert form["params"]["message"].endswith(f"(task {stored.task_id})")
+    assert stored.state == TaskState.INPUT_REQUIRED
     assert enqueued == []
 
 
@@ -558,18 +563,19 @@ async def test_path_a_answers_an_approval_inline(served, scripted) -> None:
         first = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
-        asked = (await asyncio.wait_for(first.result(), ENDS)).structured_content
+        await first.wait(state="input_required", timeout=ENDS)
+        asked = await only_task(app)
         second = await call_tool_task(
             client,
             "send_message",
             {
                 "to": "assistant",
-                "task_id": asked["task_id"],
+                "task_id": asked.task_id,
                 "inputs": {"in_1": True},
             },
         )
         out = (await asyncio.wait_for(second.result(), ENDS)).structured_content
-    assert out["task_id"] == asked["task_id"]
+    assert out["task_id"] == asked.task_id
     assert (out["state"], out["message"]) == ("completed", "deployed")
     assert scripted.answered == [("in_1", True, None)]
     assert enqueued == []

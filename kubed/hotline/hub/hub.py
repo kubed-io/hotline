@@ -1552,6 +1552,24 @@ class Hub:
         stored = await self._records.update(tenant, task_id, end)
         return stored if wrote else None
 
+    async def park(self, tenant: str, mcp_task_id: str, record: TaskRecord) -> bool:
+        """Whether path A parks its MCP task ``mcp_task_id`` on ``record`` (MCP-15):
+        only a task in ``input_required`` with pending inputs. When it does, the
+        park index notes it (``TaskRecords.park``), so ``tasks/cancel`` of that MCP
+        task reaches the hub. The index is best effort: a store that fails to note it
+        is one warning naming its type, and the task parks all the same."""
+        if record.state != TaskState.INPUT_REQUIRED or not record.pending_inputs:
+            return False
+        try:
+            await self._records.park(tenant, mcp_task_id, record.task_id, record.caller)
+        except Exception as exc:  # noqa: BLE001 - the index is best effort
+            log.warning(
+                "task %s: its park wasn't noted (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
+        return True
+
     async def _reach_runner(self, record: TaskRecord) -> None:
         """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a
         failure is logged, and the record already says cancelled. A path A runner

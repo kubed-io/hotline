@@ -1,6 +1,8 @@
 """End to end over MCP tasks and inputs (#100): an input's timeout, the MCP task
-that outlives it, ``send_message``'s ``inputs`` and ``cancel_task``. The real composition, its lifespan and Docket worker, and the real
-``openai_responses`` backend speaking to ``OpenAIMock``.
+that outlives it, ``send_message``'s ``inputs``, ``cancel_task``, and path A parked
+at an input: one form, answered with ``tasks/update``. The real composition, its
+lifespan and Docket worker, and the real ``openai_responses`` backend speaking to
+``OpenAIMock`` or ``N8nMock``.
 
 Nothing inside Hotline is faked: the only override is the backend's HTTP client. Each
 test takes ``engine``, so it runs on the memory engine and, with a Redis at hand, on
@@ -12,13 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from fastmcp_tasks.client import call_tool_task
+from fastmcp_tasks.client import ToolTask, call_tool_task
+from fastmcp_tasks.client_models import (
+    ClientGetTaskResult,
+    UpdateTaskRequest,
+    UpdateTaskRequestParams,
+)
 from kubed.mcp import QuickMCP, ToolError
+from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import TaskRecord, TaskState
+from kubed.hotline.hub import Turns
 from kubed.hotline.main import create_app
 from tests.fakes import until
 from tests.mock_backends import N8nMock, OpenAIMock, Seen
@@ -352,3 +362,319 @@ async def test_the_working_line_names_the_cancel_the_client_has(
     assert cancel in text
     assert "decision='cancel'" not in text
     assert len(text) < 800, len(text)
+
+
+# Path A parks at an input (MCP-15, MCP-35): one form elicitation keyed "inputs",
+# answered with tasks/update, which re-runs the body from request_state.
+
+
+@pytest.fixture
+def queued(monkeypatch) -> list[tuple[str, int]]:
+    """Every turn queued on Docket (path B); each goes on to the real method."""
+    seen: list[tuple[str, int]] = []
+    real = Turns.enqueue
+
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
+        seen.append((task_id, number))
+        return await real(self, tenant, task_id, number)
+
+    monkeypatch.setattr(Turns, "enqueue", enqueue)
+    return seen
+
+
+Handler = Callable[..., Awaitable[types.ElicitResult]]
+
+
+def handler(
+    answers: list[types.ElicitResult],
+) -> tuple[Handler, list[types.ElicitRequestFormParams]]:
+    """A client's elicitation handler that gives ``answers`` in order, and the form
+    params of every ask it was given."""
+    asked: list[types.ElicitRequestFormParams] = []
+
+    async def answer(
+        message: str, response_type: Any, params: Any, context: Any
+    ) -> types.ElicitResult:
+        asked.append(params)
+        return answers.pop(0)
+
+    return answer, asked
+
+
+def accept(**content: bool | str) -> types.ElicitResult:
+    return types.ElicitResult(action="accept", content=content)
+
+
+async def until_asked(task: ToolTask, *, besides: set[str] = frozenset()) -> Any:
+    """The task's status once it waits on an input whose surfaced key is none of
+    ``besides``: a later leg's ask, past an earlier one's."""
+    found: list[ClientGetTaskResult] = []
+
+    async def asked() -> bool:
+        found[:] = [await task.status()]
+        keys = set(found[0].input_requests or {})
+        return found[0].status == "input_required" and not keys & besides
+
+    await until(asked, timeout=ENDS)
+    return found[0]
+
+
+async def update(task: ToolTask, key: str, answer: dict[str, Any]) -> None:
+    """``tasks/update`` with ``answer`` under the surfaced ``key``, as any tasks
+    client sends it: FastMCP's own client checks a form's required keys first."""
+    request = UpdateTaskRequest(
+        params=UpdateTaskRequestParams(
+            task_id=task.task_id, input_responses={key: answer}
+        )
+    )
+    await task._client.session.send_request(request, types.Result)
+
+
+def told(result: Any) -> list[str]:
+    """The result's text lines after the view's JSON."""
+    return [c.text for c in result.content[1:] if isinstance(c, types.TextContent)]
+
+
+async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    ask, asked = handler([accept(**{"call-1": True, "call-2": False})])
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            status = await until_asked(task)
+            result = await task.result()
+            out = result.structured_content
+            record = await stored(app, out["task_id"])
+        sent_approvals = approvals(mock)
+    [request] = status.input_requests.values()
+    schema = request["params"]["requestedSchema"]
+    assert request["method"] == "elicitation/create"
+    assert set(schema["properties"]) == {"call-1", "call-2"}
+    assert schema["properties"]["call-1"]["type"] == "boolean"
+    assert schema["required"] == ["call-1", "call-2"]
+    assert request["params"]["message"].startswith("assistant asks: assistant asks ")
+    assert request["params"]["message"].endswith(f". (task {out['task_id']})")
+    assert [form.message for form in asked] == [request["params"]["message"]]
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+        ("call-2", {"approved": False}),
+    ]
+    assert out["state"] == "completed" and queued == []
+    assert record.caller == "default/anonymous"  # Found 4, pinned
+    # What the person answered, beside the agent's reply.
+    assert told(result) == ["Answered: inputs={'call-1': true, 'call-2': false}."]
+
+
+async def test_path_a_a_partial_form_parks_again(engine) -> None:
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    async with serving(app, mock) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            first = await until_asked(task)
+            [key] = first.input_requests
+            await update(task, key, {"action": "accept", "content": {"call-1": True}})
+            second = await until_asked(task, besides={key})
+            [again] = second.input_requests
+            after_one = [r.path for r in approvals(mock)]
+            await update(task, again, {"action": "accept", "content": {"call-2": True}})
+            out = (await task.result()).structured_content
+        sent_approvals = approvals(mock)
+    [form] = second.input_requests.values()
+    assert set(form["params"]["requestedSchema"]["properties"]) == {"call-2"}
+    assert after_one == ["/agent-webhook/assistant/approvals/run-1/call-1"]
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+        ("call-2", {"approved": True}),
+    ]
+    assert out["state"] == "completed"
+
+
+async def test_path_a_decline_rejects_every_approval(engine) -> None:
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    ask, asked = handler([types.ElicitResult(action="decline")])
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            result = await task.result()
+        sent_approvals = approvals(mock)
+    assert len(asked) == 1
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": False}),
+        ("call-2", {"approved": False}),
+    ]
+    assert result.structured_content["state"] == "completed"
+    assert told(result) == ["Answered: inputs={'call-1': false, 'call-2': false}."]
+
+
+async def test_path_a_cancel_dismisses_and_asks_again(engine) -> None:
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    ask, asked = handler(
+        [
+            types.ElicitResult(action="cancel"),
+            accept(**{"call-1": True, "call-2": True}),
+        ]
+    )
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            out = (await task.result()).structured_content
+        sent_approvals = approvals(mock)
+    assert [set(form.requested_schema["properties"]) for form in asked] == [
+        {"call-1", "call-2"}
+    ] * 2
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+        ("call-2", {"approved": True}),
+    ]
+    assert out["state"] == "completed"
+
+
+async def test_a_second_update_sends_nothing(engine) -> None:
+    """Review Focus 1: the same answer sent again finds nothing to answer."""
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    answer = {"action": "accept", "content": {"call-1": True, "call-2": True}}
+    async with serving(app, mock) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            [key] = (await until_asked(task)).input_requests
+            await update(task, key, answer)
+            out = (await task.result()).structured_content
+            await update(task, key, answer)
+            record = await stored(app, out["task_id"])
+        sent_approvals = approvals(mock)
+    assert out["state"] == "completed"
+    assert len(sent_approvals) == 2
+    assert [m.role for m in record.messages].count("user") == 2
+
+
+async def test_a_redelivered_leg_finds_its_own_answer(engine) -> None:
+    """Review Focus 1: a resumed leg run again, as Docket redelivers one, answers
+    under the same id, finds its answer accepted and its turn done, and sends
+    nothing: one POST per turn."""
+    from datetime import timedelta
+
+    from fastmcp_tasks.creation import enqueue_task_leg, registered_component_for_key
+    from fastmcp_tasks.input_store import load_current_leg, load_task_args
+    from fastmcp_tasks.keys import base_task_key, leg_execution_key, parse_task_key
+    from kubed.mcp.tasks import Docket
+
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    ask, _ = handler([accept(**{"call-1": True, "call-2": True})])
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            out = (await task.result()).structured_content
+            docket = await app.resolve(Docket)
+            leg, number = await load_current_leg(docket, None, task.task_id)
+            base = base_task_key(leg)
+            component = await registered_component_for_key(
+                app.server, parse_task_key(base)["component_identifier"]
+            )
+            arguments = await load_task_args(docket, None, task.task_id)
+            again = leg_execution_key(base, number + 1)
+            await enqueue_task_leg(app.server, docket, component, arguments, again)
+            execution = await docket.get_execution(again)
+            redelivered = await execution.get_result(timeout=timedelta(seconds=ENDS))
+            record = await stored(app, out["task_id"])
+        sent_approvals = approvals(mock)
+    assert number == 2
+    assert redelivered.structured_content == out
+    assert len(sent_approvals) == 2
+    assert [m.role for m in record.messages].count("user") == 2
+
+
+async def test_an_answer_by_send_message_wins_over_the_park(engine) -> None:
+    """Review Focus 2: answered by name while parked, the later tasks/update leg
+    finds nothing pending, and returns the task as it is."""
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    ask, _ = handler([accept(**{"call-1": False, "call-2": False})])
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            await until_asked(task)
+            [record] = [r for r in await _tasks(app) if r.agent == "default/assistant"]
+            answer = {
+                "to": "assistant",
+                "task_id": record.task_id,
+                "inputs": {"call-1": True, "call-2": True},
+            }
+            done = (await plain.call_tool("send_message", answer)).structured_content
+            result = await task.result()
+        sent_approvals = approvals(mock)
+    assert done["state"] == "completed"
+    assert result.structured_content == done
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+        ("call-2", {"approved": True}),
+    ]
+    assert told(result) == ["Answered: inputs={'call-1': true, 'call-2': true}."]
+
+
+async def test_an_unanswered_input_fails_on_path_a(engine) -> None:
+    app, mock = create_app(n8n_config(engine, input_timeout=1)), N8nMock()
+    ask, asked = handler([accept(**{"call-1": True, "call-2": True})])
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            await until_asked(task)
+            [record] = await _tasks(app)
+            failed = await settles(app, record.task_id, TaskState.FAILED)
+            result = await task.result()
+        sent_approvals = approvals(mock)
+    out = result.structured_content
+    assert len(asked) == 1
+    assert (out["state"], out["status_message"], out["pending_inputs"]) == (
+        "failed",
+        "no answer to its input in time; send again",
+        [],
+    )
+    assert failed.state == TaskState.FAILED
+    assert sent_approvals == []
+    assert told(result) == []
+
+
+async def _tasks(app: QuickMCP) -> list[TaskRecord]:
+    """The anonymous caller's tasks with ``assistant``, newest first."""
+    from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery
+    from kubed.hotline.hub import Hub
+
+    hub = await app.resolve(Hub)
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/anonymous", TaskQuery(agent="assistant")
+    )
+    return page.tasks
