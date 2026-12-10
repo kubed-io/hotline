@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `members.message_ttl` defaults to `members.record_ttl`.
 - A config whose `members.message_ttl`, `members.ttl` or `members.join_ttl` is above `members.record_ttl` no longer loads.
 - No member or configured agent can be named `join` or `leave`.
+- A `Hotline-Agents` item can't give an agent tool the name `join` or `leave`, by alias or by name.
 
 ## [0.3.0] - 2026-12-09
 
