@@ -54,7 +54,7 @@ async def live(members: MemberRecords, count: int) -> list[str]:
 async def test_write_get_and_ttl(state) -> None:
     from kubed.mcp.store import Store
 
-    app = state(members={"ttl": 5, "join_ttl": 7, "message_ttl": 3})
+    app = state(members={"ttl": 5, "join_ttl": 7, "record_ttl": 11})
     members = await app.resolve(MemberRecords)
     store = await app.resolve(Store)
     seen: list[tuple[str, Any]] = []
@@ -69,7 +69,7 @@ async def test_write_get_and_ttl(state) -> None:
     await members.write(m)
     assert await members.get(DEFAULT_TENANT, m.member_key) == m
     assert await members.get(DEFAULT_TENANT, "mbr_missing") is None
-    assert seen == [(member_key_of(DEFAULT_TENANT, m.member_key), 10)]
+    assert seen == [(member_key_of(DEFAULT_TENANT, m.member_key), 11)]
 
 
 async def test_presence_lapses_and_the_record_stays(members) -> None:
@@ -267,7 +267,7 @@ async def test_a_live_holder_keeps_its_claim(members) -> None:
 
 
 async def test_refresh_keeps_claims_and_the_roster_past_their_ttl(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     members = await app.resolve(MemberRecords)
     m = member(member_id="claude:s1")
     await members.write(m)

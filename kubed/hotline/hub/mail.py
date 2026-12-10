@@ -3,8 +3,8 @@
 ``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by the
 member's ``member_key`` (MAIL-6), which ``Members.box_for`` hands out. A mail task
 runs no turn: it waits ``members.answer_timeout`` for an answer and fails when none
-comes. Its message lives apart, ``members.message_ttl`` in the box, and the task's
-end never removes it.
+comes. Its message lives apart, ``members.message_ttl`` (else ``record_ttl``) in the
+box, and the task's end never removes it.
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ class Mail:
             )
 
     async def post(self, record: TaskRecord) -> None:
-        """Puts the mail task ``record`` in its box, living ``message_ttl`` there
+        """Puts the mail task ``record`` in its box, living ``mail_ttl`` there
         (``arm`` came first, then the record) (MAIL-3). The message is
         ``{task_id, context_id, from, text}``.
 
@@ -218,7 +218,7 @@ class Mail:
                 "text": text,
             },
             max_len=BOX_MAX,
-            ttl=self._settings.message_ttl,
+            ttl=self._settings.mail_ttl,
         )
 
     async def expire(self, tenant: str, task_id: str, box: str) -> None:
@@ -227,7 +227,7 @@ class Mail:
         answer from <agent>``, by compare-and-set; a finished or a missing one is left
         as it is.
 
-        The message is not this timer's: it lives ``message_ttl`` in the box, taken
+        The message is not this timer's: it lives ``mail_ttl`` in the box, taken
         or not, and nothing here acks or removes it.
         """
 

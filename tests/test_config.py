@@ -10,7 +10,7 @@ from typing import Any
 import anyio
 import pytest
 from kubed.mcp import load_config
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from kubed.hotline.backends import (
     AgentAuth,
@@ -27,6 +27,7 @@ from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
+    MembersSettings,
     address,
     canonical,
     display,
@@ -767,3 +768,24 @@ def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
     config = load(["--config-file", str(EXAMPLE)])
     listed = [a for a in config.agents if a.tenants]
     assert len(listed) == 1 and listed[0].tenants
+
+
+def test_record_ttl_defaults_to_a_week() -> None:
+    assert MembersSettings().record_ttl == 604800
+
+
+def test_mail_follows_the_record_unless_set() -> None:
+    assert MembersSettings(record_ttl=86400).mail_ttl == 86400
+    assert MembersSettings(record_ttl=86400, message_ttl=3600).mail_ttl == 3600
+
+
+def test_a_record_outlives_its_presence() -> None:
+    with pytest.raises(
+        ValidationError, match="record_ttl must be at least ttl and join_ttl"
+    ):
+        MembersSettings(record_ttl=600, join_ttl=3600)
+
+
+def test_mail_never_outlives_the_record() -> None:
+    with pytest.raises(ValidationError, match="message_ttl must be at most record_ttl"):
+        MembersSettings(record_ttl=3600, message_ttl=7200)

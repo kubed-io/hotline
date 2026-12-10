@@ -284,7 +284,7 @@ async def test_a_configured_agents_name_is_taken(service) -> None:
 
 
 async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 60})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 62, "message_ttl": 60})
     service = await app.resolve(Members)
     got = await service.register(DEFAULT_TENANT, join())
     await service.heartbeat(
@@ -315,7 +315,7 @@ async def test_heartbeat_updates_title_and_status_and_revives(state) -> None:
 async def test_heartbeat_on_an_expired_record_is_not_found(
     state, members: MemberRecords
 ) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     got = await service.register(DEFAULT_TENANT, join())
@@ -410,7 +410,7 @@ async def test_leave(service, members) -> None:
 
 
 async def test_roster_is_newest_first_and_skips_expired_records(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     old = await service.register(DEFAULT_TENANT, join("old"))
     async with asyncio.timeout(ENDS):
@@ -984,7 +984,7 @@ async def test_an_explicit_configured_alias_is_refused_before_any_write(
 
 
 async def test_the_roster_moves_a_rejoin_first_and_prunes_dead_keys(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
     dead = await service.register(DEFAULT_TENANT, join("dead"))

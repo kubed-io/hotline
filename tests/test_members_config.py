@@ -29,7 +29,9 @@ async def test_defaults() -> None:
     members = await app.resolve(MembersSettings)
     assert members.ttl == 300
     assert members.join_ttl == 3600
-    assert members.message_ttl == 43200
+    assert members.record_ttl == 604800
+    assert members.message_ttl is None
+    assert members.mail_ttl == 604800
     assert members.answer_timeout == 3600
     assert members.namespaces == []
 
@@ -49,6 +51,8 @@ def test_env_and_flags_name_every_item() -> None:
     assert load(environ={"MEMBERS_ANSWER_TIMEOUT": "80"}).members.answer_timeout == 80
     assert load(environ={"MEMBERS_MESSAGE_TTL": "70"}).members.message_ttl == 70
     assert load(["--members-ttl", "5"]).members.ttl == 5
+    assert load(["--members-record-ttl", "9000"]).members.record_ttl == 9000
+    assert load(environ={"MEMBERS_RECORD_TTL": "8000"}).members.record_ttl == 8000
 
 
 @pytest.mark.parametrize("name", ["Ops", "a/b"])
@@ -76,7 +80,9 @@ def test_answer_timeout_must_be_under_task_ttl() -> None:
 
 def test_message_ttl_is_independent_of_task_ttl() -> None:
     """A message outlives its task: no check ties the two (Decided 5)."""
-    config = load(environ={"MEMBERS_MESSAGE_TTL": "900000"})
+    config = load(
+        environ={"MEMBERS_RECORD_TTL": "1000000", "MEMBERS_MESSAGE_TTL": "900000"}
+    )
     assert config.members.message_ttl == 900000
 
 
