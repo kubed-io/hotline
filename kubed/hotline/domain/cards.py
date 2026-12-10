@@ -62,3 +62,6 @@ class AgentCard(BaseModel):
     # Who may send to the agent (TNT-12). Never dumped, never in a schema: no door
     # shows it.
     accepts: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    # The title as given, ``""`` when none: ``title`` falls back to the name. The
+    # agents index shows it (MCP-7); never dumped, never in a schema.
+    given_title: SkipJsonSchema[str] = Field("", exclude=True)

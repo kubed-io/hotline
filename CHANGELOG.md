@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Each `a2a://agents` row carries the agent's title in `_meta["io.kubed.hotline/title"]`.
+
+### Changed
+
+- A session's address follows its title: a new title renames it, and its mail comes along.
+- A member registered with an alias before this release reads as not aliased: a heartbeat's title may rename it.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
