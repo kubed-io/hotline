@@ -193,6 +193,14 @@ class Members:
         await self._records.set_presence(
             record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
+        # ``leave_member`` reads the newest record, so it can land between the write
+        # that made ``record`` and this presence: a left record keeps none.
+        now = await self._records.get(record.tenant, record.member_key)
+        if now is not None and now.left:
+            await self._records.drop_presence(
+                record.tenant, record.member_key, record.token_hash
+            )
+            return
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
         await self._wakes.present(record.tenant, record.member_key, ttl)

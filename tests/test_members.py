@@ -732,6 +732,81 @@ async def test_a_join_inside_a_leave_keeps_its_presence(
     assert await holder(store, new.member_key) == hash_token(new.member_token)
 
 
+async def consistent(
+    service: Members, members: MemberRecords, key: str, grant: str
+) -> bool:
+    """The member ended one way or the other, with nothing stray: online, its
+    presence its record's token's and the join's grant good; or left, with no
+    presence and the grant a miss. True when online."""
+    record = await members.get(DEFAULT_TENANT, key)
+    assert record is not None
+    holding = await members.presence_holder(DEFAULT_TENANT, key)
+    if record.left:
+        assert holding is None
+        with pytest.raises(MemberNotFound):
+            await service.redeem(DEFAULT_TENANT, grant)
+        return False
+    assert holding == record.token_hash
+    assert (await service.redeem(DEFAULT_TENANT, grant)).member_key == key
+    return True
+
+
+async def joined_again(service: Members, member_id: str) -> tuple[Joined, str]:
+    """A join by ``member_id`` as the MCP ``join`` makes it: the registration, then
+    the first read address's grant for its token."""
+    got = await service.register(DEFAULT_TENANT, session(member_id))
+    grant = await service.grant(
+        DEFAULT_TENANT, got.member_key, hash_token(got.member_token)
+    )
+    return got, grant
+
+
+async def test_a_leave_between_a_joins_write_and_its_presence_leaves_none(
+    service, members
+) -> None:
+    """``leave`` by ``member_id`` reads the newest record, so it can land after a
+    join's write and before that join's presence (MBR-25): the member is left, and
+    the join's presence must not outlive it."""
+    first = await service.register(DEFAULT_TENANT, session())
+    around(
+        members,
+        "set_presence",
+        lambda: service.leave_member(DEFAULT_TENANT, "claude:s1"),
+    )
+    got, grant = await joined_again(service, "claude:s1")
+    assert got.member_key == first.member_key
+    assert not await consistent(service, members, first.member_key, grant)
+
+
+@pytest.mark.usefixtures("racy")
+@pytest.mark.parametrize(
+    ("join_waits", "leave_waits"),
+    [(0, n) for n in range(0, 48, 4)] + [(n, 0) for n in range(4, 24, 4)],
+)
+async def test_a_leave_racing_a_join_of_one_member_id_ends_consistent(
+    service, members, join_waits: int, leave_waits: int
+) -> None:
+    """Review Focus 3's other side: a ``leave`` and a ``join`` by one ``member_id``
+    at once, at many interleavings. Either may win; either way nothing is left
+    behind."""
+    first = await service.register(DEFAULT_TENANT, session())
+
+    async def after(waits: int, call: Any) -> Any:
+        for _ in range(waits):
+            await asyncio.sleep(0)
+        return await call()
+
+    async with asyncio.timeout(ENDS):
+        (got, grant), _ = await asyncio.gather(
+            after(join_waits, lambda: joined_again(service, "claude:s1")),
+            after(
+                leave_waits, lambda: service.leave_member(DEFAULT_TENANT, "claude:s1")
+            ),
+        )
+    assert got.member_key == first.member_key
+    await consistent(service, members, first.member_key, grant)
+
+
 async def test_a_stale_heartbeat_binds_nothing_on_a_newer_join(
     service, members
 ) -> None:
