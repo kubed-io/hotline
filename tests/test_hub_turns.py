@@ -458,14 +458,14 @@ async def test_status_message_is_redacted_for_any_backend(guarded, scripted) -> 
 async def test_inputs_and_artifacts_are_redacted_for_any_backend(
     guarded, scripted
 ) -> None:
-    """#103: a gated call's arguments (a pending input's prompt and metadata) and a
-    tool item (an artifact) are stored redacted, whatever backend wrote them; the
-    ids and options an answer names are kept."""
+    """#103: a gated call's arguments (a pending input's prompt and metadata), a
+    tool item (an artifact) and the agent's reply are stored redacted, whatever
+    backend wrote them; the ids and options an answer names are kept."""
     leak = "https://u:p@x.example.com sk-1"
     scripted.results = [
         TurnResult(
             state=TaskState.INPUT_REQUIRED,
-            message=agent_message("May I?"),
+            message=agent_message(f"May I? {leak}"),
             pending_inputs=[
                 PendingInput(
                     input_id="call-1",
@@ -501,6 +501,7 @@ async def test_inputs_and_artifacts_are_redacted_for_any_backend(
         DataPart(data={"arguments": shown, "n": 1}),
     ]
     assert artifact.metadata == {"type": "function_call", "seen": shown}
+    assert done.messages[-1].parts == [TextPart(text=f"May I? {shown}")]
 
 
 @pytest.fixture

@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- An approval's tool arguments, and a task's tool-call artifacts, no longer show the agent's token, its `{env: …}` params or a URL's credentials.
+- An approval's tool arguments, a task's tool-call artifacts and the agent's replies no longer show the agent's token, its `{env: …}` params or a URL's credentials.
 
 ## [0.4.1] - 2026-12-10
 

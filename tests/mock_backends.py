@@ -165,10 +165,12 @@ class N8nMock(_Mock):
         super().__init__()
         self._turns: dict[str, int] = {}
         self._pending: dict[str, str] = {}
-        # The arguments of each gated call, and the items an answered approval's
-        # response holds before its message: a test may set either.
+        # The arguments of each gated call, the items an answered approval's
+        # response holds before its message, and text added to every message the
+        # agent says: a test may set any of them.
         self.arguments: dict[str, Any] = {"to": "ana@example.com"}
         self.answered_items: list[dict[str, Any]] = []
+        self.adds = ""
         base = "/agent-webhook/assistant"
         self.app = Starlette(
             routes=[
@@ -208,7 +210,7 @@ class N8nMock(_Mock):
             return _error(404, "conversation_not_found", "Conversation not found")
         self._turns[conversation] += 1
         if "email" in str(body.get("input")):
-            output = [_message("I need approval.")]
+            output = [_message(f"I need approval.{self.adds}")]
             for call in self.calls:
                 self._pending[call] = conversation
                 output.append(self._asks(call))
@@ -242,7 +244,7 @@ class N8nMock(_Mock):
             said = f"{call} approved"
         else:
             said = f"{call} rejected: {body.get('reason')}"
-        output = [*self.answered_items, _message(said)]
+        output = [*self.answered_items, _message(f"{said}{self.adds}")]
         return JSONResponse(
             _response(self._next_id(), output, conversation={"id": conversation})
         )

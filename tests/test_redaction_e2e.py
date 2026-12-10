@@ -1,8 +1,9 @@
-"""End to end: a gated tool call's arguments, and the tool items a turn ends with,
-never show a caller the agent's secrets or a URL's userinfo (#103, BCK-15).
+"""End to end: a gated tool call's arguments, the tool items a turn ends with, and
+the agent's replies never show a caller the agent's secrets or a URL's userinfo
+(#103, BCK-15).
 
 The agent is n8n behind ``N8nMock``, its token and its URL's ``sig`` given as
-``{env: …}``; the gated call's arguments quote all three secrets. Every surface a
+``{env: …}``; the gated call's arguments and every reply quote all three secrets. Every surface a
 caller reads is collected and searched: ``send_message``'s result and a read of
 ``a2a://tasks/`` (path B), the form and the task status of a parked MCP task (path
 A), and the JSON-RPC answers of ``SendMessage`` and ``GetTask`` on A2A.
@@ -48,6 +49,8 @@ CALLED = {
     "arguments": json.dumps(ARGUMENTS),
     "status": "completed",
 }
+# What the agent adds to every reply: the same secrets, in its own words.
+REPLY = f" Sent with {TOKEN} and {SIG} via {ARGUMENTS['hook']}."
 PATH = "/agents/default/assistant/a2a"
 
 
@@ -74,6 +77,7 @@ def mock() -> N8nMock:
     n8n = N8nMock()
     n8n.arguments = dict(ARGUMENTS)
     n8n.answered_items = [CALLED]
+    n8n.adds = REPLY
     return n8n
 
 
@@ -118,6 +122,10 @@ async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_config) -> N
     assert asked["pending_inputs"][0]["value_schema"]["title"] == prompt
     [artifact] = done.structured_content["artifacts"]
     assert '"api_key": "***"' in artifact["parts"][0]["data"]["arguments"]
+    # The replies, both turns'.
+    redacted = " Sent with *** and *** via https://***@hooks.example.com/x."
+    assert asked["message"] == f"I need approval.{redacted}"
+    assert done.structured_content["message"].endswith(redacted)
 
 
 async def test_a_parked_mcp_task_shows_no_secret(secret_config) -> None:
@@ -189,4 +197,6 @@ async def test_a2a_shows_no_secret_of_an_approvals_arguments(secret_config) -> N
     data = [p["data"] for p in task["status"]["message"]["parts"] if "data" in p]
     assert "https://***@hooks.example.com/x" in data[0]["prompt"]
     assert data[0]["valueSchema"]["title"] == data[0]["prompt"]
+    reply = done.json()["result"]["task"]["status"]["message"]["parts"][0]["text"]
+    assert reply.endswith(" via https://***@hooks.example.com/x.")
     assert leaked(sent.text, got.text, done.text) == []
