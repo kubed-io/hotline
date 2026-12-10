@@ -27,6 +27,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import (
     Directory,
     Hub,
+    InputTimers,
     Mail,
     TaskRecords,
     Turns,
@@ -79,6 +80,7 @@ async def hub2(app, hub: Hub) -> Hub:
         bus=await app.resolve(Bus),
         mail=await app.resolve(Mail),
         wakes=await app.resolve(Wakes),
+        inputs=await app.resolve(InputTimers),
     )
     assert other is not hub
     return other
@@ -1156,7 +1158,8 @@ async def test_a_task_hung_up_inside_its_create_is_cancelled(
     assert stored.runner_key is None
     assert scripted.sent == ([] if kind == "new" else ["hi"])
     assert scripted.answered == []
-    assert docket.added == []
+    # The asking turn armed its input timeout (STA-16); no turn was queued.
+    assert [key for key, _ in docket.added if ":input:" not in key] == []
     await assert_free(hub, stored.context_id, stored.task_id)
 
 

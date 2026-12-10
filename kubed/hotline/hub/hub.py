@@ -24,7 +24,7 @@ import math
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 import anyio
@@ -69,6 +69,7 @@ from ..domain import (
     utc_now,
 )
 from .directory import Directory
+from .inputs import InputTimers
 from .mail import Mail
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
@@ -100,6 +101,7 @@ SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 NOT_POSTED = "the mail couldn't be posted; send again"
 SUPERSEDED = "superseded by a newer message"
+NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -263,6 +265,7 @@ class Hub:
         bus: Bus,
         mail: Mail,
         wakes: Wakes,
+        inputs: InputTimers,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -272,6 +275,7 @@ class Hub:
         self._bus = bus
         self._mail = mail
         self._wakes = wakes
+        self._inputs = inputs
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -1099,6 +1103,10 @@ class Hub:
             else redact(result.status_message, secrets)
         )
 
+        if result.state == TaskState.INPUT_REQUIRED:
+            # Armed before the write, so a crash after it still ends the wait (STA-16).
+            await self._arm_input(record.tenant, task_id, number)
+
         def apply(old: TaskRecord) -> TaskRecord | None:
             if not _holds(old, runner):
                 return _released(old, runner)  # a cancel won
@@ -1130,6 +1138,50 @@ class Hub:
                     secrets,
                 )
         return applied
+
+    async def _arm_input(self, tenant: str, task_id: str, turn: int) -> None:
+        """Arms the input timeout of ``turn``'s wait, best effort (STA-16): a failure
+        is one warning naming its type, and the turn's result is written all the
+        same."""
+        when = datetime.now(UTC) + timedelta(seconds=self.settings.input_timeout)
+        try:
+            await self._inputs.schedule(tenant, task_id, turn, when)
+        except Exception as exc:  # noqa: BLE001 - the timeout is best effort (STA-16)
+            log.warning(
+                "task %s: its input timeout wasn't armed (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def input_lapsed(
+        self, tenant: str, task_id: str, turn: int
+    ) -> TaskRecord | None:
+        """``input:<task_id>:<turn>`` fired (STA-16): a task still ``input_required``
+        at ``turn`` waited ``hub.input_timeout`` unanswered. It is failed with
+        ``NO_INPUT_ANSWER`` and no pending inputs, by compare-and-set, and then its
+        backend is told to cancel, best effort; the backend is sent no rejection. A
+        task that moved on (answered, ended, or at a later turn) or is missing is
+        left as it is. Returns the task as written, or None when nothing was."""
+        wrote = False
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = old.state == TaskState.INPUT_REQUIRED and old.turn == turn
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.FAILED,
+                    "status_message": NO_INPUT_ANSWER,
+                    "pending_inputs": [],
+                }
+            )
+
+        stored = await self._records.update(tenant, task_id, fail)
+        if not (wrote and stored is not None):
+            return None
+        await self._cancel_backend(stored, "its backend's cancel failed")
+        return stored
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
