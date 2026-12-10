@@ -165,6 +165,10 @@ class N8nMock(_Mock):
         super().__init__()
         self._turns: dict[str, int] = {}
         self._pending: dict[str, str] = {}
+        # The arguments of each gated call, and the items an answered approval's
+        # response holds before its message: a test may set either.
+        self.arguments: dict[str, Any] = {"to": "ana@example.com"}
+        self.answered_items: list[dict[str, Any]] = []
         base = "/agent-webhook/assistant"
         self.app = Starlette(
             routes=[
@@ -221,7 +225,7 @@ class N8nMock(_Mock):
             "id": call,
             "name": "send_email",
             "display_name": "Send email",
-            "arguments": {"to": "ana@example.com"},
+            "arguments": self.arguments,
             "supports_session_approval": True,
             "url": f"{self.PUBLIC}/run-1/{call}",
         }
@@ -238,10 +242,9 @@ class N8nMock(_Mock):
             said = f"{call} approved"
         else:
             said = f"{call} rejected: {body.get('reason')}"
+        output = [*self.answered_items, _message(said)]
         return JSONResponse(
-            _response(
-                self._next_id(), [_message(said)], conversation={"id": conversation}
-            )
+            _response(self._next_id(), output, conversation={"id": conversation})
         )
 
 

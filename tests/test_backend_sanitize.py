@@ -7,7 +7,7 @@ from pydantic import BaseModel, SecretStr
 
 from kubed.hotline.backends import BackendTask
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
-from kubed.hotline.backends.sanitize import redact, secrets_of
+from kubed.hotline.backends.sanitize import redact, redact_data, secrets_of
 from tests.mock_backends import FakeTask, bearer, n8n_agent, openai_agent
 
 pytestmark = pytest.mark.unit
@@ -27,6 +27,15 @@ def test_redact_takes_the_longest_secret_first() -> None:
 def test_redact_leaves_other_text_and_ignores_an_empty_secret() -> None:
     assert redact("nothing here") == "nothing here"
     assert redact("x", [""]) == "x"
+
+
+def test_redact_data_redacts_every_string_and_keeps_the_rest() -> None:
+    data = {"url": "https://u:p@h", "deep": [{"k": "tok-1"}, 2, None], "ok": True}
+    assert redact_data(data, iter(["tok-1"])) == {
+        "url": "https://***@h",
+        "deep": [{"k": "***"}, 2, None],
+        "ok": True,
+    }
 
 
 def test_the_fakes_are_what_a_backend_is_handed() -> None:
