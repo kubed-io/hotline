@@ -869,4 +869,15 @@ The provisional contract on #102 is replaced by the plan's "What must change" li
 - **`leave` refuses a runner-joined member.** `leave` by `member_id` refuses, with BOUND's text, a member a runner joined and bound to that session, as `join` already does. A SessionEnd never leaves a runner-joined member (AGENTS.md); the runner's job owns it. Batch C adds the one-line check in `leave_member` and a test.
 - **`next` is `null` until Task 6.** Batch B left `join` returning `next: null`, with the `next` test marked `xfail(strict=True)`. Task 6 fills `Members.grant`, sets `next` in `membership._view` and `join`, and removes the xfail. `join` holds the `Joined` answer, so `grant` takes what it needs from that.
 
+**Ruled during batch C (2026-12-10, controller):**
+- **The read address is `a2a://inbox/nxt_<32 lowercase hex>`**, served by the existing `inbox/{message_id}` item. Its hook sends a `nxt_` grant to redemption before the message-id check (the shapes never collide). kubed-mcp 0.12 refuses `inbox/_next/{grant}` as an item or a special, and `a2a` is the library's scheme. This needs no kubed-mcp change and lists nothing new.
+  - MCP-32, MCP-34 and MCP-36 say a `nxt_` grant read spends the grant; "`_next` is the only resource with an effect" gains that one exception.
+  - The plugin follows `next` without parsing it, so the contract changes only in the address form.
+- **Grants never in a log.** FastMCP's `Error reading resource '<uri>'` on `fastmcp.server.server` is masked only for userinfo. Hotline adds a mask for `nxt_[0-9a-f]{32}` on the loggers that can carry a read's URI, with a test where the store fails before the take. Traces keep the full URI (FastMCP `telemetry.py:232`), which is accepted: the traced read spends the grant, and a newer join cancels older ones.
+- **Accepted from batch C:**
+  - a runner-joined member is never proven by `member_id` (BOUND's text);
+  - renewal uses `join_ttl` for a runner-joined member and `ttl` otherwise;
+  - a header-proven read renews, and so clears a wake.
+- **For the morning:** a kubed-mcp enhancement (an item under a special's segment, `listed=False` on items) would allow the plan's original `a2a://inbox/_next/<grant>`. It's not needed now.
+
 Execution: batches A to D, one implementer at a time. A may be Sonnet; C must be Opus. Then an Opus final review, a fix wave, a PR into `issue-83`, and a merge when CI is green.
