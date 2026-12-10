@@ -15,7 +15,10 @@ from kubed.mcp.bus import Bus
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
+    Artifact,
+    DataPart,
     Message,
+    PendingInput,
     SendRequest,
     TaskRecord,
     TaskState,
@@ -450,6 +453,55 @@ async def test_status_message_is_redacted_for_any_backend(guarded, scripted) -> 
     record = await new_task(guarded)
     done = await run(guarded, record.task_id)
     assert done.status_message == "failed: https://***@x.example.com ***"
+
+
+async def test_inputs_and_artifacts_are_redacted_for_any_backend(
+    guarded, scripted
+) -> None:
+    """#103: a gated call's arguments (a pending input's prompt and metadata), a
+    tool item (an artifact) and the agent's reply are stored redacted, whatever
+    backend wrote them; the ids and options an answer names are kept."""
+    leak = "https://u:p@x.example.com sk-1"
+    scripted.results = [
+        TurnResult(
+            state=TaskState.INPUT_REQUIRED,
+            message=agent_message(f"May I? {leak}"),
+            pending_inputs=[
+                PendingInput(
+                    input_id="call-1",
+                    kind="question",
+                    prompt=f"run with {leak}?",
+                    options=["yes", "no"],
+                    metadata={"tool": "deploy", "args": [{"url": leak}]},
+                )
+            ],
+            artifacts=[
+                Artifact(
+                    artifact_id="fc_1",
+                    name="function_call",
+                    parts=[
+                        TextPart(text=leak),
+                        DataPart(data={"arguments": leak, "n": 1}),
+                    ],
+                    metadata={"type": "function_call", "seen": leak},
+                )
+            ],
+        )
+    ]
+    record = await new_task(guarded)
+    done = await run(guarded, record.task_id)
+    shown = "https://***@x.example.com ***"
+    [pending] = done.pending_inputs
+    assert (pending.input_id, pending.options) == ("call-1", ["yes", "no"])
+    assert pending.prompt == f"run with {shown}?"
+    assert pending.metadata == {"tool": "deploy", "args": [{"url": shown}]}
+    [artifact] = done.artifacts
+    assert artifact.parts == [
+        TextPart(text=shown),
+        DataPart(data={"arguments": shown, "n": 1}),
+    ]
+    assert artifact.metadata == {"type": "function_call", "seen": shown}
+    assert done.messages[-1].parts == [TextPart(text=f"May I? {shown}")]
 
 
 @pytest.fixture

@@ -391,7 +391,8 @@ class Backend(ABC, Generic[A]):
 
     A failure the agent or the network caused is a ``TurnResult`` in ``failed`` with
     a ``status_message``, never an exception. The hub removes URL userinfo and the
-    entry's secrets from every ``status_message`` before it is stored (BCK-15).
+    entry's secrets from every ``status_message``, message, pending input and
+    artifact before it is stored (BCK-15).
     """
 
     kind: ClassVar[str]

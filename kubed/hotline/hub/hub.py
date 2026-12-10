@@ -39,7 +39,7 @@ from ..backends import (
     TurnResult,
     UnknownInputError,
 )
-from ..backends.sanitize import redact, secrets_of
+from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
@@ -231,6 +231,50 @@ def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
     and its entry's (a ``params`` value given as ``{env: NAME}``)."""
     return secrets_of(line.agent) + secrets_of(line.entry)
+
+
+def _redacted(result: TurnResult, secrets: list[str]) -> TurnResult:
+    """``result`` with URL userinfo and the agent's secrets taken out of what a caller
+    reads of it (BCK-15): its status, the agent's message, as its streamed text is,
+    each pending input's prompt and metadata, where a gated tool call's arguments are
+    shown, and its artifacts, a tool item's arguments and output among them. An
+    input's id and options are kept: an answer names them."""
+    status, message = result.status_message, result.message
+    return result.model_copy(
+        update={
+            "status_message": None if status is None else redact(status, secrets),
+            "message": None
+            if message is None
+            else message.model_copy(
+                update={"parts": [_redacted_part(p, secrets) for p in message.parts]}
+            ),
+            "pending_inputs": [
+                p.model_copy(
+                    update={
+                        "prompt": redact(p.prompt, secrets),
+                        "metadata": redact_data(p.metadata, secrets),
+                    }
+                )
+                for p in result.pending_inputs
+            ],
+            "artifacts": [
+                a.model_copy(
+                    update={
+                        "name": None if a.name is None else redact(a.name, secrets),
+                        "parts": [_redacted_part(part, secrets) for part in a.parts],
+                        "metadata": redact_data(a.metadata, secrets),
+                    }
+                )
+                for a in result.artifacts
+            ],
+        }
+    )
+
+
+def _redacted_part(part: Part, secrets: list[str]) -> Part:
+    if isinstance(part, TextPart):
+        return part.model_copy(update={"text": redact(part.text, secrets)})
+    return part.model_copy(update={"data": redact_data(part.data, secrets)})
 
 
 def _log_failure(
@@ -1129,11 +1173,8 @@ class Hub:
                     task_id=task_id,
                 )
 
-        status = (
-            None
-            if result.status_message is None
-            else redact(result.status_message, secrets)
-        )
+        result = _redacted(result, secrets)
+        status = result.status_message
 
         if result.state == TaskState.INPUT_REQUIRED:
             # Armed before the write, so a crash after it still ends the wait (STA-16).

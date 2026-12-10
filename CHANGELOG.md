@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No member or configured agent can be named `join` or `leave`.
 - A `Hotline-Agents` item can't give an agent tool the name `join` or `leave`, by alias or by name.
 
+### Fixed
+
+- An approval's tool arguments, a task's tool-call artifacts and the agent's replies no longer show the agent's token, its `{env: …}` params or a URL's credentials.
+
 ## [0.4.1] - 2026-12-10
 
 ### Changed
