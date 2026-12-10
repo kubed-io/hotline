@@ -131,8 +131,9 @@ def test_status_of_input_required() -> None:
         "role": "ROLE_AGENT",
         "parts": [
             {
-                "text": "Waiting for approval: send a message with this taskId and a "
-                "data part {decision: approve | reject, inputId}."
+                "text": "Waiting for input: send a message with this taskId and a "
+                "data part {inputs: {<inputId>: <value>}}; a reply without one "
+                "accepts them all."
             },
             {
                 "data": {
@@ -140,6 +141,8 @@ def test_status_of_input_required() -> None:
                     "kind": "approval",
                     "prompt": "May I?",
                     "options": [],
+                    "required": True,
+                    "valueSchema": {"type": "boolean", "title": "May I?"},
                 },
                 "mediaType": "application/json",
             },
@@ -149,6 +152,8 @@ def test_status_of_input_required() -> None:
                     "kind": "question",
                     "prompt": "May I?",
                     "options": ["a"],
+                    "required": True,
+                    "valueSchema": {"type": "string", "enum": ["a"], "title": "May I?"},
                 },
                 "mediaType": "application/json",
             },

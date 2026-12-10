@@ -32,6 +32,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreConflict
 
 from ..backends import (
+    Answer,
     BackendRegistry,
     Line,
     Progress,
@@ -47,11 +48,11 @@ from ..domain import (
     ContextNotFound,
     ContextRecord,
     DataPart,
-    DecisionRequired,
     Given,
     InvalidRequest,
     Message,
     Part,
+    PendingInput,
     Selection,
     SendRequest,
     TaskNotAcceptingInput,
@@ -147,20 +148,17 @@ def _age(timestamp: str) -> float:
     return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
 
-NO_MESSAGE = "{send} needs a message, or a decision with {task_id}."
-DECISION_NEEDS_TASK = (
-    "{decision} requires {task_id} for an input_required approval task."
-)
+NO_MESSAGE = "{send} needs a message, or {inputs} with {task_id}."
+INPUTS_NEED_TASK = "{inputs} requires {task_id}: it answers a task's pending inputs."
 NO_INPUT = (
     "Task '{task}' is {state} and takes no input. "
     "Send with {context} to start a new turn."
 )
-NOT_ONE_PENDING = (
-    "Task '{task}' has pending inputs {pending}: pass {input_id}, one of them."
+# MCP-35's refusals: a key that isn't pending, a value its input doesn't take.
+NOT_THOSE_INPUTS = (
+    "Task '{task}' has pending inputs {pending}: pass {inputs} with those keys."
 )
-ANSWER_WITH_DECISION = (
-    "Task '{task}' is waiting on input {pending}: answer it with {decision}."
-)
+BAD_INPUT_VALUE = "Input '{input}' takes {takes}."
 NO_CONTEXT = (
     "Context '{context}' not found for agent '{agent}'; "
     "omit {context_id} to start a new conversation."
@@ -177,9 +175,56 @@ def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
     )
 
 
-def _not_pending(record: TaskRecord) -> InvalidRequest:
+def _not_those(record: TaskRecord) -> InvalidRequest:
     pending = ", ".join(p.input_id for p in record.pending_inputs)
-    return InvalidRequest.worded(NOT_ONE_PENDING, task=record.task_id, pending=pending)
+    return InvalidRequest.worded(NOT_THOSE_INPUTS, task=record.task_id, pending=pending)
+
+
+def _bad_value(pending: PendingInput) -> InvalidRequest:
+    if pending.kind == "approval":
+        takes = "true or false"
+    elif pending.options:
+        takes = "one of " + ", ".join(f"'{option}'" for option in pending.options)
+    else:
+        takes = "text"
+    return InvalidRequest.worded(BAD_INPUT_VALUE, input=pending.input_id, takes=takes)
+
+
+def _fits(pending: PendingInput, value: Answer) -> bool:
+    """``value`` is one ``pending.value_schema()`` takes: a bool for an approval,
+    one of the options for a choice, non-empty text for an open question."""
+    if pending.kind == "approval":
+        return isinstance(value, bool)
+    if not isinstance(value, str):
+        return False
+    return value in pending.options if pending.options else value != ""
+
+
+def _answers(record: TaskRecord, request: SendRequest) -> dict[str, Answer]:
+    """What ``request`` answers on ``record``, a task in ``input_required``, by
+    MCP-35's rule. With ``inputs``, every key must be pending and every value must
+    fit; an input left out stays pending. Without, a reply accepts every pending
+    input: an approval is ``true``, a question the ``message``.
+
+    Raises:
+        InvalidRequest: ``NOT_THOSE_INPUTS`` or ``BAD_INPUT_VALUE``.
+    """
+    pending = {p.input_id: p for p in record.pending_inputs}
+    if request.inputs is not None:
+        if not request.inputs or any(key not in pending for key in request.inputs):
+            raise _not_those(record)
+        for key, value in request.inputs.items():
+            if not _fits(pending[key], value):
+                raise _bad_value(pending[key])
+        return dict(request.inputs)
+    text = request.message or ""
+    answers: dict[str, Answer] = {}
+    for p in record.pending_inputs:
+        value: Answer = True if p.kind == "approval" else text
+        if not _fits(p, value):
+            raise _bad_value(p)
+        answers[p.input_id] = value
+    return answers
 
 
 def _secrets_of(line: Line) -> list[str]:
@@ -229,22 +274,24 @@ def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
     )
 
 
-def _turn_input(record: TaskRecord, number: int) -> tuple[str, dict | None]:
-    """User message number ``number``'s text, and its decision's data when it is an
-    answer."""
+def _turn_input(
+    record: TaskRecord, number: int
+) -> tuple[str, dict[str, Answer] | None]:
+    """User message number ``number``'s text, and its ``inputs`` when it is an
+    answer (MCP-35)."""
     message = [m for m in record.messages if m.role == "user"][number - 1]
     text = "\n".join(p.text for p in message.parts if isinstance(p, TextPart))
-    decision = next(
+    inputs = next(
         (
-            p.data
+            p.data["inputs"]
             for p in message.parts
             if isinstance(p, DataPart)
             and isinstance(p.data, dict)
-            and "decision" in p.data
+            and isinstance(p.data.get("inputs"), dict)
         ),
         None,
     )
-    return text, decision
+    return text, inputs
 
 
 def _context_busy(context_id: str, task_id: str, state: TaskState) -> ContextBusy:
@@ -352,9 +399,7 @@ class Hub:
         # the sender needn't be an agent at all. A configured agent never sent mail,
         # so a send to one asks the store nothing for it.
         answers = (
-            request.task_id is None
-            and request.decision is None
-            and bool(request.message)
+            request.task_id is None and request.inputs is None and bool(request.message)
         )
         try:
             card = await self.directory.require(
@@ -376,10 +421,10 @@ class Hub:
                 return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
-        if not request.message and request.decision is None:
+        if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
-        if request.decision is not None and request.task_id is None:
-            raise InvalidRequest.worded(DECISION_NEEDS_TASK)
+        if request.inputs is not None and request.task_id is None:
+            raise InvalidRequest.worded(INPUTS_NEED_TASK)
         if queued:
             await self._turns.ready()
         if request.task_id is not None:
@@ -584,7 +629,9 @@ class Hub:
         request: SendRequest,
         message_id: str,
     ) -> Accepted:
-        """A request naming a task: the answer to one of its pending inputs."""
+        """A request naming a task: the answer to its pending inputs (MCP-35). Every
+        check is made before anything is written: a wrong key or value writes and
+        sends nothing."""
         task_id = request.task_id or ""
         record = (
             await self._records.get(tenant, task_id) if is_key_safe(task_id) else None
@@ -596,19 +643,8 @@ class Hub:
             return Accepted(record, turn)
         if record.state != TaskState.INPUT_REQUIRED:
             raise _no_input(record)
-        pending = [p.input_id for p in record.pending_inputs]
-        if request.decision is None:
-            raise DecisionRequired.worded(
-                ANSWER_WITH_DECISION, task=task_id, pending=", ".join(pending)
-            )
-        input_id = request.input_id
-        if input_id is None and len(pending) == 1:
-            input_id = pending[0]
-        if input_id is None or input_id not in pending:
-            raise _not_pending(record)
-        parts: list[Part] = [
-            DataPart(data={"input_id": input_id, "decision": request.decision})
-        ]
+        inputs = _answers(record, request)
+        parts: list[Part] = [DataPart(data={"inputs": inputs})]
         if request.message:
             parts.append(TextPart(text=request.message))
         answer = Message(
@@ -620,7 +656,7 @@ class Hub:
                 return None  # the same answer, redelivered, got here first
             if old.state != TaskState.INPUT_REQUIRED:
                 return None
-            if input_id not in {p.input_id for p in old.pending_inputs}:
+            if not set(inputs) <= {p.input_id for p in old.pending_inputs}:
                 return None  # answered, or replaced, since it was read
             return old.model_copy(
                 update={
@@ -635,7 +671,7 @@ class Hub:
             raise TaskNotFound(f"Task '{task_id}' not found.")
         turn = turn_of(updated, message_id)
         if turn is None and updated.state == TaskState.INPUT_REQUIRED:
-            raise _not_pending(updated)
+            raise _not_those(updated)
         if turn is None:
             raise _no_input(updated)
         return Accepted(updated, turn)
@@ -1053,14 +1089,10 @@ class Hub:
         try:
             line = await self._line(marked.agent)
             secrets = _secrets_of(line)
-            text, decision = _turn_input(marked, number)
-            if decision is not None:
+            text, inputs = _turn_input(marked, number)
+            if inputs is not None:
                 result = await line.answer(
-                    marked,
-                    decision["input_id"],
-                    decision["decision"] == "approve",
-                    text or None,
-                    progress=report,
+                    marked, inputs, text or None, progress=report
                 )
             else:
                 result = await line.send(marked, text, progress=report)

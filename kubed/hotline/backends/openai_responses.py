@@ -22,9 +22,10 @@ import anyio
 import httpx2
 from pydantic import Field, SecretStr
 
-from ..domain import TaskState
+from ..domain import PendingInput, TaskState
 from .base import (
     AgentUrl,
+    Answer,
     Backend,
     BackendTask,
     HttpBackendConfig,
@@ -46,6 +47,8 @@ _STARTED = frozenset({"response.created", "response.queued", "response.in_progre
 
 # The states a polled response is still in (BCK-18).
 _UNFINISHED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+# The results after which the next answer is sent (BCK-11): any other stops them.
+_ANSWERED = frozenset({TaskState.COMPLETED, TaskState.INPUT_REQUIRED})
 
 # The statuses of a response that runs no more: nothing is left to cancel (BCK-16).
 _TERMINAL = frozenset({"completed", "incomplete", "failed", "cancelled"})
@@ -165,6 +168,24 @@ def auth_headers(agent: OpenAIResponsesConfig) -> dict[str, str]:
     return base_auth_headers(agent.auth)
 
 
+def _steps(
+    approvals: Mapping[str, Any], answers: Mapping[str, Answer]
+) -> list[tuple[str, list[tuple[str, Answer]]]]:
+    """The requests ``answers`` make, in order: one per ``n8n`` answer, and one for
+    every ``openai`` answer, where the first of them is."""
+    steps: list[tuple[str, list[tuple[str, Answer]]]] = []
+    openai: list[tuple[str, Answer]] | None = None
+    for input_id, value in answers.items():
+        if approvals[input_id]["kind"] == "n8n":
+            steps.append(("n8n", [(input_id, value)]))
+            continue
+        if openai is None:
+            openai = []
+            steps.append(("openai", openai))
+        openai.append((input_id, value))
+    return steps
+
+
 def request_body(
     agent: OpenAIResponsesConfig,
     input: str | list[dict[str, Any]],
@@ -268,75 +289,118 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         self,
         agent: OpenAIResponsesConfig,
         task: BackendTask,
-        input_id: str,
-        approve: bool,
+        answers: Mapping[str, Answer],
         reason: str | None,
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        entry = task.backend_state.get("approvals", {}).get(input_id)
-        if entry is None or input_id not in {p.input_id for p in task.pending_inputs}:
-            raise UnknownInputError(input_id)  # before any request
-        if entry["kind"] == "n8n":
-            if agent.approvals_url is None:
-                return _scrub(
-                    agent,
-                    failed(
-                        task.backend_state,
-                        f"agent {agent.name} has no approvals_url to answer on",
-                    ),
+        """BCK-10 to BCK-12: ``openai`` answers are one request with an item each,
+        ``n8n`` answers one POST each, in ``answers`` order, each threading the
+        previous result's state; the answers stop at the first result that is
+        neither completed nor waiting on input. Inputs left out stay pending."""
+        if not answers:
+            raise UnknownInputError("")  # nothing to answer: no request is made
+        approvals = task.backend_state.get("approvals", {})
+        pending = {p.input_id for p in task.pending_inputs}
+        for input_id in answers:
+            if input_id not in approvals or input_id not in pending:
+                raise UnknownInputError(input_id)  # before any request
+        state: Mapping[str, Any] = task.backend_state
+        result: TurnResult | None = None
+        kept = [p for p in task.pending_inputs if p.input_id not in answers]
+        kept_ids = {p.input_id for p in kept}
+        fresh: list[PendingInput] = []
+        brought: dict[str, Any] = {}
+        for kind, step in _steps(approvals, answers):
+            if kind == "n8n":
+                [(input_id, value)] = step
+                result = await self._answer_n8n(
+                    agent, task, state, approvals[input_id], value, reason, progress
                 )
-            url = _join(agent.approvals_url, entry["path"])
-            body: dict[str, Any] = {"approved": approve}
-            if not approve and reason:
-                body["reason"] = reason  # BCK-11; BCK-13: never a scope
-        else:
-            item: dict[str, Any] = {
-                "type": "mcp_approval_response",
-                "approval_request_id": input_id,
-                "approve": approve,
-            }
-            if reason:
-                item["reason"] = reason  # BCK-10: the item's own field
-            state = task.backend_state
-            key = "cursor" if agent.continuity == "conversation" else "response_id"
-            cursor = state.get(key)
-            if not isinstance(cursor, str) or not cursor:
-                return _scrub(
-                    agent,
-                    failed(
-                        state,
-                        f"the task has no {agent.continuity} to answer the "
-                        "approval with",
-                    ),
+            else:
+                result = await self._answer_openai(
+                    agent, task, state, step, reason, progress
                 )
-            url = agent.url
-            body = request_body(agent, [item], cursor)  # BCK-4: exactly one key
-        result = await self._exchange(agent, task, url, body, progress)
-
-        remaining = [p for p in task.pending_inputs if p.input_id != input_id]
-        if remaining and result.state in (
-            TaskState.COMPLETED,
-            TaskState.INPUT_REQUIRED,
-        ):
-            kept = {p.input_id for p in remaining}
-            fresh = [p for p in result.pending_inputs if p.input_id not in kept]
-            approvals = {
-                key: value
-                for key, value in task.backend_state["approvals"].items()
-                if key in kept
-            }
+            if result.state not in _ANSWERED:
+                return result
+            state = result.backend_state
+            seen = kept_ids | {p.input_id for p in fresh}
+            fresh += [p for p in result.pending_inputs if p.input_id not in seen]
+            brought |= result.backend_state.get("approvals", {})
+        assert result is not None  # ``answers`` isn't empty: one step ran
+        if kept or fresh:
             result = result.model_copy(
                 update={
                     "state": TaskState.INPUT_REQUIRED,
-                    "pending_inputs": remaining + fresh,
+                    "pending_inputs": kept + fresh,
                     "backend_state": {
                         **result.backend_state,
-                        "approvals": approvals | result.backend_state["approvals"],
+                        "approvals": {
+                            key: value
+                            for key, value in approvals.items()
+                            if key in kept_ids
+                        }
+                        | brought,
                     },
                 }
             )
         return result
+
+    async def _answer_n8n(
+        self,
+        agent: OpenAIResponsesConfig,
+        task: BackendTask,
+        state: Mapping[str, Any],
+        entry: Mapping[str, Any],
+        value: Answer,
+        reason: str | None,
+        progress: Progress | None,
+    ) -> TurnResult:
+        """BCK-11: one ``POST <approvals_url>/<path>``."""
+        if agent.approvals_url is None:
+            return _scrub(
+                agent,
+                failed(state, f"agent {agent.name} has no approvals_url to answer on"),
+            )
+        approve = value is True
+        url = _join(agent.approvals_url, entry["path"])
+        body: dict[str, Any] = {"approved": approve}
+        if not approve and reason:
+            body["reason"] = reason  # BCK-11; BCK-13: never a scope
+        return await self._exchange(agent, task, url, body, progress, prior=state)
+
+    async def _answer_openai(
+        self,
+        agent: OpenAIResponsesConfig,
+        task: BackendTask,
+        state: Mapping[str, Any],
+        step: list[tuple[str, Answer]],
+        reason: str | None,
+        progress: Progress | None,
+    ) -> TurnResult:
+        """BCK-10: one ``POST <url>`` with an ``mcp_approval_response`` per answer."""
+        items: list[dict[str, Any]] = []
+        for input_id, value in step:
+            item: dict[str, Any] = {
+                "type": "mcp_approval_response",
+                "approval_request_id": input_id,
+                "approve": value is True,
+            }
+            if reason:
+                item["reason"] = reason  # BCK-10: the item's own field
+            items.append(item)
+        key = "cursor" if agent.continuity == "conversation" else "response_id"
+        cursor = state.get(key)
+        if not isinstance(cursor, str) or not cursor:
+            return _scrub(
+                agent,
+                failed(
+                    state,
+                    f"the task has no {agent.continuity} to answer the approval with",
+                ),
+            )
+        body = request_body(agent, items, cursor)  # BCK-4: exactly one key
+        return await self._exchange(agent, task, agent.url, body, progress, prior=state)
 
     async def cancel(self, agent: OpenAIResponsesConfig, task: BackendTask) -> None:
         response_id = task.backend_state.get("response_id")

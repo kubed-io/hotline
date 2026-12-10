@@ -44,7 +44,7 @@ async def test_a_configured_agent_takes_a_turn_and_an_answer() -> None:
         waiting = FakeTask(
             backend_state=asked.backend_state, pending_inputs=asked.pending_inputs
         )
-        one = await line.answer(waiting, "call-1", True, None)
+        one = await line.answer(waiting, {"call-1": True}, None)
     assert next(r.path for r in mock.requests) == (
         "/agent-webhook/assistant/responses"
     ), "the placeholder was filled from params, per agent"

@@ -1013,7 +1013,7 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
 
     monkeypatch.setattr(hub, "accept", accept)
     send = path_a_send(
-        hub, task_id=record.task_id, decision="approve", message="go ahead"
+        hub, task_id=record.task_id, inputs={"in_1": True}, message="go ahead"
     )
     await asyncio.wait_for(reached.wait(), ENDS)
     send.cancel()
@@ -1147,7 +1147,10 @@ async def test_a_task_hung_up_inside_its_create_is_cancelled(
     message, and ends it."""
     if kind == "answer":
         asked = await asking_task(hub, scripted)
-        request: dict[str, Any] = {"task_id": asked.task_id, "decision": "approve"}
+        request: dict[str, Any] = {
+            "task_id": asked.task_id,
+            "inputs": {"in_1": True},
+        }
     else:
         request = {"message": "hi"}
     reached = hung_up(monkeypatch, hub, "create")
@@ -1171,7 +1174,8 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
     finished, and the conversation takes a new message."""
     asked = await asking_task(hub, scripted)
     reached = hung_up(monkeypatch, hub)
-    await hang_up(path_b_send(hub, task_id=asked.task_id, decision="approve"), reached)
+    send = path_b_send(hub, task_id=asked.task_id, inputs={"in_1": True})
+    await hang_up(send, reached)
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None
     assert stored.state == TaskState.CANCELLED
@@ -1184,7 +1188,7 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
         await hub.accept(
             DEFAULT_TENANT,
             "default/alice",
-            SendRequest(to="assistant", task_id=asked.task_id, decision="approve"),
+            SendRequest(to="assistant", task_id=asked.task_id, inputs={"in_1": True}),
         )
     await assert_free(hub, stored.context_id, stored.task_id)
 
@@ -1492,7 +1496,7 @@ async def answering(hub: Hub, scripted: Any, runner_of: Any) -> tuple[TaskRecord
     taken = await hub.accept(
         DEFAULT_TENANT,
         "default/alice",
-        SendRequest(to="assistant", task_id=asked.task_id, decision="approve"),
+        SendRequest(to="assistant", task_id=asked.task_id, inputs={"in_1": True}),
         task_id=request_id,
     )
     assert taken.record.state == TaskState.WORKING

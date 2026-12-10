@@ -5,6 +5,8 @@ it, so a tool's output schema and a route's response never drift apart.
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import address, display
@@ -58,6 +60,29 @@ class AgentList(BaseModel):
     agents: list[AgentView]
 
 
+class PendingInputView(BaseModel):
+    """A pending input as a caller sees it (DOM-7, MCP-11): ``PendingInput``'s
+    fields, with the schema of the value that answers it. Not a subclass: the field
+    would shadow ``PendingInput.value_schema()``."""
+
+    model_config = STRICT
+
+    input_id: str
+    kind: Literal["approval", "question"]
+    prompt: str
+    options: list[str]
+    required: bool
+    metadata: dict[str, Any]
+    value_schema: dict[str, Any] = Field(
+        description="The JSON Schema of the value that answers this input: a "
+        "boolean for an approval, one of options for a choice, text for a question."
+    )
+
+    @classmethod
+    def of(cls, pending: PendingInput) -> PendingInputView:
+        return cls(**pending.model_dump(), value_schema=pending.value_schema())
+
+
 class TaskView(BaseModel):
     """A task as a caller sees it (MCP-11): never its ``backend_state``."""
 
@@ -71,7 +96,7 @@ class TaskView(BaseModel):
         description="The text of the agent's latest message, or null (DOM-10)."
     )
     artifacts: list[Artifact]
-    pending_inputs: list[PendingInput]
+    pending_inputs: list[PendingInputView]
     status_message: str | None
 
     @classmethod
@@ -100,6 +125,6 @@ class TaskView(BaseModel):
             state=record.state,
             message=message,
             artifacts=record.artifacts,
-            pending_inputs=record.pending_inputs,
+            pending_inputs=[PendingInputView.of(p) for p in record.pending_inputs],
             status_message=status_message,
         )

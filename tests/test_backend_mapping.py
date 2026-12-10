@@ -239,7 +239,8 @@ def test_each_n8n_approval_is_a_pending_input_and_the_message_is_kept() -> None:
     assert result.artifacts == []
     first, second = result.pending_inputs
     assert (first.input_id, second.input_id) == ("call-1", "call-2")
-    assert (first.kind, first.options) == ("approval", ["approve", "reject"])
+    assert (first.kind, first.options, first.required) == ("approval", [], True)
+    assert first.value_schema() == {"type": "boolean", "title": first.prompt}
     assert first.prompt == (
         'Assistant asks to run `Send email` with {"to": "ana@example.com"}'
     )

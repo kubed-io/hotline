@@ -174,6 +174,9 @@ class N8nMock(_Mock):
             ]
         )
 
+    def release(self) -> None:
+        """Nothing to let go: no handler is ever held. ``serving`` calls it."""
+
     def _refused(self, request: Request) -> Response | None:
         if request.headers.get("authorization") != "Bearer n8n-token":
             return _error(401, "unauthorized")
@@ -363,15 +366,22 @@ class OpenAIMock(_Mock):
                 why = (answer or {}).get("reason", "")
                 output = [_message(f"not deployed: {why}")]
             return JSONResponse(_response(response_id, output))
-        if given == "deploy" and "tools" in body:
-            item = {
-                "type": "mcp_approval_request",
-                "id": f"mcpr_{self._count}",
-                "name": "deploy",
-                "arguments": '{"env": "prod"}',
-                "server_label": "ops",
-            }
-            return JSONResponse(_response(response_id, [item]))
+        if given in ("deploy", "deploy twice") and "tools" in body:
+            # "deploy twice" asks two approvals: ``mcpr_<n>`` and ``mcpr_<n>b``.
+            ids = [f"mcpr_{self._count}"]
+            if given == "deploy twice":
+                ids.append(f"mcpr_{self._count}b")
+            items = [
+                {
+                    "type": "mcp_approval_request",
+                    "id": item_id,
+                    "name": "deploy",
+                    "arguments": '{"env": "prod"}',
+                    "server_label": "ops",
+                }
+                for item_id in ids
+            ]
+            return JSONResponse(_response(response_id, items))
         turn = self._chain[response_id]
         inside = {"conversation": {"id": conversation}} if conversation else {}
         output = [_message(f"turn {turn}")]

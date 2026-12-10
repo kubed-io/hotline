@@ -212,7 +212,7 @@ async def test_a_stream_honours_history_length(app, hub, docket, scripted) -> No
                 "taskId": task_id,
                 "parts": [
                     {
-                        "data": {"decision": "approve", "inputId": "call-1"},
+                        "data": {"inputs": {"call-1": True}},
                         "mediaType": "application/json",
                     }
                 ],
@@ -238,7 +238,7 @@ async def test_a_stream_honours_history_length(app, hub, docket, scripted) -> No
         again = await rpc(client, "SendMessage", message())
         task_id = again.json()["result"]["task"]["id"]
         answer["message"]["taskId"] = task_id
-        answer["message"]["parts"][0]["data"]["inputId"] = "call-2"
+        answer["message"]["parts"][0]["data"] = {"inputs": {"call-2": True}}
         none = await rpc(
             client,
             "SendStreamingMessage",

@@ -152,7 +152,6 @@ def _approvals(
                 input_id=input_id,
                 kind="approval",
                 prompt=_prompt(agent, item),
-                options=["approve", "reject"],
                 metadata=metadata,
             )
         )

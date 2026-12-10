@@ -6,19 +6,19 @@ the rules (MCP-9) are written once, in the hub.
 
 from __future__ import annotations
 
-from typing import Literal
-
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from .states import TaskState
 
 STRICT = ConfigDict(extra="forbid")
 
-Decision = Literal["approve", "reject"]
-
 
 class SendRequest(BaseModel):
-    """A message for an agent, or the answer to one of its pending inputs."""
+    """A message for an agent, or the answer to a task's pending inputs (MCP-35).
+
+    ``inputs`` answers pending inputs by ``input_id``: a bool for an approval, a
+    string for a question. With ``task_id`` and no ``inputs``, ``message`` answers
+    every pending input."""
 
     model_config = STRICT
 
@@ -26,8 +26,7 @@ class SendRequest(BaseModel):
     message: str | None = None
     context_id: str | None = None
     task_id: str | None = None
-    decision: Decision | None = None
-    input_id: str | None = None
+    inputs: dict[str, bool | str] | None = None
 
 
 class TaskQuery(BaseModel):

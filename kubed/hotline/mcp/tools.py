@@ -378,21 +378,41 @@ async def send_message(
             via = await via_of(hub, caller, to)
             view = await cancel_task(hub, caller, to, task_id, via)
         return hints.result(view, await hints.links(hub, caller, view))
-    request = SendRequest(
-        to=to,
-        message=message,
-        context_id=context_id,
-        task_id=task_id,
-        decision=decision,
-        input_id=input_id,
-    )
     with refusals():
         caller = caller_of()
         via = await via_of(hub, caller, to)
+        request = SendRequest(
+            to=to,
+            message=message,
+            context_id=context_id,
+            task_id=task_id,
+            inputs=await _decided(hub, caller, task_id, decision, input_id),
+        )
         view = await deliver(
             hub, caller, ctx, request, wait_seconds=wait_seconds, via=via
         )
     return hints.result(view, await hints.links(hub, caller, view))
+
+
+async def _decided(
+    hub: Hub,
+    caller: Caller,
+    task_id: str | None,
+    decision: Answer | None,
+    input_id: str | None,
+) -> dict[str, bool | str] | None:
+    """``decision`` and ``input_id`` as the hub's ``inputs``, until #100's Task 5
+    gives the tool ``inputs`` itself: the named input, or with none every input the
+    task has pending, answered with the decision. The hub checks them all."""
+    if decision is None:
+        return None
+    approve = decision == "approve"
+    if input_id is not None:
+        return {input_id: approve}
+    if task_id is None:
+        return {}  # the hub refuses inputs without task_id
+    record = await hub.get(caller.tenant, caller.agent, task_id)
+    return {p.input_id: approve for p in record.pending_inputs}
 
 
 async def cancel_task(

@@ -140,7 +140,7 @@ async def test_an_n8n_answer_keeps_both_queries(
     done = {"id": "resp_2", "status": "completed", "output": []}
     async with _recorder(done, urls) as client:
         result = await OpenAIResponsesBackend(client).answer(
-            agent, task, "call-1", True, None
+            agent, task, {"call-1": True}, None
         )
     assert result.state is TaskState.COMPLETED
     assert urls == [("POST", url)]
