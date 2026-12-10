@@ -24,7 +24,14 @@ from typing import TYPE_CHECKING, Any
 from kubed.mcp import Component
 from pydantic import BaseModel
 
-from .config import A2ASettings, HotlineConfig, HubSettings, MembersSettings, display
+from .config import (
+    A2ASettings,
+    HotlineConfig,
+    HubSettings,
+    MembersSettings,
+    display,
+    execution_ttl,
+)
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -198,8 +205,13 @@ class TasksComponent(Component):
         from .caller import carried
         from .hub.work import WORK, stop_hub
 
+        hub = getattr(mcp.config, "hub")  # noqa: B009 - a section key
         tasks.TasksComponent(
-            concurrency=20, work=WORK, before_drain=(stop_hub,), carry=carried
+            concurrency=20,
+            execution_ttl=execution_ttl(hub),
+            work=WORK,
+            before_drain=(stop_hub,),
+            carry=carried,
         ).register(mcp, section)
 
 
