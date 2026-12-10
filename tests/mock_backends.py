@@ -158,6 +158,9 @@ class N8nMock(_Mock):
 
     PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
 
+    # The approvals an "email" input asks.
+    calls: tuple[str, ...] = ("call-1", "call-2")
+
     def __init__(self) -> None:
         super().__init__()
         self._turns: dict[str, int] = {}
@@ -202,25 +205,26 @@ class N8nMock(_Mock):
         self._turns[conversation] += 1
         if "email" in str(body.get("input")):
             output = [_message("I need approval.")]
-            for call in ("call-1", "call-2"):
+            for call in self.calls:
                 self._pending[call] = conversation
-                output.append(
-                    {
-                        "type": "approval_request",
-                        "id": call,
-                        "name": "send_email",
-                        "display_name": "Send email",
-                        "arguments": {"to": "ana@example.com"},
-                        "supports_session_approval": True,
-                        "url": f"{self.PUBLIC}/run-1/{call}",
-                    }
-                )
+                output.append(self._asks(call))
         else:
             turn = self._turns[conversation]
             output = [_message(f"turn {turn} of {conversation}")]
         return JSONResponse(
             _response(self._next_id(), output, conversation={"id": conversation})
         )
+
+    def _asks(self, call: str) -> dict[str, Any]:
+        return {
+            "type": "approval_request",
+            "id": call,
+            "name": "send_email",
+            "display_name": "Send email",
+            "arguments": {"to": "ana@example.com"},
+            "supports_session_approval": True,
+            "url": f"{self.PUBLIC}/run-1/{call}",
+        }
 
     async def _approval(self, request: Request) -> Response:
         body = await self._seen(request)
@@ -238,6 +242,30 @@ class N8nMock(_Mock):
             _response(
                 self._next_id(), [_message(said)], conversation={"id": conversation}
             )
+        )
+
+
+class ReAsk(N8nMock):
+    """n8n whose agent asks ``call-1`` alone, then asks ``call-1`` again once its
+    first answer is in: a model that numbers its tool calls per run reuses an id."""
+
+    calls = ("call-1",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked_again = False
+
+    async def _approval(self, request: Request) -> Response:
+        call = request.path_params["call"]
+        conversation = self._pending.get(call)
+        answered = await super()._approval(request)
+        if self.asked_again or call != "call-1" or conversation is None:
+            return answered
+        self.asked_again = True
+        self._pending[call] = conversation
+        output = [_message("once more"), self._asks(call)]
+        return JSONResponse(
+            _response(self._next_id(), output, conversation={"id": conversation})
         )
 
 

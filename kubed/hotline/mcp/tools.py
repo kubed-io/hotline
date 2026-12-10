@@ -57,7 +57,7 @@ from ..domain import (
     new_id,
 )
 from ..hub import Hub
-from ..hub.hub import MCP_RUNNER, message_id_for
+from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
@@ -181,7 +181,8 @@ async def deliver(
     holds as the MCP task's ``inputRequests``. ``tasks/update`` re-runs this body
     from the top: the leg reads the task from ``request_state``, accepts the form's
     answer under ``forms.answer_id`` and runs its turn, then parks again or ends.
-    A resumed task's result is given to ``told`` with every input it answered.
+    A resumed task's result is given to ``told`` with the inputs that answered the
+    ask it resumed.
 
     A failure once the hub has accepted the request is a tool error naming the task
     to poll (``refusals``), never one inviting a second send.
@@ -212,12 +213,12 @@ async def deliver(
             request_id = carried_task() or new_id("tsk")
             runner = MCP_RUNNER + request_id
             parked_on = forms.resumed(ctx)
-            seen = seen or parked_on or request_id
+            seen = seen or (parked_on[0] if parked_on else None) or request_id
             # The heartbeat alone reports, with MCP-14's text: a backend's partial
             # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 if parked_on is not None:
-                    record = await _resume(hub, caller, ctx, parked_on, runner)
+                    record = await _resume(hub, caller, ctx, *parked_on, runner)
                     accepted(record)
                 else:
                     try:
@@ -270,7 +271,7 @@ async def deliver(
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):
                 return forms.ask(record)
             if parked_on is not None and told is not None:
-                answers = forms.answers_of(record)
+                answers = forms.answers_of(record, parked_on[1])
                 if answers:
                     told(answers)
             return TaskView.of(record, via=via)
@@ -288,24 +289,32 @@ async def deliver(
 
 
 async def _resume(
-    hub: Hub, caller: Caller, ctx: Context, task_id: str, runner: str
+    hub: Hub, caller: Caller, ctx: Context, task_id: str, turn: int, runner: str
 ) -> TaskRecord:
     """A leg ``tasks/update`` re-ran (Decided 7): the parked task, with the form's
-    answer accepted and its turn run.
+    answer to the ask at ``turn`` accepted and its turn run.
 
-    The answer is what is still pending of it (``forms.answered``); with nothing
-    to answer (a ``cancel``, or a task answered or ended another way since it
-    parked) the task is returned as it is. The answer is accepted under
-    ``forms.answer_id`` and its turn run as ``runner``: a leg run again finds its
-    own answer, and its turn done. A refusal because the task moved on since it was
-    read returns it as it is now; one that still holds (a value its input doesn't
-    take) is raised. Cancelled before the turn's claim, it abandons the answer.
+    The answer is what the task lists pending of it (``forms.answered``); with
+    nothing to answer (a ``cancel``, or a task that ended) the task is returned as
+    it is. The answer's id is ``forms.answer_id``: a leg run again finds its own
+    answer's turn and runs it as ``runner``, whose claim makes that a no-op once it
+    ran. Otherwise a task no longer waiting at ``turn`` (answered another way, or a
+    stale leg of an earlier ask) is returned as it is, and one that is has the
+    answer accepted and its turn run. A refusal because the task moved on since it
+    was read returns it as it is now; one that still holds (a value its input
+    doesn't take) is raised. Cancelled before the turn's claim, it abandons the
+    answer.
     """
     record = await hub.get(caller.tenant, caller.agent, task_id)
     answers = forms.answered(ctx, record)
     if not answers:
         return record
-    request_id = forms.answer_id(ctx.task_id or "", answers)
+    request_id = forms.answer_id(ctx.task_id or "", turn, answers)
+    mine = turn_of(record, message_id_for(request_id))
+    if mine is not None:  # this leg, run again: its answer is in
+        return await _run_answer(hub, caller.tenant, task_id, mine, runner, request_id)
+    if record.state != TaskState.INPUT_REQUIRED or record.turn != turn:
+        return record
     answer = SendRequest(to=record.agent, task_id=task_id, inputs=answers)
     try:
         a = await hub.accept(
@@ -316,10 +325,10 @@ async def _resume(
             scope=caller.agents,
             bound=caller.bound,
         )
-        return await hub.run_turn(a.record.tenant, task_id, a.turn, runner=runner)
     except (InvalidRequest, TaskNotAcceptingInput):
         now = await hub.get(caller.tenant, caller.agent, task_id)
-        if forms.answered(ctx, now) == answers:
+        still = now.state == TaskState.INPUT_REQUIRED and now.turn == turn
+        if still and forms.answered(ctx, now) == answers:
             raise
         return now
     except anyio.get_cancelled_exc_class():
@@ -327,6 +336,20 @@ async def _resume(
             await _abandon(
                 hub, caller.tenant, task_id, runner, message_id_for(request_id)
             )
+        raise
+    return await _run_answer(hub, caller.tenant, task_id, a.turn, runner, request_id)
+
+
+async def _run_answer(
+    hub: Hub, tenant: str, task_id: str, turn: int, runner: str, request_id: str
+) -> TaskRecord:
+    """``run_turn`` of a resumed leg's answer. Cancelled before the claim, it
+    abandons that answer, by its message id."""
+    try:
+        return await hub.run_turn(tenant, task_id, turn, runner=runner)
+    except anyio.get_cancelled_exc_class():
+        with anyio.CancelScope(shield=True):
+            await _abandon(hub, tenant, task_id, runner, message_id_for(request_id))
         raise
 
 

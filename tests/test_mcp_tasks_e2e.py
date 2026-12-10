@@ -30,10 +30,10 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import TaskRecord, TaskState
-from kubed.hotline.hub import Turns
+from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import until
-from tests.mock_backends import N8nMock, OpenAIMock, Seen
+from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
 from tests.served import ENDS, config, n8n_config, posts, serving, stored
 
 pytestmark = pytest.mark.unit
@@ -389,15 +389,18 @@ Handler = Callable[..., Awaitable[types.ElicitResult]]
 
 def handler(
     answers: list[types.ElicitResult],
+    then: types.ElicitResult | None = None,
 ) -> tuple[Handler, list[types.ElicitRequestFormParams]]:
-    """A client's elicitation handler that gives ``answers`` in order, and the form
-    params of every ask it was given."""
+    """A client's elicitation handler that gives ``answers`` in order, then
+    ``then`` to every later ask, and the form params of every ask it was given."""
     asked: list[types.ElicitRequestFormParams] = []
 
     async def answer(
         message: str, response_type: Any, params: Any, context: Any
     ) -> types.ElicitResult:
         asked.append(params)
+        if not answers and then is not None:
+            return then
         return answers.pop(0)
 
     return answer, asked
@@ -548,6 +551,35 @@ async def test_path_a_cancel_dismisses_and_asks_again(engine) -> None:
     assert out["state"] == "completed"
 
 
+async def test_path_a_answers_a_later_ask_with_the_same_id(engine) -> None:
+    """I1: an agent that asks ``call-1`` again at turn 2 gets the second answer
+    sent, not the first one's turn found again. Unanswered, every later form is
+    dismissed until the input timeout fails the task."""
+    app, mock = create_app(n8n_config(engine, input_timeout=3)), ReAsk()
+    ask, asked = handler(
+        [accept(**{"call-1": True}), accept(**{"call-1": False})],
+        then=types.ElicitResult(action="cancel"),
+    )
+    async with (
+        serving(app, mock) as served,
+        served.mcp(elicitation_handler=ask) as client,
+    ):
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(
+                client, "send_message", {"to": "assistant", "message": "send an email"}
+            )
+            result = await task.result()
+        sent_approvals = approvals(mock)
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+        ("call-1", {"approved": False}),
+    ]
+    assert len(asked) == 2
+    assert result.structured_content["state"] == "completed"
+    # Only what the resumed turn answered, never a merge across turns.
+    assert told(result) == ["Answered: inputs={'call-1': false}."]
+
+
 async def test_a_second_update_sends_nothing(engine) -> None:
     """Review Focus 1: the same answer sent again finds nothing to answer."""
     app, mock = create_app(n8n_config(engine)), N8nMock()
@@ -568,44 +600,146 @@ async def test_a_second_update_sends_nothing(engine) -> None:
     assert [m.role for m in record.messages].count("user") == 2
 
 
-async def test_a_redelivered_leg_finds_its_own_answer(engine) -> None:
-    """Review Focus 1: a resumed leg run again, as Docket redelivers one, answers
-    under the same id, finds its answer accepted and its turn done, and sends
-    nothing: one POST per turn."""
+class Held:
+    """``Hub.run_turn`` held once, on its first call for turn 2: a resumed leg that
+    has accepted its answer and not yet claimed the turn."""
+
+    def __init__(self) -> None:
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+@pytest.fixture
+def held_turn(monkeypatch) -> Held:
+    hold = Held()
+    real = Hub.run_turn
+
+    async def run_turn(
+        self: Hub, tenant: str, task_id: str, number: int, **kwargs: Any
+    ) -> TaskRecord:
+        if number == 2 and not hold.held.is_set():
+            hold.held.set()
+            await hold.release.wait()
+        return await real(self, tenant, task_id, number, **kwargs)
+
+    monkeypatch.setattr(Hub, "run_turn", run_turn)
+    return hold
+
+
+async def redeliver(
+    app: QuickMCP, task: ToolTask, carried: tuple[str | None, str | None] | None = None
+) -> Any:
+    """The MCP task's current leg run again under a fresh leg key, as Docket
+    redelivers one: with the request state and answers stored now, or ``carried``
+    (the raw pair a leg held earlier) written back first. Its result."""
     from datetime import timedelta
 
     from fastmcp_tasks.creation import enqueue_task_leg, registered_component_for_key
-    from fastmcp_tasks.input_store import load_current_leg, load_task_args
+    from fastmcp_tasks.input_store import (
+        _input_responses_key,
+        _request_state_key,
+        load_current_leg,
+        load_task_args,
+    )
     from fastmcp_tasks.keys import base_task_key, leg_execution_key, parse_task_key
     from kubed.mcp.tasks import Docket
 
+    docket = await app.resolve(Docket)
+    if carried is not None:
+        state, responses = carried
+        async with docket.redis() as redis:
+            await redis.set(_request_state_key(docket, None, task.task_id), state)
+            await redis.set(_input_responses_key(docket, None, task.task_id), responses)
+    leg, number = await load_current_leg(docket, None, task.task_id)
+    base = base_task_key(leg)
+    component = await registered_component_for_key(
+        app.server, parse_task_key(base)["component_identifier"]
+    )
+    arguments = await load_task_args(docket, None, task.task_id)
+    again = leg_execution_key(base, number + 1)
+    await enqueue_task_leg(app.server, docket, component, arguments, again)
+    execution = await docket.get_execution(again)
+    return await execution.get_result(timeout=timedelta(seconds=ENDS))
+
+
+async def carried_now(app: QuickMCP, task: ToolTask) -> tuple[str | None, str | None]:
+    """The raw request state and answers the MCP task's next leg would load."""
+    from fastmcp_tasks.input_store import _input_responses_key, _request_state_key
+    from kubed.mcp.tasks import Docket
+
+    docket = await app.resolve(Docket)
+    async with docket.redis() as redis:
+        state = await redis.get(_request_state_key(docket, None, task.task_id))
+        responses = await redis.get(_input_responses_key(docket, None, task.task_id))
+    return state, responses
+
+
+async def test_a_redelivered_leg_finds_its_own_answer(engine, held_turn) -> None:
+    """Review Focus 1, I2: a resumed leg redelivered between accepting its answer
+    and claiming the turn finds its own answer under its answer id and runs the
+    turn. The first leg, let go after, finds the turn done: one POST per approval."""
     app, mock = create_app(n8n_config(engine)), N8nMock()
-    ask, _ = handler([accept(**{"call-1": True, "call-2": True})])
-    async with (
-        serving(app, mock) as served,
-        served.mcp(elicitation_handler=ask) as client,
-    ):
-        async with asyncio.timeout(ENDS):
-            task = await call_tool_task(
-                client, "send_message", {"to": "assistant", "message": "send an email"}
-            )
-            out = (await task.result()).structured_content
-            docket = await app.resolve(Docket)
-            leg, number = await load_current_leg(docket, None, task.task_id)
-            base = base_task_key(leg)
-            component = await registered_component_for_key(
-                app.server, parse_task_key(base)["component_identifier"]
-            )
-            arguments = await load_task_args(docket, None, task.task_id)
-            again = leg_execution_key(base, number + 1)
-            await enqueue_task_leg(app.server, docket, component, arguments, again)
-            execution = await docket.get_execution(again)
-            redelivered = await execution.get_result(timeout=timedelta(seconds=ENDS))
-            record = await stored(app, out["task_id"])
+    answer = {"action": "accept", "content": {"call-1": True, "call-2": True}}
+    async with serving(app, mock) as served, served.mcp() as client:
+        try:
+            async with asyncio.timeout(ENDS):
+                task = await call_tool_task(
+                    client,
+                    "send_message",
+                    {"to": "assistant", "message": "send an email"},
+                )
+                [key] = (await until_asked(task)).input_requests
+                await update(task, key, answer)
+                await held_turn.held.wait()
+                [accepted] = await _tasks(app)
+                redelivered = await redeliver(app, task)
+                held_turn.release.set()
+                out = (await task.result()).structured_content
+                record = await stored(app, out["task_id"])
+        finally:
+            held_turn.release.set()
         sent_approvals = approvals(mock)
-    assert number == 2
-    assert redelivered.structured_content == out
+    assert (accepted.state, accepted.turn, accepted.runner_key) == (
+        TaskState.WORKING,
+        1,
+        None,
+    )
+    assert redelivered.structured_content["state"] == "completed"
+    assert out == redelivered.structured_content
     assert len(sent_approvals) == 2
+    assert [m.role for m in record.messages].count("user") == 2
+
+
+async def test_a_stale_leg_answers_nothing_at_a_later_ask(engine, held_turn) -> None:
+    """A leg answered at turn 1, redelivered once the task asked the same id again
+    at turn 2, sends nothing: the task still waits at turn 2."""
+    app, mock = create_app(n8n_config(engine)), ReAsk()
+    async with serving(app, mock) as served, served.mcp() as client:
+        try:
+            async with asyncio.timeout(ENDS):
+                task = await call_tool_task(
+                    client,
+                    "send_message",
+                    {"to": "assistant", "message": "send an email"},
+                )
+                [key] = (await until_asked(task)).input_requests
+                await update(
+                    task, key, {"action": "accept", "content": {"call-1": True}}
+                )
+                await held_turn.held.wait()
+                stale = await carried_now(app, task)
+                held_turn.release.set()
+                await until_asked(task, besides={key})
+                await redeliver(app, task, stale)
+                [record] = await _tasks(app)
+        finally:
+            held_turn.release.set()
+        sent_approvals = approvals(mock)
+    assert [(r.path.rsplit("/", 1)[1], r.json) for r in sent_approvals] == [
+        ("call-1", {"approved": True}),
+    ]
+    assert (record.state, record.turn) == (TaskState.INPUT_REQUIRED, 2)
+    assert [p.input_id for p in record.pending_inputs] == ["call-1"]
     assert [m.role for m in record.messages].count("user") == 2
 
 

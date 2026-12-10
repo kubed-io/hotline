@@ -4,15 +4,17 @@ leg that ``tasks/update`` re-ran reads its answer.
 A task's pending inputs are one form elicitation, keyed ``inputs`` in the
 ``InputRequiredResult``: a property per input, its schema the input's
 ``value_schema()``, so the form's ``content`` is exactly ``send_message``'s
-``inputs``. ``request_state`` carries the Hotline task's id. fastmcp-tasks ends the
-leg there, holds no worker, and runs the body again from the top once the form is
-answered, with ``ctx.request_state`` and ``ctx.input_responses`` set.
+``inputs``. ``request_state`` carries the Hotline task's id and the turn that
+asked. fastmcp-tasks ends the leg there, holds no worker, and runs the body again
+from the top once the form is answered, with ``ctx.request_state`` and
+``ctx.input_responses`` set.
 
-An answer is accepted under ``answer_id``, a hash of the MCP task and the inputs it
-answers, never under the carried id: a re-run leg restores the original call's
-snapshot, so the carried id names the first user message, and an answer under it
-would read as that message redelivered. The same leg run again computes the same
-id, finds its answer, and sends nothing twice.
+An answer is accepted under ``answer_id``, a hash of the MCP task, the turn that
+asked and the inputs it answers, never under the carried id: a re-run leg restores
+the original call's snapshot, so the carried id names the first user message, and
+an answer under it would read as that message redelivered. The same leg run again
+computes the same id and finds its answer; an ask of the same ids at a later turn
+is a new answer.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from kubed.mcp.protocol import types
 
 from ..backends import Answer
 from ..config import address, display
-from ..domain import DataPart, TaskRecord, TaskState
+from ..domain import DataPart, TaskRecord
 
 # The form's key in ``inputRequests``: fastmcp-tasks hands its answer back under it.
 INPUTS = "inputs"
@@ -40,7 +42,7 @@ ANSWERED = "Answered: inputs={{{answers}}}."
 
 def ask(record: TaskRecord) -> types.InputRequiredResult:
     """The one form ``record``'s pending inputs make, and the state a re-run leg
-    resumes from."""
+    resumes from: the task and the turn that asked."""
     agent = display(*address(record.agent))
     pending = record.pending_inputs
     schema = {
@@ -56,13 +58,14 @@ def ask(record: TaskRecord) -> types.InputRequiredResult:
     form = types.ElicitRequestFormParams(message=message, requested_schema=schema)
     return types.InputRequiredResult(
         input_requests={INPUTS: types.ElicitRequest(params=form)},
-        request_state=json.dumps({"task_id": record.task_id}),
+        request_state=json.dumps({"task_id": record.task_id, "turn": record.turn}),
     )
 
 
-def resumed(ctx: Context) -> str | None:
-    """The Hotline task a leg ``tasks/update`` re-ran is parked on, or None on the
-    call's first leg (or a state this module didn't write)."""
+def resumed(ctx: Context) -> tuple[str, int] | None:
+    """The Hotline task a leg ``tasks/update`` re-ran is parked on, and the turn
+    that asked; None on the call's first leg (or a state this module didn't
+    write)."""
     raw = ctx.request_state
     if not raw:
         return None
@@ -70,20 +73,24 @@ def resumed(ctx: Context) -> str | None:
         state = json.loads(raw)
     except ValueError:
         return None
-    task_id = state.get("task_id") if isinstance(state, dict) else None
-    return task_id if isinstance(task_id, str) and task_id else None
+    if not isinstance(state, dict):
+        return None
+    task_id, turn = state.get("task_id"), state.get("turn")
+    if not (isinstance(task_id, str) and task_id) or type(turn) is not int:
+        return None
+    return task_id, turn
 
 
 def answered(ctx: Context, record: TaskRecord) -> dict[str, Answer]:
     """What the form's answer answers on ``record`` (Decided 7): only the inputs
-    still pending, and nothing unless the task still waits on them.
+    ``record`` lists pending. They stay listed while the answer's own turn runs, so
+    a leg run again after its accept reads the same answer; a terminal task lists
+    none.
 
     ``accept`` is its ``content``; an input left out stays pending. ``decline``
     answers every pending approval ``false`` and leaves a question pending.
     ``cancel`` answers nothing: it only dismissed the question.
     """
-    if record.state != TaskState.INPUT_REQUIRED:
-        return {}
     result = (ctx.input_responses or {}).get(INPUTS)
     if not isinstance(result, types.ElicitResult):
         return {}
@@ -96,26 +103,27 @@ def answered(ctx: Context, record: TaskRecord) -> dict[str, Answer]:
     return {}
 
 
-def answer_id(mcp_task_id: str, keys: Iterable[str]) -> str:
-    """The request id an answer is accepted under: the MCP task and the inputs it
-    answers, so a leg run again finds its own answer."""
+def answer_id(mcp_task_id: str, turn: int, keys: Iterable[str]) -> str:
+    """The request id an answer is accepted under: the MCP task, the turn that
+    asked and the inputs it answers, so a leg run again finds its own answer, and
+    an ask of the same ids at a later turn is answered anew."""
     joined = ",".join(sorted(keys))
-    return "tsk_" + sha256(f"{mcp_task_id}:{joined}".encode()).hexdigest()[:32]
+    hashed = sha256(f"{mcp_task_id}:{turn}:{joined}".encode()).hexdigest()
+    return "tsk_" + hashed[:32]
 
 
-def answers_of(record: TaskRecord) -> dict[str, Answer]:
-    """Every input ``record``'s replies answered, and with what: the ``inputs`` data
-    part of each user message, in order."""
-    found: dict[str, Answer] = {}
-    for message in record.messages:
-        if message.role != "user":
-            continue
-        for part in message.parts:
-            if isinstance(part, DataPart) and isinstance(part.data, Mapping):
-                given = part.data.get("inputs")
-                if isinstance(given, Mapping):
-                    found.update(given)
-    return found
+def answers_of(record: TaskRecord, turn: int) -> dict[str, Answer]:
+    """What answered the ask at ``turn``: the ``inputs`` data part of the reply
+    that starts the next turn, whoever sent it. Empty when nothing has."""
+    replies = [m for m in record.messages if m.role == "user"]
+    if len(replies) <= turn:
+        return {}
+    for part in replies[turn].parts:
+        if isinstance(part, DataPart) and isinstance(part.data, Mapping):
+            given = part.data.get("inputs")
+            if isinstance(given, Mapping):
+                return dict(given)
+    return {}
 
 
 def said(answers: Mapping[str, Answer]) -> str:
