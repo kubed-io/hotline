@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `join` and `leave` MCP tools for client plugins: a session joins by its `member_id`, and leaves offline with its record kept.
+- A tool call proves its member with a `member_id` argument.
+- An inbox read is proven by a one-use address, `a2a://inbox/nxt_…`, that `join` and each read give.
+- `members.record_ttl` (7 days): an idle open chat stays addressable that long.
+
+### Changed
+
+- Every proven MCP call renews the member's presence.
+- `members.message_ttl` defaults to `members.record_ttl`.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
