@@ -278,12 +278,7 @@ async def test_every_result_carries_the_inbox_link(
                 "send_message", {"to": "ops/y", "message": "hi", "wait_seconds": 0}
             )
             r = await client.call_tool(
-                "send_message",
-                {
-                    "to": "ops/y",
-                    "task_id": sent.structured_content["task_id"],
-                    "decision": "cancel",
-                },
+                "cancel_task", {"task_id": sent.structured_content["task_id"]}
             )
         assert r.structured_content["state"] == "cancelled"
     elif call == "approve":
@@ -302,7 +297,7 @@ async def test_every_result_carries_the_inbox_link(
                 {
                     "to": "assistant",
                     "task_id": asked.structured_content["task_id"],
-                    "decision": "approve",
+                    "inputs": {"in_1": True},
                 },
             )
         assert r.structured_content["state"] == "completed"

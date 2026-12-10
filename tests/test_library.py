@@ -451,8 +451,9 @@ async def test_a_task_waiting_for_approval_says_how_to_answer(app) -> None:
     async with Client(app.server) as client:
         read = await read_task(client, task_id)
     assert read["status_message"] == (
-        f"Waiting for approval: call send_message(to='assistant', "
-        f"task_id='{task_id}', decision='approve'|'reject')."
+        f"Waiting for input: call send_message(to='assistant', "
+        f"task_id='{task_id}', inputs={{'in_1': true|false}}); "
+        "a reply without inputs accepts them all."
     )
 
 
@@ -660,8 +661,8 @@ async def test_a_task_read_names_the_agent_tool_in_the_agents_mode(app) -> None:
     async with over_http(app, headers) as client:
         read = await read_task(client, task_id)
     assert read["status_message"] == (
-        f"Waiting for approval: call helper(task_id='{task_id}', "
-        "decision='approve'|'reject')."
+        f"Waiting for input: call helper(task_id='{task_id}', "
+        "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
 
 

@@ -240,14 +240,7 @@ async def test_a_task_in_a_tenant_is_unknown_in_the_other(engine) -> None:
                 theirs = {TENANT: PERSONAL, AGENT: "alice"}
                 async with served.mcp(theirs, mode="legacy") as client:
                     with pytest.raises(ToolError) as cancelled:
-                        await client.call_tool(
-                            "send_message",
-                            {
-                                "to": "assistant",
-                                "task_id": task_id,
-                                "decision": "cancel",
-                            },
-                        )
+                        await client.call_tool("cancel_task", {"task_id": task_id})
                     with pytest.raises(Exception) as read:
                         await client.read_resource(f"a2a://tasks/{task_id}")
                 texts.setdefault("cancel", []).append(
@@ -404,8 +397,9 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
             async with served.mcp({**tools, TENANT: PERSONAL}, mode="legacy") as client:
                 elsewhere = [t.name for t in await client.list_tools()]
     assert before[KEY] == after[KEY]
-    assert seen_before == (["cluster-15"], ["cluster-15"])
-    assert seen_after == (["cluster-16"], ["cluster-16"])
+    # A client without tasks is listed cancel_task too (MCP-4).
+    assert seen_before == (["cluster-15", "cancel_task"], ["cluster-15"])
+    assert seen_after == (["cluster-16", "cancel_task"], ["cluster-16"])
     assert first.structured_content["agent"] == "cluster/cluster-15"
     assert second["agent"] == "cluster/cluster-16"
     assert stale.startswith("Unknown agent 'cluster-15'")
@@ -415,7 +409,7 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
         ("ops/watcher", "before"),
         ("ops/watcher", "after"),
     ]
-    assert elsewhere == []
+    assert elsewhere == ["cancel_task"]
 
 
 async def test_a_label_group_reaches_each_other(engine) -> None:
@@ -453,7 +447,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
             refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
             ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
     # Each sees itself too.
-    assert a_sees == ["a", "b", "c"]
+    assert a_sees == ["a", "b", "c", "cancel_task"]
     assert d_sees == a_sees
     assert a_to_b.structured_content["agent"] == "cluster/b"
     assert b_to_c.status_code == 200, b_to_c.text

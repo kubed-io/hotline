@@ -34,7 +34,7 @@ async def _tools(mcp) -> dict:
 
 
 async def test_the_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == ["send_message"]
+    assert sorted(await _tools(mcp)) == ["cancel_task", "send_message"]
 
 
 @pytest.mark.parametrize(
@@ -47,12 +47,12 @@ async def test_the_tools_are_served(mcp) -> None:
                 "message",
                 "context_id",
                 "task_id",
-                "decision",
-                "input_id",
+                "inputs",
                 "wait_seconds",
             },
             {"to"},
         ),
+        ("cancel_task", {"task_id"}, {"task_id"}),
     ],
 )
 async def test_a_tools_inputs_are_exactly_the_specs(
@@ -83,14 +83,16 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
     }
     assert hints == {
         "send_message": (False, False, False, True),
+        "cancel_task": (False, True, True, True),
     }
 
 
 async def test_a_tools_output_schema_is_its_view(mcp) -> None:
     tools = await _tools(mcp)
-    assert set(tools["send_message"].output_schema["properties"]) == set(
-        TaskView.model_fields
-    )
+    for name in ("send_message", "cancel_task"):
+        assert set(tools[name].output_schema["properties"]) == set(
+            TaskView.model_fields
+        )
 
 
 async def _templates(app) -> list[str]:
@@ -229,9 +231,8 @@ async def test_health_keys_each_agent_by_its_address() -> None:
 async def test_a_cancel_refuses_a_task_it_cant_find(mcp) -> None:
     from kubed.mcp import ToolError
 
-    cancel = {"to": "assistant", "task_id": "tsk_1", "decision": "cancel"}
     with pytest.raises(ToolError, match=r"^Task 'tsk_1' not found\.$"):
-        await mcp.server.call_tool("send_message", cancel)
+        await mcp.server.call_tool("cancel_task", {"task_id": "tsk_1"})
 
 
 def test_the_caller_defaults_off_http() -> None:

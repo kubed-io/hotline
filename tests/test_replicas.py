@@ -489,8 +489,7 @@ async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
             answer: dict[str, Any] = {
                 "to": "deployer",
                 "task_id": asked["task_id"],
-                "input_id": pending["input_id"],
-                "decision": "approve",
+                "inputs": {pending["input_id"]: True},
             }
             done = (await on_b.call_tool("send_message", answer)).structured_content
             record = await stored(a.app, asked["task_id"], CALLER)

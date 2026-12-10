@@ -517,10 +517,7 @@ async def test_tools_act_in_the_callers_tenant(
     assert stored.runner_key is None
     async with over_http(app, {"Hotline-Tenant": PERSONAL}) as client:
         with pytest.raises(ToolError, match="not found"):
-            await client.call_tool(
-                "send_message",
-                {"to": "assistant", "task_id": task_id, "decision": "cancel"},
-            )
+            await client.call_tool("cancel_task", {"task_id": task_id})
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
         names = await client.read_resource("a2a://agents/_index.md")
