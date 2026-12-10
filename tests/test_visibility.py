@@ -33,13 +33,14 @@ from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
+from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
 from tests.fakes import Scripted, completed
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-EVERY = ["send_message"]
+EVERY = ["join", "leave", "send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -88,12 +89,12 @@ AGENTS_MODE = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
 
 async def test_the_directory_mode_lists_send_message(served) -> None:
     async with over_http(served) as client:
-        assert await listed(client) == ["send_message"]
+        assert await listed(client) == EVERY
 
 
 async def test_the_agents_mode_lists_the_agent_tools(served) -> None:
     async with over_http(served, AGENTS_MODE) as client:
-        assert await listed(client) == ["assistant"]
+        assert await listed(client) == ["assistant", "join", "leave"]
 
 
 async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> None:
@@ -101,12 +102,20 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
     tools, in the agents mode too: there is no other way to read a task."""
     async with over_http(served, url=VSCODE) as client:
         assert await listed(client) == [
+            "join",
+            "leave",
             "list_resources",
             "read_resource",
             "send_message",
         ]
     async with over_http(served, AGENTS_MODE, url=VSCODE) as client:
-        assert await listed(client) == ["assistant", "list_resources", "read_resource"]
+        assert await listed(client) == [
+            "assistant",
+            "join",
+            "leave",
+            "list_resources",
+            "read_resource",
+        ]
     async with over_http(served, {"Hotline-Tools": "off"}, url=VSCODE) as client:
         assert await listed(client) == []
 
@@ -557,10 +566,16 @@ async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
 
 
 async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
+    """A client plugin's membership tools take the session's member_id, and nothing
+    else takes a member at all (MCP-2, MBR-24)."""
     async with over_http(mcp, {KEY_HEADER: "mbr_1"}, url=VSCODE) as client:
         tools = await client.list_tools()
     schemas = json.dumps([t.input_schema for t in tools]).lower()
-    assert "token" not in schemas and "member" not in schemas
+    others = json.dumps(
+        [t.input_schema for t in tools if t.name not in MEMBER_TOOLS]
+    ).lower()
+    assert "token" not in schemas and "member_key" not in schemas
+    assert "member" not in others
 
 
 async def test_check_inbox_is_gone(mcp) -> None:
@@ -576,7 +591,7 @@ async def test_check_inbox_is_gone(mcp) -> None:
         agents = await listed(c)
         with pytest.raises(ToolError) as no_agent:
             await c.call_tool("check_inbox", {})
-    assert shown == ["send_message"]
+    assert shown == EVERY
     assert "check_inbox" not in agents and "read_resource" in agents
     assert str(unknown.value) == "Unknown tool: 'check_inbox'"
     assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
@@ -722,7 +737,7 @@ async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
             await client.call_tool("read_resource", index)
     # tools/list only shapes: it is simply no member there.
     async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        assert await listed(client) == ["send_message"]
+        assert await listed(client) == EVERY
     async with over_http(mcp, {**creds, TENANT: "work"}) as client:
         await client.call_tool("read_resource", index)
 

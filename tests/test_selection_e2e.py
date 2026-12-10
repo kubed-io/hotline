@@ -19,6 +19,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
 from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Members
 from kubed.hotline.hub.member_records import box_name
+from tests.fakes import agent_tools
 from tests.test_agent_tools import over_http
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER
 
@@ -67,7 +68,7 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     await join(app, "cluster", "cluster-16")
     headers = {MODE: "agents", AGENTS: "*/cluster-*,label:team=party"}
     async with over_http(app, headers, mode="legacy") as client:
-        names = [tool.name for tool in await client.list_tools()]
+        names = [tool.name for tool in agent_tools(await client.list_tools())]
     # Newest first; the configured agents are not selected.
     assert names == ["cluster-16", "p", "cluster-15"]
 
@@ -75,9 +76,9 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
 async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
     await join(app, "cluster", "cluster-15")
     async with over_http(app, {MODE: "agents"}, mode="legacy") as client:
-        none = [tool.name for tool in await client.list_tools()]
+        none = [tool.name for tool in agent_tools(await client.list_tools())]
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
-        every = [tool.name for tool in await client.list_tools()]
+        every = [tool.name for tool in agent_tools(await client.list_tools())]
     # R1: no selection keeps the configured agents; any item, even */*, reaches members.
     assert none == ["assistant", "reviewer"]
     assert every == ["assistant", "reviewer", "cluster-15"]
@@ -206,11 +207,11 @@ async def test_a_selection_follows_a_new_name(app) -> None:
     old = await join(app, "cluster", "cluster-15")
     headers = {MODE: "agents", AGENTS: "cluster/cluster-*"}
     async with over_http(app, headers, mode="legacy") as client:
-        before = [tool.name for tool in await client.list_tools()]
+        before = [tool.name for tool in agent_tools(await client.list_tools())]
         members = await app.resolve(Members)
         await members.leave(DEFAULT_TENANT, old.member_key, old.member_token)
         await join(app, "cluster", "cluster-16")
-        after = [tool.name for tool in await client.list_tools()]
+        after = [tool.name for tool in agent_tools(await client.list_tools())]
     assert before == ["cluster-15"]
     # The left member's record lives, so it stays selected (MCP-23).
     assert after == ["cluster-16", "cluster-15"]
@@ -219,9 +220,9 @@ async def test_a_selection_follows_a_new_name(app) -> None:
 async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
     headers = {MODE: "agents", AGENTS: "reviewer, ops/*"}
     async with over_http(app, headers, mode="legacy") as client:
-        before = [tool.name for tool in await client.list_tools()]
+        before = [tool.name for tool in agent_tools(await client.list_tools())]
         await join(app, "ops", "reviewer")
-        after = [tool.name for tool in await client.list_tools()]
+        after = [tool.name for tool in agent_tools(await client.list_tools())]
         # The exact item still names the configured agent (offline here), never
         # MCP-24's stale tool.
         text = await refusal(client, "reviewer", {"message": "hi"})
@@ -235,7 +236,7 @@ async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
     await join(app, "ops", "other", team="x")
     url = "http://test/mcp?agents=label:team=%E2%82%AC"
     async with over_http(app, {MODE: "agents"}, url=url, mode="legacy") as client:
-        names = [tool.name for tool in await client.list_tools()]
+        names = [tool.name for tool in agent_tools(await client.list_tools())]
         listed = await client.read_resource("a2a://agents/_index.json")
         sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
     assert names == ["euro"]

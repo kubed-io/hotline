@@ -19,6 +19,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub, MemberRecords
 from kubed.hotline.hub.wakes import stuck_key
+from kubed.hotline.mcp.membership import MEMBER_TOOLS
 
 
 async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
@@ -224,3 +225,10 @@ class Scripted(Backend):
 
     async def cancel(self, agent: Any, task: BackendTask) -> None:
         self.cancelled.append(task.task_id)
+
+
+def agent_tools(tools: list[Any]) -> list[Any]:
+    """A listing without a client plugin's ``join`` and ``leave``, which every
+    sending mode lists beside the agent tools (MCP-4): what a test of the agent tools
+    compares. ``tests/test_join_e2e.py`` holds that they are listed."""
+    return [tool for tool in tools if tool.name not in MEMBER_TOOLS]

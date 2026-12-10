@@ -502,14 +502,30 @@
           "title": "Answer Timeout",
           "type": "integer"
         },
-        "message_ttl": {
-          "arg": "--members-message-ttl",
-          "default": 43200,
-          "description": "Seconds a message waits in a member's inbox, whatever became of its task.",
-          "env": "MEMBERS_MESSAGE_TTL",
+        "record_ttl": {
+          "arg": "--members-record-ttl",
+          "default": 604800,
+          "description": "Seconds a member's record lives after its last write: an idle open chat stays addressable this long.",
+          "env": "MEMBERS_RECORD_TTL",
           "exclusiveMinimum": 0,
-          "title": "Message Ttl",
+          "title": "Record Ttl",
           "type": "integer"
+        },
+        "message_ttl": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--members-message-ttl",
+          "default": null,
+          "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
+          "env": "MEMBERS_MESSAGE_TTL",
+          "title": "Message Ttl"
         },
         "namespaces": {
           "arg": "--members-namespaces",

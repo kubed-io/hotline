@@ -21,6 +21,7 @@ from kubed.hotline.caller import Caller
 from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.main import create_app
+from kubed.hotline.mcp.membership import MembershipView
 from kubed.hotline.names import package_version
 from kubed.hotline.views import TaskView
 
@@ -34,7 +35,7 @@ async def _tools(mcp) -> dict:
 
 
 async def test_the_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == ["send_message"]
+    assert sorted(await _tools(mcp)) == ["join", "leave", "send_message"]
 
 
 @pytest.mark.parametrize(
@@ -53,6 +54,12 @@ async def test_the_tools_are_served(mcp) -> None:
             },
             {"to"},
         ),
+        (
+            "join",
+            {"namespace", "member_id", "name", "title", "labels", "accepts"},
+            {"namespace", "member_id"},
+        ),
+        ("leave", {"member_id"}, {"member_id"}),
     ],
 )
 async def test_a_tools_inputs_are_exactly_the_specs(
@@ -83,6 +90,8 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
     }
     assert hints == {
         "send_message": (False, False, False, True),
+        "join": (False, False, True, False),
+        "leave": (False, False, True, False),
     }
 
 
@@ -91,6 +100,10 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
     assert set(tools["send_message"].output_schema["properties"]) == set(
         TaskView.model_fields
     )
+    for membership in ("join", "leave"):
+        assert set(tools[membership].output_schema["properties"]) == set(
+            MembershipView.model_fields
+        )
 
 
 async def _templates(app) -> list[str]:

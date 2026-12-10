@@ -28,6 +28,7 @@ from kubed.hotline.domain import TaskNotFound, TaskState
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.a2a_sdk import a2a_client, a2a_send
+from tests.fakes import agent_tools
 from tests.mock_backends import OpenAIMock
 from tests.served import BASE, ENDS, Served, config, serving, stored
 
@@ -378,7 +379,7 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
 
             async def view() -> tuple[list[str], list[str]]:
                 async with served.mcp(tools, mode="legacy") as client:
-                    named = [t.name for t in await client.list_tools()]
+                    named = [t.name for t in agent_tools(await client.list_tools())]
                 listed = await served.http.get(
                     "/agents", params={"agents": "*/cluster-*"}, headers={TENANT: WORK}
                 )
@@ -402,7 +403,7 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
             mail = await take(served, after)
             # The personal tenant's same glob selects nothing.
             async with served.mcp({**tools, TENANT: PERSONAL}, mode="legacy") as client:
-                elsewhere = [t.name for t in await client.list_tools()]
+                elsewhere = [t.name for t in agent_tools(await client.list_tools())]
     assert before[KEY] == after[KEY]
     assert seen_before == (["cluster-15"], ["cluster-15"])
     assert seen_after == (["cluster-16"], ["cluster-16"])
@@ -434,7 +435,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
                 return {**member, TOOLS: "agents", SELECT: PARTY}
 
             async with served.mcp(in_party(party["ops/a"]), mode="legacy") as client:
-                a_sees = sorted(t.name for t in await client.list_tools())
+                a_sees = sorted(t.name for t in agent_tools(await client.list_tools()))
                 a_to_b = await client.call_tool(
                     "b", {"message": "a to b", "wait_seconds": 0}
                 )
@@ -449,7 +450,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
             # The outsider still sees the group (discovery is the selection's), and
             # its send reads as a send to a ghost.
             async with served.mcp(in_party(outsider), mode="legacy") as client:
-                d_sees = sorted(t.name for t in await client.list_tools())
+                d_sees = sorted(t.name for t in agent_tools(await client.list_tools()))
             refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
             ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
     # Each sees itself too.

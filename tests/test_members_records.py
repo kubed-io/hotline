@@ -54,7 +54,7 @@ async def live(members: MemberRecords, count: int) -> list[str]:
 async def test_write_get_and_ttl(state) -> None:
     from kubed.mcp.store import Store
 
-    app = state(members={"ttl": 5, "join_ttl": 7, "message_ttl": 3})
+    app = state(members={"ttl": 5, "join_ttl": 7, "record_ttl": 11})
     members = await app.resolve(MemberRecords)
     store = await app.resolve(Store)
     seen: list[tuple[str, Any]] = []
@@ -69,7 +69,7 @@ async def test_write_get_and_ttl(state) -> None:
     await members.write(m)
     assert await members.get(DEFAULT_TENANT, m.member_key) == m
     assert await members.get(DEFAULT_TENANT, "mbr_missing") is None
-    assert seen == [(member_key_of(DEFAULT_TENANT, m.member_key), 10)]
+    assert seen == [(member_key_of(DEFAULT_TENANT, m.member_key), 11)]
 
 
 async def test_presence_lapses_and_the_record_stays(members) -> None:
@@ -119,6 +119,78 @@ async def test_a_stale_hash_is_written_over_or_dropped_only_when_held(members) -
     assert await members.present(DEFAULT_TENANT, ["mbr_1"]) == [True]
     await members.drop_presence(DEFAULT_TENANT, "mbr_1", "h1", stale="h2")
     assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") is None
+
+
+async def aged_presence(store: Any, key: str, token_hash: str, at: str) -> None:
+    await store.update(
+        module.presence_key(DEFAULT_TENANT, key),
+        lambda _: {"at": at, "token_hash": token_hash},
+        create=True,
+        ttl=60,
+    )
+
+
+async def test_renew_presence_writes_a_lapsed_or_old_one_only(members, store) -> None:
+    """MBR-26: a renewal writes a presence that is gone, or its own a minute old and
+    more; never a fresh one, and never another hash's."""
+    renew = members.renew_presence
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # lapsed: written
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # fresh: kept
+    await aged_presence(store, "mbr_1", "h1", "2026-01-01T00:00:00.000000Z")
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # old: written
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)
+    await aged_presence(store, "mbr_1", "h2", "2026-01-01T00:00:00.000000Z")
+    assert not await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # a newer join's
+    assert await members.presence_holder(DEFAULT_TENANT, "mbr_1") == "h2"
+    await aged_presence(store, "mbr_1", "h1", "not a time")
+    assert await renew(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)  # unreadable: old
+
+
+async def test_racing_renewals_write_once(members, racy) -> None:
+    """Review Focus 5: proofs that race on a lapsed presence write it once."""
+    async with asyncio.timeout(ENDS):
+        wrote = await asyncio.gather(
+            *(
+                members.renew_presence(DEFAULT_TENANT, "mbr_1", "h1", 60, 60)
+                for _ in range(5)
+            )
+        )
+    assert sorted(wrote) == [False] * 4 + [True]
+
+
+def test_a_grant_is_keyed_by_its_hash_under_its_tenant() -> None:
+    import hashlib
+
+    grant = "nxt_" + "ab" * 16
+    digest = hashlib.sha256(grant.encode()).hexdigest()
+    assert module.grant_key("acme", grant) == f"t:acme:grant:{digest}"
+    assert grant not in module.grant_key("acme", grant)
+
+
+async def test_a_grant_is_taken_once(members) -> None:
+    grant = "nxt_" + "cd" * 16
+    await members.put_grant(DEFAULT_TENANT, grant, "mbr_1", "h1")
+    assert await members.take_grant("other", grant) is None
+    assert await members.take_grant(DEFAULT_TENANT, grant) == {
+        "member_key": "mbr_1",
+        "token_hash": "h1",
+    }
+    assert await members.take_grant(DEFAULT_TENANT, grant) is None
+
+
+async def test_a_grant_is_redeemed_once(members, racy) -> None:
+    """Two takes of one grant at once: exactly one gets it."""
+    grant = "nxt_" + "ef" * 16
+    await members.put_grant(DEFAULT_TENANT, grant, "mbr_1", "h1")
+    async with asyncio.timeout(ENDS):
+        got = await asyncio.gather(
+            members.take_grant(DEFAULT_TENANT, grant),
+            members.take_grant(DEFAULT_TENANT, grant),
+        )
+    assert sorted(got, key=lambda g: g is None) == [
+        {"member_key": "mbr_1", "token_hash": "h1"},
+        None,
+    ]
 
 
 async def test_claim_name_gives_one_key(members) -> None:
@@ -267,7 +339,7 @@ async def test_a_live_holder_keeps_its_claim(members) -> None:
 
 
 async def test_refresh_keeps_claims_and_the_roster_past_their_ttl(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
     members = await app.resolve(MemberRecords)
     m = member(member_id="claude:s1")
     await members.write(m)

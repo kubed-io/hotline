@@ -140,14 +140,18 @@ class McpComponent(Component):
         from .a2a.service import A2A
         from .caller import Caller, caller_of
         from .hub import Directory, Hub, Mail, Members
-        from .mcp import tools
+        from .mcp import membership, tools
         from .mcp.instructions import instructions
-        from .mcp.library import A2ALibrary
+        from .mcp.library import GRANT_LOGGERS, A2ALibrary, mask_grants
         from .mcp.visibility import HotlineVisibility
 
         # One per call, so every tool and resource in a call sees one caller.
         mcp.transient(Caller, caller_of)
+        # A read address's grant is a credential until its read takes it (MCP-36).
+        for name in GRANT_LOGGERS:
+            mcp.logs.filter(name, mask_grants)
         tools.register(mcp)
+        membership.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared
         # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
         a2a_on = getattr(mcp.config, "a2a").enabled  # noqa: B009 - a section key

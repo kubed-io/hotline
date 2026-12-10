@@ -339,8 +339,25 @@ async def test_next_moves_along_the_box(mcp) -> None:
     assert (then["uri"], then["remaining"]) == (f"a2a://inbox/{ids[1]}", 0)
     # Its task starts as a take starts it.
     assert record is not None and record.state == TaskState.WORKING
-    assert empty == {"message": None, "uri": None, "remaining": 0, "inbox": INDEX_MD}
+    assert empty == {
+        "message": None,
+        "uri": None,
+        "remaining": 0,
+        "inbox": INDEX_MD,
+        "next": NEXT,
+    }
     assert "a2a://inbox/" + ids[0] not in index and "a2a://inbox/" + ids[1] not in index
+
+
+async def test_next_names_itself_as_next(mcp) -> None:
+    """MCP-32, MCP-36: every ``_next`` answer carries ``next``; read by its headers,
+    the cursor's next address is itself."""
+    member = await joined_member(mcp)
+    async with mailed(mcp, "hi"), over_http(mcp, headers_of(member)) as client:
+        given = await read_next(client)
+        empty = await read_next(client)
+    assert given["message"]["text"] == "hi"
+    assert given["next"] == empty["next"] == NEXT
 
 
 async def test_next_is_never_listed(mcp) -> None:

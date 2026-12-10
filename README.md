@@ -65,6 +65,7 @@ so the mounted file must be readable by it. A full example is in
 | Tool | Does |
 |---|---|
 | `send_message` | Message an agent; get its answer, or a handle to a long turn; answer or cancel a task. The result ends with links to what to read next: the task while it works and, for a member with mail, `a2a://inbox/_next` with how many messages wait |
+| `join`, `leave` | For a client plugin's hooks: a session joins by its `member_id` and leaves offline with its record kept. Not for a model |
 
 `Hotline-Tools: directory` (default) lists these, `agents` gives one tool per agent, `off` hides
 them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label. Reference:
@@ -117,8 +118,8 @@ reads its mail and `ack` clears it. `send` answers: there is no reply, an answer
 
 Decided, not built yet:
 
-- **Claude Code: zero new tools.** The hotline plugin will extend the ones Claude already has:
-  `ListAgents` shows your Hotline agents and `SendMessage` reaches them (issue #19).
+- **Claude Code: one new tool.** The hotline plugin adds a wrapped `send_message` that sends as
+  the chat; its hooks join the chat and bring its mail in (issue #19).
 - Wakes, the bus, and hooks for Antigravity and Codex.
 
 ---
