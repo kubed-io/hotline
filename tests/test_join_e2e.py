@@ -853,7 +853,8 @@ async def test_a_grant_is_stored_only_as_its_hash(
     engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store holds ``t:<tenant>:grant:<sha256>`` → ``{member_key, token_hash}``,
-    for ``record_ttl``, and no key or value holds the grant itself."""
+    for ``join_ttl``, and no key or value holds the grant itself. A client joins again
+    long before that, so an unread grant is gone in an hour, not a week."""
     import hashlib
 
     from kubed.hotline.hub.member_records import grant_key
@@ -867,7 +868,7 @@ async def test_a_grant_is_stored_only_as_its_hash(
         return await update(self, key, *args, **kwargs)
 
     monkeypatch.setattr(Store, "update", spy)
-    app = build(engine, {"record_ttl": 7777})
+    app = build(engine, {"record_ttl": 7777, "join_ttl": 3333})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         got = await join(client, namespace="cluster", member_id="claude:a", name="a")
         store = await app.resolve(Store)
@@ -882,12 +883,13 @@ async def test_a_grant_is_stored_only_as_its_hash(
     assert key == f"t:{DEFAULT_TENANT}:grant:{digest}"
     assert record is not None
     assert held == {"member_key": got["member_key"], "token_hash": record.token_hash}
-    assert ttls == {key: 7777}
+    assert ttls == {key: 3333}
     assert grant not in json.dumps([keys, values])
 
 
 async def test_a_read_renews_the_presence(engine) -> None:
-    app = build(engine, {"ttl": 1, "join_ttl": 1, "record_ttl": 60})
+    # A session's presence lives ttl; its read address lives join_ttl, past the lapse.
+    app = build(engine, {"ttl": 1, "join_ttl": 30, "record_ttl": 60})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         got = await join(client, namespace="cluster", member_id="claude:a", name="a")
         async with asyncio.timeout(ENDS):

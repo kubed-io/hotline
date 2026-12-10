@@ -430,13 +430,14 @@ class MemberRecords:
         self, tenant: str, grant: str, member_key: str, token_hash: str
     ) -> None:
         """Stores a read address's grant, by its hash, for the member and the token
-        it was given to, living ``record_ttl`` (MCP-36)."""
+        it was given to, living ``join_ttl`` (MCP-36): a client joins again long
+        before, so an unread grant never waits a week."""
         entry = {"member_key": member_key, "token_hash": token_hash}
         await self._store.update(
             grant_key(tenant, grant),
             lambda _old: entry,
             create=True,
-            ttl=self._record_ttl,
+            ttl=self._settings.join_ttl,
         )
 
     async def take_grant(self, tenant: str, grant: str) -> dict[str, Any] | None:
