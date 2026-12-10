@@ -65,7 +65,7 @@ so the mounted file must be readable by it. A full example is in
 | Tool | Does |
 |---|---|
 | `send_message` | Message an agent; get its answer, or a handle to a long turn; answer a task's inputs. The result ends with links to what to read next: the task while it works and, for a member with mail, `a2a://inbox/_next` with how many messages wait |
-| `cancel_task` | Cancel a task. Listed to a client without MCP tasks, which cancels with its own `tasks/cancel` |
+| `cancel_task` | Cancel a task. Listed only to a client without MCP tasks: one with them cancels with its own `tasks/cancel` |
 
 `Hotline-Tools: directory` (default) lists these, `agents` gives one tool per agent, `off` hides
 them. `Hotline-Agents` picks which agents a caller sees, by name, glob or label. Reference:

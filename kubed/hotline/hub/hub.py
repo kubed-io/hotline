@@ -1497,10 +1497,7 @@ class Hub:
             TaskNotFound: as ``get``.
             TaskNotCancelable: it is already terminal.
         """
-        record = await self._cancel(tenant, caller, task_id, agent, dismiss=False)
-        if record is None:  # never without ``dismiss``
-            raise TaskNotCancelable(f"Task '{task_id}' is already cancelled.")
-        return record
+        return await self._cancel(tenant, caller, task_id, agent, dismiss=False)
 
     async def cancel_parked(self, tenant: str, mcp_task_id: str) -> TaskRecord | None:
         """``tasks/cancel`` of an MCP task path A parked at an input (MCP-17,
@@ -1522,9 +1519,10 @@ class Hub:
             return None
         task_id, caller = found
         try:
-            return await self._cancel(tenant, caller, task_id, None, dismiss=True)
+            record = await self._cancel(tenant, caller, task_id, None, dismiss=True)
         except (TaskNotCancelable, TaskNotFound):
             return None
+        return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
         """A path A wait on mail, cancelled (MCP-17, MAIL-3): the mail task is
@@ -1553,9 +1551,9 @@ class Hub:
         agent: str | None,
         *,
         dismiss: bool,
-    ) -> TaskRecord | None:
+    ) -> TaskRecord:
         """``cancel``'s compare-and-set and its runner's reach. With ``dismiss``, a
-        task in ``input_required`` is left as it is, and None returned."""
+        task in ``input_required`` is left as it is, and returned as it is."""
         await self.get(tenant, caller, task_id, agent=agent)
         wrote = False
 
@@ -1581,7 +1579,7 @@ class Hub:
         )
         if not wrote:
             if record.state not in TERMINAL_STATES:
-                return None  # dismissed: it still waits on its input
+                return record  # dismissed: it still waits on its input
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
         await self._reach_runner(record)
         return record
