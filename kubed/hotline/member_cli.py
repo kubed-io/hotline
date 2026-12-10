@@ -116,14 +116,20 @@ class Refused(Exception):
         self.status = status
 
 
+def _refuse(parser: argparse.ArgumentParser, message: str) -> NoReturn:
+    """A usage error: exit 2 with one line on stderr. argparse echoes what it didn't
+    understand, which may be a token typed as a flag's value: say only that it
+    didn't."""
+    for echoing in ("unrecognized arguments", "invalid choice", "ambiguous option"):
+        if echoing in message:
+            message = echoing
+    print(f"{parser.prog}: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        # argparse echoes what it didn't understand, which may be a token typed as a
-        # flag's value: say only that it didn't.
-        for echoing in ("unrecognized arguments", "invalid choice", "ambiguous option"):
-            if echoing in message:
-                message = echoing
-        raise Usage(f"{self.prog}: {message}")
+        _refuse(self, message)
 
 
 def _label(text: str) -> tuple[str, str]:
@@ -159,8 +165,11 @@ def _seconds(text: str) -> float:
     return value
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog="hotline member", usage=USAGE, allow_abbrev=False)
+def arguments(parser: argparse.ArgumentParser) -> None:
+    """Fills ``parser``, kubed-mcp's for the ``member`` command or ``_parser``'s, with
+    the subcommands. Its usage errors are the subcommands': exit 2, nothing echoed."""
+    parser.usage = USAGE
+    parser.error = functools.partial(_refuse, parser)  # type: ignore[method-assign]
     commands = parser.add_subparsers(
         dest="command", required=True, parser_class=_Parser
     )
@@ -186,6 +195,12 @@ def _parser() -> argparse.ArgumentParser:
     say.add_argument("to", metavar="TO")
     say.add_argument("text", metavar="TEXT")
     say.add_argument("--context-id")
+
+
+def _parser() -> argparse.ArgumentParser:
+    """The ``member`` parser outside kubed-mcp's ``Cli``, as ``run`` parses."""
+    parser = argparse.ArgumentParser(prog="hotline member", allow_abbrev=False)
+    arguments(parser)
     return parser
 
 
@@ -660,11 +675,36 @@ def run(
     mail_of: MailOf | None = None,
     hub_of: MailOf | None = None,
 ) -> int:
-    """The ``member`` subcommands. ``client_factory``, ``members_of``, ``mail_of`` and
-    ``hub_of`` are the seams tests use for the two transports; nothing else reads
-    them."""
+    """The ``member`` subcommands, ``argv`` parsed as kubed-mcp's ``Cli`` parses it.
+    ``client_factory``, ``members_of``, ``mail_of`` and ``hub_of`` are the seams tests
+    use for the two transports; nothing else reads them."""
     try:
         args = _parser().parse_args(list(argv))
+    except SystemExit as stop:  # ``--help``, or a usage error
+        return int(stop.code or 0)
+    return execute(
+        args,
+        environ,
+        cwd,
+        client_factory=client_factory,
+        members_of=members_of,
+        mail_of=mail_of,
+        hub_of=hub_of,
+    )
+
+
+def execute(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    cwd: Path | None = None,
+    *,
+    client_factory: ClientFactory | None = None,
+    members_of: MembersOf | None = None,
+    mail_of: MailOf | None = None,
+    hub_of: MailOf | None = None,
+) -> int:
+    """The subcommand ``args`` names, parsed by ``arguments``' parser: the exit code."""
+    try:
         if args.command != "join":
             _credentials(environ)
         # ``--tenant`` beats the environment, and only a join has the flag.
@@ -679,8 +719,6 @@ def run(
         finally:
             if isinstance(transport, HttpTransport):
                 transport.close()
-    except SystemExit as stop:  # ``--help``
-        return int(stop.code or 0)
     except Usage as error:
         print(error, file=sys.stderr)
         return 2

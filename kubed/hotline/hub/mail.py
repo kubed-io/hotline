@@ -194,7 +194,9 @@ class Mail:
 
     async def post(self, record: TaskRecord) -> None:
         """Puts the mail task ``record`` in its box, living ``message_ttl`` there
-        (``arm`` came first, then the record) (MAIL-3). The message is
+        (``arm`` came first, then the record) (MAIL-3, MAIL-5): the box expires
+        ``message_ttl`` after its latest message, and the message is never taken once
+        it is that old, however busy the box. The message is
         ``{task_id, context_id, from, text}``.
 
         Raises whatever the box or the queue raised. A send that fails leaves no
@@ -219,6 +221,7 @@ class Mail:
             },
             max_len=BOX_MAX,
             ttl=self._settings.message_ttl,
+            max_age=self._settings.message_ttl,
         )
 
     async def expire(self, tenant: str, task_id: str, box: str) -> None:

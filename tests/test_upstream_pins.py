@@ -1,4 +1,4 @@
-"""Pins on kubed-mcp 0.12 (FastMCP 4.2.7, pydocket 0.33.2): the task facts the hub
+"""Pins on kubed-mcp 0.13 (FastMCP 4.2.8, pydocket 0.33.2): the task facts the hub
 and the MCP surface rely on, what agent tools need, what the A2A surface needs
 from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
 plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
@@ -16,7 +16,6 @@ import importlib.metadata
 import inspect
 import json
 import os
-import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
@@ -1059,10 +1058,10 @@ def _naming(mcp: QuickMCP) -> QuickMCP:
     return mcp
 
 
-async def test_a_tool_error_s_text_is_not_written() -> None:
-    """kubed-io/quick-mcp#204: a ``ToolError``'s text reaches the client unwritten,
-    while a result's text is written, so ``refusals()`` writes its own (MCP-22).
-    Delete this pin when #204 lands; Hotline's write is then a no-op."""
+async def test_a_tool_error_s_text_is_written_on_a_direct_call() -> None:
+    """kubed-mcp 0.13 (GW-17, quick-mcp#204) writes a direct call's ``ToolError`` as
+    it writes its result, so there ``refusals()``' own write is a no-op. Path A's
+    error is still Hotline's to write, as its result is (RES-14)."""
     from tests.test_visibility import over_http
 
     mcp = _naming(create_app())
@@ -1071,7 +1070,7 @@ async def test_a_tool_error_s_text_is_not_written() -> None:
         with pytest.raises(ToolError) as refused:
             await client.call_tool("refuses", {})
     assert said.content[0].text == "read p+a2a://x"
-    assert str(refused.value) == "read a2a://x"
+    assert str(refused.value) == "read p+a2a://x"
 
 
 async def test_a_task_run_result_is_not_written() -> None:
@@ -1547,31 +1546,3 @@ def test_a_server_built_with_no_config_lists_the_a2a_routes(written: Path) -> No
     }
     assert headings == expected
     assert "text/event-stream" in text
-
-
-def test_configuration_lists_no_row_for_a_lists_items(written: Path) -> None:
-    """The gap: kubed-mcp lists a list's type, not its items' fields.
-
-    When this fails, kubed-mcp lists them: delete the Configuration note and this pin.
-    """
-    text = (written / "Configuration.md").read_text()
-    rows = [line for line in text.splitlines() if line.startswith("|")]
-    agents = [row for row in rows if row.startswith("| `agents` ")]
-    assert len(agents) == 1
-    assert "list of `AgentEntry`" in agents[0]
-    # Any other row for a list's items (`agents.name`, `agents[].name`, `agents.*.name`).
-    assert not [
-        r
-        for r in rows
-        if re.match(r"^\| `(agents|backends)[^`]", r)
-        and not r.startswith("| `agents` ")
-        and not r.startswith("| `backends` ")
-    ]
-
-
-def test_endpoints_lists_no_operation_parameters(written: Path) -> None:
-    """The gap: kubed-mcp renders no operation's ``parameters``, so no ``A2A-Version``.
-
-    When this fails, kubed-mcp renders them: delete the Endpoints note and this pin.
-    """
-    assert "A2A-Version" not in (written / "Endpoints.md").read_text()

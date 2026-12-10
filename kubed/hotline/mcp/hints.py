@@ -6,9 +6,9 @@ still works, and ``a2a://inbox/_next`` with how many messages wait, for a proven
 member. Each link is kubed-mcp's ``resource_link``: a ``ResourceLink`` and its line
 of text, both in the request's prefix (RES-11). A hint never fails the send.
 
-kubed-mcp 0.12 writes no path A result and no ``ToolError``, so an address Hotline
-puts in its own text goes through ``written``. kubed-mcp's write is idempotent, so
-path B's second write leaves it as it is.
+kubed-mcp writes no path A result and no path A ``ToolError`` (0.13 writes a direct
+call's, GW-17), so an address Hotline puts in its own text goes through ``written``.
+kubed-mcp's write is idempotent, so path B's second write leaves it as it is.
 """
 
 from __future__ import annotations

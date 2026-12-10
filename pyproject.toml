@@ -29,7 +29,7 @@ dependencies = [
   # The platform this server shares with mcp-kb and selenium-flow (kubed-io/quick-mcp).
   # Every FastMCP name comes through kubed.mcp, which owns the FastMCP pin.
   # The store engines and Docket come with the tasks and store extras (PKG-5).
-  "kubed-mcp[tasks,store]>=0.12.0,<0.13",
+  "kubed-mcp[tasks,store]>=0.13.0,<0.14",
   # Every config section, domain record and wire model is a pydantic model.
   "pydantic>=2.12,<3",
   # The backends call it directly. It is the client the MCP SDK under FastMCP
@@ -45,7 +45,7 @@ dependencies = [
 # Profiles to Pyroscope, and traces and metrics over OpenTelemetry. The image
 # installs it (Dockerfile's --extra telemetry) and nothing else does, so a plain
 # install carries no profiler unless asked for. kubed-mcp owns the pins.
-telemetry = ["kubed-mcp[telemetry]>=0.12.0,<0.13"]
+telemetry = ["kubed-mcp[telemetry]>=0.13.0,<0.14"]
 build = [
   "setuptools_scm",
   "build",
@@ -77,9 +77,8 @@ Issues = "https://github.com/kubed-io/hotline/issues"
 Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 
 [project.scripts]
-# The object is the entry point, as kubed-mcp's Cli will be (its CLI-2). ``hotline
-# member`` is dispatched in main.cli, because a kubed-mcp command cannot take its own
-# arguments (0.10.2).
+# The object is the entry point: kubed-mcp's Cli (its CLI-2), whose ``member`` and
+# ``hook`` commands parse their own arguments.
 hotline = "kubed.hotline.main:cli"
 
 # The backends: one class per kind of remote agent, each a kubed.hotline.backends

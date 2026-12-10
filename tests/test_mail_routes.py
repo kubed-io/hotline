@@ -228,6 +228,6 @@ async def test_the_take_summary_is_a_whole_sentence(web) -> None:
     take = (await web.get("/openapi.json")).json()["paths"][
         "/members/{member_key}/inbox/take"
     ]["post"]
-    # ``mcp.route`` marks every body required: the take's says it may be empty.
-    assert "may be empty" in take["description"]
+    # The body may be empty, and the document says so (``body_required=False``).
+    assert take["requestBody"]["required"] is False
     assert take["summary"].endswith(".")
