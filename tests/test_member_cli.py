@@ -362,9 +362,15 @@ def test_a_non_ascii_token_is_a_fixed_refusal(setup: Setup, var: str, capsys) ->
     assert "sekret" not in shown and "Traceback" not in shown
 
 
-def test_the_dispatcher_sends_member_here_and_the_rest_to_the_server(capsys) -> None:
+def test_member_is_a_command_of_its_own_and_the_rest_the_server_s(capsys) -> None:
+    """kubed-mcp's ``Cli`` hands ``member``'s tokens to its parser, never to the
+    config, and a usage error echoes none of them."""
     assert cli(["member", "wave"], {}) == 2
-    assert "hotline member" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err.startswith("hotline member: ") and "wave" not in err
+    assert cli(["member", "join", "--name", "a", "--port", "sekret"], {}) == 2
+    err = capsys.readouterr().err
+    assert "unrecognized arguments" in err and "sekret" not in err
     assert cli(["schema"], {}) == 0
 
 

@@ -612,9 +612,9 @@ paths:
     post:
       operationId: heartbeat
       summary: Refreshes a member's presence, and may change its title, status or binding.
-      description: 'The body may be empty. A lapsed presence is revived while the record lives.
+      description: 'A lapsed presence is revived while the record lives. The token is checked
 
-        The token is checked before the body.'
+        before the body.'
       tags:
       - members
       parameters:
@@ -643,7 +643,7 @@ paths:
         schema:
           type: string
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -747,11 +747,9 @@ paths:
       summary: Takes the member's mail, waiting for some when the box is empty.
       description: 'Up to `count` messages come back, and the call waits up to `wait` seconds when
 
-        the box is empty. The body may be empty. Mail taken and not acknowledged
+        the box is empty. Mail taken and not acknowledged within 30 seconds is handed
 
-        within 30 seconds is handed over again by a later take. Taking starts each
-
-        message''s task.'
+        over again by a later take. Taking starts each message''s task.'
       tags:
       - members
       parameters:
@@ -780,7 +778,7 @@ paths:
         schema:
           type: string
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:

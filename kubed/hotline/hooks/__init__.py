@@ -3,12 +3,13 @@ harness's hooks (MBR-6, MBR-8, MBR-16, MBR-19, MBR-21)."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import NoReturn, TextIO
 
 from pydantic import ValidationError
 
@@ -22,7 +23,7 @@ from ..member_cli import (
     _tenant,
     _transport,
 )
-from .claude import ClaudeInput
+from .claude import EVENTS, ClaudeInput
 from .session import (
     HOOK_BUDGET,
     HOOK_TIMEOUT,
@@ -42,8 +43,40 @@ USAGE = (
 )
 
 
+def _refuse(_message: str) -> NoReturn:
+    """A bad command line: the usage on stderr, exit 1, never 2 (2 blocks a ``Stop``
+    or a prompt)."""
+    print(USAGE, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def arguments(parser: argparse.ArgumentParser) -> None:
+    """Fills ``parser``, kubed-mcp's for the ``hook`` command or ``run``'s: the
+    harness, then the event."""
+    parser.usage = USAGE
+    parser.error = _refuse  # type: ignore[method-assign]
+    parser.add_argument("harness", choices=("claude",))
+    parser.add_argument("event", choices=EVENTS)
+
+
 def run(
     argv: Sequence[str],
+    environ: Mapping[str, str],
+    **seams: object,
+) -> int:
+    """``argv`` parsed as kubed-mcp's ``Cli`` parses it, then ``handle``. ``seams``
+    are ``handle``'s, for tests."""
+    parser = argparse.ArgumentParser(prog="hotline hook", allow_abbrev=False)
+    arguments(parser)
+    try:
+        args = parser.parse_args(list(argv))
+    except SystemExit as stop:  # ``--help``, or a bad command line
+        return int(stop.code or 0)
+    return handle(args.event, environ, **seams)  # type: ignore[arg-type]
+
+
+def handle(
+    event: str,
     environ: Mapping[str, str],
     *,
     stdin: TextIO | None = None,
@@ -54,15 +87,8 @@ def run(
     mail_of: Callable[..., object] | None = None,
     now: Callable[[], float] = time.time,
 ) -> int:
-    """Run one hook event. Exit 1 only for a bad command line; every other outcome,
-    including a failure, is exit 0 so a hook never breaks the session."""
-    from .claude import EVENTS
-
-    args = list(argv)
-    if len(args) != 2 or args[0] != "claude" or args[1] not in EVENTS:
-        print(USAGE, file=sys.stderr)
-        return 1
-    event = args[1]
+    """Run one hook event. Every outcome, including a failure, is exit 0 so a hook
+    never breaks the session."""
     try:
         raw = (sys.stdin if stdin is None else stdin).read()
         try:

@@ -323,6 +323,21 @@
           "description": "How many skills a listing shows, a whole number or all for no cap; it counts skills only.",
           "env": "DELIVERY_MAX",
           "title": "Max"
+        },
+        "show": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--delivery-show",
+          "default": null,
+          "description": "Tools listed whatever the client can take, a comma string of tool names; none for none.",
+          "env": "DELIVERY_SHOW",
+          "title": "Show"
         }
       },
       "title": "DeliverySettings",
