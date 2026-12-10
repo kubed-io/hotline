@@ -934,6 +934,17 @@ Then a final whole-branch review.
     >
     > **Callers.** kubed-mcp's resource tools, selenium-flow (`HideApps`), Hotline (`cancel_task`).
 
-## Controller rulings
+## Controller rulings (2026-12-10)
 
-*(to be filled in)*
+Dr K approved the plan with every recommendation as written: "yes i approve".
+
+- **Q1:** headless callers send `Hotline-Tasks: off` and answer with `send_message(task_id, inputs)`. Without it, a headless approval ends `canceled`.
+- **Q2:** `hub.input_timeout` is 1800 s by default and at most 3000 s. A timed-out task ends `failed` ("no answer to its input in time; send again"), and n8n is not told.
+- **Q3, Q4, Q7, Q8 and Q10:** as recommended.
+- **Q5:** A2A breaks the same way: an `{inputs}` data part, and a text-only reply accepts every input.
+- **Q6:** a follow-up on a working task is still refused in #100. It is filed as kubed-io/hotline#101.
+- **Q9:** the form's `decline` answers every pending approval `false`; `cancel` re-asks.
+- **Q11:** not built in #100. Filed as kubed-io/quick-mcp#208; `cancel_task` is listed by the existing standard.
+
+Execution: one implementer per batch, A to E, one commit per task. Opus builds B to D (the answer model, the surface, and path A). A, plus the docs in E, may go to Sonnet if the tasks are mechanical. Then an Opus final review, a fix wave, and a PR to main.
+
