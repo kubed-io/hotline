@@ -581,6 +581,8 @@ class Members:
         Raises:
             MemberNotFound: no member holds ``member_id`` (one that isn't a
                 ``member_id`` reaches no store), or its record is gone.
+            NameTaken: a runner joined the member and bound it to the session
+                (``BOUND``): its job leaves it, never the session (MBR-16).
         """
         if not _a_member_id(member_id):
             raise MemberNotFound("no such member")
@@ -589,6 +591,8 @@ class Members:
             record = None if key is None else await self._records.get(tenant, key)
             if record is None or record.member_id != member_id:
                 raise MemberNotFound("no such member")
+            if record.joined and not record.left:
+                raise NameTaken(BOUND)  # the runner's job leaves it, as join refuses
             if record.left:
                 return record
             try:

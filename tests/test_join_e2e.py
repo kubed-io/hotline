@@ -17,6 +17,7 @@ from fastmcp.exceptions import ToolError
 
 from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Mail, MemberRecords
+from kubed.hotline.hub.members import BOUND
 from kubed.hotline.main import create_app
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
@@ -287,4 +288,34 @@ async def test_a_join_after_leave_revives_the_same_member(engine) -> None:
         b = await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
         row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/docs")
     assert (b["member_key"], b["presence"]) == (a["member_key"], "online")
+    assert row["_meta"][STATUS] == "online"
+
+
+async def runner_bound(served: Any, member_id: str) -> dict[str, Any]:
+    """A member a runner joined (``POST /members/register`` with a name and no
+    ``member_id``), then bound to the session ``member_id`` by a heartbeat (MBR-16):
+    the joined answer, its token included."""
+    joined = await served.http.post(
+        "/members/register", json={"namespace": "cluster", "name": "job"}
+    )
+    assert joined.status_code == 200, joined.text
+    got = joined.json()
+    bound = await served.http.post(
+        f"/members/{got['member_key']}/heartbeat",
+        json={"member_id": member_id},
+        headers={"Hotline-Member-Token": got["member_token"]},
+    )
+    assert bound.status_code == 204, bound.text
+    return got
+
+
+async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
+    """A SessionEnd never leaves a runner-joined member: the runner's job owns it
+    (MBR-16, MBR-25). ``leave`` refuses it as ``join`` does, and it stays online."""
+    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
+        await runner_bound(served, "claude:r-1")
+        with pytest.raises(ToolError) as refused:
+            await call(client, "leave", member_id="claude:r-1")
+        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/job")
+    assert str(refused.value) == BOUND
     assert row["_meta"][STATUS] == "online"
