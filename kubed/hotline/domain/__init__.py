@@ -79,7 +79,14 @@ from .states import (
     TERMINAL_STATES,
     TaskState,
 )
-from .tenant import BAD_TENANT, DEFAULT_TENANT, slug_refusal, tenant_key, tenant_slug
+from .tenant import (
+    BAD_TENANT,
+    DEFAULT_TENANT,
+    slug_refusal,
+    tenant_key,
+    tenant_slug,
+    topic,
+)
 from .wakes import (
     WakeClaim,
     WakeEvent,
@@ -168,5 +175,6 @@ __all__ = [
     "tenant_key",
     "tenant_slug",
     "token_matches",
+    "topic",
     "utc_now",
 ]

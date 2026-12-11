@@ -529,4 +529,11 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
     )
     assert [asked == landed for asked, landed in answers] == [True, True]
     # Only the insider's message is in ops/x's box: the outsider's never arrived.
-    assert [(m["from"], m["text"]) for m in x_mail] == [("cluster/cluster-15", "hi")]
+    assert [(m["from"], m["text"]) for m in x_mail if "state" not in m] == [
+        ("cluster/cluster-15", "hi")
+    ]
+    # Beside it, the notices of ops/x's own answered tasks (MAIL-22).
+    assert [(m["from"], m["state"]) for m in x_mail if "state" in m] == [
+        ("ops/y", "completed"),
+        ("ops/y", "completed"),
+    ]

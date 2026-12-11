@@ -72,6 +72,7 @@ from ..domain import (
 from .directory import Directory
 from .inputs import InputTimers
 from .mail import Mail
+from .notices import CANCELLED_BY_CALLER, SUPERSEDED
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
 from .wakes import Wakes
@@ -97,11 +98,9 @@ _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
-CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 NOT_POSTED = "the mail couldn't be posted; send again"
-SUPERSEDED = "superseded by a newer message"
 NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
@@ -482,7 +481,7 @@ class Hub:
                 )
         if box is None:
             opened, _ = await self._open(
-                tenant, caller, agent, shown, request, message_id, task_id
+                tenant, caller, agent, shown, request, message_id, task_id, notice=bound
             )
             return opened
         new = task_id or new_id("tsk")
@@ -502,7 +501,15 @@ class Hub:
             if supersedes:
                 await self._supersede(tenant, caller, agent, keep=new)
             opened, fresh = await self._open(
-                tenant, caller, agent, shown, request, message_id, new, box
+                tenant,
+                caller,
+                agent,
+                shown,
+                request,
+                message_id,
+                new,
+                box,
+                notice=bound,
             )
         except BaseException:
             with anyio.CancelScope(shield=True):
@@ -702,11 +709,13 @@ class Hub:
                 return None
             if not set(inputs) <= {p.input_id for p in old.pending_inputs}:
                 return None  # answered, or replaced, since it was read
+            # The sender's call waits on the task again (MAIL-22).
             return old.model_copy(
                 update={
                     "state": TaskState.WORKING,
                     "status_message": None,
                     "messages": [*old.messages, answer],
+                    "told": None,
                 }
             )
 
@@ -730,10 +739,13 @@ class Hub:
         message_id: str,
         task_id: str | None,
         box: str | None = None,
+        *,
+        notice: bool = False,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
-        ``box`` is the member key of mail (MAIL-3). Also says whether this call
-        made the task: a redelivery finds it already made."""
+        ``box`` is the member key of mail (MAIL-3); ``notice`` says the sender is a
+        proven member, whose task is mailed to it (MAIL-22). Also says whether this
+        call made the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(tenant, task_id)
             if found is not None:
@@ -765,6 +777,7 @@ class Hub:
                 )
             ],
             box=box,
+            notice=notice,
             backend_state=(
                 {"cursor": ctx.backend_cursor}
                 if ctx is not None and ctx.backend_cursor is not None
@@ -1396,7 +1409,22 @@ class Hub:
                     "a hung-up send's task wasn't ended",
                 )
             raise
-        return await self.settle(a.record, wait)
+        given: TaskRecord | None = None
+        try:
+            given = await self.settle(a.record, wait)
+            return given
+        finally:
+            if a.record.notice:
+                with anyio.CancelScope(shield=True):
+                    await self.returned(tenant, caller, a.record.task_id, given)
+
+    async def returned(
+        self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
+    ) -> None:
+        """``caller``'s call on its task returned ``given``, or nothing: what it was
+        told, and the notice it is owed (``TaskRecords.returned``, MAIL-22). Never
+        raises, cancellation aside."""
+        await self._records.returned(tenant, caller, task_id, given)
 
     async def settle(self, record: TaskRecord, wait: float | None) -> TaskRecord:
         """Waits up to ``wait`` seconds (``clamp_wait``) for ``record``'s task to

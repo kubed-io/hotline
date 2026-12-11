@@ -32,6 +32,16 @@ class TaskRecord(BaseModel):
         None,
         description="The member key whose mailbox holds its mail; None for a turn.",
     )
+    notice: bool = Field(
+        False,
+        description="The sender is a member proven on its send: a state it must see "
+        "reaches its inbox (MAIL-22).",
+    )
+    told: str | None = Field(
+        None,
+        description="The last notice the sender was given, `<state>:<turn>`, inline "
+        "or by mail; None while its call waits on the task (MAIL-22).",
+    )
     status_message: str | None = None
     messages: list[Message] = Field(default_factory=list)
     artifacts: list[Artifact] = Field(default_factory=list)

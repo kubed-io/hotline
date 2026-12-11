@@ -238,7 +238,10 @@ async def test_a_self_asserted_address_answers_as_its_member(app) -> None:
             await client.read_resource("a2a://inbox/_next")
     assert missing.value.error.message == "Resource not found: 'a2a://inbox/_next'"
     assert (await read(app, creds(bob), task_id))["state"] == "completed"
-    assert await take(app, bob) == []
+    # No message to bob: only the notice of its own task (MAIL-22).
+    assert [(m["task_id"], m.get("state")) for m in await take(app, bob)] == [
+        (task_id, "completed")
+    ]
 
 
 async def test_a_self_asserted_address_reads_its_members_tasks(app) -> None:

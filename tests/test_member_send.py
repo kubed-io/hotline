@@ -374,9 +374,10 @@ async def test_an_answer_to_the_shown_from_reaches_the_pair(app) -> None:
     task = await hub.get(DEFAULT_TENANT, "default/x", task_id)
     assert task.state == TaskState.COMPLETED
     inbox = await app.resolve(Inbox)
-    assert (
-        await inbox.take(
-            box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
-        )
-        == []
+    taken = await inbox.take(
+        box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
     )
+    # No new message: only the notice of the sender's own task (MAIL-22).
+    assert [(m["task_id"], m["state"], m["text"]) for _, m in taken] == [
+        (task_id, "completed", "back")
+    ]

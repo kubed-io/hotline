@@ -32,6 +32,7 @@ import logging
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, cast
 
@@ -156,6 +157,14 @@ def in_task(ctx: Context) -> bool:
     return ctx.is_background_task
 
 
+@dataclass
+class _Returned:
+    """What a path A call returned: its task, and the record it gave, if any."""
+
+    task_id: str | None = None
+    record: TaskRecord | None = None
+
+
 async def deliver(
     hub: Hub,
     caller: Caller,
@@ -165,6 +174,44 @@ async def deliver(
     wait_seconds: float | None,
     via: str,
     told: Callable[[dict[str, Answer]], None] | None = None,
+) -> TaskView | types.InputRequiredResult:
+    """``_deliver``, and for a proven member on path A what its call returned, however
+    it ended, so its task's later states are mailed to it (``Hub.returned``,
+    MAIL-22). Path B's ``Hub.send`` notes its own."""
+    if not (caller.bound and in_task(ctx)):
+        return await _deliver(
+            hub, caller, ctx, request, wait_seconds=wait_seconds, via=via, told=told
+        )
+    returned = _Returned()
+    try:
+        return await _deliver(
+            hub,
+            caller,
+            ctx,
+            request,
+            wait_seconds=wait_seconds,
+            via=via,
+            told=told,
+            returned=returned,
+        )
+    finally:
+        if returned.task_id is not None:
+            with anyio.CancelScope(shield=True):
+                await hub.returned(
+                    caller.tenant, caller.agent, returned.task_id, returned.record
+                )
+
+
+async def _deliver(
+    hub: Hub,
+    caller: Caller,
+    ctx: Context,
+    request: SendRequest,
+    *,
+    wait_seconds: float | None,
+    via: str,
+    told: Callable[[dict[str, Answer]], None] | None = None,
+    returned: _Returned | None = None,
 ) -> TaskView | types.InputRequiredResult:
     """``send_message``'s whole body, for any tool that sends: ``via`` is the tool's
     name, which the view tells the caller to answer an input with.
@@ -203,9 +250,11 @@ async def deliver(
     def beat() -> str:
         return f"{shown} ({seen or '…'}) working..."
 
+    returned = returned or _Returned()
+
     def accepted(record: TaskRecord) -> None:
         nonlocal seen, taken
-        seen = taken = record.task_id
+        seen = taken = returned.task_id = record.task_id
 
     with refusals(lambda: taken):
         if in_task(ctx):
@@ -265,8 +314,10 @@ async def deliver(
                                     a.record.tenant, caller.agent, a.record.task_id
                                 )
                             raise
+                        returned.record = settled
                         return _answer(settled, via)
                 record, stopped = await _waited(hub, caller, record)
+                returned.record = record
                 if stopped:
                     return _answer(record, via)
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):

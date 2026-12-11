@@ -591,6 +591,8 @@ def _print_mail(taken: list[dict[str, Any]]) -> None:
             shown = {
                 k: one.get(k) for k in ("id", "from", "task_id", "context_id", "text")
             }
+            # A notice's state and inputs (MAIL-22), where it has them.
+            shown |= {k: one[k] for k in ("state", "pending_inputs") if k in one}
             print(json.dumps(shown, ensure_ascii=False), flush=True)
     except OSError:  # a closed pipe, a full disk: the mail stays unacked
         raise Refused(UNWRITABLE) from None
