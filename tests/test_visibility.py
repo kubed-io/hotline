@@ -362,8 +362,7 @@ async def test_instructions_per_mode(mcp) -> None:
     assert directory is not None
     assert len(directory) < 800
     for named in (
-        "Your name and who you can reach: a2a://agents/_index.md (Claude Code: "
-        "ListAgents' first line).",
+        "Who you can reach: a2a://agents/_index.md.",
         "send_message",
         "context_id",
         "a2a://tasks/<task_id>?wait=30",
@@ -410,7 +409,8 @@ async def test_the_instructions_never_name_the_caller(
     mcp, tools, member, agent
 ) -> None:
     """MCP-20 (#118): the handshake names no caller in any mode, since a connection's
-    header is not its chat's name; the sending modes say where its own name is."""
+    header is not its chat's name, and claims no place to find one; the sending modes
+    say who it can reach."""
     headers = {"Hotline-Tools": tools}
     if agent:
         headers["Hotline-Agent"] = agent
@@ -418,10 +418,10 @@ async def test_the_instructions_never_name_the_caller(
         headers[KEY_HEADER] = "mbr_" + "0" * 32
     async with over_http(mcp, headers) as client:
         text = client.instructions or ""
-    for named in ("You are", "bob", "anonymous"):
+    for named in ("You are", "bob", "anonymous", "your name", "ListAgents"):
         assert named not in text, named
     if tools != "off":
-        assert "a2a://agents/_index.md (Claude Code: ListAgents' first line)" in text
+        assert "Who you can reach: a2a://agents/_index.md." in text
 
 
 @pytest.mark.parametrize(
@@ -436,8 +436,7 @@ async def test_agents_instructions_name_no_tool(mcp, headers) -> None:
     assert len(text) < 800
     assert "alice" not in text
     for held in (
-        "Your name: a2a://agents/_index.md (Claude Code: ListAgents' first line).",
-        "Each tool sends to one agent.",
+        "Who you can reach: a2a://agents/_index.md. Each tool sends to one agent.",
         "a2a://tasks/<task_id>?wait=30",
         "your client's task cancel",
     ):

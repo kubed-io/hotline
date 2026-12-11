@@ -17,9 +17,9 @@ from ..domain import InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
 
-# Where a session finds its own name (MCP-20): never the handshake's, since every chat
+# Who a session can reach (MCP-20). The instructions never name the caller: every chat
 # sharing a connection's headers would get one name, and a member's follows its title.
-OWN_NAME = "a2a://agents/_index.md (Claude Code: ListAgents' first line)"
+REACH = "Who you can reach: a2a://agents/_index.md."
 
 # The Mail line (MCP-20): a member reads its inbox's cursor; any other caller of the
 # directory mode only answers what it was sent.
@@ -62,7 +62,7 @@ def _mail(member: bool) -> str:
 def _directory(member: bool = False, tasks: bool = False) -> str:
     return (
         "Hotline lets you message other agents.\n"
-        f"Your name and who you can reach: {OWN_NAME}. "
+        f"{REACH} "
         "send_message(to=<namespace>/<name>, message=...) returns its reply.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
@@ -75,7 +75,7 @@ def _directory(member: bool = False, tasks: bool = False) -> str:
 def _agents(member: bool = False, tasks: bool = False) -> str:
     return (
         "Hotline lets you message other agents.\n"
-        f"Your name: {OWN_NAME}. Each tool sends to one agent.\n"
+        f"{REACH} Each tool sends to one agent.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
         # send_message is callable by name in this mode, so a member is told of it.
