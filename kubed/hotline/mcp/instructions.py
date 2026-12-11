@@ -12,11 +12,14 @@ from typing import Any
 
 from kubed.mcp.protocol import TasksExtension
 
-from ..caller import Caller, caller_of, member_of
-from ..config import address, display
+from ..caller import caller_of, member_of
 from ..domain import InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
+
+# Who a session can reach (MCP-20). The instructions never name the caller: every chat
+# sharing a connection's headers would get one name, and a member's follows its title.
+REACH = "Who you can reach: a2a://agents/_index.md."
 
 # The Mail line (MCP-20): a member reads its inbox's cursor; any other caller of the
 # directory mode only answers what it was sent.
@@ -50,27 +53,17 @@ def _working(tasks: bool) -> str:
     return WORKING.format(cancel=CLIENT_CANCEL if tasks else TOOL_CANCEL)
 
 
-def _who(caller: Caller, named: bool) -> str:
-    """Who the caller is, said only when nothing resolves it later: a connection with
-    member headers is a member, whom a tool call resolves (the handshake can't), so
-    it is told nothing rather than something wrong."""
-    return f" You are '{display(*address(caller.agent))}'." if named else ""
-
-
 def _mail(member: bool) -> str:
     """The Mail line: the inbox's cursor for a connection with the member key header,
     else the directory mode's answer line."""
     return MEMBER_MAIL if member else CALLER_MAIL
 
 
-def _directory(
-    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
-) -> str:
+def _directory(member: bool = False, tasks: bool = False) -> str:
     return (
-        f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Read a2a://agents/_index.md for who you can reach, then "
-        "send_message(to=<namespace>/<name>, message=...): its reply is in the "
-        "result.\n"
+        "Hotline lets you message other agents.\n"
+        f"{REACH} "
+        "send_message(to=<namespace>/<name>, message=...) returns its reply.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
         f"{_mail(member)}"
@@ -79,12 +72,10 @@ def _directory(
     )
 
 
-def _agents(
-    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
-) -> str:
+def _agents(member: bool = False, tasks: bool = False) -> str:
     return (
-        f"Hotline lets you message other agents.{_who(caller, named)}\n"
-        "Each tool sends to one agent.\n"
+        "Hotline lets you message other agents.\n"
+        f"{REACH} Each tool sends to one agent.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
         # send_message is callable by name in this mode, so a member is told of it.
@@ -94,15 +85,14 @@ def _agents(
     )
 
 
-def _off(
-    caller: Caller, named: bool = True, member: bool = False, tasks: bool = False
-) -> str:
+def _off(member: bool = False, tasks: bool = False) -> str:
     return OFF
 
 
 # The instructions for each ``Hotline-Tools`` mode, each under 800 characters as a
 # client receives them, behind a prefix of up to 16 characters (MCP-20): kubed-mcp
-# writes the prefix into each address, so each address costs that much again.
+# writes the prefix into each address, so each address costs that much again. They
+# name no caller, whatever its headers say.
 INSTRUCTIONS: dict[str, Callable[..., str]] = {
     "directory": _directory,
     "agents": _agents,
@@ -122,13 +112,8 @@ def instructions(delivery: Any) -> str | None:
         caller = caller_of()
     except InvalidRequest:
         return None
-    # No middleware hook has run in a handshake, so a member's address isn't known
-    # here: a connection with a key or a token is not named, whoever it claims to be.
-    # One with the key header is told of its inbox.
-    key, token = member_of()
-    named = (key, token) == (None, None)
+    # A connection with the member key header is told of its inbox.
+    key, _ = member_of()
     extensions = getattr(delivery, "extensions", None) or frozenset()
     tasks = caller.tasks == "auto" and TasksExtension.identifier in extensions
-    return INSTRUCTIONS[caller.tools](
-        caller, named, member=key is not None, tasks=tasks
-    )
+    return INSTRUCTIONS[caller.tools](member=key is not None, tasks=tasks)
