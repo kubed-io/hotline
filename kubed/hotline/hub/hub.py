@@ -464,6 +464,9 @@ class Hub:
                 return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
+        # A proven sender's own box, resolved while its address is proven, so its
+        # notices follow it through a rename (MAIL-22).
+        notice = await self._mail.key_of(tenant, caller) if bound else None
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.inputs is not None and request.task_id is None:
@@ -481,7 +484,14 @@ class Hub:
                 )
         if box is None:
             opened, _ = await self._open(
-                tenant, caller, agent, shown, request, message_id, task_id, notice=bound
+                tenant,
+                caller,
+                agent,
+                shown,
+                request,
+                message_id,
+                task_id,
+                notice=notice,
             )
             return opened
         new = task_id or new_id("tsk")
@@ -509,7 +519,7 @@ class Hub:
                 message_id,
                 new,
                 box,
-                notice=bound,
+                notice=notice,
             )
         except BaseException:
             with anyio.CancelScope(shield=True):
@@ -740,11 +750,11 @@ class Hub:
         task_id: str | None,
         box: str | None = None,
         *,
-        notice: bool = False,
+        notice: str | None = None,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
-        ``box`` is the member key of mail (MAIL-3); ``notice`` says the sender is a
-        proven member, whose task is mailed to it (MAIL-22). Also says whether this
+        ``box`` is the member key of mail (MAIL-3); ``notice`` is a proven sender's
+        member key, whose box its task's states reach (MAIL-22). Also says whether this
         call made the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(tenant, task_id)
@@ -1414,7 +1424,7 @@ class Hub:
             given = await self.settle(a.record, wait)
             return given
         finally:
-            if a.record.notice:
+            if a.record.notice is not None:
                 with anyio.CancelScope(shield=True):
                     await self.returned(tenant, caller, a.record.task_id, given)
 

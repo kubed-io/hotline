@@ -153,6 +153,11 @@ class Mail:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
         return await self._members.box_for(tenant, namespace, name)
 
+    async def key_of(self, tenant: str, address_: str) -> str | None:
+        """The key of the box ``address_`` names now, or None: reads only, it mints
+        none."""
+        return await self._members.key_of(tenant, *address(address_))
+
     async def waiting(self, tenant: str, namespace: str, name: str) -> int:
         """The mail in the box at the address now: ``Inbox.size``, taken or not and
         not yet acknowledged (A2A-19). Reads only: an open name nobody holds gets no

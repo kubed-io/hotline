@@ -285,3 +285,51 @@ async def test_a_task_the_sender_cancels_is_not_mailed(engine) -> None:
         mail = await alice.read()
     assert cancelled["state"] == "cancelled"
     assert mail is None
+
+
+async def test_a_notice_follows_its_sender_through_a_rename(engine) -> None:
+    async with (
+        serving(app_for(engine), OpenAIMock()) as served,
+        served.mcp(IN_WORK) as client,
+    ):
+        first = await call(
+            client, "join", namespace="cluster", member_id=ALICE, title="Fix the docs"
+        )
+        await join(client, BOB, "bob")
+        sent = await call(
+            client,
+            "send_message",
+            to="cluster/bob",
+            message="ping",
+            wait_seconds=0,
+            member_id=ALICE,
+        )
+        # Alice's title moves on, and a new session takes her old name.
+        renamed = await call(
+            client, "join", namespace="cluster", member_id=ALICE, title="Ship the docs"
+        )
+        taker = await call(
+            client,
+            "join",
+            namespace="cluster",
+            member_id="claude:carol",
+            title="Fix the docs",
+        )
+        # Bob answers the address the mail showed him: Alice's old one.
+        answered = await call(
+            client,
+            "send_message",
+            to=first["address"],
+            message="pong",
+            member_id=BOB,
+        )
+        alice = await Inbox(client, renamed["next"]).arrives()
+        carol = await Inbox(client, taker["next"]).read()
+    assert renamed["address"] != first["address"] == taker["address"]
+    assert (answered["task_id"], answered["state"]) == (sent["task_id"], "completed")
+    assert (alice["task_id"], alice["state"], alice["text"]) == (
+        sent["task_id"],
+        "completed",
+        "pong",
+    )
+    assert carol is None

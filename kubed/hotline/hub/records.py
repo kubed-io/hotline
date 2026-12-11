@@ -316,7 +316,7 @@ class TaskRecords:
 
         def back(old: TaskRecord) -> TaskRecord | None:
             due_now.clear()
-            if not old.notice or old.told is not None or old.caller != caller:
+            if old.notice is None or old.told is not None or old.caller != caller:
                 return None
             if owed(old) and (given is None or mark(given) != mark(old)):
                 due_now.append(True)

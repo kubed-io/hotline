@@ -32,10 +32,10 @@ class TaskRecord(BaseModel):
         None,
         description="The member key whose mailbox holds its mail; None for a turn.",
     )
-    notice: bool = Field(
-        False,
-        description="The sender is a member proven on its send: a state it must see "
-        "reaches its inbox (MAIL-22).",
+    notice: str | None = Field(
+        None,
+        description="The member key of a sender proven on its send, whose box the "
+        "states it must see reach (MAIL-22); None for any other sender.",
     )
     told: str | None = Field(
         None,

@@ -25,7 +25,7 @@ from ..domain import (
     TaskRecord,
     TaskState,
 )
-from .member_records import BOX_MAX, MemberRecords, box_name
+from .member_records import BOX_MAX, box_name
 from .wakes import Wakes
 
 log = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ def due(record: TaskRecord) -> bool:
     """A write of ``record`` mails it: a member's task, whose call has returned, in a
     state it must see and has not been told."""
     return (
-        record.notice
+        record.notice is not None
         and record.told is not None
         and owed(record)
         and mark(record) != record.told
@@ -96,25 +96,22 @@ class Notices:
     def __init__(
         self,
         inbox: Inbox,
-        members: MemberRecords,
         settings: MembersSettings,
         wakes: Wakes,
     ) -> None:
         self._inbox = inbox
-        self._members = members
         self._settings = settings
         self._wakes = wakes
 
     async def post(self, record: TaskRecord) -> None:
-        """Puts ``record``'s notice in its sender's box, the one its address names
-        now. An address with no box gets nothing. Never raises, cancellation aside:
-        the task is written already, and a failure is one warning naming its type."""
+        """Puts ``record``'s notice in its sender's box, the member key proven on
+        the send, whatever the member's address is now. Never raises, cancellation
+        aside: the task is written already, and a failure is one warning naming its
+        type."""
+        key = record.notice
+        if key is None:
+            return
         try:
-            namespace, name = address(record.caller)
-            key = await self._members.key_of(record.tenant, namespace, name)
-            if key is None:
-                log.info("task %s: its sender has no box; no notice", record.task_id)
-                return
             await self._inbox.send(
                 box_name(record.tenant, key),
                 body(record),
