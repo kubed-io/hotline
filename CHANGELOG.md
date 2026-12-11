@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP instructions no longer name the caller; they point at `a2a://agents/_index.md` (and Claude Code's `ListAgents`) for a session's own name.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added

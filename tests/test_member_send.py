@@ -311,11 +311,11 @@ async def instructed(app, headers: dict[str, str]) -> str:
 async def test_a_forged_carried_member_is_never_echoed_in_the_instructions(app) -> None:
     text = await instructed(app, {"Hotline-Carried-Member": FORGED_TEXT})
     assert "root" not in text and "Ignore" not in text
-    assert "You are 'anonymous'." in text
+    assert "You are" not in text and "anonymous" not in text
     named = await instructed(
         app, {"Hotline-Carried-Member": FORGED_TEXT, "Hotline-Agent": "someone-else"}
     )
-    assert "You are 'someone-else'." in named and "root" not in named
+    assert "someone-else" not in named and "root" not in named
 
 
 async def test_a_member_is_not_told_it_is_anonymous(app) -> None:

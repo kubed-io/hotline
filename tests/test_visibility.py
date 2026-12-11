@@ -362,8 +362,8 @@ async def test_instructions_per_mode(mcp) -> None:
     assert directory is not None
     assert len(directory) < 800
     for named in (
-        "'alice'",
-        "a2a://agents/_index.md",
+        "Your name and who you can reach: a2a://agents/_index.md (Claude Code: "
+        "ListAgents' first line).",
         "send_message",
         "context_id",
         "a2a://tasks/<task_id>?wait=30",
@@ -373,19 +373,10 @@ async def test_instructions_per_mode(mcp) -> None:
     assert "inputs={id: value}" in directory
     assert "a reply without inputs accepts all" in directory
     assert "decision" not in directory
+    assert "alice" not in directory and "You are" not in directory
     assert off == OFF
     assert OFF == (
         "Hotline is driven by a plugin in this session; it calls its tools itself."
-    )
-    assert (
-        INSTRUCTIONS["directory"](Caller(agent="bob", tenant=DEFAULT_TENANT)).count(
-            "'bob'"
-        )
-        == 1
-    )
-    assert (
-        len(INSTRUCTIONS["directory"](Caller(agent="a" * 64, tenant=DEFAULT_TENANT)))
-        < 800
     )
 
 
@@ -412,19 +403,25 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools, member) -> None:
         assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
 
 
-def test_the_instructions_show_the_caller_as_displayed() -> None:
-    default = INSTRUCTIONS["directory"](
-        Caller(agent="default/bob", tenant=DEFAULT_TENANT)
-    )
-    assert "You are 'bob'." in default
-    other = INSTRUCTIONS["directory"](Caller(agent="ops/bob", tenant=DEFAULT_TENANT))
-    assert "You are 'ops/bob'." in other
-
-
-def test_the_instructions_fit_with_the_longest_address() -> None:
-    caller = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
-    for mode, write in INSTRUCTIONS.items():
-        assert len(write(caller)) < 800, mode
+@pytest.mark.parametrize("tools", ["directory", "agents", "off"])
+@pytest.mark.parametrize("member", [False, True])
+@pytest.mark.parametrize("agent", [None, "bob", "ops/bob"])
+async def test_the_instructions_never_name_the_caller(
+    mcp, tools, member, agent
+) -> None:
+    """MCP-20 (#118): the handshake names no caller in any mode, since a connection's
+    header is not its chat's name; the sending modes say where its own name is."""
+    headers = {"Hotline-Tools": tools}
+    if agent:
+        headers["Hotline-Agent"] = agent
+    if member:
+        headers[KEY_HEADER] = "mbr_" + "0" * 32
+    async with over_http(mcp, headers) as client:
+        text = client.instructions or ""
+    for named in ("You are", "bob", "anonymous"):
+        assert named not in text, named
+    if tools != "off":
+        assert "a2a://agents/_index.md (Claude Code: ListAgents' first line)" in text
 
 
 @pytest.mark.parametrize(
@@ -437,8 +434,9 @@ async def test_agents_instructions_name_no_tool(mcp, headers) -> None:
         text = client.instructions
     assert text is not None
     assert len(text) < 800
+    assert "alice" not in text
     for held in (
-        "'alice'",
+        "Your name: a2a://agents/_index.md (Claude Code: ListAgents' first line).",
         "Each tool sends to one agent.",
         "a2a://tasks/<task_id>?wait=30",
         "your client's task cancel",
@@ -475,9 +473,7 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
     monkeypatch.setattr(
         "kubed.hotline.mcp.instructions.caller_of", lambda: real(_request(headers))
     )
-    assert instructions(None) == INSTRUCTIONS["agents"](
-        Caller(tools="agents", tenant=DEFAULT_TENANT)
-    )
+    assert instructions(None) == INSTRUCTIONS["agents"]()
 
 
 # a2a://tasks/ (MCP-19).
@@ -657,11 +653,9 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     assert "your inbox" in json.dumps(send.parameters)
     assert "a2a://" not in json.dumps(send.parameters)
     assert "a2a://agents/_index.md" in (send.description or "")
-    # A member is never named (MCP-20), which leaves its Mail line the room.
-    longest = Caller(agent=f"{'a' * 64}/{'b' * 64}", tenant=DEFAULT_TENANT)
     for mode, write in INSTRUCTIONS.items():
-        assert len(write(longest)) < 800, mode
-        assert len(write(longest, False, member=True)) < 800, mode
+        assert len(write()) < 800, mode
+        assert len(write(member=True)) < 800, mode
 
 
 async def test_a_member_is_told_to_read_next_until_its_message_is_null(mcp) -> None:
