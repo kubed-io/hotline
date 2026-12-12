@@ -32,10 +32,10 @@ from ..domain import (
     WakeRecord,
     WakeView,
     tenant_key,
+    topic,
     utc_now,
 )
 from .member_records import MemberRecords, box_name, next_reader
-from .records import topic
 from .turns import resolved
 
 log = logging.getLogger(__name__)
@@ -169,29 +169,41 @@ class Wakes:
         self._client = client
 
     async def landed(self, record: TaskRecord) -> None:
-        """Mail ``record`` has landed in its box (MAIL-7, MAIL-18). A present member
-        or a box of a configured agent (MAIL-20) is left alone; no wake record sends
-        attempt 1; ``pending`` or ``claimed`` counts the mail in ``waiting``; ``stuck``
-        below ``max_attempts`` is sent again as attempt ``n + 1``, and at the cap counts
-        the mail. Never raises, cancellation aside."""
+        """Mail ``record`` has landed in its box (MAIL-7, MAIL-18): ``arrived`` for
+        the box, the task and its message."""
         if record.box is None:
             return
-        try:
-            await self._landed(record, record.box)
-        except asyncio.CancelledError:
-            raise
-        except NoScheduler:
-            log.debug("task %s: no Docket here, so no wake", record.task_id)
-        except Exception as exc:  # noqa: BLE001 - the send that caused it went well
-            log.warning(
-                "task %s: its wake wasn't sent (%s)", record.task_id, type(exc).__name__
-            )
-
-    async def _landed(self, record: TaskRecord, key: str) -> None:
         message_id = next(
             (m.message_id for m in record.messages if m.role == "user"), None
         )
-        await self._wake(record.tenant, key, record.agent, record.task_id, message_id)
+        await self.arrived(
+            record.tenant, record.box, record.agent, record.task_id, message_id
+        )
+
+    async def arrived(
+        self,
+        tenant: str,
+        key: str,
+        agent: str,
+        task_id: str,
+        message_id: str | None,
+    ) -> None:
+        """Mail about ``task_id`` has landed in the box ``key`` of ``agent`` (MAIL-7,
+        MAIL-18, MAIL-22). A present member or a box of a configured agent (MAIL-20)
+        is left alone; no wake record sends attempt 1; ``pending`` or ``claimed``
+        counts the mail in ``waiting``; ``stuck`` below ``max_attempts`` is sent again
+        as attempt ``n + 1``, and at the cap counts the mail. Never raises,
+        cancellation aside."""
+        try:
+            await self._wake(tenant, key, agent, task_id, message_id)
+        except asyncio.CancelledError:
+            raise
+        except NoScheduler:
+            log.debug("task %s: no Docket here, so no wake", task_id)
+        except Exception as exc:  # noqa: BLE001 - the send that caused it went well
+            log.warning(
+                "task %s: its wake wasn't sent (%s)", task_id, type(exc).__name__
+            )
 
     async def _wake(
         self,

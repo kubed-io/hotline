@@ -301,7 +301,10 @@ def register(mcp: QuickMCP) -> None:
             )
             if got:
                 out.response = JSONResponse(
-                    Taken(messages=got).model_dump(mode="json", by_alias=True)
+                    # A notice's state and inputs only where it has them (MAIL-22).
+                    Taken(messages=got).model_dump(
+                        mode="json", by_alias=True, exclude_unset=True
+                    )
                 )
             else:
                 out.response = Response(status_code=204)
@@ -365,6 +368,7 @@ def register(mcp: QuickMCP) -> None:
                 SendRequest(to=ask.to, message=ask.text, context_id=ask.context_id),
                 wait=0,
                 bound=True,
+                member_key=key,
             )
             out.response = JSONResponse(
                 Sent(task_id=record.task_id, state=record.state.value).model_dump()

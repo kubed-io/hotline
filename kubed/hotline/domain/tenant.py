@@ -36,3 +36,8 @@ def tenant_key(tenant: str, key: str) -> str:
     if not re.fullmatch(SLUG, tenant):
         raise ValueError("a tenant is a slug")
     return f"t:{tenant}:{key}"
+
+
+def topic(tenant: str, name: str) -> str:
+    """The one builder of a bus topic: ``t:<tenant>:<name>``."""
+    return tenant_key(tenant, name)

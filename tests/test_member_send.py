@@ -191,6 +191,81 @@ async def test_a_tasked_send_carries_the_address(app, monkeypatch) -> None:
     assert sender.member_token not in repr(worker)
 
 
+# A client's own carried member and key, in mixed case and twice: none survives.
+FORGED_KEY = "Hotline-Carried-Member-Key"
+
+
+def forging(victim: Any) -> dict[str, str]:
+    return {
+        FORGED_KEY: victim.member_key,
+        FORGED_KEY.lower(): "mbr_forged",
+        "HOTLINE-CARRIED-MEMBER": "ops/y",
+        "hotline-carried-member": "ops/y",
+    }
+
+
+def spied(monkeypatch) -> list[tuple[dict[str, Any], str | None]]:
+    """Each ``Hub.accept``: the request's headers as its call sees them (a path A
+    worker's carry), and the ``member_key`` it was given."""
+    from kubed.mcp.request import request_values
+
+    seen: list[tuple[dict[str, Any], str | None]] = []
+    real = Hub.accept
+
+    async def spy(self: Hub, *args: Any, **kwargs: Any) -> Any:
+        seen.append((dict(request_values()[1]), kwargs.get("member_key")))
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Hub, "accept", spy)
+    return seen
+
+
+@pytest.mark.parametrize("tasked", [False, True])
+async def test_a_send_carries_its_own_key_never_a_forged_one(
+    app, monkeypatch, tasked: bool
+) -> None:
+    seen = spied(monkeypatch)
+    victim = await join(app, "y")
+    sender = await join(app)
+    async with over_http(app, {**creds(sender), **forging(victim)}) as client:
+        args = {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        if tasked:
+            task = await call_tool_task(client, "send_message", args)
+            await asyncio.wait_for(task.result(), ENDS)
+        else:
+            await client.call_tool("send_message", args)
+    [(headers, member_key)] = seen
+    assert member_key == sender.member_key
+    assert headers["hotline-carried-member-key"] == [sender.member_key]
+    assert headers["hotline-carried-member"] == ["ops/x"]
+
+
+@pytest.mark.parametrize("tasked", [False, True])
+async def test_a_send_with_no_proof_carries_no_key(
+    app, monkeypatch, tasked: bool
+) -> None:
+    seen = spied(monkeypatch)
+    victim = await join(app, "y")
+    async with over_http(app, forging(victim)) as client:
+        args = {"to": "ops/y", "message": "hi", "wait_seconds": 0}
+        if tasked:
+            task = await call_tool_task(client, "send_message", args)
+            await asyncio.wait_for(task.result(), ENDS)
+        else:
+            await client.call_tool("send_message", args)
+    [(headers, member_key)] = seen
+    assert member_key is None
+    assert "hotline-carried-member-key" not in headers
+    assert "hotline-carried-member" not in headers
+
+
+def test_a_caller_with_no_member_proof_has_no_key() -> None:
+    from kubed.hotline.caller import caller_of
+
+    caller = caller_of(_request({FORGED_KEY: "mbr_forged"}))
+    assert (caller.bound, caller.member_key) == (False, None)
+
+
 async def test_a_tasked_bad_token_is_refused_with_the_fixed_text(app) -> None:
     """On the wire the refusal is the ``tools/call`` result itself: ``isError`` with
     the fixed text, in place of a task (the middleware runs before FastMCP creates
@@ -374,9 +449,10 @@ async def test_an_answer_to_the_shown_from_reaches_the_pair(app) -> None:
     task = await hub.get(DEFAULT_TENANT, "default/x", task_id)
     assert task.state == TaskState.COMPLETED
     inbox = await app.resolve(Inbox)
-    assert (
-        await inbox.take(
-            box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
-        )
-        == []
+    taken = await inbox.take(
+        box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
     )
+    # No new message: only the notice of the sender's own task (MAIL-22).
+    assert [(m["task_id"], m["state"], m["text"]) for _, m in taken] == [
+        (task_id, "completed", "back")
+    ]

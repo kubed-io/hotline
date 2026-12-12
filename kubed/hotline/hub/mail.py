@@ -29,7 +29,7 @@ from ..domain import (
     TextPart,
     tenant_key,
 )
-from .member_records import box_name, next_reader
+from .member_records import BOX_MAX, box_name, next_reader
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
@@ -46,10 +46,6 @@ MAX_COUNT = 1000
 
 # The most rows the inbox folder lists (MCP-19), oldest first.
 INBOX_ROWS = 100
-
-# A box's cap: ``post`` keeps at most this many messages, so a peek of this many reads
-# a whole box, which is how ``message`` finds one by its id.
-BOX_MAX = 10_000
 
 # A message id as ``Inbox.send`` makes it, ASCII digits only; anything else names no
 # message.
@@ -83,15 +79,20 @@ def expire_key(tenant: str, task_id: str) -> str:
 
 
 def _wire(message_id: str, body: Any) -> dict[str, Any]:
-    """The wire message for a box entry: ``{id, from, task_id, context_id, text}``."""
+    """The wire message for a box entry: ``{id, from, task_id, context_id, text}``,
+    and a notice's ``state`` and ``pending_inputs`` (MAIL-22) when it has them."""
     body = body if isinstance(body, dict) else {}
-    return {
+    wire = {
         "id": message_id,
         "from": body.get("from"),
         "task_id": body.get("task_id"),
         "context_id": body.get("context_id"),
         "text": body.get("text", ""),
     }
+    for key in ("state", "pending_inputs"):
+        if key in body:
+            wire[key] = body[key]
+    return wire
 
 
 def no_answer(agent: str) -> str:
@@ -151,6 +152,11 @@ class Mail:
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
         return await self._members.box_for(tenant, namespace, name)
+
+    async def key_of(self, tenant: str, address_: str) -> str | None:
+        """The key of the box ``address_`` names now, or None: reads only, it mints
+        none."""
+        return await self._members.key_of(tenant, *address(address_))
 
     async def waiting(self, tenant: str, namespace: str, name: str) -> int:
         """The mail in the box at the address now: ``Inbox.size``, taken or not and
