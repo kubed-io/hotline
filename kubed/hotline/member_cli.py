@@ -468,7 +468,9 @@ class DirectTransport:
             caller = await members.identify(self._tenant, key, token)
             hub = await self._hub()
             request = SendRequest(to=to, message=text, context_id=context_id)
-            record = await hub.send(self._tenant, caller, request, wait=0, bound=True)
+            record = await hub.send(
+                self._tenant, caller, request, wait=0, bound=True, member_key=key
+            )
             return {"task_id": record.task_id, "state": record.state.value}
 
         return await self._do(act)

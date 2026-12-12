@@ -24,8 +24,8 @@ from kubed.hotline.domain import (
     TextPart,
     utc_now,
 )
-from kubed.hotline.hub import Hub, Members
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub import Hub, MemberRecords, Members
+from kubed.hotline.hub.member_records import box_name, member_key_of
 from tests.fakes import until
 
 pytestmark = pytest.mark.unit
@@ -155,3 +155,56 @@ async def test_a_notice_wakes_an_absent_member_and_lives_as_mail(
     assert [(s["ttl"], s["max_age"]) for s in sends] == [(ttl, ttl)]
     assert wake is not None
     assert (wake.state, wake.attempt) == ("pending", 1)
+
+
+async def session(app, member_id: str, title: str) -> Any:
+    members = await app.resolve(Members)
+    return await members.register(
+        T,
+        Registration(
+            namespace="cluster", member_id=member_id, harness="claude", title=title
+        ),
+    )
+
+
+async def test_a_notice_wakes_its_sender_under_its_new_name(
+    app, hub: Hub, scripted
+) -> None:
+    members = await app.resolve(Members)
+    first = await session(app, "claude:a", "Fix the docs")
+    scripted.results = [said("done")]
+    sent = await hub.send(
+        T,
+        first.address,
+        SendRequest(to="assistant", message="hi"),
+        wait=0,
+        bound=True,
+        member_key=first.member_key,
+    )
+    renamed = await session(app, "claude:a", "Ship the docs")
+    taker = await session(app, "claude:c", "Fix the docs")
+    await members.leave(T, renamed.member_key, renamed.member_token)
+    await hub.run_turn(T, sent.task_id, 1, runner="r")
+    wake = await app.resolve(MemberRecords)
+    woken = await wake.wake(T, renamed.member_key)
+    assert renamed.member_key == first.member_key
+    assert taker.address == first.address != renamed.address
+    assert woken is not None and woken.agent == renamed.address
+    assert await wake.wake(T, taker.member_key) is None
+    assert await mail(app, taker.member_key) == []
+    assert [m["state"] for m in await mail(app, renamed.member_key)] == ["completed"]
+
+
+async def test_a_sender_whose_record_expired_gets_no_notice(
+    app, hub: Hub, scripted, store
+) -> None:
+    alice = await joined(app)
+    scripted.results = [said("done")]
+    sent = await hub.send(
+        T, ALICE, SendRequest(to="assistant", message="hi"), wait=0, bound=True
+    )
+    await store.delete(member_key_of(T, alice.member_key))  # its record_ttl ran out
+    await hub.run_turn(T, sent.task_id, 1, runner="r")
+    records = await app.resolve(MemberRecords)
+    assert await mail(app, alice.member_key) == []
+    assert await records.wake(T, alice.member_key) is None

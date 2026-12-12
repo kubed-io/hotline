@@ -43,6 +43,7 @@ from kubed.mcp.protocol import (
 from ..caller import (
     BOUND_KEY,
     BOUND_MEMBER,
+    CARRIED_KEY,
     CARRIED_MEMBER,
     MEMBER_KEY,
     MEMBER_TOKEN,
@@ -259,7 +260,7 @@ def _bind_member(
         request = get_http_request()
     except RuntimeError:
         return
-    gone = {CARRIED_MEMBER.encode()}
+    gone = {CARRIED_MEMBER.encode(), CARRIED_KEY.encode()}
     if strip:
         gone |= {MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
     headers = request.scope["headers"]
@@ -272,6 +273,7 @@ def _bind_member(
         request.scope[BOUND_MEMBER] = address
         if key is not None:
             request.scope[BOUND_KEY] = key
+            headers.append((CARRIED_KEY.encode(), key.encode("latin-1")))
     # Starlette's Request caches its Headers: rebuilt from the scope.
     request.__dict__.pop("_headers", None)
 

@@ -175,10 +175,11 @@ async def deliver(
     via: str,
     told: Callable[[dict[str, Answer]], None] | None = None,
 ) -> TaskView | types.InputRequiredResult:
-    """``_deliver``, and for a proven member on path A what its call returned, however
-    it ended, so its task's later states are mailed to it (``Hub.returned``,
-    MAIL-22). Path B's ``Hub.send`` notes its own."""
-    if not (caller.bound and in_task(ctx)):
+    """``_deliver``, and on path A what its call returned, however it ended, so a
+    member's task's later states are mailed to it (``Hub.returned``, MAIL-22): any
+    caller, as an answer to its inputs by its address alone waits on it too. Path B's
+    ``Hub.send`` notes its own."""
+    if not in_task(ctx):
         return await _deliver(
             hub, caller, ctx, request, wait_seconds=wait_seconds, via=via, told=told
         )
@@ -268,6 +269,9 @@ async def _deliver(
             # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 if parked_on is not None:
+                    # Named before the resume, so a resume that raises still notes
+                    # what its call returned: nothing (MAIL-22).
+                    returned.task_id = parked_on[0]
                     record = await _resume(hub, caller, ctx, *parked_on, runner)
                     accepted(record)
                 else:
@@ -279,6 +283,7 @@ async def _deliver(
                             task_id=request_id,
                             scope=caller.agents,
                             bound=caller.bound,
+                            member_key=caller.member_key,
                         )
                         accepted(a.record)
                         if not a.mail:
@@ -336,6 +341,7 @@ async def _deliver(
                 accepted=accepted,
                 scope=caller.agents,
                 bound=caller.bound,
+                member_key=caller.member_key,
             )
     return _answer(record, via)
 

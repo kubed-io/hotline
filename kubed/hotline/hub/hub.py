@@ -389,6 +389,7 @@ class Hub:
         scope: Selection = EVERY,
         queued: bool = False,
         bound: bool = False,
+        member_key: str | None = None,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -404,6 +405,10 @@ class Hub:
         do its labels count for an agent's ``accepts`` (TNT-13). An agent whose
         ``accepts`` leave the caller out is refused as if it were not there, before
         anything else of the request is read; an answer (below) still lands.
+
+        ``member_key`` is the key that proved a ``bound`` caller: its own box, where
+        its task's states go (MAIL-22). A ``bound`` caller with none is resolved by its
+        address here.
 
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
@@ -466,7 +471,9 @@ class Hub:
         shown = display(card.namespace, card.name)
         # A proven sender's own box, resolved while its address is proven, so its
         # notices follow it through a rename (MAIL-22).
-        notice = await self._mail.key_of(tenant, caller) if bound else None
+        notice = None
+        if bound:
+            notice = member_key or await self._mail.key_of(tenant, caller)
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.inputs is not None and request.task_id is None:
@@ -1369,6 +1376,7 @@ class Hub:
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
         bound: bool = False,
+        member_key: str | None = None,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
@@ -1400,6 +1408,7 @@ class Hub:
                 scope=scope,
                 queued=True,
                 bound=bound,
+                member_key=member_key,
             )
             if accepted is not None:
                 accepted(a.record)
