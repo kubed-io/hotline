@@ -6,9 +6,9 @@ Docket is ``FakeDocket``, so a turn runs only when the test runs it. Takes
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
+import anyio
 import pytest
 from kubed.mcp.queue import Inbox
 
@@ -97,12 +97,19 @@ async def test_a_send_hung_up_during_its_wait_mails_what_comes_after(
     alice = await joined(app)
     scripted.results = [said("late")]
     request = SendRequest(to="assistant", message="hi")
-    sending = asyncio.create_task(hub.send(T, ALICE, request, wait=30, bound=True))
-    await until(lambda: docket.added)
+    returned = []
+
+    async def send() -> None:
+        returned.append(await hub.send(T, ALICE, request, wait=30, bound=True))
+
+    # Hung up as a client's request is, by a cancel scope: a bare task.cancel() can
+    # be dropped on 3.11 by an asyncio.wait_for in redis-py's pool checkout.
+    async with anyio.create_task_group() as group:
+        group.start_soon(send)
+        await until(lambda: docket.added)
+        group.cancel_scope.cancel()
+    assert returned == []
     [(_, (_, task_id, number))] = docket.added
-    sending.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await sending
     await hub.run_turn(T, task_id, number, runner="r")
     assert [(m["task_id"], m["state"]) for m in await mail(app, alice.member_key)] == [
         (task_id, "completed")
