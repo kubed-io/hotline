@@ -136,6 +136,14 @@ def test_mail_text_is_the_fixed_copy() -> None:
     )
 
 
+def test_a_notice_names_the_state_of_the_sessions_own_task() -> None:
+    text = claude.mail_text(
+        "cluster/alice",
+        [{"from": "a/b", "task_id": "t1", "state": "completed", "text": "done"}],
+    )
+    assert text.endswith("\n\nfrom a/b (your task t1, completed):\ndone")
+
+
 # --- SessionStart: bind a joined member or register the session (Task 4) ---
 
 T0 = 1_000_000.0

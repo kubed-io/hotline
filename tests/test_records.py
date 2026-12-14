@@ -695,7 +695,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.store import Engine
 
     from kubed.hotline.config import HubSettings, MembersSettings
-    from kubed.hotline.hub import TaskRecords
+    from kubed.hotline.hub import Notices, TaskRecords
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
@@ -706,6 +706,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         bus,
         await app.resolve(HubSettings),
         await app.resolve(MembersSettings),
+        await app.resolve(Notices),
     )
     t = task()
     await records.create(t)

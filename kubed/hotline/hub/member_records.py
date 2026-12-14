@@ -61,6 +61,11 @@ def wake_index_key(tenant: str) -> str:
     return tenant_key(tenant, "idx:wakes")
 
 
+# A box's cap: a send keeps at most this many messages, so a peek of this many reads
+# a whole box, which is how ``Mail.message`` finds one by its id.
+BOX_MAX = 10_000
+
+
 def box_name(tenant: str, member_key: str) -> str:
     """The Inbox box of a member: the store adds its own ``inbox:`` prefix."""
     return tenant_key(tenant, member_key)

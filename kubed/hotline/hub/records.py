@@ -30,8 +30,10 @@ from ..domain import (
     TaskState,
     WatchStopped,
     tenant_key,
+    topic,
     utc_now,
 )
+from .notices import Notices, due, mark, owed
 
 log = logging.getLogger(__name__)
 
@@ -135,11 +137,6 @@ def _after(token: str) -> tuple[str, str]:
     return key[0], key[1]
 
 
-def topic(tenant: str, name: str) -> str:
-    """The one builder of a bus topic: ``t:<tenant>:<name>``."""
-    return tenant_key(tenant, name)
-
-
 def changed_topic(tenant: str, task_id: str) -> str:
     """The bus topic a task write notifies (BUS-5)."""
     return f"changed:{task_key(tenant, task_id)}"
@@ -177,11 +174,13 @@ class TaskRecords:
         bus: Bus,
         settings: HubSettings,
         members: MembersSettings,
+        notices: Notices,
     ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
         self._members = members
+        self._notices = notices
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -255,11 +254,17 @@ class TaskRecords:
         change: Callable[[TaskRecord], TaskRecord | None],
     ) -> TaskRecord | None:
         """A compare-and-set on one task. ``change`` returns the new record, or None
-        to leave it as it is. It may run more than once. None when there is no task."""
+        to leave it as it is. It may run more than once. None when there is no task.
+
+        A write that settles a member's task in a state its sender has not been told,
+        once its call has returned, marks it told and mails it (MAIL-22): the one
+        write that wins posts it."""
         seen: list[TaskRecord] = []
+        mailed: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
+            mailed.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
@@ -267,9 +272,14 @@ class TaskRecords:
             if new is None:
                 seen.append(old)
                 return Store.KEEP
-            new = new.model_copy(
-                update={"version": old.version + 1, "updated_at": utc_now()}
-            )
+            update: dict[str, Any] = {
+                "version": old.version + 1,
+                "updated_at": utc_now(),
+            }
+            if due(new):
+                update["told"] = mark(new)
+                mailed.append(True)
+            new = new.model_copy(update=update)
             seen.append(new)
             return new.model_dump(mode="json")
 
@@ -287,7 +297,42 @@ class TaskRecords:
         # task is left alone.
         if new.box is not None and new.state in TERMINAL_STATES:
             await self.release_pair(tenant, new.caller, new.agent, new.task_id)
+        if mailed:
+            await self._notices.post(new)
         return new
+
+    async def returned(
+        self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
+    ) -> None:
+        """The sender's call on its task has returned ``given``, or nothing (it
+        failed, or hung up) (MAIL-22). On a member's task whose call was waiting, the
+        state it holds now is told: by the call, when ``given`` was it, else by mail
+        when it is one the sender must see. Another caller's task (an answer returns
+        the task it completed) is left alone. Never raises, cancellation aside."""
+        if not is_key_safe(task_id):
+            return
+        due_now: list[bool] = []
+        caller = canonical(caller)
+
+        def back(old: TaskRecord) -> TaskRecord | None:
+            due_now.clear()
+            if old.notice is None or old.told is not None or old.caller != caller:
+                return None
+            if owed(old) and (given is None or mark(given) != mark(old)):
+                due_now.append(True)
+            return old.model_copy(update={"told": mark(old)})
+
+        try:
+            new = await self.update(tenant, task_id, back)
+        except Exception as exc:  # noqa: BLE001 - the call's own outcome stands
+            log.warning(
+                "task %s: what its call returned wasn't noted (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+            return
+        if new is not None and due_now:
+            await self._notices.post(new)
 
     async def pair(self, tenant: str, caller: str, agent: str) -> str | None:
         """The id of the open mail task from ``caller`` to ``agent``, if one is

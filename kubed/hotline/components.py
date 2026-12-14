@@ -119,12 +119,14 @@ class HubComponent(Component):
             InputTimers,
             Mail,
             MailTimers,
+            Notices,
             TaskRecords,
             Turns,
             Wakes,
             WakeTimers,
         )
 
+        mcp.singleton(Notices)
         mcp.singleton(TaskRecords)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))

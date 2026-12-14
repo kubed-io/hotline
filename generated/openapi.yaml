@@ -1568,6 +1568,25 @@ components:
         text:
           title: Text
           type: string
+        state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 'A notice of your own task (MAIL-22): the state it reached. Absent on a message
+            to you.'
+          title: State
+        pending_inputs:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          default: null
+          description: 'A notice of a task waiting on your input: what it waits on, answered with send_message''s
+            task_id and inputs.'
+          title: Pending Inputs
       required:
       - id
       - task_id

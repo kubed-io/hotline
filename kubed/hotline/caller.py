@@ -53,6 +53,9 @@ MEMBER_TOKEN = "hotline-member-token"
 # The member address ``HotlineVisibility`` resolved on the live request from the key
 # and token, and wrote on every MCP call (a worker's snapshot too): never the token.
 CARRIED_MEMBER = "hotline-carried-member"
+# Beside it, the member key that proved it, so a worker knows the member's box
+# whatever its address has become by then (MAIL-22).
+CARRIED_KEY = "hotline-carried-member-key"
 # Where ``HotlineVisibility`` notes, on the live request's ASGI scope, the member it
 # resolved. A scope is the server's own: a client's header can't write it, which is why
 # ``caller_of`` reads the member from here and never from the client's headers.
@@ -84,6 +87,9 @@ class Caller(BaseModel):
     # The agent is a member proven by its key and token on this request, not an
     # address the client wrote: only then do its labels count for an ``accepts``.
     bound: bool = False
+    # The member key that proved ``agent``, when ``bound``: an identifier, never the
+    # token. A sender's own box, whatever its address becomes (MAIL-22).
+    member_key: str | None = None
 
     @field_validator("agent")
     @classmethod
@@ -266,17 +272,19 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
     agent = _agent(agent, default)
     proven = False
+    key: str | None = None
     if request is None:
         # A member's own address, resolved from its key and token by
         # ``HotlineVisibility`` on every MCP call. On a worker it is in the carry,
         # whose snapshot that middleware wrote; on a live call it is what the
         # middleware bound, and none where no hook ran (the handshake): the client's
         # own header there is never trusted. A route's request is the client's too.
-        found = (
-            _read({}, headers, (CARRIED_MEMBER, "")) if on_worker() else bound_member()
-        )
+        worker = on_worker()
+        found = _read({}, headers, (CARRIED_MEMBER, "")) if worker else bound_member()
         agent = found or agent
         proven = found is not None
+        if proven:
+            key = _read({}, headers, (CARRIED_KEY, "")) if worker else bound_key()
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -286,6 +294,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     return Caller(
         agent=agent,
         bound=proven,
+        member_key=key if proven else None,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=selection_of(request),

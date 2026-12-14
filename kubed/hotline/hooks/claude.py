@@ -23,6 +23,8 @@ MAIL_HEAD = (
     "Hotline mail for {address}; answer with send_message(to=<from>), no task_id."
 )
 MAIL_ITEM = "\n\nfrom {sender} (task {task_id}):\n{text}"
+# A notice of the session's own task (MAIL-22): the state it reached.
+NOTICE_ITEM = "\n\nfrom {sender} (your task {task_id}, {state}):\n{text}"
 LOST = (
     "Hotline: this session no longer holds {address}: another session took the name, "
     "or the member left. Its mail no longer reaches you."
@@ -72,7 +74,9 @@ def render(event: str, context: str | None, title: str | None = None) -> str | N
 def mail_text(address: str, messages: list[dict[str, Any]]) -> str:
     """The mail as the context a session reads."""
     return MAIL_HEAD.format(address=address) + "".join(
-        MAIL_ITEM.format(sender=m["from"], task_id=m["task_id"], text=m["text"])
+        (NOTICE_ITEM if m.get("state") else MAIL_ITEM).format(
+            sender=m["from"], task_id=m["task_id"], state=m.get("state"), text=m["text"]
+        )
         for m in messages
     )
 
