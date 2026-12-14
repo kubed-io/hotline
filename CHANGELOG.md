@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-14
+
 ### Added
 
 - A member's task that settles after its send returned reaches the member's inbox as mail.
