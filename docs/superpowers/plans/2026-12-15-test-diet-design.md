@@ -66,9 +66,13 @@ marked *(Dr K's)*, and he agreed to it on 2026-12-15.
    repository is public: 4 vCPUs), so parallelism alone buys about 3×: G1 needs steps 2–4
    together, not any one of them.
 3. **The engine matrix stops at the store** *(Dr K's, agreed 2026-12-15: it narrows the AGENTS.md rule "A
-   record test takes the `engine` fixture")*. A test runs on both engines when what it proves could differ
-   between them: records, indexes, compare-and-set and races, expiry, ordering, and replicas
-   (Redis only). Everything above the records layer (the hub, tools, mail flow, A2A, CLI) runs on
+   record test takes the `engine` fixture")*. A test runs on both engines when what it proves
+   could differ between them: records, indexes, compare-and-set and races, expiry, ordering,
+   hang-up and cancellation, and replicas (Redis only). Hang-up and cancellation stay on Redis on
+   every leg, 3.11 included: redis-py's pool checkout drains RESP3 pushes through
+   `asyncio.wait_for`, which on 3.11 drops a bare `task.cancel()` that lands as the read
+   completes. It shows only on Redis and only on 3.11 (the Hotline Orchestrator's finding on #121),
+   so at least `test_notices`' hang-up and `test_hub_cancel` keep both engines. Everything above the records layer (the hub, tools, mail flow, A2A, CLI) runs on
    memory only, because the layer below is already proven on both. The shape *(mine)*: `engine`
    (and every fixture built on it, such as `state`) gives memory by default, and a test that must
    run on both opts in by one fixture or marker. That is a fixture change plus a short opt-in
@@ -125,7 +129,10 @@ numbers in the PR body.
 
 - AGENTS.md gains a short **Tests** section, its lines drawn from the patterns the prune actually
   found (not from this list): tests at the plan's seams, expected values from an independent
-  source, no real sleep without a named contract, the engine rule from decision 3.
+  source, no real sleep without a named contract, the engine rule from decision 3. One line is
+  settled already: a test that hangs up cancels through an anyio cancel scope, never a bare
+  `task.cancel()` under `pytest.raises` (fixed that way in 921b466: 9 of 30 runs failed before,
+  none after).
 - An advisory budget of 400 net new test lines per pull request: over it, the PR body says why
   or deletes elsewhere. A CI warning, never a failure, so agents don't cram assertions to fit.
   Counted as the diff against the base over `tests/`, added minus removed lines; shown as a
