@@ -50,8 +50,8 @@ The legs run in parallel, so the wall time to fix is one leg's, not four.
 
 ## Decisions
 
-Calls marked *(mine)* were made without a conversation; the ones that change an AGENTS.md rule are
-marked *(Dr K's)* and wait for him.
+Calls marked *(mine)* were made without a conversation; the one that changes an AGENTS.md rule is
+marked *(Dr K's)*, and he agreed to it on 2026-12-15.
 
 1. **Speed first, then prune** *(mine)*. Steps 1–4 below delete nothing, so a regression in them is
    a speed change and nothing else. The prune then works on a suite fast enough to re-run after
@@ -65,8 +65,8 @@ marked *(Dr K's)* and wait for him.
    kept apart by their prefixes as tests are today. CI's runners are GitHub's standard ones (the
    repository is public: 4 vCPUs), so parallelism alone buys about 3×: G1 needs steps 2–4
    together, not any one of them.
-3. **The engine matrix stops at the store** *(Dr K's: it narrows the AGENTS.md rule "A record test
-   takes the `engine` fixture")*. A test runs on both engines when what it proves could differ
+3. **The engine matrix stops at the store** *(Dr K's, agreed 2026-12-15: it narrows the AGENTS.md rule "A
+   record test takes the `engine` fixture")*. A test runs on both engines when what it proves could differ
    between them: records, indexes, compare-and-set and races, expiry, ordering, and replicas
    (Redis only). Everything above the records layer (the hub, tools, mail flow, A2A, CLI) runs on
    memory only, because the layer below is already proven on both. The shape *(mine)*: `engine`
@@ -74,7 +74,7 @@ marked *(Dr K's)* and wait for him.
    run on both opts in by one fixture or marker. That is a fixture change plus a short opt-in
    list, not an edit to every test. The builder classifies each test that takes `engine` and
    lists the opt-ins in the plan. Expected: about 1,000 Redis cases fewer and about 100 s off the
-   serial time. The AGENTS.md line changes in the same pull request, after Dr K's ruling.
+   serial time. The AGENTS.md line changes in the same pull request.
 4. **Time is a fake where Hotline owns it** *(mine)*. Hotline's own reads of the time (today
    `datetime.now(UTC)` in `hub`, `mail`, `wakes` and `ids`, and `monotonic()` in `hub` and
    `records`) go through one clock seam, and a test moves it instead of sleeping. Expiry kept by
@@ -114,7 +114,7 @@ numbers in the PR body.
 1. **Baseline.** Coverage per file, `--durations=50`, and the case count per engine, on `main`.
 2. **Parallel** (decision 2).
 3. **The clock and the 30 s test** (decisions 4 and 5).
-4. **The engine split** (decision 3), once Dr K has ruled on it.
+4. **The engine split** (decision 3).
 5. **Re-measure.** G1 is checked here. If the leg is still over 90 s, the plan names the next
    cost from `--durations` before the prune starts.
 6. **Prune** (decisions 7 and 8), in owner batches, until G2's quarter is met or the ledger shows
