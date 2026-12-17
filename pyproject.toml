@@ -81,6 +81,8 @@ Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 # The object is the entry point: kubed-mcp's Cli (its CLI-2), whose ``member`` and
 # ``hook`` commands parse their own arguments.
 hotline = "kubed.hotline.main:cli"
+# The same command under the package's name, which is the one `uvx kubed-hotline` runs.
+kubed-hotline = "kubed.hotline.main:cli"
 
 # The backends: one class per kind of remote agent, each a kubed.hotline.backends
 # Backend. Another distribution adds a kind by naming its own class in this group.

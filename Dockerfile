@@ -56,6 +56,8 @@ ENV TRANSPORT=http \
     PORT=8000
 
 EXPOSE 8000
+# How the MCP Registry proves this image is the server it lists.
+LABEL io.modelcontextprotocol.server.name="io.kubed/hotline"
 # Numeric UID so Kubernetes runAsNonRoot can verify the container without lookup.
 USER 65534
 

@@ -34,6 +34,15 @@ on:
         type: boolean
         required: false
         default: false
+    # Named, not inherited, so publish.yml shows what this file is handed. Only a
+    # push reads them.
+    secrets:
+      DOCKER_USERNAME:
+        description: Docker Hub user for the push
+        required: false
+      DOCKER_PASSWORD:
+        description: Docker Hub token for the push
+        required: false
 
 concurrency:
   group: image-${{ github.ref }}
@@ -44,7 +53,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     env:
       PUSH: ${{ (github.event_name == 'push' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.push)) && 'true' || 'false' }}
     environment:
@@ -58,21 +66,6 @@ jobs:
         ref: ${{ inputs.tag }}
         fetch-depth: 0
         persist-credentials: false
-
-    - name: Authenticate to GCP
-      if: env.PUSH == 'true'
-      uses: google-github-actions/auth@v3
-      with:
-        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: github@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
-
-    - name: Get Docker Hub Credentials
-      id: secrets
-      if: env.PUSH == 'true'
-      uses: google-github-actions/get-secretmanager-secrets@v3
-      with:
-        secrets: |-
-          dockerhub:${{ vars.GCP_PROJECT }}/dockerhub
 
     - name: Resolve image tag
       shell: bash
@@ -90,6 +83,7 @@ jobs:
       with:
         fresh: kubed-mcp
         push: ${{ env.PUSH }}
-        username: ${{ env.PUSH == 'true' && fromJson(steps.secrets.outputs.dockerhub).username || '' }}
-        password: ${{ env.PUSH == 'true' && fromJson(steps.secrets.outputs.dockerhub).password || '' }}
+        # A dry build never logs in, so it is handed no credentials.
+        username: ${{ env.PUSH == 'true' && secrets.DOCKER_USERNAME || '' }}
+        password: ${{ env.PUSH == 'true' && secrets.DOCKER_PASSWORD || '' }}
         repository: kubed/hotline

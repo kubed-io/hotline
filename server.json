@@ -1,0 +1,71 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.kubed/hotline",
+  "description": "A hub that puts coding agents and remote agent backends in touch, over MCP and A2A.",
+  "repository": {
+    "url": "https://github.com/kubed-io/hotline",
+    "source": "github"
+  },
+  "version": "0.7.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "kubed-hotline",
+      "version": "0.7.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "HOTLINE_BACKENDS",
+          "description": "The connections to remote agents, as a JSON array; an entry's kind names a backend.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string",
+          "placeholder": "[{\"name\":\"n8n\",\"kind\":\"openai_responses\",\"url\":\"https://example.com/{agent_id}/responses\"}]"
+        },
+        {
+          "name": "HOTLINE_AGENTS",
+          "description": "The agents the hub fronts, as a JSON array; each names a backend.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string",
+          "placeholder": "[{\"name\":\"assistant\",\"backend\":\"n8n\",\"params\":{\"agent_id\":\"abc123\"}}]"
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "docker.io/kubed/hotline:v0.7.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "HOTLINE_BACKENDS",
+          "description": "The connections to remote agents, as a JSON array; an entry's kind names a backend.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string",
+          "placeholder": "[{\"name\":\"n8n\",\"kind\":\"openai_responses\",\"url\":\"https://example.com/{agent_id}/responses\"}]"
+        },
+        {
+          "name": "HOTLINE_AGENTS",
+          "description": "The agents the hub fronts, as a JSON array; each names a backend.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string",
+          "placeholder": "[{\"name\":\"assistant\",\"backend\":\"n8n\",\"params\":{\"agent_id\":\"abc123\"}}]"
+        }
+      ]
+    }
+  ]
+}

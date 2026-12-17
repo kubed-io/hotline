@@ -34,8 +34,3 @@ rules:
     ignore:
     - publish.yml
     - wiki.yml
-
-  # softprops/action-gh-release is the house standard across kubed-io repos.
-  superfluous-actions:
-    ignore:
-    - publish.yml

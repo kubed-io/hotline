@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Supports Python 3.15; the image runs on Python 3.15.
+- **Install from PyPI, or find it in the MCP Registry**: `pip install kubed-hotline`, `uvx kubed-hotline`, or `io.kubed/hotline`
 
 ### Changed
 
