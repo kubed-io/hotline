@@ -6,7 +6,8 @@ name: 🧬 Publish Version
 #   image   → build and push kubed/hotline:<tag>
 #   package → build sdist + wheel → GHA artifact
 #   wiki    → regenerate and publish the wiki from that tag
-#   release → download package artifact and cut the GitHub Release
+#   release → kubed-io/actions/release: the GitHub Release with the package
+#             artifact; a dry run only summarizes it
 
 on:
   workflow_dispatch:
@@ -136,95 +137,46 @@ jobs:
     secrets:
       GH_APP_KEY: ${{ secrets.GH_APP_KEY }}
 
+  # kubed-io/actions/release writes the body around the release-notes artifact and
+  # attaches every release-assets-* artifact of the run, so the assets are the exact
+  # files package.yml built and verified. A dry run runs it too: its summary shows
+  # the would-be release, and nothing is released.
   release:
     name: Release
     needs:
     - version
     - image
     - package
-    if: inputs.push
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
 
-    - name: Download Package
-      uses: actions/download-artifact@v8
+    - name: Release
+      uses: kubed-io/actions/release@main
       with:
-        name: ${{ needs.package.outputs.package }}
-        path: dist
+        tag: ${{ needs.version.outputs.tag }}
+        dry_run: ${{ !inputs.push }}
+        badges: |
+          test.yml
+          quality.yml
+        footer: |
+          ## Container image
 
-    - name: Download the Release Notes
-      uses: actions/download-artifact@v8
-      with:
-        name: release-notes
-        path: notes
+          ```sh
+          docker pull kubed/hotline:${{ needs.version.outputs.tag }}
+          ```
 
-    - name: Show Release Assets
-      run: ls -l dist notes
+          ## Python package
 
-    - name: Compose the Release Body
-      env:
-        SERVER: ${{ github.server_url }}
-        REPO: ${{ github.repository }}
-        RUN_ID: ${{ github.run_id }}
-        TAG: ${{ needs.version.outputs.tag }}
-        WHEEL: ${{ needs.package.outputs.wheel }}
-      run: |
-        {
-          echo "[![Publish](${SERVER}/${REPO}/actions/workflows/publish.yml/badge.svg)](${SERVER}/${REPO}/actions/runs/${RUN_ID})"
-          echo "[![Image Builder](${SERVER}/${REPO}/actions/workflows/image.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/image.yml)"
-          echo "[![Test](${SERVER}/${REPO}/actions/workflows/test.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/test.yml)"
-          echo "[![Quality](${SERVER}/${REPO}/actions/workflows/quality.yml/badge.svg)](${SERVER}/${REPO}/actions/workflows/quality.yml)"
-          echo
-          cat notes/release-notes.md
-          echo
-          echo "## Container image"
-          echo
-          echo '```sh'
-          echo "docker pull kubed/hotline:${TAG}"
-          echo '```'
-          echo
-          echo "## Python package"
-          echo
-          echo "The wheel and sdist are attached to this release:"
-          echo
-          echo '```sh'
-          echo "pip install ${SERVER}/${REPO}/releases/download/${TAG}/${WHEEL}"
-          echo '```'
-          echo
-          echo "Or straight from the tag:"
-          echo
-          echo '```sh'
-          echo "pip install git+${SERVER}/${REPO}.git@${TAG}"
-          echo '```'
-          echo
-          echo "The manual is the [wiki](${SERVER}/${REPO}/wiki)."
-        } > body.md
-        cat body.md >> "$GITHUB_STEP_SUMMARY"
+          ```sh
+          pip install ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/${{ needs.package.outputs.wheel }}
+          ```
 
-    - name: Create Release
-      uses: softprops/action-gh-release@v3.0.5
-      with:
-        name: ${{ needs.version.outputs.tag }}
-        tag_name: ${{ needs.version.outputs.tag }}
-        prerelease: ${{ contains(needs.version.outputs.tag, '-') }}
-        body_path: body.md
-        files: |
-          dist/${{ needs.package.outputs.sdist }}
-          dist/${{ needs.package.outputs.wheel }}
+          Or straight from the tag:
 
-    - name: Summary
-      env:
-        TAG: ${{ needs.version.outputs.tag }}
-        VERSION: ${{ needs.package.outputs.version }}
-        WHEEL: ${{ needs.package.outputs.wheel }}
-      run: |
-        cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-        ## Publish
+          ```sh
+          pip install git+${{ github.server_url }}/${{ github.repository }}.git@${{ needs.version.outputs.tag }}
+          ```
 
-        - **Tag**: \`${TAG}\`
-        - **Version**: \`${VERSION}\`
-        - **Image**: \`kubed/hotline:${TAG}\`
-        - **Wheel**: \`${WHEEL}\`
-        EOF
+          The manual is the [wiki](${{ github.server_url }}/${{ github.repository }}/wiki).
