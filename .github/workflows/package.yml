@@ -91,6 +91,7 @@ jobs:
         /tmp/verify/bin/pip install --quiet "$(echo dist/*.whl)"
         /tmp/verify/bin/python -c "import kubed.hotline as m; print('imported', m.__file__)"
         /tmp/verify/bin/hotline --help
+        /tmp/verify/bin/kubed-hotline --help
 
     - name: Verify the Wheel Carries No Profiler
       run: |
