@@ -9,6 +9,8 @@ name: 🧬 Publish Version
 #   wiki    → regenerate and publish the wiki from that tag
 #   release → kubed-io/actions/release: the GitHub Release with the package
 #             artifact; a dry run only summarizes it
+#   registry → kubed-io/actions/mcp-registry: list the tag's server.json in the MCP
+#              Registry; a dry run validates and logs in
 #
 # PyPI trusted publishing binds to THIS file name and the `pypi` environment, so the
 # upload is a job here, never inside a called workflow, and renaming this file breaks
@@ -215,22 +217,43 @@ jobs:
           test.yml
           quality.yml
         footer: |
-          ## Container image
+          ## Install
+
+          Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first: [Installing](${{ github.server_url }}/${{ github.repository }}/wiki/Installing).
 
           ```sh
-          docker pull kubed/hotline:${{ needs.version.outputs.tag }}
+          pip install kubed-hotline==${{ needs.version.outputs.version }}
+          hotline
           ```
-
-          ## Python package
 
           ```sh
-          pip install ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/${{ needs.package.outputs.wheel }}
+          uvx kubed-hotline@${{ needs.version.outputs.version }}
           ```
-
-          Or straight from the tag:
 
           ```sh
-          pip install git+${{ github.server_url }}/${{ github.repository }}.git@${{ needs.version.outputs.tag }}
+          docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS kubed/hotline:${{ needs.version.outputs.tag }} --transport stdio
           ```
 
-          The manual is the [wiki](${{ github.server_url }}/${{ github.repository }}/wiki).
+          Listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.kubed/hotline`. The manual is the [wiki](${{ github.server_url }}/${{ github.repository }}/wiki).
+
+  # Last, so a listing never points at a package that is not out yet. A prerelease
+  # skips it inside the action; a dry run validates and logs in, publishing nothing.
+  # Re-run safe: a version the registry already holds is reported and passes.
+  registry:
+    name: MCP Registry
+    needs:
+    - version
+    - image
+    - release
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+
+    - name: Publish to the MCP Registry
+      uses: kubed-io/actions/mcp-registry@main
+      with:
+        tag: ${{ needs.version.outputs.tag }}
+        private_key: ${{ secrets.MCP_REGISTRY_KEY }}
+        dry_run: ${{ !inputs.push }}

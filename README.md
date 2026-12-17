@@ -62,6 +62,22 @@ so the mounted file must be readable by it. A full example is in
 
 ---
 
+## 📦 Install
+
+Run it on your machine as a stdio MCP server. Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first:
+the agents it fronts.
+
+```sh
+pip install kubed-hotline    # then run: hotline
+uvx kubed-hotline
+docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS kubed/hotline --transport stdio
+```
+
+It is `io.kubed/hotline` in the [MCP Registry](https://registry.modelcontextprotocol.io). The
+settings and client setup are in [Installing](https://github.com/kubed-io/hotline/wiki/Installing).
+
+---
+
 ## 🧰 Tools
 
 | Tool | Does |
@@ -129,7 +145,7 @@ Decided, not built yet:
 
 ## 📚 Where next
 
-- [The wiki](https://github.com/kubed-io/hotline/wiki): [Clients](https://github.com/kubed-io/hotline/wiki/Clients), [Configuration](https://github.com/kubed-io/hotline/wiki/Configuration), [Deployment](https://github.com/kubed-io/hotline/wiki/Deployment), [Endpoints](https://github.com/kubed-io/hotline/wiki/Endpoints), [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture).
+- [The wiki](https://github.com/kubed-io/hotline/wiki): [Installing](https://github.com/kubed-io/hotline/wiki/Installing), [Clients](https://github.com/kubed-io/hotline/wiki/Clients), [Configuration](https://github.com/kubed-io/hotline/wiki/Configuration), [Deployment](https://github.com/kubed-io/hotline/wiki/Deployment), [Endpoints](https://github.com/kubed-io/hotline/wiki/Endpoints), [Architecture](https://github.com/kubed-io/hotline/wiki/Architecture).
 - Built on [`kubed-mcp`](https://github.com/kubed-io/quick-mcp/wiki): [config](https://github.com/kubed-io/quick-mcp/wiki/config), [gateway](https://github.com/kubed-io/quick-mcp/wiki/gateway), [store](https://github.com/kubed-io/quick-mcp/wiki/store), [queue](https://github.com/kubed-io/quick-mcp/wiki/queue).
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md)
 
