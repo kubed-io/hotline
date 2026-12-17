@@ -68,17 +68,29 @@ so the mounted file must be readable by it. A full example is in
 
 ## 📦 Install
 
-Run it on your machine as a stdio MCP server. Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first:
-the agents it fronts.
+PyPI
 
 ```sh
-pip install kubed-hotline    # then run: hotline
+pip install kubed-hotline
+hotline
+```
+
+uvx
+
+```sh
 uvx kubed-hotline
+```
+
+Docker Hub
+
+```sh
 docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS kubed/hotline --transport stdio
 ```
 
-It is `io.kubed/hotline` in the [MCP Registry](https://registry.modelcontextprotocol.io). The
-settings and client setup are in [Installing](https://github.com/kubed-io/hotline/wiki/Installing).
+MCP Registry · [io.kubed/hotline](https://registry.modelcontextprotocol.io/v0.1/servers/io.kubed%2Fhotline/versions/latest)
+
+Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` to the agents it fronts first. Settings and client
+setup: [Installing](https://github.com/kubed-io/hotline/wiki/Installing).
 
 ---
 
