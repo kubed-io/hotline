@@ -2,7 +2,7 @@ name: 🧬 Publish Version
 
 # Manual, intentional release:
 #   test    → full 3.11 → 3.15 matrix
-#   version → roll CHANGELOG [Unreleased], commit + tag on main
+#   version → roll CHANGELOG [Unreleased], stamp server.json, commit + tag on main
 #   image   → build and push kubed/hotline:<tag>
 #   package → build sdist + wheel → GHA artifact
 #   wiki    → regenerate and publish the wiki from that tag
@@ -79,6 +79,24 @@ jobs:
         fetch-depth: 0
         token: ${{ steps.app-token.outputs.token }}
 
+    # version-bump with push false only works the version out and writes nothing, so
+    # server.json can carry it before the release commit is made.
+    - name: Preview the Version
+      id: preview
+      uses: duplocloud/version-bump@main
+      with:
+        version: ${{ inputs.action }}
+        push: false
+        token: ${{ steps.app-token.outputs.token }}
+
+    - name: Stamp server.json
+      uses: kubed-io/actions/mcp-registry/version@main
+      with:
+        version: ${{ steps.preview.outputs.version }}
+
+    # Given the bump keyword again, never the preview's tag: the action's `version`
+    # input takes a keyword or a semver, not a git tag. server.json rides in the
+    # release commit, so the tag's file is the released version.
     - name: Bump Version
       id: bump
       uses: duplocloud/version-bump@main
@@ -86,6 +104,7 @@ jobs:
         version: ${{ inputs.action }}
         push: ${{ inputs.push }}
         token: ${{ steps.app-token.outputs.token }}
+        files: server.json
 
     - name: Save the Release Notes
       env:

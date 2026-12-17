@@ -1,5 +1,7 @@
 # Hotline
 
+<!-- mcp-name: io.kubed/hotline -->
+
 **One switchboard for every agent you run.** Talk A2A and MCP on the front, plug in any agentic backend on the back, and reach every agent through the same clean interface. 📞
 
 [![🧪 Test](https://github.com/kubed-io/hotline/actions/workflows/test.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/test.yml)
