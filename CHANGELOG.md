@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
 ### Added
 
 - Supports Python 3.15; the image runs on Python 3.15.
