@@ -47,7 +47,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
     outputs:
       tag: ${{ steps.bump.outputs.tag }}
       version: ${{ steps.bump.outputs.version }}
@@ -63,25 +62,14 @@ jobs:
           exit 1
         fi
 
-    - name: Authenticate to GCP
-      uses: google-github-actions/auth@v3
-      with:
-        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: github@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
-
-    - name: Get secrets
-      id: secrets
-      uses: google-github-actions/get-secretmanager-secrets@v3
-      with:
-        secrets: |-
-          github_app:${{ vars.GCP_PROJECT }}/github-app
-
+    # The kubed.io App's org-level credentials; its token lets version-bump commit and
+    # tag on protected main.
     - name: Mint kubed.io app token
       id: app-token
       uses: actions/create-github-app-token@v3
       with:
-        client-id: ${{ fromJson(steps.secrets.outputs.github_app).github_app_client_id }}
-        private-key: ${{ fromJson(steps.secrets.outputs.github_app).github_app_private_key }}
+        client-id: ${{ vars.GH_CLIENT_ID }}
+        private-key: ${{ secrets.GH_APP_KEY }}
         permission-contents: write
 
     - name: Checkout
@@ -120,13 +108,13 @@ jobs:
   image:
     name: Publish Image
     needs: version
-    permissions:
-      contents: read
-      id-token: write
     uses: ./.github/workflows/image.yml
     with:
       tag: ${{ inputs.push && needs.version.outputs.tag || '' }}
       push: ${{ inputs.push }}
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
 
   package:
     name: Package
@@ -141,11 +129,12 @@ jobs:
     if: inputs.push
     permissions:
       contents: write
-      id-token: write
     uses: ./.github/workflows/wiki.yml
     with:
       push: true
       tag: ${{ needs.version.outputs.tag }}
+    secrets:
+      GH_APP_KEY: ${{ secrets.GH_APP_KEY }}
 
   release:
     name: Release

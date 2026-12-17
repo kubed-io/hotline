@@ -38,6 +38,11 @@ on:
         type: string
         required: false
         default: ''
+    # Only a run that pushes reads it. GH_CLIENT_ID is a variable, which reaches a
+    # called workflow in the same repository without being passed.
+    secrets:
+      GH_APP_KEY:
+        required: false
 
 concurrency:
   group: wiki-${{ github.ref }}
@@ -49,34 +54,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
     env:
       PUSH: ${{ ((github.event_name == 'push' && github.ref_name == 'main') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.push)) && 'true' || 'false' }}
       FAMILY: ${{ github.event_name == 'push' && github.ref_name != 'main' }}
     steps:
-
-    - name: Authenticate to GCP
-      if: env.PUSH == 'true'
-      uses: google-github-actions/auth@v3
-      with:
-        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-        service_account: github@${{ vars.GCP_PROJECT }}.iam.gserviceaccount.com
-
-    - name: Get secrets
-      id: secrets
-      if: env.PUSH == 'true'
-      uses: google-github-actions/get-secretmanager-secrets@v3
-      with:
-        secrets: |-
-          github_app:${{ vars.GCP_PROJECT }}/github-app
 
     - name: Mint kubed.io app token
       id: app-token
       if: env.PUSH == 'true'
       uses: actions/create-github-app-token@v3
       with:
-        client-id: ${{ fromJson(steps.secrets.outputs.github_app).github_app_client_id }}
-        private-key: ${{ fromJson(steps.secrets.outputs.github_app).github_app_private_key }}
+        client-id: ${{ vars.GH_CLIENT_ID }}
+        private-key: ${{ secrets.GH_APP_KEY }}
         permission-contents: write
 
     - name: Checkout
