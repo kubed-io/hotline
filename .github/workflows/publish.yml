@@ -5,9 +5,14 @@ name: 🧬 Publish Version
 #   version → roll CHANGELOG [Unreleased], stamp server.json, commit + tag on main
 #   image   → build and push kubed/hotline:<tag>
 #   package → build sdist + wheel → GHA artifact
+#   pypi    → upload that artifact to PyPI; a prerelease skips it
 #   wiki    → regenerate and publish the wiki from that tag
 #   release → kubed-io/actions/release: the GitHub Release with the package
 #             artifact; a dry run only summarizes it
+#
+# PyPI trusted publishing binds to THIS file name and the `pypi` environment, so the
+# upload is a job here, never inside a called workflow, and renaming this file breaks
+# publishing until PyPI is updated.
 
 on:
   workflow_dispatch:
@@ -156,6 +161,32 @@ jobs:
     secrets:
       GH_APP_KEY: ${{ secrets.GH_APP_KEY }}
 
+  # A prerelease tag (`-0`) skips PyPI: setuptools_scm reads X.Y.Z-0 as X.Y.Z.post0,
+  # a final release pip would install by default.
+  pypi:
+    name: PyPI
+    needs:
+    - version
+    - package
+    if: inputs.push && !contains(needs.version.outputs.tag, '-')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/kubed-hotline
+    permissions:
+      contents: read
+      id-token: write   # PyPI trusted publishing
+    steps:
+
+    - name: Download Package
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ needs.package.outputs.package }}
+        path: dist
+
+    - name: Publish to PyPI
+      uses: pypa/gh-action-pypi-publish@release/v1
+
   # kubed-io/actions/release writes the body around the release-notes artifact and
   # attaches every release-assets-* artifact of the run, so the assets are the exact
   # files package.yml built and verified. A dry run runs it too: its summary shows
@@ -166,6 +197,10 @@ jobs:
     - version
     - image
     - package
+    - pypi
+    # !cancelled() lets a skipped pypi (a dry run or a prerelease) through, which
+    # also drops the implicit success() check, so the image is checked by name.
+    if: ${{ !cancelled() && needs.image.result == 'success' && needs.package.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.pypi.result) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
