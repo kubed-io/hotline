@@ -1,7 +1,7 @@
 name: 🧬 Publish Version
 
 # Manual, intentional release:
-#   test    → full 3.11 → 3.14 matrix
+#   test    → full 3.11 → 3.15 matrix
 #   version → roll CHANGELOG [Unreleased], commit + tag on main
 #   image   → build and push kubed/hotline:<tag>
 #   package → build sdist + wheel → GHA artifact

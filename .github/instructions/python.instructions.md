@@ -8,7 +8,7 @@ Applies to every `.py` file here. Cross-cutting review priorities are in
 [copilot-instructions.md](../copilot-instructions.md); this file is the
 language-specific rules. These are hard conventions — flag violations.
 
-## The supported range is 3.11 → 3.14
+## The supported range is 3.11 → 3.15
 
 `pyproject.toml` declares `requires-python = ">=3.11"`, and `test.yml` sweeps the
 whole range on main. So a 3.12+ syntax or stdlib feature is a **build break on
