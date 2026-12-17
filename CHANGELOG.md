@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Supports Python 3.15; the image runs on Python 3.15.
+
 ### Changed
 
 - Requires `kubed-mcp` 0.14.

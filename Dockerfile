@@ -4,7 +4,7 @@
 # pyproject.toml and scripts/requirements.py rather than on every commit.
 # .git is in the build context because setuptools_scm derives the version from
 # git history.
-ARG PY_VERSION=3.14
+ARG PY_VERSION=3.15
 
 # ---- builder: python:${PY_VERSION} carries git (for setuptools_scm) and a
 #      toolchain for any dependency without a wheel on the target architecture.

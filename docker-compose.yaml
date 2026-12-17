@@ -8,7 +8,7 @@ services:
       context: .
       target: runner
       args:
-        PY_VERSION: ${PY_VERSION:-3.14}
+        PY_VERSION: ${PY_VERSION:-3.15}
         # build-image's `fresh` lookup: a kubed-mcp release reinstalls the dependency layer
         DEPS_FRESH: ${DEPS_FRESH:-}
       tags:

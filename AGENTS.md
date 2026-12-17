@@ -49,7 +49,7 @@ is the overview.
    `pyproject.toml`. `tests/test_packaging.py` enforces both.
 2. **FastMCP through `kubed.mcp`:** Import FastMCP/MCP symbols through `kubed.mcp` rather
    than pinning `fastmcp` directly. `kubed-mcp` owns the FastMCP pin.
-3. **Python 3.11 floor:** PRs test on 3.11 and 3.14; `main` and releases sweep 3.11–3.14.
+3. **Python 3.11 floor:** PRs test on 3.11 and 3.15; `main` and releases sweep 3.11–3.15.
    Avoid 3.12+ syntax.
 4. **Wiki stays in sync:** Whenever tools, configuration or HTTP routes change, run
    `python scripts/generate_wiki.py`; it regenerates the `Tools`, `Resources`, `Configuration`
