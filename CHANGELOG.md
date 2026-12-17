@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Requires `kubed-mcp` 0.14.
+- Requires `kubed-mcp` 0.15.
 
 ## [0.7.1] - 2026-12-14
 
