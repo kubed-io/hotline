@@ -13,8 +13,8 @@ pytest
 `ruff check .` covers the whole checkout, tests included — the rule set lives in
 `[tool.ruff.lint]` in `pyproject.toml`. The line limit is 88 columns.
 
-**Python 3.11 is the floor**, and a pull request is tested on 3.11 and 3.14 — both ends of
-the range. A merge to `main` and every release sweep 3.11 through 3.14. Avoid 3.12+
+**Python 3.11 is the floor**, and a pull request is tested on 3.11 and 3.15 — both ends
+of the range. A merge to `main` and every release sweep 3.11 through 3.15. Avoid 3.12+
 constructs so the oldest leg stays green.
 
 `kubed/` is a **PEP 420 namespace package** and has no `__init__.py`. That is what lets
@@ -60,8 +60,7 @@ one run; drafts run none of them):
 | Check | What it is |
 |---|---|
 | `PR Tasks` | Auto-assigns the author and checks that `CHANGELOG.md` has a new `[Unreleased]` entry (escape hatch: `no changelog` label) |
-| `Test / Test (3.11)` / `Test / Test (3.14)` | `pytest` at both ends of the supported Python range |
-| `Test / Test results` | One check standing for every Test leg: it fails when any leg did, and it is the one to require |
+| `Test / Test results` | `pytest` on 3.11 and 3.15, both ends of the supported Python range, and `Lint OpenAPI`; it fails when any of them does, and it is the check `main`'s ruleset requires |
 | `Lint / Ruff` / `Lint / Dependency Audit` / `Lint / Dockerfile Lint` | `ruff check .` over the whole checkout, `pip-audit` over runtime dependencies, and `hadolint` over `Dockerfile` |
 | `Package / Package` | Builds sdist + wheel, runs `twine check --strict`, and verifies clean wheel install + `hotline --help` |
 | `Checks` | Collects failures into `checks-report` and, on `agent` PRs, dispatches the review agent |
