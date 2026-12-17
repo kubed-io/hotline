@@ -10,6 +10,10 @@
 [![🗿 Package](https://github.com/kubed-io/hotline/actions/workflows/package.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/package.yml)
 [![📸 Image](https://github.com/kubed-io/hotline/actions/workflows/image.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/image.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/kubed-io/hotline?logo=github)](https://github.com/kubed-io/hotline/releases)
+[![PyPI](https://img.shields.io/pypi/v/kubed-hotline?logo=pypi&logoColor=white)](https://pypi.org/project/kubed-hotline/)
+[![Docker](https://img.shields.io/docker/v/kubed/hotline?sort=semver&logo=docker&logoColor=white&label=docker)](https://hub.docker.com/r/kubed/hotline)
+[![MCP Registry](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0.1%2Fservers%2Fio.kubed%252Fhotline%2Fversions%2Flatest&query=%24.server.version&label=MCP%20Registry)](https://registry.modelcontextprotocol.io/v0.1/servers/io.kubed%2Fhotline/versions/latest)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-3776ab?logo=python&logoColor=white)](pyproject.toml)
 
 ---
@@ -64,17 +68,29 @@ so the mounted file must be readable by it. A full example is in
 
 ## 📦 Install
 
-Run it on your machine as a stdio MCP server. Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first:
-the agents it fronts.
+PyPI
 
 ```sh
-pip install kubed-hotline    # then run: hotline
+pip install kubed-hotline
+hotline
+```
+
+uvx
+
+```sh
 uvx kubed-hotline
+```
+
+Docker Hub
+
+```sh
 docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS kubed/hotline --transport stdio
 ```
 
-It is `io.kubed/hotline` in the [MCP Registry](https://registry.modelcontextprotocol.io). The
-settings and client setup are in [Installing](https://github.com/kubed-io/hotline/wiki/Installing).
+MCP Registry · [io.kubed/hotline](https://registry.modelcontextprotocol.io/v0.1/servers/io.kubed%2Fhotline/versions/latest)
+
+Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` to the agents it fronts first. Settings and client
+setup: [Installing](https://github.com/kubed-io/hotline/wiki/Installing).
 
 ---
 

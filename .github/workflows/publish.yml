@@ -216,25 +216,10 @@ jobs:
         badges: |
           test.yml
           quality.yml
-        footer: |
-          ## Install
-
-          Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first: [Installing](${{ github.server_url }}/${{ github.repository }}/wiki/Installing).
-
-          ```sh
-          pip install kubed-hotline==${{ needs.version.outputs.version }}
-          hotline
-          ```
-
-          ```sh
-          uvx kubed-hotline@${{ needs.version.outputs.version }}
-          ```
-
-          ```sh
-          docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS kubed/hotline:${{ needs.version.outputs.tag }} --transport stdio
-          ```
-
-          Listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.kubed/hotline`. The manual is the [wiki](${{ github.server_url }}/${{ github.repository }}/wiki).
+        pypi: kubed-hotline
+        image: kubed/hotline
+        mcp_registry: io.kubed/hotline
+        install_note: 'Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first: [Installing](https://github.com/kubed-io/hotline/wiki/Installing). The manual is the [wiki](https://github.com/kubed-io/hotline/wiki).'
 
   # Last, so a listing never points at a package that is not out yet. A prerelease
   # skips it inside the action; a dry run validates and logs in, publishing nothing.
