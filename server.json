@@ -1,7 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.kubed/hotline",
-  "description": "A hub that puts coding agents and remote agent backends in touch, over MCP and A2A.",
+  "title": "Hotline",
+  "description": "Reach n8n and Responses API agents over MCP and A2A, and let coding sessions join and get mail.",
+  "websiteUrl": "https://github.com/kubed-io/hotline/wiki",
   "repository": {
     "url": "https://github.com/kubed-io/hotline",
     "source": "github"

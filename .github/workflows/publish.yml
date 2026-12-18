@@ -219,7 +219,7 @@ jobs:
         pypi: kubed-hotline
         image: kubed/hotline
         mcp_registry: io.kubed/hotline
-        install_note: 'Set `HOTLINE_BACKENDS` and `HOTLINE_AGENTS` first: [Installing](https://github.com/kubed-io/hotline/wiki/Installing). The manual is the [wiki](https://github.com/kubed-io/hotline/wiki).'
+        install_note: 'Hotline fronts no agent until you set `HOTLINE_BACKENDS`, `HOTLINE_AGENTS` and the token their entries read: [Installing](https://github.com/kubed-io/hotline/wiki/Installing#what-it-needs) has a setup to paste and the command to run each way. The manual is the [wiki](https://github.com/kubed-io/hotline/wiki).'
 
   # Last, so a listing never points at a package that is not out yet. A prerelease
   # skips it inside the action; a dry run validates and logs in, publishing nothing.

@@ -1,91 +1,122 @@
 # Contributing
 
-## Getting set up
+## Run the tests
 
-```bash
-git clone --recurse-submodules git@github.com:kubed-io/hotline.git
+You need Python 3.11 or newer and git:
+
+```sh
+git clone --recurse-submodules https://github.com/kubed-io/hotline.git
 cd hotline
+python3 -m venv .venv
+. .venv/bin/activate
 pip install -e ".[test]"
 ruff check .
 pytest
 ```
 
-`ruff check .` covers the whole checkout, tests included — the rule set lives in
-`[tool.ruff.lint]` in `pyproject.toml`. The line limit is 88 columns.
+The tests that run on a store run on the memory engine. To run them on [Redis][] too, start one
+and name it, for example with [Docker][]:
 
-**Python 3.11 is the floor**, and a pull request is tested on 3.11 and 3.15 — both ends
-of the range. A merge to `main` and every release sweep 3.11 through 3.15. Avoid 3.12+
-constructs so the oldest leg stays green.
-
-`kubed/` is a **PEP 420 namespace package** and has no `__init__.py`. That is what lets
-`kubed.hotline` install alongside `kubed.mcp`, `kubed.mcp_kb`, and `kubed.selenium_flow`;
-`tests/test_packaging.py` fails if one appears.
-
-The submodule is the GitHub wiki, checked out at `wiki/`. An existing clone picks it up
-with `git submodule update --init`. Nothing in the build requires it, so a clone without
-it still works (wiki tests skip).
-
-## Where things live
-
-The layout is [AGENTS.md](AGENTS.md)'s **Layout** table, kept current there. One more
-path:
-
-| Path | Holds |
-|---|---|
-| `wiki/notes/` | Hand-written prose (`<Page>.notes.md`) folded into generated wiki pages |
-
-## The wiki is generated
-
-`scripts/generate_wiki.py` is a thin wrapper over `kubed.mcp.docs`. It renders the `Tools`,
-`Configuration` and `Endpoints` pages from the live server, with one `--check` for all three,
-so the wiki never drifts from what actually ships:
-
-```bash
-python scripts/generate_wiki.py            # write the pages
-python scripts/generate_wiki.py --check    # fail if they are out of date
+```sh
+docker run -d --name hotline-test-redis -p 6379:6379 redis:8
+HOTLINE_TEST_REDIS_HOST=127.0.0.1 pytest
 ```
 
-`.github/workflows/wiki.yml` regenerates and pushes on every change to `kubed/`, `wiki`,
-or the generator on `main`. Pull requests check staleness inside `tests/test_wiki.py`.
+Each test writes under a prefix of its own and deletes only its own keys afterwards. The port is
+`HOTLINE_TEST_REDIS_PORT`, 6379 by default.
 
-Prose that belongs on a *generated* page goes in `wiki/notes/<Page>.notes.md`. The
-`.notes.md` suffix is required because GitHub addresses wiki pages by basename regardless
-of folder; `tests/test_wiki.py` fails on any shadowing.
+## The rules the code keeps
 
-## What CI checks
+[AGENTS.md][agents] has the project's invariants and its layout table. Read it before a change
+that touches the server.
 
-A pull request runs these gates (`pr.yml` collects PR Tasks, Test, Lint, and Package in
-one run; drafts run none of them):
+- Python 3.11 is the floor. A pull request is tested on 3.11 and 3.15, and a merge to `main` and
+  every release on 3.11 through 3.15, so avoid constructs newer than 3.11.
+- [Ruff][] checks the whole checkout, tests included. The rules are `[tool.ruff.lint]` in
+  [`pyproject.toml`][pyproject], and lines are at most 88 columns.
+- `kubed/` is a [PEP 420][pep-420] namespace package with no `__init__.py`, so `kubed.hotline`
+  installs beside `kubed.mcp`, `kubed.mcp_kb` and `kubed.selenium_flow`.
+  [`tests/test_packaging.py`][test-packaging] fails if one appears.
+- A behaviour change updates its page of the [spec][spec] in the same pull request.
 
-| Check | What it is |
+## The wiki
+
+The [wiki][wiki] is a git submodule at `wiki/`. An older clone gets it with
+`git submodule update --init`. Nothing in the build needs it, and without it the wiki tests skip.
+
+Four pages are generated from the running server: Tools, Resources, Configuration and Endpoints.
+[`scripts/generate_wiki.py`][generate-wiki], a wrapper over `kubed.mcp.docs` from
+[kubed-mcp][quick-mcp], writes them or checks them:
+
+```sh
+python scripts/generate_wiki.py            # write the pages
+python scripts/generate_wiki.py --check    # fail if one is out of date
+```
+
+Never edit a generated page by hand. Prose for one goes in `wiki/notes/<Page>.notes.md`, which the
+generator adds to the page's end. The `.notes.md` suffix matters: a GitHub wiki addresses a page by
+its file name whatever its folder, and [`tests/test_wiki.py`][test-wiki] fails on a note that would
+shadow a page. The same test fails when a generated page is stale.
+
+To change a wiki page, commit inside `wiki/` on a branch, then commit the new submodule pointer in
+the repo. [`wiki.yml`][wiki-yml] publishes the wiki from `main` after a merge.
+
+## What a pull request runs
+
+A pull request out of draft runs these checks, collected by [`pr.yml`][pr-yml]:
+
+| Check | What it does |
 |---|---|
-| `PR Tasks` | Auto-assigns the author and checks that `CHANGELOG.md` has a new `[Unreleased]` entry (escape hatch: `no changelog` label) |
-| `Test / Test results` | `pytest` on 3.11 and 3.15, both ends of the supported Python range, and `Lint OpenAPI`; it fails when any of them does, and it is the check `main`'s ruleset requires |
-| `Lint / Ruff` / `Lint / Dependency Audit` / `Lint / Dockerfile Lint` | `ruff check .` over the whole checkout, `pip-audit` over runtime dependencies, and `hadolint` over `Dockerfile` |
-| `Package / Package` | Builds sdist + wheel, runs `twine check --strict`, and verifies clean wheel install + `hotline --help` |
-| `Checks` | Collects failures into `checks-report` and, on `agent` PRs, dispatches the review agent |
-| `CodeQL` / `Workflow Audit` | `quality.yml` — CodeQL (Python + Actions) and `zizmor` |
+| `PR Tasks` | Assigns the author, and checks that `CHANGELOG.md` has a new line under `[Unreleased]`, unless the pull request has the `no changelog` label |
+| `Test / Test results` | `pytest` on Python 3.11 and 3.15 with a Redis beside it, and `Lint OpenAPI` ([Redocly][] over `generated/openapi.yaml`). It fails when any of them fails, and it is the check `main` requires |
+| `Lint / Ruff`, `Lint / Dependency Audit`, `Lint / Dockerfile Lint` | `ruff check .`, [pip-audit][] over the runtime dependencies, and [hadolint][] over the `Dockerfile` |
+| `Package / Package` | Builds the sdist and wheel, runs `twine check --strict`, installs the wheel clean and runs `hotline --help` |
+| `Checks` | Collects failures into `checks-report` and, on a pull request labelled `agent`, starts the review agent |
+| `CodeQL`, `Workflow Audit` | [CodeQL][] over Python and Actions, and [zizmor][] over the workflows ([`quality.yml`][quality-yml]) |
 
-The multi-arch container image (`image.yml`) builds on merges to `main` and releases rather
-than on every PR.
+The multi-arch image ([`image.yml`][image-yml]) builds on merges to `main` and on releases.
 
-When a quality gate needs a deliberate exception, record the rule and its reason in
-`.github/zizmor.yml` or `.hadolint.yaml` — never a bare ignore.
+When a check needs an exception, put the rule and the reason in [`.github/zizmor.yml`][zizmor-yml]
+or [`.hadolint.yaml`][hadolint-yaml], never a bare ignore.
 
 ## The changelog
 
-`CHANGELOG.md` **is the release notes**: `publish.yml` hands `[Unreleased]` to
-`duplocloud/version-bump`, which stamps a version heading on it and publishes it to the
-GitHub Release.
+[`CHANGELOG.md`][changelog] is the release notes: at a release, [`publish.yml`][publish-yml] stamps
+a version heading on `[Unreleased]` and publishes it to the GitHub Release.
 
-- **One short line per entry**, written for a user — what they can now do.
-- **Only `Added` / `Changed` / `Fixed` / `Removed`**, in that order.
-- **Internal work** (CI, refactors, tests, docs) takes the **`no changelog`** label and
-  adds no line.
-- **Only ever edit `[Unreleased]`** — published sections are immutable, and versions come
-  from git tags via `setuptools_scm`.
+- One short line per entry, written for a user: what they can now do.
+- Only `Added`, `Changed`, `Fixed` and `Removed`, in that order.
+- Internal work (CI, refactors, tests, docs) takes the `no changelog` label and adds no line.
+- Edit only `[Unreleased]`. Published sections never change, and versions come from git tags
+  through [setuptools-scm][].
 
 ## Before you push
 
-Read `AGENTS.md` for project invariants, and make sure `ruff check .`, `pytest`, and
-`python scripts/generate_wiki.py --check` all pass.
+`ruff check .`, `pytest` and `python scripts/generate_wiki.py --check` all pass.
+
+[agents]: https://github.com/kubed-io/hotline/blob/main/AGENTS.md
+[changelog]: https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md
+[CodeQL]: https://codeql.github.com/
+[Docker]: https://docs.docker.com/get-started/
+[generate-wiki]: https://github.com/kubed-io/hotline/blob/main/scripts/generate_wiki.py
+[hadolint]: https://github.com/hadolint/hadolint
+[hadolint-yaml]: https://github.com/kubed-io/hotline/blob/main/.hadolint.yaml
+[image-yml]: https://github.com/kubed-io/hotline/blob/main/.github/workflows/image.yml
+[pep-420]: https://peps.python.org/pep-0420/
+[pip-audit]: https://github.com/pypa/pip-audit
+[pr-yml]: https://github.com/kubed-io/hotline/blob/main/.github/workflows/pr.yml
+[publish-yml]: https://github.com/kubed-io/hotline/blob/main/.github/workflows/publish.yml
+[pyproject]: https://github.com/kubed-io/hotline/blob/main/pyproject.toml
+[quality-yml]: https://github.com/kubed-io/hotline/blob/main/.github/workflows/quality.yml
+[quick-mcp]: https://github.com/kubed-io/quick-mcp
+[Redis]: https://redis.io/
+[Redocly]: https://redocly.com/docs/cli/
+[Ruff]: https://docs.astral.sh/ruff/
+[setuptools-scm]: https://setuptools-scm.readthedocs.io/
+[spec]: https://github.com/kubed-io/hotline/wiki/Specification
+[test-packaging]: https://github.com/kubed-io/hotline/blob/main/tests/test_packaging.py
+[test-wiki]: https://github.com/kubed-io/hotline/blob/main/tests/test_wiki.py
+[wiki]: https://github.com/kubed-io/hotline/wiki
+[wiki-yml]: https://github.com/kubed-io/hotline/blob/main/.github/workflows/wiki.yml
+[zizmor]: https://docs.zizmor.sh/
+[zizmor-yml]: https://github.com/kubed-io/hotline/blob/main/.github/zizmor.yml
