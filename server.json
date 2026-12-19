@@ -8,12 +8,12 @@
     "url": "https://github.com/kubed-io/hotline",
     "source": "github"
   },
-  "version": "0.7.2",
+  "version": "0.7.3",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "kubed-hotline",
-      "version": "0.7.2",
+      "version": "0.7.3",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -39,7 +39,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "docker.io/kubed/hotline:v0.7.2",
+      "identifier": "docker.io/kubed/hotline:v0.7.3",
       "transport": {
         "type": "stdio"
       },
