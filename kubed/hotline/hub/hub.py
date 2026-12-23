@@ -69,6 +69,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
+from . import cleanup
 from .directory import Directory
 from .inputs import InputTimers
 from .mail import Mail
@@ -102,6 +103,10 @@ SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 NOT_POSTED = "the mail couldn't be posted; send again"
 NO_INPUT_ANSWER = "no answer to its input in time; send again"
+
+# What a cleanup's warning says was left undone.
+UNFREED = "its claimed conversation wasn't freed"
+UNNOTED = "what its call returned wasn't noted"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -529,7 +534,7 @@ class Hub:
                 notice=notice,
             )
         except BaseException:
-            with anyio.CancelScope(shield=True):
+            with cleanup.shielded("an unused expiry wasn't cleaned up", new):
                 # A cleanup that fails must not replace what is propagating (a
                 # cancellation, above all): log it and let the original go on.
                 try:
@@ -823,7 +828,7 @@ class Hub:
                         if retries > CREATE_RETRIES:
                             raise
         except anyio.get_cancelled_exc_class():
-            with anyio.CancelScope(shield=True):
+            with cleanup.shielded(UNFREED, record.task_id):
                 await self._unclaimed(record)
             raise
         # Another sender moved the conversation on since it was read: refuse as a
@@ -855,7 +860,7 @@ class Hub:
             _log_failure(
                 logging.WARNING,
                 record.task_id,
-                "its claimed conversation wasn't freed",
+                UNFREED,
                 exc,
             )
 
@@ -1038,8 +1043,7 @@ class Hub:
                 return await self._send_and_store(record, number, runner, progress)
             return await self._send_listening(record, number, runner, progress, cancels)
         except anyio.get_cancelled_exc_class():
-            with anyio.CancelScope(shield=True):
-                await self._cancelled(record, runner)
+            await self._cancelled(record, runner)
             raise
 
     async def _send_listening(
@@ -1086,8 +1090,7 @@ class Hub:
         if applied is not None:
             return applied
         # The hub's cancel: the same cleanup as MCP-17's, without the re-raise.
-        with anyio.CancelScope(shield=True):
-            return await self._cancelled(record, runner)
+        return await self._cancelled(record, runner)
 
     async def _send_and_store(
         self,
@@ -1184,8 +1187,9 @@ class Hub:
         # The context first: until the result is applied the task is working, so
         # no new task can start on the context and copy its previous cursor.
         # Shielded: the backend answered, so its conversation moved, and a cancel
-        # landing now still writes the cursor (or forgets the context).
-        with anyio.CancelScope(shield=True):
+        # landing now still writes the cursor (or forgets the context). Out of time,
+        # it raises: going on would apply the result over a stale cursor.
+        with anyio.fail_after(cleanup.CLEANUP_TIMEOUT, shield=True):
             if result.forget_context:
                 await self._records.forget_context(
                     record.tenant,
@@ -1303,10 +1307,11 @@ class Hub:
         }
 
     async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
-        """A cancelled turn's cleanup: the task ended with its reason (``_ended``)
-        unless it is terminal, the runner's claim released, then the backend told,
-        best effort. A cancel that wrote first keeps its own text. Returns the task
-        as stored, or ``record`` when it couldn't be written."""
+        """A cancelled turn's cleanup, shielded: the task ended with its reason
+        (``_ended``) unless it is terminal, the runner's claim released, then the
+        backend told, best effort. A cancel that wrote first keeps its own text.
+        Returns the task as stored, or ``record`` when it couldn't be written, in
+        time or at all."""
 
         def stop(old: TaskRecord) -> TaskRecord | None:
             update: dict = {}
@@ -1319,23 +1324,19 @@ class Hub:
         task_id = record.task_id
         secrets: list[str] = []
         stored: TaskRecord | None = None
-        try:
-            stored = await self._records.update(
-                record.tenant,
-                task_id,
-                stop,
-            )
-            line = await self._line(record.agent)
-            secrets = _secrets_of(line)
-            await line.cancel(stored or record)
-        except Exception as exc:  # noqa: BLE001 - cleanup is best effort (STA-13)
-            _log_failure(
-                logging.WARNING,
-                task_id,
-                "a cancelled turn's cleanup failed",
-                exc,
-                secrets,
-            )
+        what = "a cancelled turn's cleanup failed"
+        with cleanup.shielded(what, task_id):
+            try:
+                stored = await self._records.update(
+                    record.tenant,
+                    task_id,
+                    stop,
+                )
+                line = await self._line(record.agent)
+                secrets = _secrets_of(line)
+                await line.cancel(stored or record)
+            except Exception as exc:  # noqa: BLE001 - cleanup is best effort (STA-13)
+                _log_failure(logging.WARNING, task_id, what, exc, secrets)
         return stored or record
 
     async def _cancel_backend(self, record: TaskRecord, what: str) -> None:
@@ -1419,14 +1420,9 @@ class Hub:
                     await self._unqueued(tenant, task_id, message_id)
                     raise
         except anyio.get_cancelled_exc_class():
-            with anyio.CancelScope(shield=True):
-                await self._end_unrun(
-                    tenant,
-                    task_id,
-                    message_id,
-                    self._ended(),
-                    "a hung-up send's task wasn't ended",
-                )
+            what = "a hung-up send's task wasn't ended"
+            with cleanup.shielded(what, task_id):
+                await self._end_unrun(tenant, task_id, message_id, self._ended(), what)
             raise
         given: TaskRecord | None = None
         try:
@@ -1434,7 +1430,7 @@ class Hub:
             return given
         finally:
             if a.record.notice is not None:
-                with anyio.CancelScope(shield=True):
+                with cleanup.shielded(UNNOTED, a.record.task_id):
                     await self.returned(tenant, caller, a.record.task_id, given)
 
     async def returned(
@@ -1762,36 +1758,59 @@ class Hub:
     async def stop(self) -> None:
         """Fails every turn this replica can't finish before it stops (STA-14).
 
-        Each task still working under the runner here is failed, and its backend
-        told, best effort; nothing is raised. Queued turns stay on Docket. The drain
-        then waits for the running turns, never cancelling them (Docket's worker
+        Each task still working under the runner here is failed, then their backends
+        told, best effort; nothing is raised. Both together take at most
+        ``CLEANUP_TIMEOUT``, however many turns run. Queued turns stay on Docket. The
+        drain then waits for the running turns, never cancelling them (Docket's worker
         gathers its active work): each ends when its backend answers, and finds its
         task terminal, so its result is never applied. A turn claimed after this loop
         (claims are never refused) and then cancelled is failed the same way by its
         cleanup, which reads ``_stopping``.
         """
         self._stopping = True
-        for (tenant, task_id), runner in list(self._running.items()):
-            failed = False
-
-            def fail(old: TaskRecord, runner: str = runner) -> TaskRecord | None:
-                nonlocal failed
-                failed = _holds(old, runner)
-                if not failed:
-                    return None
-                return old.model_copy(
-                    update={
-                        "state": TaskState.FAILED,
-                        "status_message": SERVER_STOPPED,
-                        "pending_inputs": [],
-                        "runner_key": None,
-                    }
-                )
-
-            try:
-                record = await self._records.update(tenant, task_id, fail)
-            except Exception as exc:  # noqa: BLE001 - stop never raises (STA-14)
-                _log_failure(logging.WARNING, task_id, "it wasn't failed at stop", exc)
-                continue
-            if record is not None and failed:
+        running = list(self._running.items())
+        unwritten = len(running)
+        failed: list[TaskRecord] = []
+        with anyio.move_on_after(cleanup.CLEANUP_TIMEOUT) as scope:
+            # Every write before any backend: slow backends must not use up the time
+            # the writes need.
+            for (tenant, task_id), runner in running:
+                try:
+                    record = await self._fail_running(tenant, task_id, runner)
+                except Exception as exc:  # noqa: BLE001 - stop never raises (STA-14)
+                    what = "it wasn't failed at stop"
+                    _log_failure(logging.WARNING, task_id, what, exc)
+                    continue
+                unwritten -= 1
+                if record is not None:
+                    failed.append(record)
+            for record in failed:
                 await self._cancel_backend(record, "its backend's cancel failed")
+        if scope.cancelled_caught:
+            log.warning(
+                "the stop ran out of time; running tasks not failed: %d", unwritten
+            )
+
+    async def _fail_running(
+        self, tenant: str, task_id: str, runner: str
+    ) -> TaskRecord | None:
+        """Fails the task with STA-14's reason while ``runner`` holds it. Returns it as
+        written, or None when nothing was."""
+        wrote = False
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _holds(old, runner)
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.FAILED,
+                    "status_message": SERVER_STOPPED,
+                    "pending_inputs": [],
+                    "runner_key": None,
+                }
+            )
+
+        record = await self._records.update(tenant, task_id, fail)
+        return record if wrote else None

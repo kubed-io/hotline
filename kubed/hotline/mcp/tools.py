@@ -58,7 +58,8 @@ from ..domain import (
     new_id,
 )
 from ..hub import Hub
-from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
+from ..hub.cleanup import shielded
+from ..hub.hub import MCP_RUNNER, UNNOTED, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
@@ -197,7 +198,7 @@ async def deliver(
         )
     finally:
         if returned.task_id is not None:
-            with anyio.CancelScope(shield=True):
+            with shielded(UNNOTED, returned.task_id):
                 await hub.returned(
                     caller.tenant, caller.agent, returned.task_id, returned.record
                 )
@@ -297,14 +298,13 @@ async def _deliver(
                         # An answer's task is the one it names; a new task's is the
                         # carried id. A cancel after the claim is ``run_turn``'s own,
                         # and abandon then finds the task ended.
-                        with anyio.CancelScope(shield=True):
-                            await _abandon(
-                                hub,
-                                caller.tenant,
-                                request.task_id or request_id,
-                                runner,
-                                message_id_for(request_id),
-                            )
+                        await _abandon(
+                            hub,
+                            caller.tenant,
+                            request.task_id or request_id,
+                            runner,
+                            message_id_for(request_id),
+                        )
                         raise
                     if a.mail:
                         # Mail runs no turn, and a worker is never held for an
@@ -314,7 +314,8 @@ async def _deliver(
                         try:
                             settled = await hub.settle(a.record, wait_seconds)
                         except anyio.get_cancelled_exc_class():
-                            with anyio.CancelScope(shield=True):
+                            what = "a cancelled wait's mail wasn't cancelled"
+                            with shielded(what, a.record.task_id):
                                 await hub.withdraw(
                                     a.record.tenant, caller.agent, a.record.task_id
                                 )
@@ -390,10 +391,7 @@ async def _resume(
             raise
         return now
     except anyio.get_cancelled_exc_class():
-        with anyio.CancelScope(shield=True):
-            await _abandon(
-                hub, caller.tenant, task_id, runner, message_id_for(request_id)
-            )
+        await _abandon(hub, caller.tenant, task_id, runner, message_id_for(request_id))
         raise
     return await _run_answer(hub, caller.tenant, task_id, a.turn, runner, request_id)
 
@@ -406,8 +404,7 @@ async def _run_answer(
     try:
         return await hub.run_turn(tenant, task_id, turn, runner=runner)
     except anyio.get_cancelled_exc_class():
-        with anyio.CancelScope(shield=True):
-            await _abandon(hub, tenant, task_id, runner, message_id_for(request_id))
+        await _abandon(hub, tenant, task_id, runner, message_id_for(request_id))
         raise
 
 
@@ -449,17 +446,15 @@ def _answer(record: TaskRecord, via: str) -> TaskView:
 async def _abandon(
     hub: Hub, tenant: str, task_id: str, runner: str, message_id: str
 ) -> None:
-    """``Hub.abandon``, best effort: a failure is logged, redacted, and never
-    replaces the cancellation that called it."""
-    try:
-        await hub.abandon(tenant, task_id, runner, message_id=message_id)
-    except Exception as failed:  # noqa: BLE001 - the cancellation goes on regardless
-        trace = redact("".join(traceback.format_exception(failed)))
-        log.warning(
-            "task %s: a cancelled call's task wasn't abandoned\n%s",
-            task_id,
-            trace.rstrip("\n"),
-        )
+    """``Hub.abandon``, shielded and best effort: a failure is logged, redacted, and
+    never replaces the cancellation that called it."""
+    what = "a cancelled call's task wasn't abandoned"
+    with shielded(what, task_id):
+        try:
+            await hub.abandon(tenant, task_id, runner, message_id=message_id)
+        except Exception as failed:  # noqa: BLE001 - the cancellation goes on regardless
+            trace = redact("".join(traceback.format_exception(failed)))
+            log.warning("task %s: %s\n%s", task_id, what, trace.rstrip("\n"))
 
 
 async def via_of(hub: Hub, caller: Caller, to: str) -> str:

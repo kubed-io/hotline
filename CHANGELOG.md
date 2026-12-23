@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+
 ## [0.7.3] - 2026-12-19
 
 ## [0.7.2] - 2026-12-17

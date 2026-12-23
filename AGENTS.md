@@ -32,6 +32,7 @@ is the overview.
 | `kubed/hotline/hub/members.py`, `hub/member_records.py` | `Members` (join, register, heartbeat, leave, roster) and the member records and claims it keeps |
 | `kubed/hotline/http/members.py` | The `/members` routes |
 | `kubed/hotline/mcp/membership.py` | `join` and `leave` (MBR-24, MBR-25), `MembershipView` and `MEMBER_TOOLS`; they translate to `Members`, and `McpComponent.register` calls its `register` |
+| `kubed/hotline/hub/cleanup.py` | `shielded`, the bound on every shielded cleanup, and `CLEANUP_TIMEOUT` |
 | `kubed/hotline/hub/wakes.py` | `Wakes` (a box's wake: send, claim, redrive, stuck, lapse, webhook) and `WakeTimers`, with the Docket keys `lapse_key`, `stuck_key` and `hook_key` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
@@ -113,6 +114,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A turn runs only as Docket work** (`Turns.enqueue`), or inside path A's own execution, never in a request handler (QUE-10). Path A's runner key is `mcp:<request id>`, path B's `t:<tenant>:turn:<task_id>:<n>` (`work.turn(tenant, task_id, n)`).
 - **A cancel from any replica reaches path B by `docket.cancel(runner_key)`** and path A over the bus topic `t:<tenant>:cancel:task:<id>`.
 - **`run_turn` claims, marks sent, sends, then writes.** It writes the context (`set_cursor` / `forget_context`, shielded) *before* it applies the result, so a send that finds the task finished never copies a stale cursor.
+- **Every shielded wait has a bound** (`CLEANUP_TIMEOUT`, 10 s), because nothing can cancel one: a cleanup goes through `hub/cleanup.py`'s `shielded(what, task_id)`, never a bare `CancelScope(shield=True)`. Its timeout raises nothing: it logs, and skips a `return` inside the block. The cursor write uses `anyio.fail_after(..., shield=True)`, whose `TimeoutError` fails the turn as a store error does, so the result is never applied. `Hub.stop` has one bound over its whole loop, not one per task, and writes every task before it tells any backend.
 - **`run_turn` applies a result only while the task is `working` under its runner**, so a cancel that wrote first wins. It skips an answered turn, and a runner clears its own `runner_key` on every exit through its cleanup; a caller's cancel recovers the rest, such as a store error after the mark.
 - **The hub replaces `pending_inputs`, never merges them.** An answer's write also requires its `input_id` to still be pending.
 - **An ended task keeps no pending inputs:** every write that makes a task terminal sets `pending_inputs: []` (`_ended()`, `Hub.cancel`, `_interrupted`, `stop`, `_end_unrun`).
