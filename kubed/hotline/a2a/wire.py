@@ -206,7 +206,25 @@ class Inputs(Wire):
 
 
 class JsonRpcRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={
+            "examples": [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "role": "ROLE_USER",
+                            "messageId": "m1",
+                            "parts": [{"text": "Hello"}],
+                        }
+                    },
+                }
+            ]
+        },
+    )
 
     jsonrpc: Literal["2.0"]
     method: str

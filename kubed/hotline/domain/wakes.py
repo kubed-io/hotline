@@ -87,7 +87,11 @@ class WakeClaim(BaseModel):
     says it could not start the agent, which marks the wake ``stuck``. ``attempt``
     refuses a claim for a wake that has since been sent again."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={"examples": [{"by": "runner"}]},
+    )
 
     by: StrictStr = Field(min_length=1, max_length=128, description="Who claims it.")
     ref: StrictStr | None = Field(
