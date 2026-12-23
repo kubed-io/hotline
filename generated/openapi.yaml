@@ -1072,6 +1072,9 @@ components:
     AckRequest:
       additionalProperties: false
       description: The message ids to acknowledge, as a take returned them.
+      examples:
+      - ids:
+        - 1734960000000-0
       properties:
         ids:
           items:
@@ -1491,6 +1494,16 @@ components:
       title: JsonRpcError
       type: object
     JsonRpcRequest:
+      examples:
+      - id: 1
+        jsonrpc: '2.0'
+        method: SendMessage
+        params:
+          message:
+            messageId: m1
+            parts:
+            - text: Hello
+            role: ROLE_USER
       properties:
         jsonrpc:
           const: '2.0'
@@ -1598,6 +1611,9 @@ components:
       description: 'A member''s send: a message to ``to``, which answers the mail it holds from
 
         ``to`` when it has some (#15).'
+      examples:
+      - text: Hello
+        to: default/assistant
       properties:
         to:
           description: The address to send to.
@@ -1669,6 +1685,9 @@ components:
         registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
 
         Every refusal''s text is fixed: it quotes nothing the client sent.'
+      examples:
+      - name: alice
+        namespace: default
       properties:
         member_id:
           anyOf:
@@ -1828,6 +1847,8 @@ components:
         says it could not start the agent, which marks the wake ``stuck``. ``attempt``
 
         refuses a claim for a wake that has since been sent again.'
+      examples:
+      - by: runner
       properties:
         by:
           description: Who claims it.

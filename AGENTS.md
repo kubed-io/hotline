@@ -129,6 +129,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`_identify` keeps a member this request already bound when the request carries no member headers:** a read nested in the `read_resource` tool, whose headers the tool call already stripped.
 - **A2A refusals go through `a2a/errors.py`.** `CODES` maps a `HotlineError` to its JSON-RPC code, `refusals(taken)` renders a refusal with `text_for(WORDS)`, and it gives a store failure #35's fixed texts: "try again" before a task exists, "poll GetTask with id …" after. No JSON-RPC text quotes a header, the version, an unknown method's name, or a params value other than a task or context id, which a refusal names as on MCP. An agent or a method a text names is one the server knows: the configured agent the URL matched, or a method in `UNSUPPORTED`.
 - **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
+- **A request body model with a required field carries an example that validates**, in its
+  `json_schema_extra`: kubed-mcp's Endpoints page sends it in the `curl` line, and leaves
+  `--json` out when a required field has no value. `tests/test_routes.py` holds it.
 - **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
 - **A hub text that names an argument or a tool is a template:** `HotlineError.worded(template, **values)` with `Words`' placeholders, never an f-string. `str()` is MCP's words, and each door renders its own (`a2a.errors.WORDS`). A client's id is a value, never part of the template.
 - **A message to a terminal task is `TaskTerminal`** (-32004 on A2A). A `submitted` or `working` task stays `TaskNotAcceptingInput` (-32602).
