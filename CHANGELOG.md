@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+### Changed
+
+- Requires `kubed-mcp` 0.16.
 
 ## [0.7.3] - 2026-12-19
 
