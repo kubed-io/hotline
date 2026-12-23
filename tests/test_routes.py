@@ -12,7 +12,10 @@ import pytest
 from starlette.requests import Request
 
 from kubed.hotline.a2a.routes import base_url
+from kubed.hotline.a2a.wire import JsonRpcRequest
 from kubed.hotline.config import A2ASettings
+from kubed.hotline.domain.members import AckRequest, MemberSend, Registration
+from kubed.hotline.domain.wakes import WakeClaim
 from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -137,6 +140,26 @@ async def test_a_body_a_route_reads_empty_is_optional_in_the_document(http) -> N
         "POST /members/{member_key}/heartbeat",
         "POST /members/{member_key}/inbox/take",
     }
+
+
+async def test_a_body_with_a_required_field_has_an_example_that_loads(http) -> None:
+    """The Endpoints page's curl line sends it; without one the line has no body."""
+    doc = (await http.get("/openapi.json")).json()
+    bodies = {
+        ref(op["requestBody"]["content"]["application/json"]["schema"])
+        for item in doc["paths"].values()
+        for method, op in item.items()
+        if method in HTTP_METHODS and "requestBody" in op
+    }
+    schemas = doc["components"]["schemas"]
+    models = (JsonRpcRequest, Registration, AckRequest, MemberSend, WakeClaim)
+    needed = {name for name in bodies if schemas[name].get("required")}
+    assert needed == {m.__name__ for m in models}
+    for model in models:
+        examples = schemas[model.__name__].get("examples")
+        assert examples, model.__name__
+        for example in examples:
+            model.model_validate(example)
 
 
 def test_missing_4xx_reads_only_operations() -> None:

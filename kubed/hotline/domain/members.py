@@ -137,7 +137,11 @@ class Registration(BaseModel):
     registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
     Every refusal's text is fixed: it quotes nothing the client sent."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={"examples": [{"namespace": "default", "name": "alice"}]},
+    )
 
     member_id: str | None = None
     harness: str | None = Field(None, pattern=HARNESS)
@@ -291,7 +295,11 @@ class Taken(BaseModel):
 class AckRequest(BaseModel):
     """The message ids to acknowledge, as a take returned them."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={"examples": [{"ids": ["1734960000000-0"]}]},
+    )
 
     ids: list[StrictStr] = Field(max_length=1000)
 
@@ -311,7 +319,11 @@ class MemberSend(BaseModel):
     """A member's send: a message to ``to``, which answers the mail it holds from
     ``to`` when it has some (#15)."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={"examples": [{"to": "default/assistant", "text": "Hello"}]},
+    )
 
     to: StrictStr = Field(min_length=1, description="The address to send to.")
     text: StrictStr = Field(description="The message; not blank.")
