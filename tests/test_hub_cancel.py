@@ -6,16 +6,20 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Any
 
 import anyio
 import pytest
+from kubed.mcp import ToolError
 from kubed.mcp.bus import Bus
+from kubed.mcp.protocol import types
 
 from kubed.hotline.backends import BackendRegistry, TurnResult
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
+    Registration,
     SendRequest,
     TaskNotCancelable,
     TaskNotFound,
@@ -29,11 +33,14 @@ from kubed.hotline.hub import (
     Hub,
     InputTimers,
     Mail,
+    Members,
     TaskRecords,
     Turns,
     Wakes,
+    cleanup,
     turn_key,
 )
+from kubed.hotline.hub.records import cancel_topic
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import completed, pending, until, wire
@@ -1564,3 +1571,519 @@ async def test_an_answer_turn_running_at_stop_keeps_no_pending_inputs(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, ENDS)
     await ended_without_inputs(records, record.task_id, TaskState.FAILED)
+
+
+# A store that never answers: every shielded wait on it is bounded (#81).
+
+BOUND = 0.05
+
+UNFREED = "its claimed conversation wasn't freed (timed out)"
+UNENDED = "a hung-up send's task wasn't ended (timed out)"
+UNARMED = "an unused expiry wasn't cleaned up (timed out)"
+UNCLEANED = "a cancelled turn's cleanup failed (timed out)"
+UNNOTED = "what its call returned wasn't noted (timed out)"
+UNABANDONED = "a cancelled call's task wasn't abandoned (timed out)"
+UNWITHDRAWN = "a cancelled wait's mail wasn't cancelled (timed out)"
+
+
+class Unreachable:
+    """A store whose calls never return while ``down``, as a blackholed Redis's don't.
+    A wait nothing bounds would hang the run, so after ``ENDS`` the calls fail
+    instead, and ``gave_up`` says so."""
+
+    def __init__(self) -> None:
+        self.down = False
+        self.gave_up = asyncio.Event()
+
+    async def hang(self) -> None:
+        await self.gave_up.wait()
+        raise ConnectionError("redis://user:hunter2@store.example.com is down")
+
+
+@pytest.fixture
+async def unreachable(store, monkeypatch: pytest.MonkeyPatch):
+    """``store``'s ``Unreachable``, up until a test sets ``down``; the bound is
+    ``BOUND``."""
+    monkeypatch.setattr(cleanup, "CLEANUP_TIMEOUT", BOUND)
+    state, real = Unreachable(), store._conn
+
+    async def conn() -> Any:
+        if state.down:
+            await state.hang()
+        return await real()
+
+    monkeypatch.setattr(store, "_conn", conn)
+    timer = asyncio.get_running_loop().call_later(ENDS - 2, state.gave_up.set)
+    yield state
+    timer.cancel()
+    assert not state.gave_up.is_set(), "a wait on the store had no bound"
+
+
+def hang_here(
+    monkeypatch: pytest.MonkeyPatch, target: Any, name: str, unreachable: Unreachable
+) -> asyncio.Event:
+    """Where the caller hangs up: in ``target.name``, which sets the event this
+    returns and never answers. The store is unreachable from then on."""
+    reached = asyncio.Event()
+
+    async def call(*args: Any, **kwargs: Any) -> Any:
+        unreachable.down = True
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(target, name, call)
+    return reached
+
+
+def down_from(
+    monkeypatch: pytest.MonkeyPatch, target: Any, name: str, unreachable: Unreachable
+) -> asyncio.Event:
+    """The store is unreachable from the call of ``target.name`` on, that call
+    included. Returns an event set as the call starts."""
+    reached, real = asyncio.Event(), getattr(target, name)
+
+    async def call(*args: Any, **kwargs: Any) -> Any:
+        unreachable.down = True
+        reached.set()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, call)
+    return reached
+
+
+def cleanups(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What each cleanup's warning said, in order. Each names a task, and none quotes
+    the store's error."""
+    assert "hunter2" not in caplog.text
+    said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert all(text.startswith("task tsk_") for text in said), said
+    return [text.partition(": ")[2] for text in said]
+
+
+@pytest.mark.parametrize(
+    ("path", "warned"), [("a", [UNFREED, UNABANDONED]), ("b", [UNFREED, UNENDED])]
+)
+async def test_a_send_cancelled_on_its_claim_ends_with_the_store_down(
+    hub, records, monkeypatch, caplog, unreachable, path: str, warned: list[str]
+) -> None:
+    reached = hang_here(monkeypatch, records, "claim_context", unreachable)
+    await hang_up_level(sending(hub, path, message="hi"), reached)
+    assert cleanups(caplog) == warned
+
+
+async def test_a_mail_cancelled_on_its_claim_ends_with_the_store_down(
+    app, hub, records, monkeypatch, caplog, unreachable
+) -> None:
+    service = await app.resolve(Members)
+    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    reached = hang_here(monkeypatch, records, "claim_context", unreachable)
+    request = SendRequest(to="ops/x", message="hi")
+    await hang_up_level(
+        lambda: hub.send(DEFAULT_TENANT, "default/alice", request, wait=0), reached
+    )
+    assert cleanups(caplog) == [UNFREED, UNARMED, UNENDED]
+
+
+async def test_a_send_cancelled_before_its_queue_ends_with_the_store_down(
+    hub, monkeypatch, caplog, unreachable
+) -> None:
+    reached = hang_here(monkeypatch, hub, "start", unreachable)
+    await hang_up_level(sending(hub, "b", message="hi"), reached)
+    assert cleanups(caplog) == [UNENDED]
+
+
+@pytest.mark.parametrize("how", ["scope", "task"])
+async def test_a_working_turn_cancelled_ends_with_the_store_down(
+    hub, scripted, monkeypatch, caplog, unreachable, how: str
+) -> None:
+    """``task`` is Docket's own cancel, a bare ``Task.cancel()``: the deadline is told
+    apart from it, so it is logged, and the cancellation goes on."""
+    record = await new_task(hub)
+    reached = hang_here(monkeypatch, scripted, "send", unreachable)
+
+    def turn() -> Awaitable[TaskRecord]:
+        key = turn_key(DEFAULT_TENANT, record.task_id, 1)
+        return hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=key)
+
+    if how == "scope":
+        await hang_up_level(turn, reached)
+    else:
+        await hang_up(asyncio.ensure_future(turn()), reached)
+    assert cleanups(caplog) == [UNCLEANED]
+    assert hub._running == {}
+
+
+async def test_a_path_a_turn_cancelled_ends_with_the_store_down(
+    hub, scripted, monkeypatch, caplog, unreachable
+) -> None:
+    reached = hang_here(monkeypatch, scripted, "send", unreachable)
+    await hang_up_level(sending(hub, "a", message="hi"), reached)
+    assert cleanups(caplog) == [UNCLEANED, UNABANDONED, UNNOTED]
+
+
+async def test_the_hubs_cancel_returns_the_turns_record_with_the_store_down(
+    hub, records, scripted, bus_of, monkeypatch, caplog, unreachable
+) -> None:
+    """The cleanup returns a value, and its deadline must not lose it: the record it
+    was given, since the ended one couldn't be written."""
+    record = await new_task(hub)
+    runner = path_a(record.task_id)
+    reached = hang_here(monkeypatch, scripted, "send", unreachable)
+    turn = asyncio.ensure_future(
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=runner)
+    )
+    await asyncio.wait_for(reached.wait(), ENDS)
+    await bus_of.publish(cancel_topic(DEFAULT_TENANT, record.task_id), runner)
+    given = await asyncio.wait_for(turn, ENDS)
+    assert (given.task_id, given.state) == (record.task_id, TaskState.WORKING)
+    assert cleanups(caplog) == [UNCLEANED]
+
+
+async def test_a_cancelled_turns_ended_record_outlives_a_hung_backend(
+    hub, hub2, records, scripted, monkeypatch, caplog, unreachable
+) -> None:
+    """The store answers and the backend's cancel doesn't: the task was written, so
+    the cleanup's deadline still returns it as stored."""
+    scripted.gate = asyncio.Event()
+    record = await new_task(hub)
+
+    async def never(*args: Any) -> None:
+        await unreachable.hang()
+
+    monkeypatch.setattr(scripted, "cancel", never)
+    turn = asyncio.ensure_future(
+        hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=path_a(record.task_id))
+    )
+    await until(lambda: scripted.sent)
+    await hub2.cancel(DEFAULT_TENANT, "default/alice", record.task_id)
+    given = await asyncio.wait_for(turn, ENDS)
+    assert (given.state, given.runner_key) == (TaskState.CANCELLED, None)
+    assert given == await records.get(DEFAULT_TENANT, record.task_id)
+    assert cleanups(caplog) == [UNCLEANED]
+
+
+async def member(app) -> None:
+    """alice, joined: a task she sends is noted when its call returns (MAIL-22)."""
+    service = await app.resolve(Members)
+    await service.register(
+        DEFAULT_TENANT, Registration(namespace="default", name="alice")
+    )
+
+
+def member_send(hub: Hub) -> Callable[[], Awaitable[TaskRecord]]:
+    request = SendRequest(to="assistant", message="hi")
+    return lambda: hub.send(
+        DEFAULT_TENANT, "default/alice", request, wait=0, bound=True
+    )
+
+
+async def test_a_members_send_cancelled_in_its_wait_ends_with_the_store_down(
+    app, hub, monkeypatch, caplog, unreachable
+) -> None:
+    await member(app)
+    reached = hang_here(monkeypatch, hub, "settle", unreachable)
+    await hang_up_level(member_send(hub), reached)
+    assert cleanups(caplog) == [UNNOTED]
+
+
+async def test_a_members_send_returns_its_task_with_the_store_down(
+    app, hub, monkeypatch, caplog, unreachable
+) -> None:
+    """Nothing is cancelled: the note of what the call returned runs out of time, and
+    the call still returns it."""
+    await member(app)
+    down_from(monkeypatch, hub, "returned", unreachable)
+    given = await asyncio.wait_for(member_send(hub)(), ENDS)
+    assert given.state == TaskState.SUBMITTED
+    assert cleanups(caplog) == [UNNOTED]
+
+
+async def test_a_path_a_result_is_returned_with_the_store_down(
+    hub, scripted, monkeypatch, caplog, unreachable
+) -> None:
+    scripted.results = [completed()]
+    down_from(monkeypatch, hub, "returned", unreachable)
+    view = await asyncio.wait_for(path_a_send(hub, message="hi"), ENDS)
+    assert view.state == TaskState.COMPLETED
+    assert cleanups(caplog) == [UNNOTED]
+
+
+async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
+    app, hub, monkeypatch, caplog, unreachable
+) -> None:
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    service = await app.resolve(Members)
+    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    reached = hang_here(monkeypatch, hub, "settle", unreachable)
+    await hang_up_level(
+        lambda: deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Background(),  # type: ignore[arg-type]
+            SendRequest(to="ops/x", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        ),
+        reached,
+    )
+    assert cleanups(caplog) == [UNWITHDRAWN, UNNOTED]
+
+
+@pytest.mark.parametrize("at", ["accept", "run_turn"])
+async def test_a_resumed_leg_cancelled_ends_with_the_store_down(
+    hub, scripted, monkeypatch, caplog, unreachable, at: str
+) -> None:
+    """The leg ``tasks/update`` re-ran, cancelled as its answer is accepted, or before
+    its turn's claim."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp import inputs as forms
+    from kubed.hotline.mcp.tools import deliver
+
+    asked = await asking_task(hub, scripted)
+
+    class Resumed(Background):
+        request_state = forms.ask(asked).request_state
+        input_responses = {  # noqa: RUF012 - read only
+            forms.INPUTS: types.ElicitResult(action="accept", content={"in_1": True})
+        }
+
+    reached = hang_here(monkeypatch, hub, at, unreachable)
+    await hang_up_level(
+        lambda: deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Resumed(),  # type: ignore[arg-type]
+            SendRequest(to="assistant", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        ),
+        reached,
+    )
+    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+
+
+# The cursor write: its timeout is a store error, so no result is applied over the
+# cursor it left behind.
+
+CURSORS = {
+    "set_cursor": completed(cursor="r2"),
+    "forget_context": completed(forget_context=True),
+}
+
+
+async def unapplied(records: TaskRecords, task_id: str, runner: str) -> None:
+    """The task is as the send left it: working under its runner, with no result."""
+    stored = await records.get(DEFAULT_TENANT, task_id)
+    assert stored is not None
+    assert (stored.state, stored.runner_key) == (TaskState.WORKING, runner)
+    assert [m.role for m in stored.messages] == ["user"]
+
+
+@pytest.mark.parametrize("write", CURSORS)
+async def test_a_cursor_write_out_of_time_fails_the_turns_work(
+    hub, records, scripted, monkeypatch, unreachable, write: str
+) -> None:
+    """The result is never applied, and the redelivery fails the task without sending
+    again (STA-11)."""
+    scripted.results = [CURSORS[write]]
+    record = await new_task(hub)
+    key = turn_key(DEFAULT_TENANT, record.task_id, 1)
+    down_from(monkeypatch, records, write, unreachable)
+
+    def turn() -> Awaitable[TaskRecord]:
+        return hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=key)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.ensure_future(turn()), ENDS)
+    unreachable.down = False
+    await unapplied(records, record.task_id, key)
+    again = await turn()
+    assert (again.state, again.status_message) == (
+        TaskState.FAILED,
+        "interrupted by a restart; send again",
+    )
+    assert scripted.sent == ["hello"]
+
+
+async def test_a_path_a_cursor_write_out_of_time_names_the_task_to_read(
+    hub, records, scripted, monkeypatch, unreachable
+) -> None:
+    scripted.results = [completed(cursor="r2")]
+    down_from(monkeypatch, records, "set_cursor", unreachable)
+    with pytest.raises(ToolError) as refused:
+        await asyncio.wait_for(path_a_send(hub, message="hi"), ENDS)
+    unreachable.down = False
+    stored = await only(hub)
+    assert "TimeoutError" in str(refused.value)
+    assert f"a2a://tasks/{stored.task_id}" in str(refused.value)
+    assert stored.state == TaskState.WORKING
+
+
+async def test_a_path_a_call_hung_up_in_its_cursor_write_ends_cancelled(
+    hub, records, scripted, monkeypatch, caplog, unreachable
+) -> None:
+    """The write's ``TimeoutError`` takes the cancellation's place, so the turn's own
+    cleanup is skipped, as for any store error there. The next await raises the
+    cancellation again, and the task, already sent, is not abandoned."""
+    scripted.results = [completed(cursor="r2")]
+    reached = down_from(monkeypatch, records, "set_cursor", unreachable)
+    await hang_up_level(sending(hub, "a", message="hi"), reached)
+    unreachable.down = False
+    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+    stored = await only(hub)
+    assert stored.runner_key is not None
+    await unapplied(records, stored.task_id, stored.runner_key)
+
+
+@pytest.mark.parametrize("how", ["execution", "bus"])
+async def test_a_turn_cancelled_in_its_cursor_write_ends_with_the_store_error(
+    hub, records, scripted, bus_of, monkeypatch, caplog, unreachable, how: str
+) -> None:
+    """The same with nothing awaited after the write: the turn ends with the
+    ``TimeoutError``, and a caller's cancel recovers the task."""
+    scripted.results = [completed(cursor="r2")]
+    record = await new_task(hub)
+    key = turn_key(DEFAULT_TENANT, record.task_id, 1)
+    runner = key if how == "execution" else path_a(record.task_id)
+    reached = down_from(monkeypatch, records, "set_cursor", unreachable)
+
+    async def cancel(scope: anyio.CancelScope) -> None:
+        await reached.wait()
+        if how == "execution":
+            scope.cancel()
+        else:
+            topic = cancel_topic(DEFAULT_TENANT, record.task_id)
+            await bus_of.publish(topic, runner)
+
+    with anyio.CancelScope() as scope:
+        canceller = asyncio.ensure_future(cancel(scope))
+        with pytest.raises(TimeoutError):
+            await hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=runner)
+    await canceller
+    unreachable.down = False
+    assert cleanups(caplog) == []
+    await unapplied(records, record.task_id, runner)
+    assert hub._running == {}
+    cancelled = await hub.cancel(DEFAULT_TENANT, "default/alice", record.task_id)
+    assert cancelled.state == TaskState.CANCELLED
+
+
+# ``stop`` with the store or a backend down: one bound over all of it (STA-14).
+
+
+async def running(hub: Hub, scripted: Any, count: int) -> dict[str, asyncio.Future]:
+    """``count`` turns waiting on their backend, by task id."""
+    scripted.gate = asyncio.Event()
+    turns = {}
+    for _ in range(count):
+        record = await new_task(hub)
+        key = turn_key(DEFAULT_TENANT, record.task_id, 1)
+        turns[record.task_id] = asyncio.ensure_future(
+            hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=key)
+        )
+    await until(lambda: len(scripted.sent) == count)
+    return turns
+
+
+async def drained(turns: dict[str, asyncio.Future]) -> None:
+    for turn in turns.values():
+        turn.cancel()
+    await asyncio.wait(turns.values(), timeout=ENDS)
+
+
+def said_at_stop(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("written", [0, 2])
+async def test_stop_gives_up_its_writes_after_one_bound(
+    hub, records, scripted, monkeypatch, caplog, unreachable, written: int
+) -> None:
+    """The store goes away after ``written`` of five writes: ``stop`` returns after one
+    bound, not one a task, and says how many tasks it didn't fail."""
+    turns = await running(hub, scripted, 5)
+    bound = 0.3  # wide enough to tell one from five
+    monkeypatch.setattr(cleanup, "CLEANUP_TIMEOUT", bound)
+    real, wrote = records.update, []
+
+    async def update(*args: Any) -> Any:
+        unreachable.down = len(wrote) == written
+        stored = await real(*args)
+        wrote.append(stored)
+        return stored
+
+    monkeypatch.setattr(records, "update", update)
+    began = monotonic()
+    await hub.stop()
+    assert bound * 0.9 <= monotonic() - began < bound * 4
+    assert said_at_stop(caplog) == [
+        f"the stop ran out of time; running tasks not failed: {5 - written}"
+    ]
+    unreachable.down = False
+    monkeypatch.setattr(records, "update", real)
+    states = [(await records.get(DEFAULT_TENANT, task_id)).state for task_id in turns]
+    assert states == [TaskState.FAILED] * written + [TaskState.WORKING] * (5 - written)
+    await drained(turns)
+
+
+async def test_stop_fails_every_task_before_it_waits_on_a_backend(
+    hub, records, scripted, monkeypatch, caplog, unreachable
+) -> None:
+    """A backend that never answers its cancel uses up the bound, and no task's write
+    is lost to it."""
+    turns = await running(hub, scripted, 3)
+
+    async def never(*args: Any) -> None:
+        await unreachable.hang()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(scripted, "cancel", never)
+        await hub.stop()
+    assert said_at_stop(caplog) == [
+        "the stop ran out of time; running tasks not failed: 0"
+    ]
+    for task_id in turns:
+        stored = await records.get(DEFAULT_TENANT, task_id)
+        assert stored is not None and stored.state == TaskState.FAILED
+    await drained(turns)
+
+
+# The bound itself.
+
+
+async def test_a_cleanup_in_time_is_shielded_and_logs_nothing(caplog) -> None:
+    done = []
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        with cleanup.shielded("it wasn't done", "tsk_1"):
+            await asyncio.sleep(0.01)
+            done.append(True)
+        await asyncio.sleep(0)
+        done.append("the cancellation was hidden")
+    assert done == [True]
+    assert scope.cancelled_caught
+    assert caplog.records == []
+
+
+def test_every_shielded_scope_has_a_bound() -> None:
+    """A shielded wait on the store goes through ``cleanup.shielded`` or
+    ``anyio.fail_after(..., shield=True)``: nothing else can end one. The backends
+    shield HTTP calls, which have their own timeouts."""
+    import ast
+    from pathlib import Path
+
+    import kubed.hotline.hub as package
+
+    root = Path(package.__file__).parents[1]
+    bare = [
+        f"{path.relative_to(root)}:{node.lineno}"
+        for path in sorted(root.rglob("*.py"))
+        if "backends" not in path.relative_to(root).parts
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith("CancelScope")
+        and (node.args or node.keywords)
+    ]
+    assert bare == []
