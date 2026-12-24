@@ -253,6 +253,16 @@ The model has both send tools, each under its own name: the built-in `SendMessag
 chats beside it, and Hotline's `send_message` for everybody else. `send_message` runs as an MCP task, so a late
 answer comes back to the chat that asked through Claude Code itself.
 
+[Claude Code's rules for MCP tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server), read on
+2026-12-24, are why the plugin must not stand between the model and that tool:
+
+- Only a call to a tool of a real MCP server becomes a task. A tool that a plugin registers can't, and in our
+  tests neither did a call that a plugin made for the model. That is what made the monitor necessary.
+- It works in a terminal and, from 2.1.331, in VS Code. A task in the background has no time limit by default.
+- A one-shot `claude -p` gets none, and its request doesn't declare the tasks extension. So Hotline answers it as a
+  plain call, and the program reads `a2a://tasks/<id>?wait=30` until the answer is there.
+- Nobody has confirmed MCP tasks in Antigravity or Codex. Until then they work like the one-shot run.
+
 | Goes from the plugin | Replaced by |
 |---|---|
 | Its `SendMessage` in place of the built-in, with the copied description | The two tools as they are |
@@ -335,6 +345,9 @@ was measured, nobody sent any.
 
 - **Issue 1** meets a Hotline that still has members. It finds the name in the workspace's `.mcp.json`, and keeps
   `join` and `leave` hidden from the model. Issue 7 moves it to `a2a://agents/_me` and drops the hiding.
+  Its first step is a test in a terminal and in VS Code: a `send_message` that the plugin only checks and lets
+  through is still an MCP task. If it isn't, the refusal moves to Hotline, and the plugin has no hook on it.
+- **Issue 6** keeps a finished task's result for at least an hour, since a resumed session asks for it again.
 - **An old plugin on a new Hotline** already copes: it expects that `join` may be missing.
 - **Before issue 4 is deployed,** whoever receives the wake today has to understand a notification.
 - **Before issue 5 is deployed,** jobs that run `hotline member` have to use the header.
