@@ -71,7 +71,7 @@ A pull request out of draft runs these checks, collected by [`pr.yml`][pr-yml]:
 | `Test / Test results` | `pytest` on Python 3.11 and 3.15 with a Redis beside it, and `Lint OpenAPI` ([Redocly][] over `generated/openapi.yaml`). It fails when any of them fails, and it is the check `main` requires |
 | `Lint / Ruff`, `Lint / Dependency Audit`, `Lint / Dockerfile Lint` | `ruff check .`, [pip-audit][] over the runtime dependencies, and [hadolint][] over the `Dockerfile` |
 | `Package / Package` | Builds the sdist and wheel, runs `twine check --strict`, installs the wheel clean and runs `hotline --help` |
-| `Checks` | Collects failures into `checks-report` and, on a pull request labelled `agent`, starts the review agent |
+| `Checks` | Collects failures into `checks-report` |
 | `CodeQL`, `Workflow Audit` | [CodeQL][] over Python and Actions, and [zizmor][] over the workflows ([`quality.yml`][quality-yml]) |
 
 The multi-arch image ([`image.yml`][image-yml]) builds on merges to `main` and on releases.
