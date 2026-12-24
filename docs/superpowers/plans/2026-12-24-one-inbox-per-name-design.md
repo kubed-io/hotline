@@ -30,7 +30,8 @@ from an agent somewhere else.
 
 1. **Your name is your inbox.** A connection says its name in the `Hotline-Agent` header. Nobody joins
    or leaves.
-2. **Who signed in tells two people with one name apart.**
+2. **If two share a name, who signed in and which client they use tell them apart.** Different names are still
+   the better way.
 3. **You are live while you listen.** An open wait on the inbox is the sign of life.
 4. **A message is an A2A task.** It waits until someone takes it, and an answer ends it.
 5. **If nobody takes it, Hotline notifies, and again, until somebody does.** How is a provider.
@@ -90,17 +91,28 @@ As selenium-flow does it. The server checks the bearer itself:
 This holds for every door: MCP, A2A and HTTP. `/health` stays open. A gateway in front has to pass the
 JWT on; agentgateway removes it unless the route has `backend.auth.passthrough`.
 
-A caller is from now on its **name and its subject** together. That scopes its tasks, its conversations
-and its inbox. A caller with no name can still send. It has no inbox.
+A caller is from now on its **name, its subject and its client** together. That scopes its tasks, its
+conversations and its inbox. A caller with no name can still send. It has no inbox.
+
+The client is the short name kubed-mcp already works out for a request: `claude`, `antigravity`, `codex` and so
+on, from the MCP client's own name first and the `User-Agent` after it. The raw `User-Agent` won't do, since it
+carries a version, and Antigravity's only says `Go-http-client`. A client it doesn't know counts as `other`,
+and any connection can say it itself with `Hotline-Client`. A client's name is its own word, so it only keeps
+one person's clients apart. What another person may read is decided by the subject alone.
 
 ### Inboxes
 
-- An inbox belongs to a tenant, a name and a subject. The first request that carries the name makes it.
-- A send to a name goes to the sender's own inbox of that name if there is one, else to the only one in
-  the tenant. If two other subjects have one, the send is refused and says that the name is ambiguous.
-  The agents index, the agent's card and its A2A address follow the same rule. The index shows such a name
-  once, marked as ambiguous.
-- A name that a notifier covers (below) has one inbox, whoever writes to it. It belongs to the notifier's
+- An inbox belongs to a tenant and a caller. The first request that carries the name makes it.
+- **Give each client its own name.** The docs say so: `docs` for one, `docs-antigravity` for the other. Then every
+  address is just the name, and the rest of this list never matters.
+- **When a name is shared,** each inbox has a full address, `<name>@<user>.<client>`: `docs@dana.claude` and
+  `docs@dana.antigravity`. With no auth there is no user in it: `docs@claude`. A full address always works. The
+  agents index shows the plain name while there is one inbox of it, and the full addresses once there are more.
+- A send to a plain name goes to the only inbox of that name. If there are several, it goes to the sender's own
+  person's if that is one, else it is refused, and the refusal lists the full addresses. The agent's card and
+  its A2A address follow the same rule.
+- A name that a notifier covers (below) has one inbox and is one caller, whatever its clients: a job's program
+  and its model share it. It belongs to the notifier's
   listener. Anybody else who connects with that name is refused.
 - Any other name that nobody has used is an unknown agent.
 - A configured agent's name has no inbox. A connection may still send under it, as today.
@@ -224,7 +236,7 @@ the opt-in, and the plugin has no server and no options of its own:
 A second inbox is a second entry, named `hotline-<something>`. The plugin does three things:
 
 1. **`ListAgents` ends with the "Hotline agents" block,** as today: the configured agents, the inboxes, who is
-   live, and "you are `docs`".
+   live, and "you are `docs`", or the full address when the name is shared.
 2. **Mail comes with a person's prompt.** Before the prompt goes on, the plugin takes what waits in
    `a2a://inbox/next`, without waiting, and adds it as context, marked as another agent's words, with the
    `task_id` to answer to. So the chat that the person types in gets the mail, and no other. Nothing
@@ -255,7 +267,7 @@ answer comes back to the chat that asked through Claude Code itself.
 | Goes | Replaced by |
 |---|---|
 | The tools `join` and `leave`; the routes under `/members`; `a2a://inbox/_next` | The name in the header |
-| The member key and token, `member_id`, binding, one-use read addresses, renames by title | The name and the subject |
+| The member key and token, `member_id`, binding, one-use read addresses, renames by title | The name, the subject and the client |
 | Heartbeats, presence timers, `join_ttl` | Listening |
 | `hotline member` and `hotline hook claude` | The MCP connection |
 | Wake claims, attempts, `stuck`, redrives and the wake topics | Notifications that repeat, and refusing |
@@ -274,10 +286,10 @@ All *(proposed)*. They get their spec IDs when they enter the spec.
 
 1. The server admits its token as the admin, and a JWT with the configured issuer, audience and role as its
    subject, at every door. With neither configured, all callers are one subject.
-2. A caller is a name and a subject. Another subject with the same name never sees its tasks, conversations
-   or mail.
-3. The first request with a name makes its inbox. A send finds the sender's own inbox of that name, else the
-   only one, else it is refused.
+2. A caller is a name, a subject and a client. Another subject or another client with the same name gets an
+   inbox of its own, and never the first one's tasks, conversations or mail.
+3. The first request with a name makes its inbox. A send to a plain name finds the only inbox of it, or the
+   only one of the sender's own person. Otherwise it is refused with the full addresses, which always work.
 4. Of several readers, one takes each message. No read ends a message that another reader took. A message a
    program was lent and didn't acknowledge in time waits again. One taken and not answered stays readable.
 5. A read of `a2a://inbox/next` can wait for mail.
@@ -313,10 +325,10 @@ replaces, and carries its own spec rows, tests and docs.
 | 2 | hotline | Sign in as selenium-flow does: one token, and JWTs beside it | 1 | nothing |
 | 3 | hotline | Each send is a task, and an answer names it; superseding goes | 7 | nothing |
 | 4 | hotline | Notifiers instead of wakes: the interface, `webhook` and `redis`, repeating, refusing. On today's members and mailboxes; `members.namespaces`, claims and redrives go | 9 to 12 | 2 |
-| 5 | hotline | A name and a subject are an inbox: made by the header, read by its owner, live while listened to; joining and everything under it goes | 2 to 6, 13, 14 | 1 released, 2, 3, 4 |
+| 5 | hotline | A name is an inbox, and subject and client tell two of one name apart: made by the header, read by its owner, live while listened to; joining and everything under it goes | 2 to 6, 13, 14 | 1 released, 2, 3, 4 |
 | 6 | hotline | An MCP task holds until its mail is answered | 8 | 3, 5 |
 | 7 | talent-show | Mail with the prompt | 17 | 5 |
-| 8 | hotline | End to end, through the plugin: two people with one name, a cold start, an answer after ten minutes | 18 and all | 6, 7 |
+| 8 | hotline | End to end, through the plugin: one name shared by two people and by two clients, a cold start, an answer after ten minutes | 18 and all | 6, 7 |
 
 Issues 1, 2 and 3 can run side by side. Between 1 and 7 a chat gets no mail with its prompt. In the week that
 was measured, nobody sent any.
