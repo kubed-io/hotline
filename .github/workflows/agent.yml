@@ -789,6 +789,9 @@ jobs:
         # pull request left a draft fails no turn whose work is on the branch, as long as the
         # output says so: marked at either try, or said by `unmarked`
         outcome: ${{ steps.over.outputs.file && 'success' || steps.run.outputs.conclusion == 'success' && ((fromJSON(steps.run.outputs.output || '{}').commit_message && steps.commit.outcome != 'success') || (steps.address.outputs.task == 'build-task' && fromJSON(steps.run.outputs.output || '{}').status == 'ready' && env.TURN_REF != '' && steps.ready.outcome != 'success' && steps.ready_again.outcome != 'success' && steps.unmarked.outcome != 'success')) && 'failure' || steps.run.outcome }}
+        # a failed turn whose answer stands but for its commit: the decider still carries out what the
+        # answer says, so its output is handed off with the reason (PROC-109, PROC-105)
+        refused: ${{ steps.run.outputs.conclusion == 'success' && (steps.refuse.outcome == 'failure' && 'no branch' || steps.commit.outcome == 'failure' && steps.commit.outputs.conflicts && 'branch moved') || '' }}
         session_id: ${{ steps.run.outputs.session_id }}
         comment_id: ${{ steps.run.outputs.comment_id }}
         # the turn's output, or the copy that says its pull request is still a draft, or why there is none
