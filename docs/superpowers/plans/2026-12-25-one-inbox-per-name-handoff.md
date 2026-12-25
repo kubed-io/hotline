@@ -1,6 +1,6 @@
 # One inbox per name (handoff)
 
-> **History.** Written on 2026-12-25 for the agent that takes on the epic. It carries over what the design talk
+> **History.** Written on 2026-12-25 for the agent of [epic #142](https://github.com/kubed-io/hotline/issues/142). It carries over what the design talk
 > of 24 and 25 December knew and [the design](2026-12-24-one-inbox-per-name-design.md) doesn't say: why
 > each thing was ruled, what was measured, what was tried and dropped, and what nobody has checked. Where the
 > two differ, the design wins.
