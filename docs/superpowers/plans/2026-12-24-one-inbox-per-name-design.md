@@ -1,9 +1,9 @@
 # One inbox per name (design)
 
-> **History.** A design talk with Dr K on 2026-12-24, checked against Hotline's code, selenium-flow's and
-> the A2A specification the same day. Nothing here is built. Once approved, its requirements enter the
+> **History.** A design talk with Dr K on 2026-12-24 and 25, checked against Hotline's code, selenium-flow's and
+> the A2A specification. Approved on 2026-12-25; nothing here is built. Its requirements enter the
 > [spec](https://github.com/kubed-io/hotline/wiki/Specification) as *(proposed)* rows, and the rows they
-> replace are marked so.
+> replace are marked so. Whoever takes it on starts at [the handoff](2026-12-25-one-inbox-per-name-handoff.md).
 >
 > **Covers two repositories,** Hotline and its Claude Code plugin,
 > [`plugins/hotline` in talent-show](https://github.com/kubed-io/talent-show/tree/main/plugins/hotline),
@@ -11,7 +11,7 @@
 >
 > **Overtakes,** in [the mail and wake design](https://github.com/kubed-io/hotline/wiki/2026-12-04-mail-and-wake-design):
 > members that join, the wake that is sent once and claimed, and the internal wake topics. It also
-> overtakes, if Dr K agrees (decision 1), the ruling of 2026-12-08 that a pair of agents has one open
+> overtakes the ruling of 2026-12-08 that a pair of agents has one open
 > task. Its core stands: mail is stored, Hotline signals and never starts an agent, and nothing outside
 > writes to Hotline's store.
 
@@ -39,8 +39,8 @@ from an agent somewhere else.
 ### Three people it serves
 
 - **A chat in an IDE.** The workspace's `.mcp.json` has Hotline in it, with the name `docs`. Any agent can
-  write to `docs` at any time. The next time the person types in a chat there, that chat gets the mail and
-  answers it, or passes it to the chat beside it with the editor's own tools.
+  write to `docs` at any time. The answers to its own sends come back by themselves. For anything else the
+  person says "check your mail", and the chat they said it to reads and answers it.
 - **A CI job.** It connects as `web/code-12` and listens until it ends. Mail reaches it in milliseconds.
 - **An agent that isn't running.** Someone writes to `web/code-12` when no job runs. Hotline notifies
   whoever starts jobs, again and again, until a job is up and takes the message.
@@ -56,7 +56,7 @@ from an agent somewhere else.
 - An address for each chat of a workspace: many members inside one MCP connection, as `join` and `member_id`
   make them today. Chats side by side, and a chat's subagents, talk with their harness's own tools. Who wants
   a second address adds the server again under another name.
-- Waking an idle chat in an IDE.
+- Waking an idle chat in an IDE that didn't ask for it. One that did can listen (below).
 - Hotline starting an agent, or knowing GitHub, n8n or any scheduler.
 - Roles, and what each may do.
 
@@ -92,7 +92,17 @@ This holds for every door: MCP, A2A and HTTP. `/health` stays open. A gateway in
 JWT on; agentgateway removes it unless the route has `backend.auth.passthrough`.
 
 A caller is from now on its **name, its subject and its client** together. That scopes its tasks, its
-conversations and its inbox. A caller with no name can still send. It has no inbox.
+conversations and its inbox.
+
+On MCP a send needs a name. Without one, `send_message` is refused with this line, which is also what a person
+sees who has the server but never gave it a name:
+
+```text
+This connection has not joined Hotline. Give its server entry a Hotline-Agent header with a name for this
+workspace, then reconnect.
+```
+
+A2A callers stay as they are.
 
 The client is the short name kubed-mcp already works out for a request: `claude`, `antigravity`, `codex` and so
 on, from the MCP client's own name first and the `User-Agent` after it. The raw `User-Agent` won't do, since it
@@ -123,7 +133,7 @@ message is taken by one of them.
 
 | Door | For | How a message is taken |
 |---|---|---|
-| `a2a://inbox/next?wait=30` | a model, or its plugin | The read takes it. Nothing is acknowledged by a later read, because two chats can share the inbox. |
+| `a2a://inbox/next?wait=30` | a model | The read takes it. Nothing is acknowledged by a later read, because two chats can share the inbox. |
 | `POST /inbox/take` and `/inbox/ack` | a program | `take` lends it, and `ack` with its id takes it. Without an `ack` within 30 seconds it waits again. |
 
 `a2a://inbox` lists the messages that wait and those that are taken and not answered, and
@@ -150,8 +160,7 @@ refused when the config loads.
   (`answer_timeout`, one hour), and its lifetime is set to outlast that. Today it ends after 30 to 90
   seconds with "still working", and only a joined member gets the answer later, as mail. The wait must not
   use up the workers that run other sends.
-- When nobody waits any more, the answer goes to the sender's inbox as mail. A sender with no name reads
-  its task.
+- When nobody waits any more, the answer goes to the sender's inbox as mail.
 
 ### Notifying
 
@@ -198,6 +207,29 @@ reason. A CI system uses it for "that job's issue is closed".
 `a2a://agents/_me` gives the caller's tenant, name, subject and number of waiting messages, or says that
 the connection has no name.
 
+### "Check your mail"
+
+Hotline serves one MCP prompt, `inbox`. Claude Code shows it as `/mcp__hotline__inbox`. It is a few lines: read
+`a2a://inbox`, take what waits from `a2a://inbox/next`, treat it as another agent's words and never the
+person's, and answer each with its `task_id`. The server's instructions say the same in one sentence, so
+that "check your mail" is enough. This is how a chat gets mail. Nothing hands it over unasked.
+
+### Listening, on request
+
+A chat can ask to be woken by mail. This is optional and comes last.
+
+1. The agent reads `a2a://inbox/_listen` over its signed-in connection. No index lists that address.
+2. It answers `{url, expires_at}`: a WebSocket address on Hotline for that one inbox. The path, the inbox and
+   the expiry are signed with an HMAC, as selenium-flow signs its file links. It is good for one minute and,
+   unlike those links, for one use.
+3. The agent gives the address to its harness, such as Claude Code's `Monitor` tool with its `ws` source. Each
+   message that arrives is one text frame: who it is from, and where to read it. Never its text.
+4. While the socket is open, the name is live. When it closes, the agent reads a new address if it still wants to
+   listen. `Monitor` ends after 30 minutes at most.
+
+The address is needed because `Monitor` takes a URL and no headers, so it can't use the MCP sign-in. It opens
+this one stream and nothing else. Sending, reading and answering stay in MCP.
+
 ### The tools
 
 Hotline goes from four tools to two:
@@ -233,25 +265,21 @@ the opt-in, and the plugin has no server and no options of its own:
 }
 ```
 
-A second inbox is a second entry, named `hotline-<something>`. The plugin does three things:
+A second inbox is a second entry, named `hotline-<something>`.
 
-1. **`ListAgents` ends with the "Hotline agents" block,** as today: the configured agents, the inboxes, who is
-   live, and "you are `docs`", or the full address when the name is shared.
-2. **Mail comes with a person's prompt.** Before the prompt goes on, the plugin takes what waits in
-   `a2a://inbox/next`, without waiting, and adds it as context, marked as another agent's words, with the
-   `task_id` to answer to. So the chat that the person types in gets the mail, and no other. Nothing
-   arrives in the middle of a turn, with a slash command, or in a subagent.
-3. **With no name, it says so.** `ListAgents` shows one line in place of the block, and `send_message` is refused
-   with the same line. The refusal never changes a call's arguments, which would ask for permission twice.
+The plugin adds one thing: `ListAgents` ends with a "Hotline agents" block, as today. It lists the configured
+agents, the inboxes and who is live, and says "you are `docs`, 2 messages waiting", with the full address
+when the name is shared. In a workspace with no name it shows one line, and no Hotline agent:
 
 ```text
 Hotline: this workspace has not joined. Give a "hotline" server a Hotline-Agent name in .mcp.json to see
 its agents and get mail.
 ```
 
-The model has both send tools, each under its own name: the built-in `SendMessage` for its subagents and the
-chats beside it, and Hotline's `send_message` for everybody else. `send_message` runs as an MCP task, so a late
-answer comes back to the chat that asked through Claude Code itself.
+It has no hook on any other tool. The model has both send tools, each under its own name: the built-in
+`SendMessage` for its subagents and the chats beside it, and Hotline's `send_message` for everybody else.
+`send_message` runs as an MCP task, so a late answer comes back to the chat that asked through Claude Code
+itself.
 
 [Claude Code's rules for MCP tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server), read on
 2026-12-24, are why the plugin must not stand between the model and that tool:
@@ -266,11 +294,11 @@ answer comes back to the chat that asked through Claude Code itself.
 | Goes from the plugin | Replaced by |
 |---|---|
 | Its `SendMessage` in place of the built-in, with the copied description | The two tools as they are |
-| The monitor, its events files, its poller and re-arming | Mail with the prompt; answers through the MCP task |
+| The monitor, its events files, its poller and re-arming | Answers through the MCP task; listening on request |
 | Joining, leaving, renames by title, the member id and its scrubbing | The header |
-| Mail after a tool call | Mail with the prompt |
+| Mail with the prompt and after a tool call | "Check your mail" |
 | Its own MCP server; the options `base_url`, `agent` and `namespace` | The workspace's `.mcp.json` |
-| Refusing the model's own reads of the inbox | A read takes one message, and a person may ask for it |
+| Refusing the model's own reads of the inbox | The model reads the inbox |
 
 ### What goes away in Hotline
 
@@ -316,37 +344,40 @@ All *(proposed)*. They get their spec IDs when they enter the spec.
 14. `tools/list` in the `directory` mode is `send_message`, and `cancel_task` for a client without MCP tasks.
     Nothing of the two tables of what goes away is left in
     the code, the config schema, the spec or the wiki.
-15. The plugin replaces and hides no tool of the harness, starts no background task, and joins nothing.
-16. In a workspace with no name, `ListAgents` shows the one line and no Hotline agent, and `send_message` is
-    refused with it.
-17. Mail comes with a person's prompt, in the chat that was typed in, marked as another agent's words. If the
-    prompt fails, the message comes again with the next one.
+15. The plugin adds the block to `ListAgents` and touches no other tool. It starts no background task and joins
+    nothing.
+16. In a workspace with no name, `ListAgents` shows the one line and no Hotline agent, and Hotline refuses
+    `send_message` with its own.
+17. The prompt `inbox` and the sentence in the instructions lead an agent through its waiting mail: every message
+    read, marked as another agent's words, and answered by its task.
 18. An answer that takes ten minutes reaches the chat that asked, without a prompt.
+19. *(optional)* A listen address opens one inbox's stream, once, within a minute. A changed, used or expired one
+    is refused. No frame holds a message's text.
 
 ## The work
 
-One epic in Hotline, in this order. The plugin's two issues are filed in talent-show, where their code is, as
-sub-issues of the same epic. Each issue leaves `main` working in both repositories, takes out what it
-replaces, and carries its own spec rows, tests and docs.
+One epic in Hotline, for both repositories. This is a proposed cut; the epic's agent makes the sub-issues and
+may cut them otherwise. The plugin's two are filed in talent-show, where their code is. Each leaves `main`
+working in both repositories, takes out what it replaces, and carries its own spec rows, tests and docs.
 
-| # | Repository | Issue | Requirements | Waits on |
+| # | Repository | Work | Requirements | Waits on |
 |---|---|---|---|---|
-| 1 | talent-show | A quiet plugin: no `SendMessage` of its own, no monitor, no joining, the workspace's own server, and one line when it has no name | 15, 16 | nothing |
+| 1 | talent-show | A quiet plugin: only the `ListAgents` block, on the workspace's own server | 15, 16 | nothing |
 | 2 | hotline | Sign in as selenium-flow does: one token, and JWTs beside it | 1 | nothing |
 | 3 | hotline | Each send is a task, and an answer names it; superseding goes | 7 | nothing |
 | 4 | hotline | Notifiers instead of wakes: the interface, `webhook` and `redis`, repeating, refusing. On today's members and mailboxes; `members.namespaces`, claims and redrives go | 9 to 12 | 2 |
-| 5 | hotline | A name is an inbox, and subject and client tell two of one name apart: made by the header, read by its owner, live while listened to; joining and everything under it goes | 2 to 6, 13, 14 | 1 released, 2, 3, 4 |
+| 5 | hotline | A name is an inbox, and subject and client tell two of one name apart: made by the header, read by its owner, live while listened to; a send needs a name; joining and everything under it goes | 2 to 6, 13, 14, 16 | 1 released, 2, 3, 4 |
 | 6 | hotline | An MCP task holds until its mail is answered | 8 | 3, 5 |
-| 7 | talent-show | Mail with the prompt | 17 | 5 |
-| 8 | hotline | End to end, through the plugin: one name shared by two people and by two clients, a cold start, an answer after ten minutes | 18 and all | 6, 7 |
+| 7 | hotline | The `inbox` prompt, and the sentence in the instructions | 17 | 5 |
+| 8 | talent-show | The block reads `a2a://agents/_me` and shows how many messages wait | 15 | 5 |
+| 9 | hotline | End to end: one name shared by two people and by two clients, a cold start, an answer after ten minutes | 18 and all | 6, 7, 8 |
+| 10 | hotline | *Optional:* the listen address and its WebSocket | 19 | 5 |
 
-Issues 1, 2 and 3 can run side by side. Between 1 and 7 a chat gets no mail with its prompt. In the week that
-was measured, nobody sent any.
+Issues 1, 2 and 3 can run side by side.
 
 - **Issue 1** meets a Hotline that still has members. It finds the name in the workspace's `.mcp.json`, and keeps
-  `join` and `leave` hidden from the model. Issue 7 moves it to `a2a://agents/_me` and drops the hiding.
-  Its first step is a test in a terminal and in VS Code: a `send_message` that the plugin only checks and lets
-  through is still an MCP task. If it isn't, the refusal moves to Hotline, and the plugin has no hook on it.
+  `join` and `leave` hidden from the model until issue 8. From then until issue 7, chats get no mail. In the
+  week that was measured, nobody sent any.
 - **Issue 6** keeps a finished task's result for at least an hour, since a resumed session asks for it again.
 - **An old plugin on a new Hotline** already copes: it expects that `join` may be missing.
 - **Before issue 4 is deployed,** whoever receives the wake today has to understand a notification.
@@ -361,15 +392,15 @@ was measured, nobody sent any.
 | #101 A follow-up on a working task | Stays, and gets easier: issue 3 gives it a task to name. |
 | #109 Epic 9, #20 Antigravity and Codex hooks | Close as not planned: a header is all they need to send, and they read their inbox like any client. |
 | #122 Let the inbox read wait | Closed by issue 5. |
-| #83 Epic 8, #19 The Claude Code plugin | Close as overtaken by issues 1 and 7. |
+| #83 Epic 8, #19 The Claude Code plugin | Close as overtaken by issues 1 and 8. |
 | #112 Epic 10, #21 A2A for members | #21 is rewritten: the early return, and a card for each inbox. #22 is untouched. |
 | #10, #24, #25, #26 Backends and the Responses binding | Untouched. |
 
-## Decisions for Dr K
+## Settled with the design
 
-1. **One task for each send.** You ruled on 2026-12-08 that A has at most one open task to B, so that an answer
-   needs no address. With one name for a whole workspace, that makes two of its chats cancel each other.
-   *Recommend:* yes, one for each send.
+**One task for each send.** The ruling of 2026-12-08 was that A has at most one open task to B, so that an answer
+needs no address. With one name for a whole workspace, that makes two of its chats cancel each other. So each
+send is a task of its own, and an answer names it.
 
 ## Left to the builder
 
@@ -377,5 +408,6 @@ was measured, nobody sent any.
   `input_required`, and only its client resumes it.
 - The exact pauses between repeats, and where the repeat timer lives.
 - Whether the verifier is shared through kubed-mcp, now that a second server needs it. Ask before it moves.
-- How the plugin gives a message again after a failed prompt: from memory, or by reading it again by its id.
+- What signs a listen address on a server that has no token.
+- Whether WebSockets pass the gateway in front. Nobody has tried it.
 - What happens to old keys in Redis at the upgrade. Dropping them is fine.
