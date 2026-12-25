@@ -11,14 +11,9 @@ on:
     - scripts/generate_wiki.py
     - .github/workflows/wiki.yml
     - pyproject.toml
+  # no paths: every push to a base brings its open pull requests up to date
   push:
     branches: [main, 'issue-*']
-    paths:
-    - kubed/**
-    - wiki
-    - scripts/generate_wiki.py
-    - .github/workflows/wiki.yml
-    - pyproject.toml
   workflow_dispatch:
     inputs:
       push:
@@ -161,8 +156,11 @@ jobs:
         git push "$remote" "HEAD:${GITHUB_REF_NAME}"
 
     - name: Bring the Open PRs Up to Date
-      if: ${{ !cancelled() && env.FAMILY == 'true' }}
+      if: ${{ !cancelled() && github.event_name == 'push' }}
       uses: kubed-io/actions/pr-update@main
       with:
         client-id: ${{ vars.GH_CLIENT_ID }}
         private-key: ${{ secrets.GH_APP_KEY }}
+        # starts no workflow, unlike the default, which starts a turn of the old flow
+        event-type: branch-update
+        label: conflict
