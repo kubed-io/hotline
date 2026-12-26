@@ -157,6 +157,17 @@ class FakeDocket:
             task.cancel()
 
 
+def docketed(app: Any) -> FakeDocket:
+    """Gives ``app`` a ``FakeDocket``, so a test seeds a task through ``Hub.accept``
+    outside serving: a task that joins a queue arms its fallback on Docket before it
+    is created (STA-18)."""
+    from kubed.mcp.tasks import Docket
+
+    docket = FakeDocket()
+    app.override(Docket, docket)
+    return docket
+
+
 def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
     """``docket`` runs each queued turn on ``hub``, as a worker does, and a fired timer
     gets the ``hub`` and the ``mail`` its function takes by those names."""

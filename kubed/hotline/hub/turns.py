@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 
 from kubed.mcp.tasks import Docket
 
@@ -17,6 +18,16 @@ def turn_key(tenant: str, task_id: str, number: int) -> str:
     """The Docket key of one turn, which is also the task's ``runner_key``:
     ``t:<tenant>:turn:<task_id>:<n>``."""
     return tenant_key(tenant, f"turn:{task_id}:{number}")
+
+
+# Seconds until a waiting task's fallback check (STA-18).
+QUEUE_RECHECK = 60.0
+
+
+def queued_key(tenant: str, task_id: str, number: int) -> str:
+    """The Docket key of a queued turn's fallback check (STA-18):
+    ``t:<tenant>:queued:<task_id>:<n>``."""
+    return tenant_key(tenant, f"queued:{task_id}:{number}")
 
 
 NO_SCHEDULER = "there is no scheduler here: Docket resolves only while a server serves"
@@ -54,6 +65,17 @@ class Turns:
             tenant, task_id, number
         )
         return key
+
+    async def recheck(self, tenant: str, task_id: str, number: int) -> None:
+        """Arms ``work.queued(tenant, task_id, number)`` ``QUEUE_RECHECK`` seconds out
+        under ``queued_key``, in place of the check there: a waiting task's fallback
+        (STA-18). It never queues the turn itself."""
+        from . import work
+
+        when = datetime.now(UTC) + timedelta(seconds=QUEUE_RECHECK)
+        await (await resolved(self._docket)).replace(
+            work.queued, when=when, key=queued_key(tenant, task_id, number)
+        )(tenant, task_id, number)
 
     async def cancel(self, key: str) -> None:
         """Cancels a queued or running turn, best effort (STA-13)."""

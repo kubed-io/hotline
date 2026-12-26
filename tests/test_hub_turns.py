@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -21,14 +22,17 @@ from kubed.hotline.domain import (
     Message,
     PendingInput,
     SendRequest,
+    TaskQuery,
     TaskRecord,
     TaskState,
     TextPart,
     agent_message,
     utc_now,
 )
-from kubed.hotline.hub import Hub, TaskRecords, turn_key
+from kubed.hotline.hub import Accepted, Hub, TaskRecords, Turns, turn_key
 from kubed.hotline.hub import hub as hub_module
+from kubed.hotline.hub.records import task_key
+from kubed.hotline.hub.turns import queued_key
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS
 from tests.fakes import (
@@ -989,3 +993,194 @@ async def test_a_cancelled_scope_still_cleans_up(hub, records, scripted, racy) -
     assert stored.state == TaskState.CANCELLED
     assert stored.runner_key is None
     assert scripted.cancelled == [record.task_id]
+
+
+# A conversation's queue: a waiting task queues no turn (STA-17, STA-18).
+
+WAITING = "waiting for the tasks before it in this conversation"
+
+
+def fallback(task_id: str, number: int = 1) -> str:
+    return queued_key(DEFAULT_TENANT, task_id, number)
+
+
+async def follow(hub: Hub, first: TaskRecord, text: str = "more") -> Accepted:
+    """A second message on ``first``'s conversation, accepted."""
+    return await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message=text, context_id=first.context_id),
+    )
+
+
+def turns_added(docket: FakeDocket) -> list[str]:
+    return [key for key, _ in docket.added]
+
+
+async def test_a_waiting_send_queues_no_turn_and_arms_its_fallback(
+    hub, records, docket
+) -> None:
+    first = await new_task(hub)
+    sent = await hub.send(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="more", context_id=first.context_id),
+        wait=0,
+    )
+    assert turn_key(DEFAULT_TENANT, sent.task_id, 1) not in turns_added(docket)
+    out = (docket.whens[fallback(sent.task_id)] - datetime.now(UTC)).total_seconds()
+    assert 50 < out <= 60
+    stored = await records.get(DEFAULT_TENANT, sent.task_id)
+    assert stored is not None
+    assert (stored.state, stored.status_message) == (TaskState.SUBMITTED, WAITING)
+
+
+async def test_every_queue_task_arms_its_fallback_before_its_create(
+    hub, records, monkeypatch
+) -> None:
+    async def down(self: Turns, tenant: str, task_id: str, number: int) -> None:
+        raise RuntimeError("docket is down")
+
+    monkeypatch.setattr(Turns, "recheck", down)
+    with pytest.raises(RuntimeError):
+        await new_task(hub)
+    page = await records.list(DEFAULT_TENANT, "alice", TaskQuery(agent="assistant"))
+    assert page.tasks == []
+
+
+async def test_a_head_that_ends_before_the_waits_read_leaves_no_wait(
+    hub, records, monkeypatch
+) -> None:
+    first = await new_task(hub)
+    real = records.create
+
+    async def create(record: TaskRecord) -> TaskRecord:
+        made = await real(record)
+        await records.update(
+            DEFAULT_TENANT,
+            first.task_id,
+            lambda old: old.model_copy(update={"state": TaskState.COMPLETED}),
+        )
+        return made
+
+    monkeypatch.setattr(records, "create", create)
+    second = await follow(hub, first)
+    assert not second.waits
+    assert second.record.status_message is None
+
+
+async def test_the_claim_clears_waiting(hub, records, scripted) -> None:
+    scripted.results = [completed(), completed()]
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    assert second.waits and second.record.status_message == WAITING
+    await run(hub, first.task_id)
+    scripted.gate = asyncio.Event()
+    turn = asyncio.ensure_future(run(hub, second.record.task_id))
+
+    async def claimed() -> bool:
+        found = await records.get(DEFAULT_TENANT, second.record.task_id)
+        return found is not None and found.state == TaskState.WORKING
+
+    await until(claimed, timeout=ENDS)
+    working = await records.get(DEFAULT_TENANT, second.record.task_id)
+    assert working is not None and working.status_message is None
+    scripted.gate.set()
+    await turn
+
+
+async def test_a_turn_that_isnt_the_head_ends_with_nothing_written(
+    hub, records, scripted, docket
+) -> None:
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    out = await run(hub, second.record.task_id)
+    assert out == await records.get(DEFAULT_TENANT, second.record.task_id)
+    assert (out.state, out.runner_key, out.version) == (
+        TaskState.SUBMITTED,
+        None,
+        second.record.version,
+    )
+    assert scripted.sent == []
+    rearmed = [k for k, _ in docket.replaced if k == fallback(second.record.task_id)]
+    assert len(rearmed) == 2, "armed at accept, then by the guard"
+
+
+async def test_the_fallback_rearms_behind_a_live_head(hub, docket) -> None:
+    wire(docket, hub)
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    await docket.fire(fallback(second.record.task_id))
+    assert turn_key(DEFAULT_TENANT, second.record.task_id, 1) not in turns_added(docket)
+    assert fallback(second.record.task_id) in docket.timers
+
+
+@pytest.mark.parametrize("cause", ["expired", "unseen"])
+async def test_the_fallback_runs_a_waiting_task_whose_head_ended(
+    hub, records, scripted, docket, store, monkeypatch, cause: str
+) -> None:
+    """The head's record expired without its leave, or its leave's enqueue failed (a
+    restart): the fallback finds the waiting task the head and runs it."""
+    scripted.results = [completed(), completed("second")]
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    if cause == "expired":
+        await store.delete(task_key(DEFAULT_TENANT, first.task_id))
+    else:
+
+        async def down(self: Turns, tenant: str, task_id: str, number: int) -> str:
+            raise RuntimeError("docket is down")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Turns, "enqueue", down)
+            await run(hub, first.task_id)
+    wire(docket, hub)
+    await docket.fire(fallback(second.record.task_id))
+    await asyncio.gather(*docket.tasks.values())
+    done = await records.get(DEFAULT_TENANT, second.record.task_id)
+    assert done is not None and done.state == TaskState.COMPLETED
+
+
+async def test_the_fallback_does_nothing_for_an_ended_or_run_task(
+    hub, scripted, docket
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    await hub.cancel(DEFAULT_TENANT, "alice", second.record.task_id)
+    await run(hub, first.task_id)
+    added, replaced = len(docket.added), len(docket.replaced)
+    await docket.fire(fallback(second.record.task_id))
+    await docket.fire(fallback(first.task_id))
+    assert (len(docket.added), len(docket.replaced)) == (added, replaced)
+    assert scripted.sent == ["hello"]
+
+
+async def test_cancelling_a_stuck_head_lets_the_next_run(
+    hub, records, scripted, docket
+) -> None:
+    """A head left working under its runner, as a cursor write that ran out of time
+    leaves it (STA-13): its cancel starts the next task."""
+    wire(docket, hub)
+    scripted.results = [completed("second")]
+    first = await new_task(hub)
+    second = await follow(hub, first)
+    runner = turn_key(DEFAULT_TENANT, first.task_id, 1)
+    await records.update(
+        DEFAULT_TENANT,
+        first.task_id,
+        lambda old: old.model_copy(
+            update={
+                "state": TaskState.WORKING,
+                "turn": 1,
+                "runner_key": runner,
+                "backend_state": {"sent_turn": 1},
+            }
+        ),
+    )
+    await hub.cancel(DEFAULT_TENANT, "alice", first.task_id)
+    await asyncio.gather(*docket.tasks.values())
+    done = await records.get(DEFAULT_TENANT, second.record.task_id)
+    assert done is not None and done.state == TaskState.COMPLETED
+    assert scripted.sent == ["more"]

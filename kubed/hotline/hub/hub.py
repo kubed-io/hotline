@@ -91,6 +91,8 @@ INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
+# A task behind its queue's head (STA-17); the claim of its turn clears it.
+WAITING = "waiting for the tasks before it in this conversation"
 NOT_POSTED = "the mail couldn't be posted; send again"
 NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
@@ -105,10 +107,13 @@ MCP_RUNNER = "mcp:"
 
 @dataclass(frozen=True)
 class Accepted:
-    """A request the hub took: its task, and the turn its user message starts."""
+    """A request the hub took: its task, and the turn its user message starts.
+    ``waits`` says the task stands behind its queue's head: its turn is not queued
+    until the head's leave or its fallback starts it (STA-18)."""
 
     record: TaskRecord
     turn: int
+    waits: bool = False
 
     @property
     def mail(self) -> bool:
@@ -774,12 +779,17 @@ class Hub:
             if found is not None:
                 if found.caller != caller or found.agent != agent:
                     raise TaskNotFound(f"Task '{task_id}' not found.")
-                return Accepted(found, 1), False
+                return await self._waits(Accepted(found, 1)), False
         new = task_id or new_id("tsk")
         context_id = new_id("ctx") if request.context_id is None else request.context_id
         ctx: ContextRecord | None = None
         if request.context_id is not None:
             ctx = await self._free_context(tenant, caller, agent, shown, context_id)
+        queue = box is None and self._queues(agent)
+        if queue:
+            # Before the create, as mail's expiry: whatever fails after, the task has
+            # a way to run (STA-18). A head's check later finds its turn run.
+            await self._turns.recheck(tenant, new, 1)
         now = utc_now()
         record = TaskRecord(
             tenant=tenant,
@@ -799,7 +809,7 @@ class Hub:
             ],
             box=box,
             notice=notice,
-            queue=box is None and self._queues(agent),
+            queue=queue,
             created_at=now,
             updated_at=now,
         )
@@ -830,7 +840,7 @@ class Hub:
             while True:
                 try:
                     created = await self._records.create(record)
-                    return Accepted(created, 1), created.created_at == now
+                    break
                 except StoreConflict:
                     retries += 1
                     if retries > CREATE_RETRIES:
@@ -839,6 +849,28 @@ class Hub:
             with cleanup.shielded(UNFREED, record.task_id):
                 await self._unclaimed(record)
             raise
+        return await self._waits(Accepted(created, 1)), created.created_at == now
+
+    async def _waits(self, a: Accepted) -> Accepted:
+        """``a``, marked ``waits`` when its task is still ``submitted`` at turn 0
+        behind its queue's head, and written ``WAITING`` (STA-17). Read after the
+        join: a head that leaves later starts this turn itself, and one that left
+        before made this task the head."""
+        record = a.record
+        if not (record.queue and record.state == TaskState.SUBMITTED):
+            return a
+        if record.turn != 0 or await self._records.is_head(record):
+            return a
+
+        def waiting(old: TaskRecord) -> TaskRecord | None:
+            if old.state != TaskState.SUBMITTED or old.turn != 0:
+                return None  # started since the read: its claim cleared the wait
+            if old.status_message == WAITING:
+                return None
+            return old.model_copy(update={"status_message": WAITING})
+
+        written = await self._records.update(record.tenant, record.task_id, waiting)
+        return Accepted(written or record, a.turn, waits=True)
 
     async def _unclaimed(self, record: TaskRecord) -> None:
         """A send cancelled between its context claim and its create (#51): the
@@ -941,7 +973,14 @@ class Hub:
         progress: Progress | None,
         cancels: AsyncIterator[object] | None,
     ) -> TaskRecord:
-        cursor = await self._cursor(tenant, task_id) if number == 1 else None
+        cursor: str | None = None
+        if number == 1:
+            found = await self._records.get(tenant, task_id)
+            if found is not None and await self._behind_head(found):
+                # A guard: no door or check queues such a turn (STA-18).
+                await self._turns.recheck(tenant, task_id, number)
+                return found
+            cursor = await self._cursor(found)
 
         def claim(old: TaskRecord) -> TaskRecord | None:
             if old.state in TERMINAL_STATES:
@@ -957,6 +996,8 @@ class Hub:
                 "turn": number,
                 "state": TaskState.WORKING,
             }
+            if old.status_message == WAITING:
+                update["status_message"] = None  # its turn has started (STA-17)
             redelivered = old.runner_key is not None or "sent_turn" in old.backend_state
             if cursor is not None and not redelivered:
                 # A redelivery keeps the cursor its first claim took (BCK-19).
@@ -983,16 +1024,37 @@ class Hub:
         namespace, name = address(agent)
         return self._backends.resolved(name, namespace).queue
 
-    async def _cursor(self, tenant: str, task_id: str) -> str | None:
-        """The ``backend_cursor`` of the conversation the task is on, which its first
+    async def _behind_head(self, record: TaskRecord) -> bool:
+        """Whether ``record`` is a task that has not run, behind its queue's head
+        (STA-17). A task with ``queue`` false never reads the queue."""
+        return (
+            record.queue
+            and record.state == TaskState.SUBMITTED
+            and record.turn == 0
+            and not await self._records.is_head(record)
+        )
+
+    async def _cursor(self, record: TaskRecord | None) -> str | None:
+        """The ``backend_cursor`` of the conversation ``record`` is on, which its first
         turn takes when claimed (BCK-19); None without a task, a context or a cursor."""
-        record = await self._records.get(tenant, task_id)
         if record is None:
             return None
         ctx = await self._records.context(
-            tenant, record.caller, record.agent, record.context_id
+            record.tenant, record.caller, record.agent, record.context_id
         )
         return None if ctx is None else ctx.backend_cursor
+
+    async def requeue(self, tenant: str, task_id: str, number: int) -> None:
+        """A waiting task's fallback check (STA-18): nothing for a task that has ended
+        or has run turn ``number``; its turn queued once it is its queue's head; the
+        check armed again while it is behind one."""
+        record = await self._records.get(tenant, task_id)
+        if record is None or record.state in TERMINAL_STATES or record.turn >= number:
+            return
+        if await self._records.is_head(record):
+            await self._turns.enqueue(tenant, task_id, number)
+        else:
+            await self._turns.recheck(tenant, task_id, number)
 
     async def _interrupted(self, record: TaskRecord, runner: str) -> TaskRecord:
         """STA-11: the turn was sent by a runner that never stored its result, so
@@ -1410,12 +1472,7 @@ class Hub:
             )
             if accepted is not None:
                 accepted(a.record)
-            if not a.mail:  # mail runs no turn: a member takes it (MAIL-3)
-                try:
-                    await self.start(a.record.tenant, task_id, a.turn)
-                except Exception:
-                    await self._unqueued(tenant, task_id, message_id)
-                    raise
+            await self.enqueue(a, message_id)
         except anyio.get_cancelled_exc_class():
             what = "a hung-up send's task wasn't ended"
             with cleanup.shielded(what, task_id):
@@ -1429,6 +1486,22 @@ class Hub:
             if a.record.notice is not None:
                 with cleanup.shielded(UNNOTED, a.record.task_id):
                     await self.returned(tenant, caller, a.record.task_id, given)
+
+    async def enqueue(self, a: Accepted, message_id: str) -> None:
+        """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
+        mail, which a member takes (MAIL-3), or for a task that waits behind its
+        queue's head, whose fallback is armed (STA-18).
+
+        A turn that can't be queued would never run: the task is failed, best effort,
+        and the queue's error raised (``message_id`` is the request's message)."""
+        if a.mail or a.waits:
+            return
+        tenant, task_id = a.record.tenant, a.record.task_id
+        try:
+            await self.start(tenant, task_id, a.turn)
+        except Exception:
+            await self._unqueued(tenant, task_id, message_id)
+            raise
 
     async def returned(
         self, tenant: str, caller: str, task_id: str, given: TaskRecord | None

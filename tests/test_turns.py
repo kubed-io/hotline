@@ -13,6 +13,7 @@ from kubed.hotline.components import TasksComponent as HotlineTasks
 from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.hub.records import cancel_topic
+from kubed.hotline.hub.turns import queued_key
 from kubed.hotline.hub.work import WORK, stop_hub
 from kubed.hotline.main import components, create_app
 from tests.fakes import FakeDocket
@@ -26,6 +27,10 @@ async def test_enqueue_adds_the_turn_under_its_key(mcp) -> None:
     turns = await mcp.resolve(Turns)
     assert await turns.enqueue(DEFAULT_TENANT, "tsk_1", 2) == "t:default:turn:tsk_1:2"
     assert fake.added == [("t:default:turn:tsk_1:2", (DEFAULT_TENANT, "tsk_1", 2))]
+
+
+def test_queued_key_carries_the_tenant() -> None:
+    assert queued_key("work", "tsk_1", 2) == "t:work:queued:tsk_1:2"
 
 
 async def test_cancel_cancels_the_key(mcp) -> None:
