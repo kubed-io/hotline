@@ -335,6 +335,20 @@ class Mail:
         await self._active(tenant, key, token)
         return await self._ack(tenant, key, ids)
 
+    async def withdraw(self, record: TaskRecord) -> int:
+        """Removes the mail task ``record``'s message from its box, taken or not
+        (MAIL-35); how many went. Nothing else in the box is touched."""
+        assert record.box is not None  # a caller withdraws mail tasks only
+        found = await self._inbox.peek(box_name(record.tenant, record.box), BOX_MAX)
+        ids = [
+            message_id
+            for message_id, body in found
+            if isinstance(body, dict) and body.get("task_id") == record.task_id
+        ]
+        if not ids:
+            return 0
+        return await self._ack(record.tenant, record.box, ids)
+
     async def _ack(self, tenant: str, key: str, ids: list[str]) -> int:
         """``ack`` for a key already proved: removes ``ids`` and clears an emptied
         box's wake."""

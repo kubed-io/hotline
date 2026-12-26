@@ -53,6 +53,7 @@ from ..domain import (
     Message,
     Part,
     PendingInput,
+    RefuseRequest,
     Selection,
     SendRequest,
     TaskNotAcceptingInput,
@@ -168,6 +169,8 @@ NO_INPUT = (
 )
 # An answer by task_id to a mail task already answered, or ended (MCP-9).
 ANSWERED = "Task '{task}' is {state} and takes no answer."
+# A refusal of a mail task that has ended (MAIL-35).
+REFUSED = "Task '{task}' is {state} and can't be refused."
 # A send with no task_id to a sender with several open tasks, whom the lookup
 # refuses: a new message could only be an unknown agent (MAIL-33).
 SEVERAL_OPEN = (
@@ -722,6 +725,50 @@ class Hub:
             )
         await self._mail.disarm(tenant, task_id)
         return record
+
+    async def refuse(self, tenant: str, request: RefuseRequest) -> TaskRecord:
+        """Refuses the mail task ``request.task_id`` (MAIL-35): its message leaves
+        its box, taken or not, and it ends ``rejected`` with the reason as its status
+        message, by compare-and-set. Its expiry is disarmed.
+
+        The message goes first, so no take after the refusal gets it. A crash before
+        the write leaves a task with no message, which ``expire:`` fails.
+
+        Raises:
+            TaskNotFound: no such task in ``tenant``, or it is no mail task.
+            TaskTerminal: it has ended, or ended while this ran.
+        """
+        task_id = request.task_id
+        if not is_key_safe(task_id):
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        record = await self._records.get(tenant, task_id)
+        if record is None or record.box is None:
+            raise TaskNotFound(f"Task '{task_id}' not found.")
+        if record.state not in _UNANSWERED:
+            raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{record.state}")
+        await self._mail.withdraw(record)
+        wrote = False
+
+        def refuse(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = old.box is not None and old.state in _UNANSWERED
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.REJECTED,
+                    "status_message": request.reason,
+                    "pending_inputs": [],
+                }
+            )
+
+        written = self._found(
+            task_id, await self._records.update(tenant, task_id, refuse)
+        )
+        if not wrote:
+            raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{written.state}")
+        await self._mail.disarm(tenant, task_id)
+        return written
 
     async def _answer(
         self,
@@ -1708,6 +1755,8 @@ class Hub:
             if record.state not in TERMINAL_STATES:
                 return record  # dismissed: it still waits on its input
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
+        if record.box is not None:
+            await self._mail.disarm(tenant, task_id)  # MAIL-16, as ``_complete``
         await self._reach_runner(record)
         return record
 

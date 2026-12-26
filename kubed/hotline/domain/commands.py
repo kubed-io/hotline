@@ -6,7 +6,7 @@ the rules (MCP-9) are written once, in the hub.
 
 from __future__ import annotations
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from .states import TaskState
 
@@ -27,6 +27,24 @@ class SendRequest(BaseModel):
     context_id: str | None = None
     task_id: str | None = None
     inputs: dict[str, bool | str] | None = None
+
+
+class RefuseRequest(BaseModel):
+    """A refusal of the mail task ``task_id`` (MAIL-35): it ends ``rejected`` with
+    ``reason`` as its status message."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={
+            "examples": [{"task_id": "tsk_0123456789abcdef", "reason": "not for me"}]
+        },
+    )
+
+    task_id: str = Field(description="The mail task to refuse.")
+    reason: str = Field(
+        min_length=1, max_length=1000, description="Why; the sender is told it."
+    )
 
 
 class TaskQuery(BaseModel):

@@ -14,6 +14,8 @@ from kubed.hotline.domain import (
     Given,
     InvalidRequest,
     TaskNotFound,
+    TaskRecord,
+    TaskState,
     TextPart,
     WakeClaim,
     WakeRecord,
@@ -147,3 +149,26 @@ def test_a_view_shows_a_record_without_its_tenant() -> None:
         "waiting": 3,
         "by": "waker",
     }
+
+
+def test_rejected_is_a_terminal_state_with_its_wire_names() -> None:
+    from kubed.hotline.a2a.mapping import state_of, task_status_of
+    from kubed.hotline.domain import TERMINAL_STATES
+    from kubed.hotline.domain.states import MCP_TASK_STATUS
+
+    assert TaskState.REJECTED == "rejected"
+    assert TaskState.REJECTED in TERMINAL_STATES
+    assert MCP_TASK_STATUS[TaskState.REJECTED] == "failed"
+    assert state_of("TASK_STATE_REJECTED") == TaskState.REJECTED
+    record = TaskRecord(
+        task_id="tsk_1",
+        context_id="ctx_1",
+        tenant="default",
+        caller="alice",
+        agent="ops/x",
+        state=TaskState.REJECTED,
+        status_message="not for me",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    assert task_status_of(record).state == "TASK_STATE_REJECTED"
