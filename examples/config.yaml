@@ -73,6 +73,7 @@ agents:
   tenants: [work]             # only in the work tenant; unset, an agent is in every tenant
   params:
     agent_id: def456
+  timeout: 900                # seconds per HTTP request: this workflow answers slowly
 - name: researcher
   description: Research agent that answers with sources.
   backend: openai

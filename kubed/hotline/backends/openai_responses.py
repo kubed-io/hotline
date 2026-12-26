@@ -301,7 +301,12 @@ async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
 class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
     kind: ClassVar[str] = "openai_responses"
     config = OpenAIResponsesConfig
-    agent_fields: ClassVar[tuple[str, ...]] = ("model", "body")
+    agent_fields: ClassVar[tuple[str, ...]] = (
+        "model",
+        "body",
+        "timeout",
+        "job_timeout",
+    )
 
     def __init__(self, client: httpx2.AsyncClient) -> None:
         self._client = client

@@ -216,6 +216,20 @@
           "description": "Merged into every request body (BCK-3).",
           "title": "Body",
           "type": "object"
+        },
+        "timeout": {
+          "default": 300,
+          "description": "Seconds per HTTP request.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
         }
       },
       "required": [
@@ -577,6 +591,31 @@
           "title": "Queue",
           "type": "boolean"
         },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
+        },
+        "events_secret": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+          "sensitive": true,
+          "title": "Events Secret"
+        },
         "url": {
           "description": "The agent's endpoint.",
           "title": "Url",
@@ -587,7 +626,7 @@
         },
         "timeout": {
           "default": 300,
-          "description": "Seconds per outbound exchange.",
+          "description": "Seconds per HTTP request.",
           "exclusiveMinimum": 0,
           "title": "Timeout",
           "type": "number"

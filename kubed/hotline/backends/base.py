@@ -23,6 +23,7 @@ it the part of a task it needs and stores what comes back.
 
 from __future__ import annotations
 
+import binascii
 import os
 import re
 from abc import ABC, abstractmethod
@@ -107,6 +108,9 @@ def _no_placeholder(value: str) -> str:
     return value
 
 
+NOT_A_SECRET = "events_secret is not a Standard Webhooks secret"
+
+
 class BackendConfig(BaseModel):
     """A connection: one entry of the config's ``backends``, what every kind has
     (CFG-15).
@@ -129,6 +133,18 @@ class BackendConfig(BaseModel):
         description="Whether a second message in a conversation waits for the tasks "
         "before it (BCK-31); false sends it at once.",
     )
+    job_timeout: float = Field(
+        3600,
+        gt=0,
+        description="Seconds a whole job may take, from its turn's send to its "
+        "result (BCK-34); it matters only for a turn the agent goes on with in the "
+        "background.",
+    )
+    events_secret: SecretStr | EnvRef | None = Field(
+        None,
+        description="Set, the entry takes signed events (BCK-35): a Standard "
+        "Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+    )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
         None, description="Set when an agent resolves it."
@@ -142,6 +158,26 @@ class BackendConfig(BaseModel):
 
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
+
+    @field_validator("events_secret")
+    @classmethod
+    def _resolve_events_secret(
+        cls, secret: SecretStr | EnvRef | None
+    ) -> SecretStr | None:
+        """CFG-2 and CFG-15: an ``EnvRef`` becomes the variable's value, which, after
+        an optional ``whsec_``, must be base64. The text quotes nothing."""
+        if isinstance(secret, EnvRef):
+            secret = read_env(secret)
+        if secret is not None:
+            value = secret.get_secret_value().strip()
+            value = value.removeprefix("whsec_")
+            try:
+                binascii.a2b_base64(value, strict_mode=True)
+            except (binascii.Error, ValueError):
+                value = ""
+            if not value:
+                raise ValueError(NOT_A_SECRET)
+        return secret
 
     @model_validator(mode="before")
     @classmethod
@@ -224,7 +260,7 @@ class HttpBackendConfig(BackendConfig):
 
     url: AgentUrl = Field(description="The agent's endpoint.")
     auth: AgentAuth = Field(default_factory=AgentAuth)
-    timeout: float = Field(300, gt=0, description="Seconds per outbound exchange.")
+    timeout: float = Field(300, gt=0, description="Seconds per HTTP request.")
 
     url_fields: ClassVar[tuple[str, ...]] = ("url",)
 
