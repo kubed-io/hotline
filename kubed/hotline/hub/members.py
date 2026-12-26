@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 LEFT = "the member has left"
 
 # Seconds a proof leaves a presence unwritten after its last write (MBR-26): many
-# calls within a minute write it once, as the hooks' heartbeat does (MBR-8).
+# calls within a minute write it once.
 RENEW_EVERY = 60
 
 # Each pass of a join or a registration sees what the last one lost to, so the passes

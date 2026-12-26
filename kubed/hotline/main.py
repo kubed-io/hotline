@@ -3,8 +3,8 @@
 This file is the whole composition. ``components()`` is what the server is made of,
 ``build`` makes the server from a loaded config, and ``cli`` is the console script.
 The command word, ``--help``, loading the config, the exit codes and ``run()`` are
-kubed-mcp's, and so are the probes: its health built-in serves them. ``member`` and
-``hook`` are kubed-mcp commands with arguments of their own.
+kubed-mcp's, and so are the probes: its health built-in serves them. ``member`` is
+a kubed-mcp command with arguments of its own.
 """
 
 from __future__ import annotations
@@ -80,21 +80,8 @@ def _member(invocation: Invocation) -> int:
     return execute(invocation.args, invocation.environ)
 
 
-def _hook_arguments(parser: argparse.ArgumentParser) -> None:
-    from .hooks import arguments
-
-    arguments(parser)
-
-
-def _hook(invocation: Invocation) -> int:
-    from .hooks import handle
-
-    assert invocation.args is not None
-    return handle(invocation.args.event, invocation.environ)
-
-
-# The console script. ``member`` and ``hook`` parse their own arguments, and import
-# their modules only when they run (or ``--help`` lists them): neither loads FastMCP.
+# The console script. ``member`` parses its own arguments, and imports
+# its module only when it runs (or ``--help`` lists it): it loads no FastMCP.
 cli = Cli(
     SERVER_NAME,
     build=build,
@@ -105,12 +92,6 @@ cli = Cli(
             "compose",
             "join, heartbeat and leave as a member",
             arguments=_member_arguments,
-        ),
-        "hook": Command(
-            _hook,
-            "compose",
-            "deliver a member's mail through a harness's hooks",
-            arguments=_hook_arguments,
         ),
     },
 )

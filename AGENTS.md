@@ -17,7 +17,7 @@ is the overview.
 
 | Path | Owns |
 |---|---|
-| `kubed/hotline/main.py` | The whole composition: `components()`, `build`, and `cli`, the console script: kubed-mcp's `Cli`, with `member` and `hook` commands that parse their own arguments |
+| `kubed/hotline/main.py` | The whole composition: `components()`, `build`, and `cli`, the console script: kubed-mcp's `Cli`, with a `member` command that parses its own arguments |
 | `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
 | `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `members`, and the root's `backends`, `agents` and `notifiers`) |
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals; `notifications.py` (`Notification`, `Sender`) |
@@ -30,7 +30,6 @@ is the overview.
 | `kubed/hotline/http/inbox.py` | `POST /inbox/refuse` (HTTP-6) |
 | `kubed/hotline/http/errors.py` | The plain routes' refusals: `refusals()`, the table of a refusal's type to its status, and `read_body` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
-| `kubed/hotline/hooks/` | `hotline hook claude <event>`: `claude.py` (Claude Code's input, events and output JSON), `session.py` (harness-neutral: bind or register, heartbeat, take, ack, leave), `state.py` (the per-session state file), `__init__.py` (`run`) |
 | `kubed/hotline/workspace.py` | The namespace a session takes when it names none: `HOTLINE_NAMESPACE`, else its git remote's repository |
 | `kubed/hotline/hub/members.py`, `hub/member_records.py` | `Members` (join, register, heartbeat, leave, roster) and the member records and claims it keeps |
 | `kubed/hotline/http/members.py` | The `/members` routes |
@@ -169,7 +168,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A member's token is stored only as its SHA-256** and travels in `Hotline-Member-Token`, never `Authorization`. No text, log or refusal holds it.
 - **Every member compare-and-set re-checks what it authorised:** the token hash, `left`, the name and the `member_id`, retrying on a mismatch. A claimant writes its record before it claims a name or an id, so a claim whose holder has no record can be taken over.
 - **`Members` refuses a key that isn't `mbr_` plus 32 hex digits** (a `MemberNotFound`, a fixed 404) before any store call. Front doors hold no key rule.
-- **`main.cli` is kubed-mcp's `Cli`.** `member` and `hook` are `Command(..., arguments=)`: `member_cli.arguments` and `hooks.arguments` fill the parser, and `execute` and `handle` run what it parsed. `run` parses the same grammar for tests and their seams. A hook's bad command line exits 1, never argparse's 2; a member's usage error exits 2 and echoes no token.
+- **`main.cli` is kubed-mcp's `Cli`.** `member` is a `Command(..., arguments=)`: `member_cli.arguments` fills the parser, and `execute` runs what it parsed. `run` parses the same grammar for tests and their seams. A member's usage error exits 2 and echoes no token.
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(members=False)`.
 - **A send to a member is mail:** `Hub` arms the `expire:` timer at `members.answer_timeout`, records the task (with its `box`), then calls `Inbox.send(ttl=mail_ttl, max_age=mail_ttl)`, where `mail_ttl` is `members.message_ttl`, else `members.record_ttl`: the box lives `mail_ttl` after its latest message, and no message is taken past that age. `Mail` owns the Inbox and the `expire:` timer, whose box name and Docket key carry the tenant (`box_name`, `expire_key`); no store key starts with `inbox:`. A mail task never runs a turn.
 - **No send makes its conversation busy** (MAIL-32): `_free_context` only checks that the conversation exists, and `_open` re-reads and claims again a lost claim, up to `CREATE_RETRIES`, then `StoreConflict`.
@@ -191,12 +190,6 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **The selection is read once and matched once.** `caller.selection_of` is the one reader of `Hotline-Agents`/`?agents=` (every repeat joined with `,`; the carry keeps the joined text); `domain/selection.py` is the one grammar and owns its texts; `Directory.select` is the one matcher, over the configured agents, the members and the covered names an exact item names. A glob or label clash renames, never refuses; two exact items that clash are refused. `SelectionItem.matches` is reused by accept lists (#61).
 - **An accept list is checked once, in `Directory.require`.** It reuses `domain.selection` (`accepts_of`), and sits between the card and the offline check, so a refused send is `NotAccepted`, an `UnknownAgent` with the ghost's text, before anything else could tell; `Hub.accept`'s catch turns it into an answer when one is open, or the several-open refusal (MAIL-33). `AgentCard.accepts` is never dumped. A door renders `NotAccepted` as `UnknownAgent`, except A2A's route `404`. Discovery is not filtered. Caller labels are used only when `Caller.bound`: any new door that proves a member (key and token) must pass `bound=True`, and a self-asserted address gets no labels.
 - **`Notifications` never fails what caused it.** `present`, `absent`, `lapsed`, `landed` and `repeat` log their own errors by type and never raise (cancellation aside); with no Docket there is no timer, and no error. `present` and `absent` are called only from `Members`, `landed` only from `Hub._post`.
-- **A hook never fails its session.** `hotline hook` exits 0 on every failure and never 2 (2 blocks a `Stop` or a prompt); stdout is empty then, and stderr is one `hotline hook: <fixed text>` line that names an unexpected error's type only. Exit 1 is a bad command line alone.
-- **A hook acks only after its output is written.** It prints and flushes the mail, then acks; an ack that fails is `owed`, so the retake is acked and never shown again.
-- **A subagent's hook does nothing.** An input with `agent_id` exits 0 before any call or state: the session's mail is the main agent's.
-- **`SessionEnd` never leaves a joined member.** Its job's `member leave` owns it; only a self-registered member is left, then the state file is deleted.
-- **A hook imports neither FastMCP nor the hub over HTTP** (`test_a_hook_loads_neither_fastmcp_nor_the_hub`), as it runs on every tool batch.
-- **The state file is the only place a self-registered session's token is kept.** `0600` in a `0700` directory, never through a symlink; a joined member's token stays in the environment.
 - **A hint never fails the send.** `hints.links` wraps its whole body: any failure building a link is one WARNING naming only the exception type, the `TaskView` goes out untouched, and cancellation still propagates. A failed inbox count (read only for `caller.bound`) drops only the inbox link; the task link stays (MCP-33).
 - **Every address Hotline writes into a tool result, a refusal or a miss's reason is in the request's prefix** (GW-11): `refusals()` raises each text through `_refused`, `NO_A2A` is `hints.written` in `library.py`, `send_message`'s own text goes through `hints.written`, and the links are `resource_link`. kubed-mcp writes no path A result, no path A `ToolError` and no `NotFound` reason (0.13 writes a direct call's `ToolError`). Both writes are idempotent, so path B's second write is harmless.
 - **A text that kubed-mcp serves unwritten names no absolute address:** an input-schema description and a library node's description (`resources/list`). The address goes in the tool's description or the instructions, which are written.

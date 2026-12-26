@@ -77,8 +77,7 @@ name of the git repository you're in, else the current folder's name; `--namespa
 ```
 
 `hotline member send a2a "Looks good, approved."` answers it, and the asker's task completes with
-your text. `--accepts` limits who may write to you; anyone else is told you don't exist. A
-[Claude Code][] session can join and read its mail on its own, through `hotline hook claude`.
+your text. `--accepts` limits who may write to you; anyone else is told you don't exist.
 
 📖 [Members and mail][wiki-members] · [Clients][wiki-clients]
 
