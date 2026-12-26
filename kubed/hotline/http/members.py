@@ -26,7 +26,6 @@ from ..domain import (
     Acked,
     AckRequest,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     Heartbeat,
     HotlineError,
@@ -69,7 +68,6 @@ BUSY = "Hotline's store is busy; try again."
 FIXED: tuple[tuple[type[Exception], str], ...] = (
     (UnknownAgent, "no such agent"),
     (ContextNotFound, "no such conversation with that agent"),
-    (ContextBusy, "the conversation is busy with an earlier task"),
     (AgentOffline, "the agent is offline"),
     (NoScheduler, "the scheduler isn't available; try again."),
 )
@@ -83,7 +81,6 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (NameTaken, 409, "conflict"),
     (UnknownAgent, 404, "unknown_agent"),
     (ContextNotFound, 404, "context_not_found"),
-    (ContextBusy, 409, "context_busy"),
     (AgentOffline, 409, "agent_offline"),
     (NoWake, 404, "no_wake"),
     (WakeConflict, 409, "wake_conflict"),
@@ -343,7 +340,7 @@ def register(mcp: QuickMCP) -> None:
             400: "The body isn't a send, its text is blank, or the tenant is no slug.",
             403: "The token is missing, wrong or superseded, or the member left.",
             404: "No such member, agent or conversation.",
-            409: "The conversation is busy, or the agent is offline.",
+            409: "The agent is offline.",
             503: "Hotline's store is busy; try again.",
         },
         tags=["members"],

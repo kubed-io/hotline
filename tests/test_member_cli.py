@@ -760,20 +760,6 @@ def test_a_refused_send_reads_the_code_s_fixed_text(
     assert capsys.readouterr().err == f"hotline member: {text}\n"
 
 
-def test_a_busy_conversation_reads_the_code_s_fixed_text(
-    setup: Setup, docket, capsys
-) -> None:
-    """A configured agent's task stays ``submitted`` under the fake Docket, so the
-    conversation it holds is busy for the next send."""
-    a = joined(setup, capsys, docket, "box-a")
-    assert setup.cli(["send", "assistant", "one"], a) == 0
-    first = one_line(capsys)
-    context = open_context(setup, "selenium-flow/box-a", first["task_id"])
-    assert setup.cli(["send", "assistant", "two", "--context-id", context], a) == 1
-    err = capsys.readouterr().err
-    assert err == "hotline member: the conversation is busy with an earlier task\n"
-
-
 # --- A send without a server (#15, I1 direct mode) ------------------------
 
 

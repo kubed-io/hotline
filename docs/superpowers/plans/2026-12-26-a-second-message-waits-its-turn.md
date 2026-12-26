@@ -301,7 +301,9 @@ and 5).
   (`racy`), `test_a_queue_lives_context_ttl`.
 - [ ] **Step 2:** Run them and see them fail.
 - [ ] **Step 3:** Decided 4 and 5; the container wiring of `TaskRecords` gets `Turns` in
-  `components.py`.
+  `components.py`. The leave is its own call in `TaskRecords.update`, beside `_drop_open`, never
+  folded into it: #149 adds a series hook there too, and the merge must be two lines side by
+  side (the epic's agent, 2026-12-26).
 - [ ] **Step 4:** `pytest tests/test_records.py` on memory (and on Redis with
   `HOTLINE_TEST_REDIS_HOST` when one is to hand), then `pytest`.
 - [ ] **Step 5:** The marks above, then every check in Global Constraints.
@@ -352,8 +354,11 @@ misses path A (Task 6).
   (the guard: `runner_key` None, the fallback re-armed),
   `test_the_fallback_queues_a_turn_whose_head_ended_unseen` (the head's leave's `enqueue`
   raises; `docket.fire(queued_key(...))` adds the turn, which runs: the restart case),
-  `test_the_fallback_rearms_behind_a_live_head`, and
-  `test_the_fallback_does_nothing_for_an_ended_or_run_task`. In `test_turns.py`:
+  `test_the_fallback_rearms_behind_a_live_head`,
+  `test_the_fallback_does_nothing_for_an_ended_or_run_task`, and
+  `test_cancelling_a_stuck_head_lets_the_next_run` (the head left `working` under its runner, as a
+  cursor-write timeout leaves it: `Hub.cancel` on it queues the next task's turn, which runs; the
+  `stuck-head` ruling the epic's agent accepted asks for it). In `test_turns.py`:
   `test_queued_key_carries_the_tenant`.
 - [ ] **Step 2:** In `tests/test_queue_e2e.py`, through MCP path B on one conversation:
   `test_a_second_message_runs_after_the_first` (the first `gated`; the second is `submitted` with
@@ -452,6 +457,10 @@ the issue's done-when lines end to end; they add no unit seam.
   `metadata.hotline_context_id`), and `test_cancelling_the_head_over_a2a_lets_the_second_run`.
 - [ ] **Step 2:** Run them; a failure here is a bug in an earlier task, fixed in its file.
 - [ ] **Step 3:** CHANGELOG, and every check in Global Constraints.
+- [ ] **Step 4:** Once #149 has landed on `issue-142`, merge `issue-142` into this branch (the
+  build agent's merge, left uncommitted for the job), keeping #149's series hook and this
+  branch's queue leave as two calls in `TaskRecords.update` and both sets of STA-1 rows, then
+  every check again. Not before #149 lands; the pull request is not marked ready without it.
 
 ---
 

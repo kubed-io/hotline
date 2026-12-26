@@ -1,5 +1,5 @@
-"""The hub takes a message or an answer (MCP-9, STA-3, STA-10), one turn per context,
-and reads a caller's tasks (MCP-10, MCP-18, STA-5)."""
+"""The hub takes a message or an answer (MCP-9, STA-3, STA-10), each send a task of
+its own (MAIL-32), and reads a caller's tasks (MCP-10, MCP-18, STA-5)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     TERMINAL_STATES,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     ContextRecord,
     DataPart,
@@ -458,7 +457,9 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
     assert asked == []
 
 
-async def test_a_busy_context_is_refused(hub, records) -> None:
+async def test_a_second_message_in_a_busy_conversation_is_its_own_task(
+    hub, records
+) -> None:
     await records.create(task(state=TaskState.WORKING))
     await records.put_context(
         DEFAULT_TENANT,
@@ -467,18 +468,15 @@ async def test_a_busy_context_is_refused(hub, records) -> None:
         "ctx_1",
         ContextRecord(latest_task_id="tsk_x", updated_at=utc_now()),
     )
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_x' (working); poll or answer it first."
+    second = await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="hi", context_id="ctx_1"),
     )
-
-
-# An answer.
+    assert second.record.task_id != "tsk_x"
+    assert second.record.context_id == "ctx_1"
+    first = await records.get(DEFAULT_TENANT, "tsk_x")
+    assert first is not None and first.state == TaskState.WORKING
 
 
 async def test_an_answer_makes_the_task_working_with_its_inputs(hub, records) -> None:
@@ -622,11 +620,13 @@ async def test_accept_retries_a_store_conflict_on_create(
     assert await records.get(DEFAULT_TENANT, accepted.record.task_id) == accepted.record
 
 
-# One turn per context (Dr K, 22:13).
+# Each send is a task of its own (MAIL-32).
 
 
 @pytest.mark.usefixtures("racy")
-async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None:
+async def test_two_sends_racing_on_one_conversation_are_both_accepted(
+    hub, records
+) -> None:
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
@@ -636,7 +636,7 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
         "ctx_1",
         ContextRecord(latest_task_id="tsk_old", updated_at=utc_now()),
     )
-    results = await asyncio.gather(
+    accepted = await asyncio.gather(
         *(
             hub.accept(
                 DEFAULT_TENANT,
@@ -644,53 +644,25 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
                 SendRequest(to="assistant", message=m, context_id="ctx_1"),
             )
             for m in ("a", "b")
-        ),
-        return_exceptions=True,
+        )
     )
-    won = [r for r in results if isinstance(r, Accepted)]
-    lost = [r for r in results if not isinstance(r, Accepted)]
-    assert len(won) == 1, results
-    [winner] = won
-    [loser] = lost
-    assert isinstance(loser, ContextBusy), loser
-    assert f"task '{winner.record.task_id}'" in str(loser)
+    ids = [a.record.task_id for a in accepted]
+    assert len(set(ids)) == 2
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
-    assert ctx is not None and ctx.latest_task_id == winner.record.task_id
+    assert ctx is not None and ctx.latest_task_id in ids
     page = await records.list(
         DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
     )
-    assert sorted(t.task_id for t in page.tasks) == sorted(
-        ["tsk_old", winner.record.task_id]
-    )
+    assert sorted(t.task_id for t in page.tasks) == sorted(["tsk_old", *ids])
 
 
-async def test_a_claim_without_its_task_is_busy_within_the_grace(hub, records) -> None:
+async def test_a_claim_without_its_task_holds_nothing(hub, records) -> None:
     await records.put_context(
         DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
-        ContextRecord(latest_task_id="tsk_gone", updated_at=utc_now()),
-    )
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_gone' (submitted); "
-        "poll or answer it first."
-    )
-
-
-async def test_a_claim_without_its_task_is_free_after_the_grace(hub, records) -> None:
-    await records.put_context(
-        DEFAULT_TENANT,
-        "alice",
-        "assistant",
-        "ctx_1",
-        ContextRecord(latest_task_id="tsk_gone", updated_at=ago(11)),
+        ContextRecord(latest_task_id="tsk_gone", updated_at=ago(0)),
     )
     accepted = await hub.accept(
         DEFAULT_TENANT,
@@ -816,45 +788,6 @@ async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
     )
     assert again == first
     assert again.turn == 1
-
-
-async def test_a_lost_claim_whose_recheck_passes_is_busy(
-    hub, records, monkeypatch
-) -> None:
-    """A third sender's claim that hasn't created its task yet: the re-read finds
-    nothing in the way, and the refusal names the context's latest as submitted."""
-    await records.create(task(task_id="tsk_old", state=TaskState.COMPLETED))
-    await records.put_context(
-        DEFAULT_TENANT,
-        "alice",
-        "assistant",
-        "ctx_1",
-        ContextRecord(latest_task_id="tsk_old", updated_at=utc_now()),
-    )
-    real = records.claim_context
-    calls: list[str] = []
-
-    async def lose_once(*args: Any, **kwargs: Any) -> bool:
-        calls.append(kwargs["task_id"])
-        if len(calls) == 1:
-            return False
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(records, "claim_context", lose_once)
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_old' (submitted); "
-        "poll or answer it first."
-    )
-    page = await records.list(
-        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
-    )
-    assert [t.task_id for t in page.tasks] == ["tsk_old"], "the loser left no task"
 
 
 async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(

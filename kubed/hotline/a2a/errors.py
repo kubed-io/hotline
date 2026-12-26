@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from ..backends.sanitize import redact
 from ..domain import (
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     HotlineError,
     InvalidRequest,
@@ -72,7 +71,6 @@ CODES: tuple[tuple[type[HotlineError], int], ...] = (
     (UnknownAgent, INVALID_PARAMS),
     (AgentOffline, INVALID_PARAMS),
     (ContextNotFound, INVALID_PARAMS),
-    (ContextBusy, INVALID_PARAMS),
     (TaskTerminal, UNSUPPORTED_OPERATION),
     (TaskNotAcceptingInput, INVALID_PARAMS),
     (InvalidRequest, INVALID_PARAMS),
