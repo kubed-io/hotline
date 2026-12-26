@@ -33,6 +33,7 @@ HOTLINE = {
     "hotline_context_id": "ctx_1",
     "hotline_task_id": "tsk_1",
     "hotline_sender": "default/alice",
+    "hotline_tenant": "default",
 }
 
 

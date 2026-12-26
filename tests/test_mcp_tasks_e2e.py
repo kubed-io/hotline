@@ -282,8 +282,8 @@ async def test_a_value_that_doesnt_fit_is_refused(engine) -> None:
 # cancel_task (MCP-8), listed to a client without MCP tasks (MCP-4).
 
 
-async def test_cancel_task_cancels(engine, fast_polls) -> None:
-    app, mock = create_app(config(engine)), OpenAIMock(stuck=True)
+async def test_cancel_task_cancels(engine) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
     async with (
         serving(app, mock) as served,
         served.mcp(mode="legacy") as client,

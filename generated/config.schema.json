@@ -694,7 +694,7 @@
         },
         "metadata": {
           "default": true,
-          "description": "Send Hotline's context id, task id and sender in each request's metadata (BCK-3).",
+          "description": "Send Hotline's context id, task id, sender and tenant in each request's metadata (BCK-3).",
           "title": "Metadata",
           "type": "boolean"
         }

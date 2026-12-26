@@ -28,6 +28,7 @@ import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import (
     Annotated,
     Any,
@@ -396,6 +397,7 @@ class BackendTask(Protocol):
     task_id: str
     context_id: str
     caller: str
+    tenant: str
     backend_state: Mapping[str, Any]
     pending_inputs: Sequence[PendingInput]
 
@@ -407,6 +409,11 @@ class TurnResult(BaseModel):
     backend's own but for ``cursor``, which the hub copies to the context record and
     hands back on that context's next task. ``forget_context`` tells the hub the
     backend no longer has the conversation.
+
+    A result with ``job`` set is pending, whatever its ``state``: the agent goes on
+    with the turn in the background, and ``check`` reads where it stands (BCK-1,
+    BCK-32). ``check_after`` is the seconds the agent asked to wait before the next
+    check, or None.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -419,6 +426,24 @@ class TurnResult(BaseModel):
     backend_state: dict[str, Any] = Field(default_factory=dict)
     cursor: str | None = None
     forget_context: bool = False
+    job: str | None = None
+    check_after: float | None = None
+
+
+@dataclass(frozen=True)
+class JobEvent:
+    """What an event's body said of a background job (BCK-1, BCK-35): its ``job``,
+    the task's ``tenant`` and ``task_id`` when the body carries them, and the body's
+    whole response as ``payload`` when it holds one."""
+
+    job: str
+    tenant: str | None = None
+    task_id: str | None = None
+    payload: dict[str, Any] | None = None
+
+
+# The status of a check on a backend with no background jobs (BCK-1).
+NO_JOBS = "the agent's backend has no background jobs"
 
 
 # Called with the agent's text so far, by a backend that streams.
@@ -493,3 +518,27 @@ class Backend(ABC, Generic[A]):
     async def cancel(self, agent: A, task: BackendTask) -> None:
         """Best effort: stops what the backend can stop, and never raises (BCK-16).
         The hub has already marked the task cancelled."""
+
+    async def check(
+        self,
+        agent: A,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """Where the job of ``task``'s pending turn stands (BCK-1, BCK-33): pending
+        again (``job`` set), or the turn's result. Given ``payload``, an event's
+        whole response, it maps that without a request (BCK-35). A failure is a
+        result, never an exception. The default fails the turn: no job of this
+        kind ever runs."""
+        state = dict(task.backend_state)
+        return TurnResult(
+            state=TaskState.FAILED,
+            status_message=NO_JOBS,
+            backend_state=state,
+            cursor=state.get("cursor"),
+        )
+
+    def event(self, entry: A, body: Mapping[str, Any]) -> JobEvent | None:
+        """What an event's body, signed for the backends entry ``entry``, says of a
+        job (BCK-35), or None for a body it reads nothing from: the default."""
+        return None

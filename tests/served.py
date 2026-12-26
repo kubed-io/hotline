@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx2
-import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from kubed.mcp import QuickMCP
@@ -223,14 +222,6 @@ def posts(mock: OpenAIMock) -> list[Seen]:
     return [
         r for r in mock.requests if r.method == "POST" and r.path == "/v1/responses"
     ]
-
-
-@pytest.fixture
-def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A background response is polled every 10 ms, not every 2 s."""
-    from kubed.hotline.backends import openai_responses
-
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
 
 
 async def stored(

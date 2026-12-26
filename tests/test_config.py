@@ -162,16 +162,17 @@ def test_queue_false_needs_conversation_continuity(continuity: dict) -> None:
 
 
 def test_metadata_past_16_pairs_fails_the_load_naming_the_agent() -> None:
-    """Hotline's three keys count, but a key the agent shares with them counts once
+    """Hotline's four keys count, but a key the agent shares with them counts once
     (BCK-3)."""
-    own = {f"k{i}": "v" for i in range(13)}
-    clash = {**own, "hotline_task_id": "x"}
+    own = {f"k{i}": "v" for i in range(12)}
+    clash = {**own, "hotline_tenant": "x"}
     assert agents({**AGENT, "body": {"metadata": clash}}).agents[0].name == "assistant"
     with pytest.raises(
         ValueError,
-        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's",
+        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's "
+        r"four$",
     ):
-        agents({**AGENT, "body": {"metadata": {**own, "k13": "v"}}})
+        agents({**AGENT, "body": {"metadata": {**own, "k12": "v"}}})
 
 
 def test_metadata_that_is_no_object_fails_the_load() -> None:
