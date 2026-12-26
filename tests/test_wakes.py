@@ -682,12 +682,19 @@ def web_of(app: Any) -> Any:
 
 
 async def woken(hub: Hub, service: Members, members: MemberRecords, *texts: str):
-    """A hookless member whose presence lapsed, and mail for it that sent a wake."""
+    """A hookless member whose presence lapsed, and mail for it that sent a wake.
+    Each message has a sender of its own, so an answer to one finds the one task
+    open from it (MAIL-33)."""
     joined = await join(service)
     await lapse(members, joined)
-    for text in texts:
-        await send(hub, "ops/x", text=text)
+    for sender, text in zip(SENDERS[: len(texts)], texts, strict=True):
+        await hub.send(
+            DEFAULT_TENANT, sender, SendRequest(to="ops/x", message=text), wait=0
+        )
     return joined
+
+
+SENDERS = ("alice", "bob", "carol")
 
 
 async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:

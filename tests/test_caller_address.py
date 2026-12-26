@@ -129,7 +129,9 @@ async def test_a_bare_name_and_its_default_address_are_one_caller(app) -> None:
     assert (await read(app, {AGENT: "alice"}, task_id))["state"] == "cancelled"
 
 
-async def test_the_pair_is_one_for_a_bare_name_and_its_default_address(app) -> None:
+async def test_the_open_list_is_one_for_a_bare_name_and_its_default_address(
+    app,
+) -> None:
     bob = await join(app, "ops", "bob")
     first = await send(app, {AGENT: "alice"})
     second = await send(app, {AGENT: "default/alice"})
@@ -137,7 +139,11 @@ async def test_the_pair_is_one_for_a_bare_name_and_its_default_address(app) -> N
     hub = await app.resolve(Hub)
     one = await hub.get(DEFAULT_TENANT, "default/alice", first)
     two = await hub.get(DEFAULT_TENANT, "default/alice", second)
-    assert (one.state, two.state) == (TaskState.CANCELLED, TaskState.SUBMITTED)
+    assert (one.state, two.state) == (TaskState.SUBMITTED, TaskState.SUBMITTED)
+    records = await app.resolve(TaskRecords)
+    listed = await records.open_tasks(DEFAULT_TENANT, "default/alice", "ops/bob")
+    assert [r.task_id for r in listed] == [first, second]
+    assert await records.open_tasks(DEFAULT_TENANT, "alice", "ops/bob") == listed
     assert (await hub.get(DEFAULT_TENANT, "ops/alice", other)).state == (
         TaskState.SUBMITTED
     )
@@ -150,7 +156,7 @@ async def test_a_namespaced_caller_keeps_its_namespace_in_every_key(app) -> None
     store = await app.resolve(Store)
     keys = {k async for k in store.keys("")}
     assert "t:default:idx:caller:cluster/cluster-15" in keys
-    assert "t:default:pair:cluster/cluster-15:ops/bob" in keys
+    assert "t:default:open:cluster/cluster-15:ops/bob" in keys
     assert any(k.startswith("t:default:ctx:cluster/cluster-15:ops/bob:") for k in keys)
     assert not [k for k in keys if re.search(r"(?<!cluster/)cluster-15", k)]
     records = await app.resolve(TaskRecords)
@@ -165,7 +171,7 @@ async def test_a_bare_name_is_stored_in_default(app) -> None:
     store = await app.resolve(Store)
     keys = {k async for k in store.keys("")}
     assert "t:default:idx:caller:default/alice" in keys
-    assert "t:default:pair:default/alice:ops/bob" in keys
+    assert "t:default:open:default/alice:ops/bob" in keys
     assert not [k for k in keys if re.search(r"(?<!default/)alice", k)]
     records = await app.resolve(TaskRecords)
     assert (await records.get(DEFAULT_TENANT, task_id)).caller == "default/alice"

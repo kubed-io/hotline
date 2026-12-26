@@ -154,7 +154,9 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
     assert record.state == TaskState.COMPLETED
 
 
-async def test_a_second_send_supersedes_the_first(engine) -> None:
+async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> None:
+    """Two sends under the anonymous caller, as two clients that share a name: each
+    is a task of its own, and both stay open (MAIL-33)."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         joined = await join(served, "default", "helper")
@@ -174,7 +176,5 @@ async def test_a_second_send_supersedes_the_first(engine) -> None:
             while len(taken) < 2:
                 taken += await take(served, joined)
     assert first != second
-    assert old.state == TaskState.CANCELLED
-    assert old.status_message == "superseded by a newer message"
-    assert new.state != TaskState.CANCELLED
+    assert (old.state, new.state) == (TaskState.SUBMITTED, TaskState.SUBMITTED)
     assert [m["text"] for m in taken] == ["one", "two"]

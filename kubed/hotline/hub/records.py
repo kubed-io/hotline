@@ -44,9 +44,8 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds the open list (and, until it goes, the pair key) outlives
-# ``members.answer_timeout``, so a crash can't leave it for good while the timer,
-# which ends the task and drops it, has room to fire.
+# Seconds the open list outlives ``members.answer_timeout``, so a crash can't leave
+# it for good while the timer, which ends the task and drops it, has room to fire.
 OPEN_MARGIN = 60
 
 
@@ -91,11 +90,6 @@ def task_key(tenant: str, task_id: str) -> str:
 
 def context_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
     return tenant_key(tenant, f"ctx:{caller}:{agent}:{context_id}")
-
-
-def pair_key(tenant: str, caller: str, agent: str) -> str:
-    """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
-    return tenant_key(tenant, f"pair:{canonical(caller)}:{canonical(agent)}")
 
 
 def open_key(tenant: str, caller: str, agent: str) -> str:
@@ -353,11 +347,9 @@ class TaskRecords:
         if result is None or not seen:
             return None
         new = seen[0]
-        # A mail task that ends frees its pair, whoever ended it: an answer, a
-        # supersede, the timer, a cancel. Idempotent, and a pair held by another
-        # task is left alone.
+        # A mail task that ends leaves its open list, whoever ended it: an answer,
+        # the timer, a cancel. Idempotent.
         if new.box is not None and new.state in TERMINAL_STATES:
-            await self.release_pair(tenant, new.caller, new.agent, new.task_id)
             try:
                 await self._drop_open(new)
             except Exception as exc:  # noqa: BLE001 - readers skip an ended id
@@ -402,12 +394,6 @@ class TaskRecords:
             return
         if new is not None and due_now:
             await self._notices.post(new)
-
-    async def pair(self, tenant: str, caller: str, agent: str) -> str | None:
-        """The id of the open mail task from ``caller`` to ``agent``, if one is
-        named. The task may have ended: the caller checks its state."""
-        value = await self._store.get(pair_key(tenant, caller, agent))
-        return value if isinstance(value, str) else None
 
     async def remember_answer(self, tenant: str, message_id: str, task_id: str) -> None:
         """Notes that the answering message ``message_id`` completed ``task_id``, for
@@ -454,38 +440,6 @@ class TaskRecords:
         if isinstance(task_id, str) and isinstance(caller, str):
             return task_id, caller
         return None
-
-    async def claim_pair(
-        self, tenant: str, caller: str, agent: str, task_id: str
-    ) -> str | None:
-        """Makes ``task_id`` the open mail task from ``caller`` to ``agent``, by
-        compare-and-set. Returns the other task it displaced, which the caller
-        ends, or None."""
-        displaced: list[str] = []
-
-        def write(old: Any) -> Any:
-            displaced.clear()
-            if isinstance(old, str) and old != task_id:
-                displaced.append(old)
-            return task_id
-
-        await self._store.update(
-            pair_key(tenant, caller, agent),
-            write,
-            create=True,
-            ttl=self._members.answer_timeout + OPEN_MARGIN,
-        )
-        return displaced[0] if displaced else None
-
-    async def release_pair(
-        self, tenant: str, caller: str, agent: str, task_id: str
-    ) -> None:
-        """Clears the pair, only while it still names ``task_id``."""
-
-        def clear(old: Any) -> Any:
-            return Store.DELETE if old == task_id else Store.KEEP
-
-        await self._store.update(pair_key(tenant, caller, agent), clear)
 
     async def wait(
         self, tenant: str, task_id: str, *, after: int, timeout: float

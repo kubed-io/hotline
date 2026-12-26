@@ -816,11 +816,11 @@ paths:
     post:
       operationId: send
       summary: Sends a message as the member, whose address is the sender.
-      description: 'A send to an agent whose mail the member holds answers that task: it comes
+      description: 'A send to an agent whose one open mail task the member holds answers that
 
-        back `completed`. Otherwise the message opens a task, or, to a member the
+        task: it comes back `completed`. Otherwise the message opens a task of its
 
-        sender already has one open with, replaces it.'
+        own.'
       tags:
       - members
       parameters:

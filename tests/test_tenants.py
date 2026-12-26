@@ -29,7 +29,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.domain.members import SLUG
 from kubed.hotline.hub import Mail, Members, TaskRecords
-from kubed.hotline.hub.hub import SERVER_STOPPED, SUPERSEDED
+from kubed.hotline.hub.hub import SERVER_STOPPED
 from kubed.hotline.hub.turns import turn_key
 from tests.fakes import Scripted, completed, until, wire
 from tests.test_visibility import over_http
@@ -135,7 +135,7 @@ def test_nothing_below_the_doors_reads_every_agent_but_the_registry() -> None:
     assert hits == []
 
 
-# Tasks, contexts, pairs and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-3).
+# Tasks, contexts, mail and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-3).
 
 ENDS = 5.0
 WORK, PERSONAL = "work", "personal"
@@ -286,26 +286,25 @@ async def test_a_task_carries_its_tenant(hub, records) -> None:
     assert await records.get(PERSONAL, made.record.task_id) is None
 
 
-# Mail, pairs, answers.
+# Mail, open lists, answers.
 
 
-async def test_pair_and_supersede_are_per_tenant(hub, records, service) -> None:
+async def opened(records, tenant: str) -> list[str]:
+    return [r.task_id for r in await records.open_tasks(tenant, "alice", "ops/bob")]
+
+
+async def test_open_lists_are_per_tenant(hub, records, service) -> None:
     await join(service, WORK)
     await join(service, PERSONAL)
     request = ask("ops/bob")
     w1 = await hub.accept(WORK, "alice", request)
     p1 = await hub.accept(PERSONAL, "alice", request)
     assert w1.record.task_id != p1.record.task_id
-    assert await records.pair(WORK, "alice", "ops/bob") == w1.record.task_id
-    assert await records.pair(PERSONAL, "alice", "ops/bob") == p1.record.task_id
+    assert await opened(records, WORK) == [w1.record.task_id]
+    assert await opened(records, PERSONAL) == [p1.record.task_id]
     w2 = await hub.accept(WORK, "alice", request)
-    first = await records.get(WORK, w1.record.task_id)
-    assert first is not None and first.state == TaskState.CANCELLED
-    assert first.status_message == SUPERSEDED
-    other = await records.get(PERSONAL, p1.record.task_id)
-    assert other is not None and other.state == TaskState.SUBMITTED
-    assert await records.pair(WORK, "alice", "ops/bob") == w2.record.task_id
-    assert await records.pair(PERSONAL, "alice", "ops/bob") == p1.record.task_id
+    assert await opened(records, WORK) == [w1.record.task_id, w2.record.task_id]
+    assert await opened(records, PERSONAL) == [p1.record.task_id]
 
 
 async def test_an_answer_never_crosses(hub, records, service) -> None:
@@ -557,7 +556,7 @@ async def test_an_agent_tool_sends_in_the_callers_tenant(
 # The races hold inside a tenant (MAIL-3, MAIL-4).
 
 
-async def test_racing_sends_in_a_tenant_leave_one_open_and_touch_no_other(
+async def test_racing_sends_in_a_tenant_all_stay_open_and_touch_no_other(
     hub, records, service, racy
 ) -> None:
     await join(service, WORK)
@@ -567,13 +566,11 @@ async def test_racing_sends_in_a_tenant_leave_one_open_and_touch_no_other(
         *(hub.accept(WORK, "alice", ask("ops/bob", f"m{i}")) for i in range(4))
     )
     states = [(await records.get(WORK, a.record.task_id)).state for a in sent]  # type: ignore[union-attr]
-    assert sorted(states).count(TaskState.SUBMITTED) == 1
-    assert states.count(TaskState.CANCELLED) == 3
-    held = await records.pair(WORK, "alice", "ops/bob")
-    assert held in [a.record.task_id for a in sent]
+    assert states == [TaskState.SUBMITTED] * 4
+    assert sorted(await opened(records, WORK)) == sorted(a.record.task_id for a in sent)
     untouched = await records.get(PERSONAL, other.record.task_id)
     assert untouched is not None and untouched.state == TaskState.SUBMITTED
-    assert await records.pair(PERSONAL, "alice", "ops/bob") == other.record.task_id
+    assert await opened(records, PERSONAL) == [other.record.task_id]
 
 
 async def test_racing_answers_in_a_tenant_complete_the_task_once(

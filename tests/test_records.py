@@ -756,12 +756,11 @@ async def test_a_task_lives_under_its_tenants_key(records, store) -> None:
     assert await records.get("work", t.task_id) == t
 
 
-def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
+def test_context_open_and_answer_keys_carry_the_tenant() -> None:
     from kubed.hotline.hub import records as r
 
     assert r.task_key("work", "tsk_1") == "t:work:task:tsk_1"
     assert r.context_key("work", "alice", "ns/a", "c1") == "t:work:ctx:alice:ns/a:c1"
-    assert r.pair_key("work", "alice", "ns/a") == "t:work:pair:default/alice:ns/a"
     assert r.open_key("work", "alice", "ns/a") == "t:work:open:default/alice:ns/a"
     assert r.answer_key("work", "msg_1") == "t:work:ans:msg_1"
     assert r.caller_index_key("work", "alice") == "t:work:idx:caller:alice"
@@ -772,17 +771,17 @@ def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
 
 
 async def test_default_has_the_same_layout(records, store) -> None:
-    t = task(tenant="default")
+    t = task(tenant="default", box="mbr_1")
     await records.create(t)
     await records.claim_context(
         "default", "alice", "ns/a", "c1", task_id="tsk_1", expected=None
     )
-    await records.claim_pair("default", "alice", "ns/a", "tsk_1")
     await records.remember_answer("default", "msg_1", "tsk_1")
     keys = await keys_of(store)
     assert keys
     assert all(k.startswith("t:default:") for k in keys)
     assert f"t:default:task:{t.task_id}" in keys
+    assert "t:default:open:default/alice:default/assistant" in keys
 
 
 async def test_a_task_of_another_tenant_is_missing(records) -> None:
@@ -797,17 +796,21 @@ async def test_a_task_of_another_tenant_is_missing(records) -> None:
     assert (await records.list("work", t.caller, TaskQuery(agent=t.agent))).total == 1
 
 
-async def test_contexts_pairs_and_answers_are_per_tenant(records) -> None:
+async def test_contexts_open_lists_and_answers_are_per_tenant(records) -> None:
     claim = records.claim_context
     assert await claim("work", "a", "ns/x", "c1", task_id="t1", expected=None)
     assert await records.context("personal", "a", "ns/x", "c1") is None
     assert await claim("personal", "a", "ns/x", "c1", task_id="t2", expected=None)
     assert (await records.context("work", "a", "ns/x", "c1")).latest_task_id == "t1"
     assert (await records.context("personal", "a", "ns/x", "c1")).latest_task_id == "t2"
-    assert await records.claim_pair("work", "a", "ns/x", "t1") is None
-    assert await records.pair("personal", "a", "ns/x") is None
-    assert await records.claim_pair("personal", "a", "ns/x", "t2") is None
-    assert await records.pair("work", "a", "ns/x") == "t1"
+    work = task(tenant="work", caller="a", agent="ns/x", box="mbr_1")
+    await records.create(work)
+    assert await records.open_tasks("personal", "a", "ns/x") == []
+    personal = task(tenant="personal", caller="a", agent="ns/x", box="mbr_1")
+    await records.create(personal)
+    assert [r.task_id for r in await records.open_tasks("work", "a", "ns/x")] == [
+        work.task_id
+    ]
     await records.remember_answer("work", "m1", "t1")
     assert await records.answered("personal", "m1") is None
     assert await records.answered("work", "m1") == "t1"
@@ -855,11 +858,10 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
     from kubed.hotline.domain import MemberRecord, hash_token
 
     for tenant in ("work", "personal"):
-        await records.create(task(tenant=tenant))
+        await records.create(task(tenant=tenant, box="mbr_1"))
         await records.claim_context(
             tenant, "alice", "ns/a", "c1", task_id="t1", expected=None
         )
-        await records.claim_pair(tenant, "alice", "ns/a", "t1")
         await records.remember_answer(tenant, "m1", "t1")
         now = utc_now()
         m = MemberRecord(
@@ -879,6 +881,7 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
         await members.index(tenant, m.member_key)
     keys = await keys_of(store)
     assert len(keys) > 10
+    assert "t:work:open:default/alice:default/assistant" in keys
     assert all(k.startswith(("t:work:", "t:personal:", "inbox:t:")) for k in keys), keys
 
 

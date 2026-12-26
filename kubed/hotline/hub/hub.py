@@ -73,7 +73,7 @@ from . import cleanup
 from .directory import Directory
 from .inputs import InputTimers
 from .mail import Mail
-from .notices import CANCELLED_BY_CALLER, SUPERSEDED
+from .notices import CANCELLED_BY_CALLER
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
 from .wakes import Wakes
@@ -429,20 +429,18 @@ class Hub:
         (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
         turn: a member takes it (``Mail.take``) and answers it by sending a message.
 
-        The order for mail, so a refused send never destroys the open task: a send
-        to a member that holds an open mail task to the same member first checks
-        what ``_open`` would refuse (the conversation, read only, with the task it
-        is about to end not counted as in the way); the new task's expiry is armed
-        (a Docket that fails there has ended nothing); a new send (no record under
-        ``task_id`` yet) then ends the open one as superseded, so the context claim
-        sees it settled; the new task is created; and ``claim_pair`` makes it the
-        open one, ending any other task it displaced (two racing sends leave one
-        open). A redelivery of a send already recorded supersedes nothing.
+        Every send to a member is a task of its own (MAIL-32): one already open from
+        the same sender stays open. The order for mail: the new task's expiry is
+        armed (a Docket that fails there has written nothing); the task is created,
+        which puts it on the open list of its pair (``open_tasks``); its message is
+        posted. A send refused before the create leaves no task, and its expiry is
+        disarmed; a post that fails fails the task (``_post``).
 
-        A send that answers an open mail task completes it and returns it; its
-        redelivery (the same ``task_id``) finds the same task for as long as the
-        answered record lives, ``hub.task_ttl`` (``records.answered``), however the
-        pair has moved on and however late Docket redelivers.
+        A send without ``task_id`` to the sender of the one open mail task it holds
+        answers it: completes it and returns it (``_complete``). With none or several
+        open, it is a new message, or an unknown agent. Its redelivery (the same
+        ``task_id``) finds the same task for as long as the answered record lives,
+        ``hub.task_ttl`` (``records.answered``), however late Docket redelivers.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
@@ -507,21 +505,10 @@ class Hub:
             )
             return opened
         new = task_id or new_id("tsk")
-        # A new message ends the open one to the same member, but only once its own
-        # expiry is armed (the redelivery of this very task is not an older one).
-        supersedes = task_id is None or await self._records.get(tenant, task_id) is None
-        if supersedes and request.context_id is not None:
-            # What ``_open`` would refuse, read only, before anything is armed or ended.
-            held = await self._records.pair(tenant, caller, agent)
-            await self._free_context(
-                tenant, caller, agent, shown, request.context_id, own=new, ignore=held
-            )
         # The expiry first, so every later crash is ended by it (MAIL-5), and a send
         # refused for it destroys nothing.
         await self._mail.arm(tenant, new, box)
         try:
-            if supersedes:
-                await self._supersede(tenant, caller, agent, keep=new)
             opened, fresh = await self._open(
                 tenant,
                 caller,
@@ -555,14 +542,7 @@ class Hub:
         """Puts a new mail task's message in its box (``Mail.post``). A failure
         fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
         else would end a task that holds its conversation."""
-        displaced = None
         try:
-            displaced = await self._records.claim_pair(
-                record.tenant,
-                record.caller,
-                record.agent,
-                record.task_id,
-            )
             await self._mail.post(record)
         except Exception:
             await self._end_unrun(
@@ -573,42 +553,48 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
-        finally:
-            if displaced is not None:
-                # Another send to the member got in since ``accept`` read the pair. It
-                # is ended whatever becomes of the post: no pair names it now, and
-                # only its timer would. A failure here leaves it to that timer, and
-                # never replaces what is propagating.
-                try:
-                    await self._end_superseded(
-                        record.tenant, record.caller, record.agent, displaced
-                    )
-                except Exception as exc:  # noqa: BLE001 - its timer ends it
-                    _log_failure(
-                        logging.WARNING,
-                        displaced,
-                        "it wasn't ended as superseded",
-                        exc,
-                    )
         # The mail is in its box: a wake never fails the send that caused it (MAIL-7).
         await self._wakes.landed(record)
 
     async def _answered(
         self, tenant: str, caller: str, to: str, text: str, message_id: str
     ) -> Accepted | None:
-        """The open mail task from ``to`` to ``caller``, completed with ``text`` as
-        its answer, or None when there is none. Compare-and-set: of two answers one
-        wins and the other finds nothing open. Nothing is posted and no task is made.
-        Only mail is ever answered: a backend's task is left as it is."""
-        sender, asker = canonical(caller), canonical(to)
+        """The one open mail task from ``to`` to ``caller``, completed with ``text``
+        as its answer, or None when there is none, or several (MAIL-33). Of two
+        answers one wins and the other finds nothing open (``_complete``). Nothing is
+        posted and no task is made. Only mail is ever answered: a backend's task is
+        left as it is."""
+        asker = canonical(to)
         done = await self._records.answered(tenant, message_id)
         if done is not None and is_key_safe(done):
             again = await self._records.get(tenant, done)
             if again is not None and canonical(again.caller) == asker:
                 return Accepted(again, 1)  # a redelivery of an answer made
-        held = await self._records.pair(tenant, asker, sender)
-        if held is None or not is_key_safe(held):
+        open_ = await self._records.open_tasks(tenant, to, caller)
+        if len(open_) != 1:
             return None
+        record = await self._complete(
+            tenant, open_[0].task_id, to, caller, text, message_id
+        )
+        return None if record is None else Accepted(record, 1)
+
+    async def _complete(
+        self,
+        tenant: str,
+        task_id: str,
+        asker: str,
+        sender: str,
+        text: str,
+        message_id: str,
+    ) -> TaskRecord | None:
+        """Completes the mail task ``task_id`` from ``asker`` to ``sender`` with
+        ``text`` as its answer, while it is submitted or working: a compare-and-set,
+        so of two answers one wins. Then notes the answer for a redelivery and
+        disarms the task's expiry. The completed record, or None when it wrote
+        nothing."""
+        if not is_key_safe(task_id):
+            return None
+        asker, sender = canonical(asker), canonical(sender)
         wrote = False
 
         def complete(old: TaskRecord) -> TaskRecord | None:
@@ -632,67 +618,22 @@ class Hub:
             )
             return done.model_copy(update={"pending_inputs": []})
 
-        record = await self._records.update(tenant, held, complete)
+        record = await self._records.update(tenant, task_id, complete)
         if record is None or not wrote:
-            await self._records.release_pair(
-                tenant, asker, sender, held
-            )  # a stale pair
             return None
         # The answer stands: a store that fails to note it, for a redelivery, is
         # logged and no more (``disarm`` does the same for its own).
         try:
-            await self._records.remember_answer(tenant, message_id, held)
+            await self._records.remember_answer(tenant, message_id, task_id)
         except Exception as exc:  # noqa: BLE001 - the answer was written
             _log_failure(
                 logging.WARNING,
-                held,
+                task_id,
                 "its answer wasn't remembered for a redelivery",
                 exc,
             )
-        await self._mail.disarm(tenant, held)
-        return Accepted(record, 1)
-
-    async def _supersede(
-        self, tenant: str, caller: str, agent: str, *, keep: str
-    ) -> None:
-        """Ends the open mail task from ``caller`` to ``agent`` as superseded, unless
-        it is ``keep``, the task being sent."""
-        held = await self._records.pair(tenant, caller, agent)
-        if held is not None and held != keep:
-            await self._end_superseded(tenant, caller, agent, held)
-
-    async def _end_superseded(
-        self, tenant: str, caller: str, agent: str, task_id: str
-    ) -> None:
-        """Cancels ``task_id`` with ``SUPERSEDED`` while it is an unanswered mail task
-        from ``caller`` to ``agent``; its message stays in the box. Its timer is
-        cancelled and its pair cleared (a task that has ended cleared it already)."""
-        if not is_key_safe(task_id):
-            return
-        wrote = False
-
-        def end(old: TaskRecord) -> TaskRecord | None:
-            nonlocal wrote
-            wrote = (
-                old.box is not None
-                and canonical(old.caller) == canonical(caller)
-                and canonical(old.agent) == canonical(agent)
-                and old.state in _UNANSWERED
-            )
-            if not wrote:
-                return None
-            return old.model_copy(
-                update={
-                    "state": TaskState.CANCELLED,
-                    "status_message": SUPERSEDED,
-                    "pending_inputs": [],
-                }
-            )
-
-        await self._records.update(tenant, task_id, end)
-        await self._records.release_pair(tenant, caller, agent, task_id)
-        if wrote:
-            await self._mail.disarm(tenant, task_id)
+        await self._mail.disarm(tenant, task_id)
+        return record
 
     async def _answer(
         self,
@@ -873,7 +814,6 @@ class Hub:
         context_id: str,
         *,
         own: str,
-        ignore: str | None = None,
     ) -> ContextRecord:
         """The conversation ``context_id``, when a new task ``own`` may join it.
 
@@ -888,23 +828,22 @@ class Hub:
         )
         if ctx is None:
             raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        busy = await self._busy(tenant, ctx, own=own, ignore=ignore)
+        busy = await self._busy(tenant, ctx, own=own)
         if busy is not None:
             raise _context_busy(context_id, *busy)
         return ctx
 
     async def _busy(
-        self, tenant: str, ctx: ContextRecord, *, own: str, ignore: str | None = None
+        self, tenant: str, ctx: ContextRecord, *, own: str
     ) -> tuple[str, TaskState] | None:
         """The task that keeps the conversation busy, with its state, or None.
 
         That is its latest task while it is submitted, working or waiting on an
         input; or, for a latest task with no record, a claim younger than
         ``CLAIM_GRACE``, whose sender is still creating it. ``own``, the task being
-        accepted, is never in its own way, nor is ``ignore``, a task about to be
-        ended.
+        accepted, is never in its own way.
         """
-        if ctx.latest_task_id in (own, ignore):
+        if ctx.latest_task_id == own:
             return None
         latest = await self._records.get(tenant, ctx.latest_task_id)
         if latest is not None:
