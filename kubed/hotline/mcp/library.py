@@ -82,8 +82,7 @@ NO_A2A = (
 AGENTS_DESCRIPTION = (
     "The agents you can send a message to, every status: each row's name is the "
     "address send_message takes as `to`, its description '<title> (<status>). "
-    "<description>', or '<title> (<status>, wake <state>). <description>' for a "
-    "member whose box has a wake."
+    "<description>'."
 )
 CARD_DESCRIPTION = (
     "An agent's A2A Agent Card, as GET /agents/<namespace>/<name>/.well-known/"
@@ -296,26 +295,18 @@ def inbox_entry(message: dict[str, Any]) -> Entry:
 
 def agent_entry(card: AgentCard) -> Entry:
     """One ``a2a://agents`` row (Decided 8): named by the address ``to`` takes, its
-    status, kind, labels, wake and title (``""`` when none) in ``_meta``. A member's
-    wake (MAIL-8) is in its description too, as ``GET /agents`` shows it in
-    ``wake``."""
+    status, kind, labels and title (``""`` when none) in ``_meta``."""
     words = " ".join(card.description.split())
-    state = (
-        card.status if card.wake is None else f"{card.status}, wake {card.wake.state}"
-    )
     return Entry(
         f"agents/{card.namespace}/{card.name}",
         name=display(card.namespace, card.name),
-        description=f"{card.title} ({state}). {words}".rstrip(),
+        description=f"{card.title} ({card.status}). {words}".rstrip(),
         mime_type=JSON,
         meta={
             f"{META}/status": card.status,
             f"{META}/kind": card.kind,
             f"{META}/labels": dict(card.labels),
             f"{META}/title": card.given_title,
-            f"{META}/wake": None
-            if card.wake is None
-            else card.wake.model_dump(mode="json"),
         },
     )
 

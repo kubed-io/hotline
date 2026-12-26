@@ -16,7 +16,6 @@ from kubed.hotline.a2a.wire import JsonRpcRequest
 from kubed.hotline.config import A2ASettings
 from kubed.hotline.domain.commands import RefuseRequest
 from kubed.hotline.domain.members import AckRequest, MemberSend, Registration
-from kubed.hotline.domain.wakes import WakeClaim
 from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -158,7 +157,6 @@ async def test_a_body_with_a_required_field_has_an_example_that_loads(http) -> N
         Registration,
         AckRequest,
         MemberSend,
-        WakeClaim,
         RefuseRequest,
     )
     needed = {name for name in bodies if schemas[name].get("required")}
@@ -244,7 +242,7 @@ async def test_the_tenant_is_a_parameter_of_the_agents_and_member_routes(http) -
     """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on each."""
     paths = (await http.get("/openapi.json")).json()["paths"]
     members = [p for p in paths if p.startswith("/members/")]
-    assert len(members) == 8
+    assert len(members) == 6
     for path in ["/agents", *members]:
         for method, op in paths[path].items():
             if method not in HTTP_METHODS:

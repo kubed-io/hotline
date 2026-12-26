@@ -32,7 +32,6 @@ from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import expire_key, no_answer
 from kubed.hotline.hub.member_records import box_name
-from kubed.hotline.hub.wakes import Wakes
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
@@ -1296,27 +1295,6 @@ async def test_next_counts_what_remains_held_elsewhere(hub: Hub, mail, service) 
     assert remaining == 1  # the hook's take of a, not acked yet
 
 
-async def test_an_ack_by_next_clears_the_wake(
-    app, hub: Hub, docket, mail, members, service
-) -> None:
-    """The real wake: it holds while ``_next``'s message is unacknowledged, and the
-    read that acknowledges it and finds the box empty clears it."""
-    from kubed.hotline.domain import hash_token
-    from kubed.hotline.hub.wakes import lapse_key
-
-    docket.provided["wakes"] = await app.resolve(Wakes)
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    await members.drop_presence(DEFAULT_TENANT, key, hash_token(token))
-    await docket.fire(lapse_key(DEFAULT_TENANT, key))
-    assert await members.wake(DEFAULT_TENANT, key) is not None
-    given, _ = await mail.next(DEFAULT_TENANT, key)
-    assert given is not None
-    assert await members.wake(DEFAULT_TENANT, key) is not None  # nothing acked yet
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert await members.wake(DEFAULT_TENANT, key) is None
-
-
 # --- The count a send's inbox link shows: what _next has not given yet (#66) ---
 
 
@@ -1915,7 +1893,7 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
     assert "a2a answer" in str(task)
 
 
-async def test_an_answer_wakes_a_waiting_sender(hub: Hub, records, service) -> None:
+async def test_an_answer_ends_a_senders_wait(hub: Hub, records, service) -> None:
     await enrol(service)
     waiter = asyncio.ensure_future(
         hub.send(

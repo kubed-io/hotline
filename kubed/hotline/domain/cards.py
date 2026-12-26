@@ -7,8 +7,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from .wakes import WakeView
-
 STRICT = ConfigDict(extra="forbid")
 
 AgentStatus = Literal["online", "busy", "offline"]
@@ -55,9 +53,6 @@ class AgentCard(BaseModel):
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Display only: never a credential or an internal URL.",
-    )
-    wake: WakeView | None = Field(
-        None, description="A member's wake state (MAIL-8); null when its box has none."
     )
     # Who may send to the agent (TNT-12). Never dumped, never in a schema: no door
     # shows it.

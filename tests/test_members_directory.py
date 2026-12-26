@@ -230,12 +230,10 @@ async def test_card_and_require_find_a_member_without_listing(
         (call, (key[0] if isinstance(key, list) else key).split(":")[2])
         for call, key in asked
     ]
-    # The wake is read with the presence, in one call each, so the card shows it.
     assert prefixes == [
         ("get", "name"),
         ("get", "member"),
         ("get_many", "presence"),
-        ("get_many", "wake"),
     ]
 
 

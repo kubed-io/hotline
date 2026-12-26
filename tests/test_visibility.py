@@ -670,7 +670,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
 async def test_a_member_is_told_to_read_next_until_its_message_is_null(mcp) -> None:
     """MCP-32: ``_next`` acknowledges a message only on the read after it, so every
     text that sends a member there says to read until ``message`` is null: that
-    read acknowledges the last message and empties the box (MAIL-8)."""
+    read acknowledges the last message and empties the box."""
     import pathlib
 
     from kubed.hotline.mcp import tools

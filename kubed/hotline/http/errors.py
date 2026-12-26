@@ -32,15 +32,12 @@ from ..domain import (
     MemberSend,
     NameTaken,
     NoScheduler,
-    NoWake,
     RefuseRequest,
     Registration,
     TakeRequest,
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
-    WakeClaim,
-    WakeConflict,
 )
 
 log = logging.getLogger(__name__)
@@ -73,8 +70,6 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (AgentOffline, 409, "agent_offline"),
     (TaskNotFound, 404, "not_found"),
     (TaskTerminal, 409, "task_terminal"),
-    (NoWake, 404, "no_wake"),
-    (WakeConflict, 409, "wake_conflict"),
     (NoScheduler, 503, "unavailable"),
     (InvalidRequest, 400, "invalid_request"),
     (ValidationError, 400, "invalid_request"),
@@ -110,7 +105,6 @@ _FIELDS = (
     | set(TakeRequest.model_fields)
     | set(AckRequest.model_fields)
     | set(MemberSend.model_fields)
-    | set(WakeClaim.model_fields)
     | set(RefuseRequest.model_fields)
 )
 

@@ -77,7 +77,6 @@ from .mail import Mail
 from .notices import CANCELLED_BY_CALLER
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
-from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
@@ -378,7 +377,6 @@ class Hub:
         turns: Turns,
         bus: Bus,
         mail: Mail,
-        wakes: Wakes,
         inputs: InputTimers,
     ) -> None:
         self.settings = settings
@@ -388,7 +386,6 @@ class Hub:
         self._turns = turns
         self._bus = bus
         self._mail = mail
-        self._wakes = wakes
         self._inputs = inputs
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
@@ -587,8 +584,6 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
-        # The mail is in its box: a wake never fails the send that caused it (MAIL-7).
-        await self._wakes.landed(record)
 
     async def _answer_mail(
         self, tenant: str, caller: str, request: SendRequest, message_id: str
@@ -1538,7 +1533,7 @@ class Hub:
         task_id = record.task_id
         deadline = monotonic() + self.clamp_wait(wait)
         while True:
-            # Every write wakes a wait, the claim's and progress's too: wait on past
+            # Every write ends a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.
             try:
                 woken = await self._records.wait(

@@ -25,7 +25,7 @@ from kubed.hotline.hub import Mail, MemberRecords
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
-from kubed.hotline.hub.wakes import Wakes
+from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
 from tests.mock_backends import OpenAIMock
 from tests.served import AGENTS, ENDS, config, serving
@@ -281,9 +281,9 @@ async def test_leave_is_offline_now_and_keeps_the_record(engine) -> None:
     assert sent["state"] == "submitted"  # mail is still accepted
 
 
-async def test_leave_acks_what_next_gave_and_wakes_for_the_rest(engine) -> None:
-    """#65's ack-on-leave and MAIL-7's wake, through ``leave``: the message ``_next``
-    gave is acked, the other stays, and the box's wake is pending."""
+async def test_leave_acks_what_next_gave_and_keeps_the_rest(engine) -> None:
+    """#65's ack-on-leave, through ``leave``: the message ``_next`` gave is acked, and
+    the other stays."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         got = await join(
@@ -317,12 +317,9 @@ async def test_leave_acks_what_next_gave_and_wakes_for_the_rest(engine) -> None:
             given = await read(member, "a2a://inbox/_next")
         await call(client, "leave", member_id="claude:s-1")
         mail = await app.resolve(Mail)
-        records = await app.resolve(MemberRecords)
         rest = await mail.peek(DEFAULT_TENANT, got["member_key"])
-        wake = await records.wake(DEFAULT_TENANT, got["member_key"])
     assert given["message"]["text"] == "one"
     assert [m["text"] for m in rest] == ["two"]
-    assert wake is not None and wake.state == "pending"
 
 
 async def test_leaving_twice_changes_nothing(engine) -> None:
@@ -583,7 +580,7 @@ async def test_renewal_writes_once_a_minute(
     app = build(engine)
     wrote: list[bool] = []
     noted: list[str] = []
-    renew, present = MemberRecords.renew_presence, Wakes.present
+    renew, present = MemberRecords.renew_presence, Notifications.present
 
     async def spy_renew(self: Any, *args: Any, **kwargs: Any) -> bool:
         got = await renew(self, *args, **kwargs)
@@ -600,7 +597,7 @@ async def test_renewal_writes_once_a_minute(
         )
         await aged(app, docs["member_key"])
         monkeypatch.setattr(MemberRecords, "renew_presence", spy_renew)
-        monkeypatch.setattr(Wakes, "present", spy_present)
+        monkeypatch.setattr(Notifications, "present", spy_present)
         sent = {
             "to": "cluster/docs",
             "message": "x",

@@ -27,10 +27,8 @@ from ..domain import (
     Sent,
     Taken,
     TakeRequest,
-    WakeClaim,
-    WakeView,
 )
-from ..hub import Hub, Mail, Members, Wakes
+from ..hub import Hub, Mail, Members
 from .errors import read_body, refusals
 from .params import TENANT, TENANT_QUERY
 
@@ -258,65 +256,4 @@ def register(mcp: QuickMCP) -> None:
             out.response = JSONResponse(
                 Sent(task_id=record.task_id, state=record.state.value).model_dump()
             )
-        return _sealed(out.response)
-
-    wake_errors = {
-        400: "The body isn't valid for this call, or the tenant isn't a slug.",
-        404: "The box has no wake, or no such box.",
-        409: "The wake can't take that: see the detail.",
-        503: "Hotline's store is busy, or there is no scheduler; try again.",
-    }
-
-    @mcp.route(
-        "POST",
-        "/members/{member_key}/wake/claim",
-        body=WakeClaim,
-        response=WakeView,
-        parameters=[TENANT, TENANT_QUERY],
-        errors={
-            **wake_errors,
-            409: "The wake is stuck, or has moved on from `attempt`.",
-        },
-        tags=["members"],
-    )
-    async def claim_wake(request: Request) -> Response:
-        """Answers a box's wake: the waker says it took it, or could not.
-
-        A claim marks the wake `claimed` with `by`, `ref` and `note`; a second claim
-        replaces the first's. With `failed` the wake becomes `stuck` and `note` says
-        why. With `attempt`, a claim for an attempt that has since been sent again is
-        refused. Takes no member token: the key names the box.
-        """
-        with refusals() as out:
-            tenant = tenant_of(request)
-            ask = await read_body(request, WakeClaim, empty_ok=False)
-            wakes = await mcp.resolve(Wakes)
-            key = request.path_params["member_key"]
-            view = await wakes.claim(tenant, key, ask)
-            out.response = JSONResponse(view.model_dump(mode="json"))
-        return _sealed(out.response)
-
-    @mcp.route(
-        "POST",
-        "/members/{member_key}/wake",
-        response=WakeView,
-        parameters=[TENANT, TENANT_QUERY],
-        errors={
-            **wake_errors,
-            409: "The agent is present, or the box is empty.",
-        },
-        tags=["members"],
-    )
-    async def redrive_wake(request: Request) -> Response:
-        """Sends a box's wake again, past `max_attempts`, from any state.
-
-        The wake is attempt `n + 1` (the first with none), `pending`, and a `wake`
-        event goes out. Takes no body and no member token.
-        """
-        with refusals() as out:
-            tenant = tenant_of(request)
-            wakes = await mcp.resolve(Wakes)
-            key = request.path_params["member_key"]
-            view = await wakes.redrive(tenant, key)
-            out.response = JSONResponse(view.model_dump(mode="json"))
         return _sealed(out.response)
