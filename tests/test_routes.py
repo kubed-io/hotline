@@ -210,19 +210,33 @@ async def test_agents_filters_by_namespace_and_status() -> None:
         assert await listed("") == ["default/assistant", "default/reviewer", "ops/a"]
 
 
-async def test_an_http_request_with_a_name_makes_its_inbox() -> None:
-    """MAIL-23: ``GET /agents`` with ``Hotline-Agent`` makes that name's inbox, and
-    without it nothing is made."""
+@pytest.mark.parametrize(
+    ("method", "path", "body", "status"),
+    [
+        ("GET", "/agents", None, 200),
+        ("GET", "/.well-known/agent-card.json", None, 404),
+        ("GET", "/agents/assistant/.well-known/agent-card.json", None, 200),
+        ("GET", "/agents/ops/a/.well-known/agent-card.json", None, 200),
+        ("POST", "/inbox/refuse", {"task_id": "tsk_1", "reason": "No."}, 404),
+    ],
+)
+async def test_an_http_request_with_a_name_makes_its_inbox(
+    method: str, path: str, body: dict[str, str] | None, status: int
+) -> None:
+    """MAIL-23: a plain route, a card's included, with ``Hotline-Agent`` makes that
+    name's inbox, and without it nothing is made, whatever the route answers."""
     from kubed.hotline.domain import DEFAULT_TENANT
     from kubed.hotline.hub import Inboxes
 
     app = create_app({"backends": BACKENDS, "agents": ROSTER})
     inboxes = await app.resolve(Inboxes)
     async with client(app) as http:
-        assert (await http.get("/agents")).status_code == 200
+        assert (await http.request(method, path, json=body)).status_code == status
         assert await inboxes.listing(DEFAULT_TENANT) == []
-        named = await http.get("/agents", headers={"Hotline-Agent": "ops/cron"})
-        assert named.status_code == 200
+        named = await http.request(
+            method, path, json=body, headers={"Hotline-Agent": "ops/cron"}
+        )
+        assert named.status_code == status
     assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
 
 

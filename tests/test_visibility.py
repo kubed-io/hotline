@@ -672,8 +672,8 @@ async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:
 
 NOT_JOINED_TEXT = (
     "This connection has not joined Hotline. Give its server entry a Hotline-Agent "
-    "header, or the hotline plugin its agent option, with a name for this "
-    "workspace, then reconnect."
+    "header (HOTLINE_AGENT over stdio), or the hotline plugin its agent option, "
+    "with a name for this workspace, then reconnect."
 )
 # A client that sends no Hotline-Agent (``tests.fakes.naming``).
 NO_NAME: dict[str, str | None] = {"Hotline-Agent": None}

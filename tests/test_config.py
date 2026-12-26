@@ -556,6 +556,15 @@ def test_inbox_ttl_is_independent_of_task_ttl() -> None:
     assert load(environ={"MAIL_INBOX_TTL": "900000"}).mail.inbox_ttl == 900000
 
 
+def test_inbox_ttl_must_cover_answer_timeout() -> None:
+    """A box outlives the wait for its message's answer (CFG-20)."""
+    with pytest.raises(
+        ValueError, match=r"mail\.inbox_ttl must be at least mail\.answer_timeout"
+    ):
+        load(environ={"MAIL_INBOX_TTL": "3599"})
+    assert load(environ={"MAIL_INBOX_TTL": "3600"}).mail.inbox_ttl == 3600
+
+
 def test_mail_lifetimes_must_be_positive() -> None:
     for env in ("MAIL_ANSWER_TIMEOUT", "MAIL_INBOX_TTL"):
         with pytest.raises(ValueError, match=rf"mail\.\w+ \(env {env}\)"):

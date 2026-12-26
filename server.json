@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.kubed/hotline",
   "title": "Hotline",
-  "description": "Reach n8n and Responses API agents over MCP and A2A, and let coding sessions join and get mail.",
+  "description": "Reach n8n and Responses API agents over MCP and A2A, and let coding sessions send and get mail.",
   "websiteUrl": "https://github.com/kubed-io/hotline/wiki",
   "repository": {
     "url": "https://github.com/kubed-io/hotline",
@@ -34,6 +34,14 @@
           "isSecret": true,
           "format": "string",
           "placeholder": "[{\"name\":\"assistant\",\"backend\":\"n8n\",\"params\":{\"agent_id\":\"abc123\"}}]"
+        },
+        {
+          "name": "HOTLINE_AGENT",
+          "description": "The connection's name, as name or namespace/name, which is its inbox; without one it can't send.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string",
+          "placeholder": "docs"
         }
       ]
     },
@@ -66,6 +74,14 @@
           "isSecret": true,
           "format": "string",
           "placeholder": "[{\"name\":\"assistant\",\"backend\":\"n8n\",\"params\":{\"agent_id\":\"abc123\"}}]"
+        },
+        {
+          "name": "HOTLINE_AGENT",
+          "description": "The connection's name, as name or namespace/name, which is its inbox; without one it can't send.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string",
+          "placeholder": "docs"
         }
       ]
     }

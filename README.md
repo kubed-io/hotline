@@ -4,8 +4,9 @@
 
 **The switchboard for your agents.** Hotline puts your [n8n][] agents and any OpenAI-style
 [Responses API][] endpoint behind one address, as [A2A][] agents with their own Agent Cards and as
-[MCP][] tools. Your coding sessions and CI jobs join the same directory, so a person, an agent or a
-workflow can message them by name, and they pick up their mail when they're ready.
+[MCP][] tools. Your coding sessions and CI jobs connect under a name, and each name is an inbox,
+so a person, an agent or a workflow can message them by name, and they pick up their mail when
+they're ready.
 
 [![🧪 Test](https://github.com/kubed-io/hotline/actions/workflows/test.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/test.yml)
 [![🧹 Lint](https://github.com/kubed-io/hotline/actions/workflows/lint.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/lint.yml)
@@ -200,7 +201,7 @@ or the URL of any OpenAI-style Responses endpoint, and set `ASSISTANT_TOKEN` to 
 - [The wiki][wiki]: [Installing][wiki-installing] for a server your client starts,
   [Clients][wiki-clients] for Claude Code, [Codex][], [Antigravity][], [Cursor][], [VS Code][] and
   n8n, [Deployment][wiki-deployment], and [Configuration][wiki-configuration].
-- [How Hotline works][wiki-architecture] explains agents, members, tasks and tenants, and the
+- [How Hotline works][wiki-architecture] explains agents, inboxes, tasks and tenants, and the
   [Specification][wiki-specification] holds every rule.
 - Hotline is built on [kubed-mcp][quick-mcp], the [FastMCP][] platform it shares with two sibling
   servers: [selenium-flow][], a browser on your [Selenium Grid][] for agents, and [mcp-kb][], which

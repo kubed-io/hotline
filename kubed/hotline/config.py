@@ -160,10 +160,18 @@ class MailSettings(BaseModel):
     inbox_ttl: int = Item(
         604800,
         gt=0,
-        doc="Seconds an inbox is kept after its last read or mail, with what it holds.",
+        doc="Seconds an inbox is kept after its last read or mail, with what it holds; "
+        "at least answer_timeout.",
         env="MAIL_INBOX_TTL",
         arg="--mail-inbox-ttl",
     )
+
+    @model_validator(mode="after")
+    def _inbox_ttl_covers_answer_timeout(self) -> MailSettings:
+        """CFG-20: a box outlives the wait for its message's answer."""
+        if self.inbox_ttl < self.answer_timeout:
+            raise ValueError("mail.inbox_ttl must be at least mail.answer_timeout")
+        return self
 
 
 def _backend_entry() -> Any:

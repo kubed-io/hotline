@@ -65,8 +65,8 @@ REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
 # MCP-41's refusal of a send, or an agent tool's, from a connection with no name.
 NOT_JOINED = (
     "This connection has not joined Hotline. Give its server entry a Hotline-Agent "
-    "header, or the hotline plugin its agent option, with a name for this "
-    "workspace, then reconnect."
+    "header (HOTLINE_AGENT over stdio), or the hotline plugin its agent option, "
+    "with a name for this workspace, then reconnect."
 )
 
 
