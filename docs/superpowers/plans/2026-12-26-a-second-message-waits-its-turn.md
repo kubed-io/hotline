@@ -464,10 +464,10 @@ the issue's done-when lines end to end; they add no unit seam.
   `metadata.hotline_context_id`), and `test_cancelling_the_head_over_a2a_lets_the_second_run`.
 - [ ] **Step 2:** Run them; a failure here is a bug in an earlier task, fixed in its file.
 - [ ] **Step 3:** CHANGELOG, and every check in Global Constraints.
-- [ ] **Step 4:** Once #149 has landed on `issue-142`, merge `issue-142` into this branch (the
-  build agent's merge, left uncommitted for the job), keeping #149's series hook and this
-  branch's queue leave as two calls in `TaskRecords.update` and both sets of STA-1 rows, then
-  every check again. Not before #149 lands; the pull request is not marked ready without it.
+
+No merge of `issue-142` here (Dr K, 2026-12-26): this pull request goes ready first, and #149,
+the second to merge, merges `issue-142` and takes the conflicts in `TaskRecords.update` and
+STA-1.
 
 ---
 
