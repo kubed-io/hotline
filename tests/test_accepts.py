@@ -87,7 +87,6 @@ async def send(
     to: str,
     message: str | None = "hi",
     *,
-    bound: bool = False,
     tenant: str = DEFAULT_TENANT,
     scope: Selection = EVERY,
     **more: Any,
@@ -97,7 +96,6 @@ async def send(
         caller,
         SendRequest(to=to, message=message, **more),
         scope=scope,
-        bound=bound,
     )
 
 
@@ -135,13 +133,12 @@ async def test_a_caller_inside_accepts_is_accepted(hub) -> None:
     assert accepted.record.agent == "default/guarded"
 
 
-async def test_a_caller_is_matched_by_its_address_bound_or_not(hub, members) -> None:
+async def test_a_caller_is_matched_by_its_address(hub, members) -> None:
     await join(members, "ops/x", accepts="ops/p")
     await join(members, "ops/p")
     await join(members, "ops/q")
     assert (await send(hub, "ops/p", "ops/x")).record.agent == "ops/x"
-    assert (await send(hub, "ops/p", "ops/x", bound=True)).record.agent == "ops/x"
-    await refused_text(hub, "ops/q", "ops/x", bound=True)
+    await refused_text(hub, "ops/q", "ops/x")
 
 
 async def test_the_listing_leaves_out_agents_that_refuse_the_caller(

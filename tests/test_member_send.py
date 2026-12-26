@@ -207,14 +207,16 @@ def forging(victim: Any) -> dict[str, str]:
 
 def spied(monkeypatch) -> list[tuple[dict[str, Any], str | None]]:
     """Each ``Hub.accept``: the request's headers as its call sees them (a path A
-    worker's carry), and the ``member_key`` it was given."""
+    worker's carry), and the caller's ``member_key`` there."""
     from kubed.mcp.request import request_values
+
+    from kubed.hotline.caller import caller_of
 
     seen: list[tuple[dict[str, Any], str | None]] = []
     real = Hub.accept
 
     async def spy(self: Hub, *args: Any, **kwargs: Any) -> Any:
-        seen.append((dict(request_values()[1]), kwargs.get("member_key")))
+        seen.append((dict(request_values()[1]), caller_of().member_key))
         return await real(self, *args, **kwargs)
 
     monkeypatch.setattr(Hub, "accept", spy)
@@ -453,7 +455,5 @@ async def test_an_answer_to_the_shown_from_reaches_the_open_task(app) -> None:
     taken = await inbox.take(
         box_name(DEFAULT_TENANT, sender.member_key), reader="the-test", count=10
     )
-    # No new message: only the notice of the sender's own task (MAIL-22).
-    assert [(m["task_id"], m["state"], m["text"]) for _, m in taken] == [
-        (task_id, "completed", "back")
-    ]
+    # No new message: the answer completed the open task.
+    assert taken == []

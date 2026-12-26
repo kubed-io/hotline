@@ -32,16 +32,6 @@ class TaskRecord(BaseModel):
         None,
         description="The member key whose box holds its mail; None for a turn.",
     )
-    notice: str | None = Field(
-        None,
-        description="The member key of a sender proven on its send, whose box the "
-        "states it must see reach (MAIL-22); None for any other sender.",
-    )
-    told: str | None = Field(
-        None,
-        description="The last notice the sender was given, `<state>:<turn>`, inline "
-        "or by mail; None while its call waits on the task (MAIL-22).",
-    )
     queue: bool = Field(
         False,
         description="Whether it waits its turn in its conversation's queue "

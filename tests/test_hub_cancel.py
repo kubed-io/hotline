@@ -1583,7 +1583,6 @@ UNFREED = "its claimed conversation wasn't freed (timed out)"
 UNENDED = "a hung-up send's task wasn't ended (timed out)"
 UNARMED = "an unused expiry wasn't cleaned up (timed out)"
 UNCLEANED = "a cancelled turn's cleanup failed (timed out)"
-UNNOTED = "what its call returned wasn't noted (timed out)"
 UNABANDONED = "a cancelled call's task wasn't abandoned (timed out)"
 UNWITHDRAWN = "a cancelled wait's task wasn't cancelled (timed out)"
 
@@ -1720,7 +1719,7 @@ async def test_a_path_a_turn_cancelled_ends_with_the_store_down(
 ) -> None:
     reached = hang_here(monkeypatch, scripted, "send", unreachable)
     await hang_up_level(sending(hub, "a", message="hi"), reached)
-    assert cleanups(caplog) == [UNCLEANED, UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNCLEANED, UNABANDONED]
 
 
 async def test_the_hubs_cancel_returns_the_turns_record_with_the_store_down(
@@ -1764,52 +1763,6 @@ async def test_a_cancelled_turns_ended_record_outlives_a_hung_backend(
     assert cleanups(caplog) == [UNCLEANED]
 
 
-async def member(app) -> None:
-    """alice, joined: a task she sends is noted when its call returns (MAIL-22)."""
-    service = await app.resolve(Members)
-    await service.register(
-        DEFAULT_TENANT, Registration(namespace="default", name="alice")
-    )
-
-
-def member_send(hub: Hub) -> Callable[[], Awaitable[TaskRecord]]:
-    request = SendRequest(to="assistant", message="hi")
-    return lambda: hub.send(
-        DEFAULT_TENANT, "default/alice", request, wait=0, bound=True
-    )
-
-
-async def test_a_members_send_cancelled_in_its_wait_ends_with_the_store_down(
-    app, hub, monkeypatch, caplog, unreachable
-) -> None:
-    await member(app)
-    reached = hang_here(monkeypatch, hub, "settle", unreachable)
-    await hang_up_level(member_send(hub), reached)
-    assert cleanups(caplog) == [UNNOTED]
-
-
-async def test_a_members_send_returns_its_task_with_the_store_down(
-    app, hub, monkeypatch, caplog, unreachable
-) -> None:
-    """Nothing is cancelled: the note of what the call returned runs out of time, and
-    the call still returns it."""
-    await member(app)
-    down_from(monkeypatch, hub, "returned", unreachable)
-    given = await asyncio.wait_for(member_send(hub)(), ENDS)
-    assert given.state == TaskState.SUBMITTED
-    assert cleanups(caplog) == [UNNOTED]
-
-
-async def test_a_path_a_result_is_returned_with_the_store_down(
-    hub, scripted, monkeypatch, caplog, unreachable
-) -> None:
-    scripted.results = [completed()]
-    down_from(monkeypatch, hub, "returned", unreachable)
-    view = await asyncio.wait_for(path_a_send(hub, message="hi"), ENDS)
-    assert view.state == TaskState.COMPLETED
-    assert cleanups(caplog) == [UNNOTED]
-
-
 async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
     app, hub, monkeypatch, caplog, unreachable
 ) -> None:
@@ -1830,7 +1783,7 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
         ),
         reached,
     )
-    assert cleanups(caplog) == [UNWITHDRAWN, UNNOTED]
+    assert cleanups(caplog) == [UNWITHDRAWN]
 
 
 @pytest.mark.parametrize("at", ["accept", "run_turn"])
@@ -1863,7 +1816,7 @@ async def test_a_resumed_leg_cancelled_ends_with_the_store_down(
         ),
         reached,
     )
-    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNABANDONED]
 
 
 # The cursor write: its timeout is a store error, so no result is applied over the
@@ -1933,7 +1886,7 @@ async def test_a_path_a_call_hung_up_in_its_cursor_write_ends_cancelled(
     reached = down_from(monkeypatch, records, "set_cursor", unreachable)
     await hang_up_level(sending(hub, "a", message="hi"), reached)
     unreachable.down = False
-    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNABANDONED]
     stored = await only(hub)
     assert stored.runner_key is not None
     await unapplied(records, stored.task_id, stored.runner_key)

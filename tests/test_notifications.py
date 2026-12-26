@@ -809,29 +809,15 @@ async def test_a_crash_between_arming_and_advancing_loses_one_repeat_not_the_ser
     assert repeats(docket, joined) == [nth(joined, nid, 2)]
 
 
-async def test_an_uncovered_name_and_a_notice_start_no_series(
-    app, hub, docket, notifications, service, members, hook, scripted, inbox
+async def test_an_uncovered_name_starts_no_series(
+    app, hub, docket, service, members, inbox
 ) -> None:
-    from tests.test_notices import said
-
     uncovered = await join(service)  # ops/x
     await lapse(members, uncovered)
     await send(hub, "ops/x")
     assert await inbox.size(box_name(T, uncovered.member_key)) == 1
     assert await series_of(app, uncovered) is None
     assert queued(docket, uncovered) == []
-
-    # A covered, absent member is told its task's outcome by mail (MAIL-22).
-    sender = await absent(service, members, "s")
-    scripted.results = [said("done")]
-    sent = await hub.send(
-        T, "web/s", SendRequest(to="assistant", message="hi"), wait=0, bound=True
-    )
-    await hub.run_turn(T, sent.task_id, 1, runner="r")
-    assert await inbox.size(box_name(T, sender.member_key)) == 1
-    assert await series_of(app, sender) is None
-    assert queued(docket, sender) == []
-    assert hook.requests == []
 
 
 async def test_no_docket_means_no_notification_and_no_error(

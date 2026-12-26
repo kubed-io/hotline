@@ -97,25 +97,6 @@ async def test_a_refused_task_leaves_its_open_list(app, hub: Hub, records) -> No
     assert fresh.task_id != asked.task_id and fresh.state == TaskState.SUBMITTED
 
 
-async def test_a_proven_sender_is_told_its_message_was_refused(app, hub: Hub) -> None:
-    await enrol(app)
-    sender = await enrol(app, "alice", "cluster")
-    asked = await hub.send(
-        T,
-        sender.address,
-        SendRequest(to="ops/x", message="hi"),
-        wait=0,
-        bound=True,
-        member_key=sender.member_key,
-    )
-    await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    inbox = await app.resolve(Inbox)
-    [(_, notice)] = await inbox.peek(box_name(T, sender.member_key), 100)
-    assert notice["task_id"] == asked.task_id
-    assert notice["state"] == "rejected"
-    assert notice["text"] == REASON
-
-
 async def test_an_ended_task_or_a_second_refusal_is_task_terminal(
     app, hub: Hub, records
 ) -> None:

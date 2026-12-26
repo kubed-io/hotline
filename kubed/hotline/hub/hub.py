@@ -76,7 +76,6 @@ from .directory import Directory
 from .inboxes import Inboxes
 from .inputs import InputTimers
 from .mail import Mail
-from .notices import CANCELLED_BY_CALLER
 from .notifications import Notifications
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
@@ -92,6 +91,7 @@ _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
+CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 # A task behind its queue's head (STA-17); the claim of its turn clears it.
@@ -101,7 +101,6 @@ NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
 # What a cleanup's warning says was left undone.
 UNFREED = "its claimed conversation wasn't freed"
-UNNOTED = "what its call returned wasn't noted"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -393,8 +392,6 @@ class Hub:
         task_id: str | None = None,
         scope: Selection = EVERY,
         queued: bool = False,
-        bound: bool = False,
-        member_key: str | None = None,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -410,11 +407,6 @@ class Hub:
         An agent whose ``accepts`` leave the caller's address out (TNT-13) is refused
         as if it were not there, before anything else of the request is read; an
         answer (below) still lands.
-
-        ``bound`` says ``caller`` is a member proven by its key and token, and
-        ``member_key`` is the key that proved it: its own box, where its task's
-        states go (MAIL-22). A ``bound`` caller with none is resolved by its
-        address here.
 
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
@@ -487,11 +479,6 @@ class Hub:
                 return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
-        # A proven sender's own box, resolved while its address is proven, so its
-        # notices follow it through a rename (MAIL-22).
-        notice = None
-        if bound:
-            notice = member_key or await self._mail.key_of(tenant, caller)
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.inputs is not None and request.task_id is None:
@@ -509,14 +496,7 @@ class Hub:
                 )
         if box is None:
             opened, _ = await self._open(
-                tenant,
-                caller,
-                agent,
-                shown,
-                request,
-                message_id,
-                task_id,
-                notice=notice,
+                tenant, caller, agent, shown, request, message_id, task_id
             )
             return opened
         new = task_id or new_id("tsk")
@@ -525,15 +505,7 @@ class Hub:
         await self._mail.arm(tenant, new, box)
         try:
             opened, fresh = await self._open(
-                tenant,
-                caller,
-                agent,
-                shown,
-                request,
-                message_id,
-                new,
-                box,
-                notice=notice,
+                tenant, caller, agent, shown, request, message_id, new, box
             )
         except BaseException:
             with cleanup.shielded("an unused expiry wasn't cleaned up", new):
@@ -789,13 +761,11 @@ class Hub:
                 return None
             if not set(inputs) <= {p.input_id for p in old.pending_inputs}:
                 return None  # answered, or replaced, since it was read
-            # The sender's call waits on the task again (MAIL-22).
             return old.model_copy(
                 update={
                     "state": TaskState.WORKING,
                     "status_message": None,
                     "messages": [*old.messages, answer],
-                    "told": None,
                 }
             )
 
@@ -819,13 +789,10 @@ class Hub:
         message_id: str,
         task_id: str | None,
         box: str | None = None,
-        *,
-        notice: str | None = None,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
-        ``box`` is the member key of mail (MAIL-3); ``notice`` is a proven sender's
-        member key, whose box its task's states reach (MAIL-22). Also says whether this
-        call made the task: a redelivery finds it already made."""
+        ``box`` is the member key of mail (MAIL-3). Also says whether this call made
+        the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(tenant, task_id)
             if found is not None:
@@ -860,7 +827,6 @@ class Hub:
                 )
             ],
             box=box,
-            notice=notice,
             queue=queue,
             created_at=now,
             updated_at=now,
@@ -1494,8 +1460,6 @@ class Hub:
         wait: float | None = None,
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
-        bound: bool = False,
-        member_key: str | None = None,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
@@ -1526,8 +1490,6 @@ class Hub:
                 task_id=request_id,
                 scope=scope,
                 queued=True,
-                bound=bound,
-                member_key=member_key,
             )
             if accepted is not None:
                 accepted(a.record)
@@ -1537,14 +1499,7 @@ class Hub:
             with cleanup.shielded(what, task_id):
                 await self._end_unrun(tenant, task_id, message_id, self._ended(), what)
             raise
-        given: TaskRecord | None = None
-        try:
-            given = await self.settle(a.record, wait)
-            return given
-        finally:
-            if a.record.notice is not None:
-                with cleanup.shielded(UNNOTED, a.record.task_id):
-                    await self.returned(tenant, caller, a.record.task_id, given)
+        return await self.settle(a.record, wait)
 
     async def enqueue(self, a: Accepted, message_id: str) -> None:
         """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
@@ -1561,14 +1516,6 @@ class Hub:
         except Exception:
             await self._unqueued(tenant, task_id, message_id)
             raise
-
-    async def returned(
-        self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
-    ) -> None:
-        """``caller``'s call on its task returned ``given``, or nothing: what it was
-        told, and the notice it is owed (``TaskRecords.returned``, MAIL-22). Never
-        raises, cancellation aside."""
-        await self._records.returned(tenant, caller, task_id, given)
 
     async def settle(self, record: TaskRecord, wait: float | None) -> TaskRecord:
         """Waits up to ``wait`` seconds (``clamp_wait``) for ``record``'s task to

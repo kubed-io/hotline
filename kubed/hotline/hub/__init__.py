@@ -9,7 +9,6 @@ from .inputs import InputTimers, input_key
 from .mail import Mail, MailTimers
 from .member_records import MemberRecords
 from .members import Member, Members
-from .notices import Notices
 from .notifications import Notifications, NotificationTimers
 from .records import InboxRecords, TaskRecords
 from .turns import Turns, turn_key
@@ -26,7 +25,6 @@ __all__ = [
     "Member",
     "MemberRecords",
     "Members",
-    "Notices",
     "NotificationTimers",
     "Notifications",
     "TaskRecords",

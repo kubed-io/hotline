@@ -78,20 +78,15 @@ def expire_key(tenant: str, task_id: str) -> str:
 
 
 def _wire(message_id: str, body: Any) -> dict[str, Any]:
-    """The wire message for a box entry: ``{id, from, task_id, context_id, text}``,
-    and a notice's ``state`` and ``pending_inputs`` (MAIL-22) when it has them."""
+    """The wire message for a box entry: ``{id, from, task_id, context_id, text}``."""
     body = body if isinstance(body, dict) else {}
-    wire = {
+    return {
         "id": message_id,
         "from": body.get("from"),
         "task_id": body.get("task_id"),
         "context_id": body.get("context_id"),
         "text": body.get("text", ""),
     }
-    for key in ("state", "pending_inputs"):
-        if key in body:
-            wire[key] = body[key]
-    return wire
 
 
 def no_answer(agent: str) -> str:
@@ -150,11 +145,6 @@ class Mail:
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
         return await self._members.box_for(tenant, namespace, name)
-
-    async def key_of(self, tenant: str, address_: str) -> str | None:
-        """The key of the box ``address_`` names now, or None: reads only, it mints
-        none."""
-        return await self._members.key_of(tenant, *address(address_))
 
     async def waiting(self, tenant: str, namespace: str, name: str) -> int:
         """The mail in the box at the address now: ``Inbox.size``, taken or not and

@@ -59,7 +59,7 @@ MEMBER_TOKEN = "hotline-member-token"
 # and token, and wrote on every MCP call (a worker's snapshot too): never the token.
 CARRIED_MEMBER = "hotline-carried-member"
 # Beside it, the member key that proved it, so a worker knows the member's box
-# whatever its address has become by then (MAIL-22).
+# whatever its address has become by then.
 CARRIED_KEY = "hotline-carried-member-key"
 # Where ``HotlineVisibility`` notes, on the live request's ASGI scope, the member it
 # resolved. A scope is the server's own: a client's header can't write it, which is why
@@ -90,11 +90,11 @@ class Caller(BaseModel):
     agents: Selection = EVERY
     tenant: str
     # The agent is a member proven by its key and token on this request, not an
-    # address the client wrote: only then are its task's states mailed to it
-    # (MAIL-22), and does a send's result link its inbox (MCP-33).
+    # address the client wrote: only then does a send's result link its inbox
+    # (MCP-33).
     bound: bool = False
     # The member key that proved ``agent``, when ``bound``: an identifier, never the
-    # token. A sender's own box, whatever its address becomes (MAIL-22).
+    # token. A sender's own box, whatever its address becomes.
     member_key: str | None = None
 
     @field_validator("agent")

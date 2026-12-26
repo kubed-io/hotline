@@ -247,8 +247,7 @@ def parsed(message: dict[str, Any]) -> dict[str, Any] | None:
             "inbox entry %s is no Hotline message; read as not found", message["id"]
         )
         return None
-    # A notice's state and inputs only where it has them (MAIL-22).
-    return found.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    return found.model_dump(mode="json", by_alias=True)
 
 
 def cursor(

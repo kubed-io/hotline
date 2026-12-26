@@ -212,13 +212,3 @@ class MailMessage(BaseModel):
     task_id: str
     context_id: str | None = None
     text: str
-    state: str | None = Field(
-        None,
-        description="A notice of your own task (MAIL-22): the state it reached. "
-        "Absent on a message to you.",
-    )
-    pending_inputs: list[dict[str, Any]] | None = Field(
-        None,
-        description="A notice of a task waiting on your input: what it waits on, "
-        "answered with send_message's task_id and inputs.",
-    )

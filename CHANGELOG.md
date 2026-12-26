@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Requires `kubed-mcp` 0.16.
 - A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
-- A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`, and a member's notice with `state: rejected`.
+- A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`.
 - `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
 - An MCP connection needs a `Hotline-Agent` name to send; any request with a name makes that name's inbox.
 
@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
 - `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
 - Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
+- A member's notices: a finished task no longer reaches its sender's inbox as mail.
 
 ### Fixed
 

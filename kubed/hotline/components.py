@@ -115,8 +115,8 @@ class BackendsComponent(Component):
 
 
 class MailComponent(Component):
-    """Mail's lifetimes (CFG-20): its config section. ``Mail``, ``TaskRecords`` and
-    ``Notices`` take it, and ``HubComponent`` registers them."""
+    """Mail's lifetimes (CFG-20): its config section. ``Mail`` and ``TaskRecords``
+    take it, and ``HubComponent`` registers them."""
 
     section = MailSettings
 
@@ -142,14 +142,12 @@ class HubComponent(Component):
             InputTimers,
             Mail,
             MailTimers,
-            Notices,
             Notifications,
             NotificationTimers,
             TaskRecords,
             Turns,
         )
 
-        mcp.singleton(Notices)
         mcp.singleton(TaskRecords)
         mcp.singleton(InboxRecords)
         mcp.singleton(Inboxes)

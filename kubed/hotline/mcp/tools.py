@@ -32,7 +32,6 @@ import logging
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, cast
 
@@ -59,7 +58,7 @@ from ..domain import (
 )
 from ..hub import Hub
 from ..hub.cleanup import shielded
-from ..hub.hub import MCP_RUNNER, UNNOTED, message_id_for, turn_of
+from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
@@ -160,14 +159,6 @@ def in_task(ctx: Context) -> bool:
     return ctx.is_background_task
 
 
-@dataclass
-class _Returned:
-    """What a path A call returned: its task, and the record it gave, if any."""
-
-    task_id: str | None = None
-    record: TaskRecord | None = None
-
-
 async def deliver(
     hub: Hub,
     caller: Caller,
@@ -177,45 +168,6 @@ async def deliver(
     wait_seconds: float | None,
     via: str,
     told: Callable[[dict[str, Answer]], None] | None = None,
-) -> TaskView | types.InputRequiredResult:
-    """``_deliver``, and on path A what its call returned, however it ended, so a
-    member's task's later states are mailed to it (``Hub.returned``, MAIL-22): any
-    caller, as an answer to its inputs by its address alone waits on it too. Path B's
-    ``Hub.send`` notes its own."""
-    if not in_task(ctx):
-        return await _deliver(
-            hub, caller, ctx, request, wait_seconds=wait_seconds, via=via, told=told
-        )
-    returned = _Returned()
-    try:
-        return await _deliver(
-            hub,
-            caller,
-            ctx,
-            request,
-            wait_seconds=wait_seconds,
-            via=via,
-            told=told,
-            returned=returned,
-        )
-    finally:
-        if returned.task_id is not None:
-            with shielded(UNNOTED, returned.task_id):
-                await hub.returned(
-                    caller.tenant, caller.agent, returned.task_id, returned.record
-                )
-
-
-async def _deliver(
-    hub: Hub,
-    caller: Caller,
-    ctx: Context,
-    request: SendRequest,
-    *,
-    wait_seconds: float | None,
-    via: str,
-    told: Callable[[dict[str, Answer]], None] | None = None,
-    returned: _Returned | None = None,
 ) -> TaskView | types.InputRequiredResult:
     """``send_message``'s whole body, for any tool that sends: ``via`` is the tool's
     name, which the view tells the caller to answer an input with.
@@ -254,11 +206,9 @@ async def _deliver(
     def beat() -> str:
         return f"{shown} ({seen or '…'}) working..."
 
-    returned = returned or _Returned()
-
     def accepted(record: TaskRecord) -> None:
         nonlocal seen, taken
-        seen = taken = returned.task_id = record.task_id
+        seen = taken = record.task_id
 
     with refusals(lambda: taken):
         if in_task(ctx):
@@ -272,9 +222,6 @@ async def _deliver(
             # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 if parked_on is not None:
-                    # Named before the resume, so a resume that raises still notes
-                    # what its call returned: nothing (MAIL-22).
-                    returned.task_id = parked_on[0]
                     record = await _resume(hub, caller, ctx, *parked_on, runner)
                     accepted(record)
                 else:
@@ -285,8 +232,6 @@ async def _deliver(
                             request,
                             task_id=request_id,
                             scope=caller.agents,
-                            bound=caller.bound,
-                            member_key=caller.member_key,
                         )
                         accepted(a.record)
                         if not (a.mail or a.waits):
@@ -324,12 +269,10 @@ async def _deliver(
                                     a.record.tenant, caller.agent, a.record.task_id
                                 )
                             raise
-                        returned.record = settled
                         if a.mail or settled.state in RUNNING:
                             return _answer(settled, via)
                         record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
-                returned.record = record
                 if stopped:
                     return _answer(record, via)
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):
@@ -347,8 +290,6 @@ async def _deliver(
                 wait=wait_seconds,
                 accepted=accepted,
                 scope=caller.agents,
-                bound=caller.bound,
-                member_key=caller.member_key,
             )
     return _answer(record, via)
 
@@ -388,7 +329,6 @@ async def _resume(
             answer,
             task_id=request_id,
             scope=caller.agents,
-            bound=caller.bound,
         )
     except (InvalidRequest, TaskNotAcceptingInput):
         now = await hub.get(caller.tenant, caller.agent, task_id)
