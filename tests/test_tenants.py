@@ -115,8 +115,33 @@ def test_a_request_never_reads_the_processs_tenant(monkeypatch) -> None:
     from tests.test_caller import _request
 
     monkeypatch.setenv("HOTLINE_TENANT", "work")
+    monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
     assert caller_of(_request()).tenant == DEFAULT_TENANT
     assert caller_of(_request({"Hotline-Tenant": "acme"})).tenant == "acme"
+    assert caller_of(_request()).agent == "default/anonymous"
+    assert caller_of(_request({"Hotline-Agent": "bob"})).agent == "default/bob"
+
+
+def test_the_processs_name_is_the_caller_off_http(monkeypatch) -> None:
+    from kubed.hotline.caller import caller_of
+
+    monkeypatch.delenv("HOTLINE_AGENT", raising=False)
+    assert caller_of().agent == "default/anonymous"
+    assert not caller_of().named
+    for unset in ("", "  "):
+        monkeypatch.setenv("HOTLINE_AGENT", unset)
+        assert caller_of().agent == "default/anonymous"
+        assert not caller_of().named
+    monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
+    assert caller_of().agent == "ops/cron"
+    assert caller_of().named
+    monkeypatch.setenv("HOTLINE_AGENT", "cron")
+    assert caller_of().agent == "default/cron"
+    for bad in ("Bad Name", "a:b"):
+        monkeypatch.setenv("HOTLINE_AGENT", bad)
+        with pytest.raises(InvalidRequest, match="HOTLINE_AGENT") as refused:
+            caller_of()
+        assert bad not in str(refused.value)
 
 
 def test_nothing_below_the_doors_reads_every_agent_but_the_registry() -> None:

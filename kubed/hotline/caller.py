@@ -38,6 +38,12 @@ BAD_AGENT = (
     "digits and hyphens, at most 64 characters."
 )
 
+# The same refusal for a bad ``HOTLINE_AGENT``: it names the variable, never the value.
+BAD_PROCESS_AGENT = (
+    "HOTLINE_AGENT must be a name or namespace/name, each a slug: lowercase letters, "
+    "digits and hyphens, at most 64 characters."
+)
+
 # (header, query parameter), headers lowercased as request_values() returns them.
 AGENT = ("hotline-agent", "agent")
 TASKS = ("hotline-tasks", "tasks")
@@ -190,6 +196,16 @@ def name_of(request: Request) -> str | None:
     return None if agent in NO_NAMES else agent
 
 
+def process_name() -> str | None:
+    """The name of a call with no request, as ``name_of`` reads a request's: the
+    process's ``HOTLINE_AGENT``, or None when it gives none or a bad one."""
+    try:
+        agent = _process_agent()
+    except InvalidRequest:
+        return None
+    return None if agent in NO_NAMES else agent
+
+
 def _process_tenant() -> str:
     """The tenant of a call with no request (stdio): the process's ``HOTLINE_TENANT``,
     else ``default`` when it is unset or blank. One that is set and no slug is
@@ -207,6 +223,22 @@ def _process_tenant() -> str:
         return tenant_slug(named)
     except InvalidRequest:
         raise InvalidRequest(slug_refusal("HOTLINE_TENANT")) from None
+
+
+def _process_agent() -> str:
+    """The caller of a call with no request (stdio): the process's ``HOTLINE_AGENT``,
+    read as ``_agent`` reads a header, else ``anonymous`` (no name) when it is unset
+    or blank. One that is set and no address is refused, naming the variable and
+    never quoting it. Never read where a request exists; the request-less cases are
+    ``_process_tenant``'s: stdio carries nothing to a worker, which shares this
+    process's environment."""
+    named = (os.environ.get("HOTLINE_AGENT") or "").strip()
+    if not named:
+        return canonical(ANONYMOUS)
+    try:
+        return _agent(named, ANONYMOUS)
+    except InvalidRequest:
+        raise InvalidRequest(BAD_PROCESS_AGENT) from None
 
 
 def tenant_of(
@@ -271,7 +303,8 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     A header beats a query parameter. A bad value is refused with the header named,
     never quoted. On a worker the agent, the tools mode and the selection are the ones
     the carry snapshotted (the query is lost there); on a live request
-    ``hotline-carried-*`` is ignored. Off HTTP every value is its default.
+    ``hotline-carried-*`` is ignored. Off HTTP the agent is the process's
+    ``HOTLINE_AGENT`` and every other value is its default.
 
     A member's address is the caller only where it was resolved from a key and a token:
     on a worker from the carry, on a live call from what ``HotlineVisibility`` bound to
@@ -281,7 +314,8 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
 
     values = request_values(request)
     if values is None:
-        return Caller(agent=default, tenant=tenant_of(request))
+        agent = _process_agent() if request is None else canonical(default)
+        return Caller(agent=agent, tenant=tenant_of(request))
     query, headers = values
 
     agent = _read(query, headers, AGENT)

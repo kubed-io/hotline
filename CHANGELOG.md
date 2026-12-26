@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.

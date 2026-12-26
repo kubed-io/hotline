@@ -42,6 +42,7 @@ from kubed.mcp.protocol import (
     TasksExtension,
     types,
 )
+from starlette.requests import Request
 
 from ..caller import (
     BOUND_KEY,
@@ -55,6 +56,7 @@ from ..caller import (
     caller_of,
     member_of,
     name_of,
+    process_name,
     tenant_of,
 )
 from ..config import canonical
@@ -306,19 +308,22 @@ class HotlineVisibility(Middleware):
         """A live request with a name makes that name's inbox (MAIL-23), whatever
         it asks. The name and the tenant are read as the caller's are; a bad one is
         no touch, never a refusal here: the request's own handling refuses it. A
-        path A worker, and stdio, have no live request and touch nothing."""
-        from kubed.mcp.request import get_http_request
+        path A worker has no live request and touches nothing; stdio's is the
+        process's ``HOTLINE_AGENT``, when it names one."""
+        from kubed.mcp.request import get_http_request, request_values
 
         if self._hub is None:
             return
+        request: Request | None = None
         try:
             request = get_http_request()
         except RuntimeError:  # no live HTTP request
-            return
-        agent = name_of(request)
-        if agent is None:
-            return
+            if request_values() is not None:  # a worker's carry
+                return
         try:
+            agent = name_of(request) if request is not None else process_name()
+            if agent is None:
+                return
             tenant = tenant_of(request)
         except InvalidRequest:
             return

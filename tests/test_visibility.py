@@ -836,6 +836,28 @@ async def test_a_send_with_no_name_is_refused(
     assert added != []
 
 
+async def test_a_stdio_send_takes_the_processs_name(
+    served, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-process client with no HTTP is stdio's shape: no headers, so the
+    process's ``HOTLINE_AGENT`` is the name (MCP-37)."""
+    from kubed.hotline.hub import Inboxes
+
+    monkeypatch.delenv("HOTLINE_AGENT", raising=False)
+    async with Client(served.server) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool(*SEND[:2])
+    assert str(refused.value) == NOT_JOINED_TEXT
+    assert await tasks_of(served, "ops/cron") is None
+    monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
+    inboxes = await served.resolve(Inboxes)
+    assert not await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+    async with Client(served.server) as client:
+        await client.call_tool(*SEND[:2])
+    assert await tasks_of(served, "ops/cron") is not None
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+
+
 async def test_anonymous_named_is_no_name(served) -> None:
     """The two default callers are no names, by header as by default (MCP-37)."""
     from kubed.hotline.mcp.visibility import NOT_JOINED

@@ -20,6 +20,10 @@
 > read held its name live for `hub.max_wait` + 90 s, so a `?wait=5` read kept a name live, and its
 > notifications paused, minutes after its reader hung up. It now holds it for its own wait, clamped
 > to `hub.max_wait`, plus 90 s (Decided 2 and 8, MAIL-30).
+>
+> After Task 3, a stdio connection, which has no headers, could no longer send (MCP-41). Dr K chose
+> on 2026-12-26 to give it the process's `HOTLINE_AGENT`, as `HOTLINE_TENANT` gives its tenant:
+> Task 3b, built before Task 4.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://ultrapowers/superpowers/subagent-driven-development/SKILL.md (recommended) or skill://ultrapowers/superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -53,7 +57,7 @@ resource libraries), pytest.
 
 ### Decided
 
-1. **Nine tasks, ordered so each leaves `pytest` green.** The config, the records, the caller, then
+1. **Nine tasks, and Task 3b added after Task 3, ordered so each leaves `pytest` green.** The config, the records, the caller, then
    the notices (which hang on the member proof), mail to an inbox, reading it, liveness, members
    and the docs. A task that replaces a behaviour deletes the tests of the old one and adds the new
    one's tests. Between Task 5 and Task 6 mail lands in inboxes that nothing reads yet. That is
@@ -498,6 +502,51 @@ either side added.
     anything is written; any named request touches its inbox, which never fails it."
   - `CHANGELOG.md` → Changed: "An MCP connection needs a `Hotline-Agent` name to send; any request
     with a name makes that name's inbox."
+- [ ] **Step 7: Run the checks.** All pass.
+
+### Task 3b: A stdio connection's name is `HOTLINE_AGENT`
+
+**Files:**
+- Modify: `kubed/hotline/caller.py` (`_process_agent`, read where `_process_tenant` is: a call with
+  no request); `kubed/hotline/mcp/visibility.py` (`on_request` touches the process's name over
+  stdio).
+- Test: `tests/test_tenants.py` beside the `HOTLINE_TENANT` test, or `tests/test_caller.py`;
+  `tests/test_visibility.py` for the send.
+- Spec: `mcp-surface.md` (MCP-37, MCP-1).
+- Docs: the lines Task 3 added that say stdio can't send (`wiki/Installing.md:118`,
+  `wiki/Home.md:18`, `README.md:142`, the plugin's `SKILL.md`, `wiki/Deployment.md` if it says
+  so), `wiki/notes/Configuration.notes.md` beside `HOTLINE_TENANT` (then `generate_wiki.py`),
+  `wiki/Tenants-and-Selections.md:16` if it helps, `CHANGELOG.md`, `AGENTS.md`.
+
+**Interfaces:**
+- Produces: `caller._process_agent() -> str`: the process's `HOTLINE_AGENT` read as `_agent`
+  reads a header (a name or `<namespace>/<name>`, canonical), else `anonymous` when unset or blank.
+  One that is set and no address is refused naming the variable, never quoting it. Never read
+  where a request exists, as `_process_tenant` is not.
+
+**Seams:**
+- `caller_of()` with no request catches the variable's rule, as the `HOTLINE_TENANT` test does.
+- The in-process MCP client with no HTTP (stdio's shape) catches that a send works with the
+  variable, is `NOT_JOINED` without it, and that the request touches the name's inbox.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `test_the_processs_name_is_the_caller_off_http`: unset or blank, `caller_of().agent` is
+    `default/anonymous` and not `named`; `HOTLINE_AGENT=ops/cron` gives `ops/cron`; `cron` gives
+    `default/cron`; a bad value (`Bad Name`, `a:b`) is refused naming `HOTLINE_AGENT`, never quoting
+    it. A request never reads it (extend `test_a_request_never_reads_the_processs_tenant`).
+  - `test_a_stdio_send_takes_the_processs_name`: an in-process client with no HTTP and
+    `HOTLINE_AGENT=ops/cron` sends to a configured agent; the task's caller is `ops/cron`, and
+    `Inboxes.exists` is True for it. Without the variable the same send is `NOT_JOINED`.
+- [ ] **Step 2: Run** them. They fail.
+- [ ] **Step 3: Implement** `_process_agent` and its reads; `on_request` touches it when the
+  request is none.
+- [ ] **Step 4: Run** `pytest`. All pass.
+- [ ] **Step 5: Spec.** MCP-37: "Over stdio, which has no headers, the name is the process's
+  `HOTLINE_AGENT`, as the tenant is `HOTLINE_TENANT` (TNT-1); unset, the connection has none."
+  MCP-1's `Hotline-Agent` row names it for stdio.
+- [ ] **Step 6: Docs.** Each stdio line says to set `HOTLINE_AGENT` to send. `CHANGELOG.md` →
+  Added: "`HOTLINE_AGENT` names a stdio connection, so it can send." `AGENTS.md`: "The caller is
+  an address" says off HTTP it is `HOTLINE_AGENT`.
 - [ ] **Step 7: Run the checks.** All pass.
 
 ### Task 4: A member's notices go (MAIL-22)
