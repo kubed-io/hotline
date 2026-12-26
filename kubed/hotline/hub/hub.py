@@ -86,7 +86,8 @@ log = logging.getLogger(__name__)
 # cancelled there frees it at once (``_unclaimed``).
 CLAIM_GRACE = 10.0
 
-# How many more times ``accept`` creates a task after a ``StoreConflict``.
+# How many more times ``accept`` creates a task after a ``StoreConflict``, and how
+# many times a mail send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
 
 # The states that keep a conversation's latest task in the way of a new one.
@@ -422,7 +423,8 @@ class Hub:
         arm. An answer needs none.
 
         A new task on a conversation claims it first (``claim_context``), so of two
-        senders on one conversation one is accepted and the other is ``ContextBusy``.
+        senders on one configured agent's conversation one is accepted and the other is
+        ``ContextBusy``; mail never makes a conversation busy (MAIL-32).
 
         A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
         first (``Mail.arm``), then the task is recorded, then its message is posted
@@ -720,7 +722,7 @@ class Hub:
         ctx: ContextRecord | None = None
         if request.context_id is not None:
             ctx = await self._free_context(
-                tenant, caller, agent, shown, context_id, own=new
+                tenant, caller, agent, shown, context_id, own=new, mail=box is not None
             )
         now = utc_now()
         record = TaskRecord(
@@ -750,14 +752,28 @@ class Hub:
             updated_at=now,
         )
         try:
+            expected = None if ctx is None else ctx.latest_task_id
             claimed = await self._records.claim_context(
-                tenant,
-                caller,
-                agent,
-                context_id,
-                task_id=new,
-                expected=None if ctx is None else ctx.latest_task_id,
+                tenant, caller, agent, context_id, task_id=new, expected=expected
             )
+            # Mail never makes a conversation busy (MAIL-32): a claim another sender
+            # beat is read and made again, a bounded number of times.
+            for _ in range(CREATE_RETRIES if box is not None else 0):
+                if claimed:
+                    break
+                again = await self._free_context(
+                    tenant, caller, agent, shown, context_id, own=new, mail=True
+                )
+                claimed = await self._records.claim_context(
+                    tenant,
+                    caller,
+                    agent,
+                    context_id,
+                    task_id=new,
+                    expected=again.latest_task_id,
+                )
+            if not claimed and box is not None:
+                raise StoreConflict("the conversation kept moving")
             if claimed:
                 retries = 0
                 while True:
@@ -814,8 +830,10 @@ class Hub:
         context_id: str,
         *,
         own: str,
+        mail: bool = False,
     ) -> ContextRecord:
         """The conversation ``context_id``, when a new task ``own`` may join it.
+        Mail (MAIL-32) joins any conversation that exists, busy or not.
 
         Raises:
             ContextNotFound: there is no such conversation.
@@ -828,7 +846,7 @@ class Hub:
         )
         if ctx is None:
             raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        busy = await self._busy(tenant, ctx, own=own)
+        busy = None if mail else await self._busy(tenant, ctx, own=own)
         if busy is not None:
             raise _context_busy(context_id, *busy)
         return ctx

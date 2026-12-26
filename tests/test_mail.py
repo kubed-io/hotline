@@ -259,6 +259,51 @@ async def test_a_send_with_a_context_keeps_it(hub: Hub, inbox, service) -> None:
     assert sent["context_id"] == first.context_id
 
 
+async def test_a_second_mail_send_on_one_conversation_is_accepted(
+    hub: Hub, service
+) -> None:
+    await join(service)
+    first = await mailed(hub, "one")
+    second = await hub.send(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="ops/x", message="two", context_id=first.context_id),
+        wait=0,
+    )
+    assert second.task_id != first.task_id
+    assert second.context_id == first.context_id
+    assert [first.state, second.state] == [TaskState.SUBMITTED] * 2
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_mail_sends_racing_on_one_conversation_are_both_accepted(
+    hub: Hub, records, service
+) -> None:
+    await join(service)
+    for _ in range(6):
+        first = await mailed(hub, "one")
+        async with asyncio.timeout(ENDS * 3):
+            sent = await asyncio.gather(
+                *(
+                    hub.send(
+                        DEFAULT_TENANT,
+                        "alice",
+                        SendRequest(
+                            to="ops/x", message=text, context_id=first.context_id
+                        ),
+                        wait=0,
+                    )
+                    for text in ("two", "three")
+                )
+            )
+        open_ids = {
+            t.task_id
+            for t in await records.open_tasks(DEFAULT_TENANT, "alice", "ops/x")
+        }
+        assert {s.task_id for s in sent} <= open_ids
+        assert len({s.task_id for s in sent}) == 2
+
+
 # --- Refusals ---
 
 
