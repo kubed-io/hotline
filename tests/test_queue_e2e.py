@@ -1,5 +1,5 @@
-"""A conversation's queue end to end over MCP path B (STA-17, STA-18): the real
-composition, its lifespan and Docket worker, and the real ``openai_responses``
+"""A conversation's queue end to end, over MCP path B and over A2A (STA-17, STA-18,
+the issue's done-when): the real composition, its lifespan and Docket worker, and the real ``openai_responses``
 backend speaking to ``OpenAIMock``. Each test takes ``engine``, so it runs on the
 memory engine and, with a Redis at hand, on Redis too."""
 
@@ -9,6 +9,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from a2a.types import CancelTaskRequest, Message, Part, Role, SendMessageRequest
 from fastmcp import Client
 from kubed.mcp import QuickMCP
 
@@ -16,13 +17,16 @@ from kubed.hotline.domain import TaskState
 from kubed.hotline.hub import Turns
 from kubed.hotline.hub import turns as turns_module
 from kubed.hotline.main import create_app
+from tests.a2a_sdk import a2a_client
 from tests.fakes import until
-from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, config, posts, serving, stored
+from tests.mock_backends import N8nMock, OpenAIMock
+from tests.served import BACKENDS, ENDS, config, n8n_config, posts, serving, stored
 
 pytestmark = pytest.mark.unit
 
 WAITING = "waiting for the tasks before it in this conversation"
+# The callers of an MCP request and of an A2A one that names none.
+MCP, A2A = "default/anonymous", "default/a2a"
 
 
 @pytest.fixture
@@ -36,9 +40,11 @@ async def send(client: Client, message: str, **more: Any) -> dict[str, Any]:
     return (await client.call_tool("send_message", arguments)).structured_content
 
 
-async def ends(app: QuickMCP, task_id: str, state: TaskState) -> None:
+async def ends(
+    app: QuickMCP, task_id: str, state: TaskState, caller: str = MCP
+) -> None:
     async def there() -> bool:
-        return (await stored(app, task_id)).state == state
+        return (await stored(app, task_id, caller)).state == state
 
     await until(there, timeout=ENDS)
 
@@ -167,3 +173,86 @@ async def test_a_lost_bring_forward_runs_by_the_fallback_on_docket(
             mock.gate.set()
             await ends(app, second["task_id"], TaskState.COMPLETED)
     assert lost == [second["task_id"]], "the head's leave lost its enqueue"
+
+
+# Both doors (the issue's done-when): A2A, and n8n's conversation.
+
+
+def to_context(text: str, context_id: str = "") -> SendMessageRequest:
+    """A message on ``context_id``; an empty one starts a conversation (A2A)."""
+    message = Message(
+        role=Role.ROLE_USER,
+        message_id=f"m_{text}_{context_id}",
+        parts=[Part(text=text)],
+        context_id=context_id,
+    )
+    return SendMessageRequest(message=message)
+
+
+async def a2a_sent(client: Any, request: SendMessageRequest) -> Any:
+    """The task a send answers with; ``polling`` clients get it at once."""
+    [event] = [e async for e in client.send_message(request)]
+    return event.task
+
+
+async def test_two_messages_both_answered_over_a2a(app) -> None:
+    mock = OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "assistant", polling=True)
+            first = await a2a_sent(client, to_context("gated"))
+            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            second = await a2a_sent(client, to_context("next", first.context_id))
+            mock.gate.set()
+            await ends(app, second.id, TaskState.COMPLETED, A2A)
+            head = await stored(app, first.id, A2A)
+    assert second.id != first.id and second.context_id == first.context_id
+    assert head.state == TaskState.COMPLETED
+
+
+async def test_the_second_continues_the_first_backend_conversation(engine) -> None:
+    """The head waits on n8n's approvals; the message behind it then runs on the
+    head's n8n conversation (BCK-4, BCK-19)."""
+    app, mock = create_app(n8n_config(engine)), N8nMock()
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            first = await send(client, "send an email", wait_seconds=ENDS)
+            second = await send(client, "next", context_id=first["context_id"])
+            inputs = {p["input_id"]: True for p in first["pending_inputs"]}
+            await send(client, "yes", task_id=first["task_id"], inputs=inputs)
+            await ends(app, second["task_id"], TaskState.COMPLETED)
+            done = await stored(app, second["task_id"])
+        seen = [r for r in mock.requests if r.path.endswith("/responses")]
+    assert "conversation" not in seen[0].json
+    assert seen[-1].json["conversation"] == "conv_1"
+    assert done.messages[-1].parts[0].text == "turn 2 of conv_1"
+
+
+async def test_queue_false_sends_both_at_once_with_one_context_id(engine) -> None:
+    backend = {**BACKENDS[0], "queue": False, "continuity": "conversation"}
+    app = create_app({**config(engine), "backends": [backend, *BACKENDS[1:]]})
+    mock = OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "assistant", polling=True)
+            first = await a2a_sent(client, to_context("gated"))
+            await a2a_sent(client, to_context("gated", first.context_id))
+            await until(lambda: mock.waiting == 2, timeout=ENDS)
+            seen = posts(mock)
+    assert {p.json["metadata"]["hotline_context_id"] for p in seen} == {
+        first.context_id
+    }
+
+
+async def test_cancelling_the_head_over_a2a_lets_the_second_run(app) -> None:
+    mock = OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "assistant", polling=True)
+            first = await a2a_sent(client, to_context("gated"))
+            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            second = await a2a_sent(client, to_context("next", first.context_id))
+            await client.cancel_task(CancelTaskRequest(id=first.id))
+            await ends(app, second.id, TaskState.COMPLETED, A2A)
+        seen = posts(mock)
+    assert seen[-1].json["input"] == "next"
