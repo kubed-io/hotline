@@ -163,7 +163,7 @@
             }
           ],
           "default": null,
-          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address. Every caller in its tenant when unset; an answer always passes.",
           "title": "Accepts"
         },
         "params": {
@@ -503,7 +503,7 @@
         "ttl": {
           "arg": "--members-ttl",
           "default": 300,
-          "description": "Seconds a member's presence lasts after its last heartbeat.",
+          "description": "Seconds a member's presence lasts after a join or a proven MCP call.",
           "env": "MEMBERS_TTL",
           "exclusiveMinimum": 0,
           "title": "Ttl",
@@ -512,7 +512,7 @@
         "join_ttl": {
           "arg": "--members-join-ttl",
           "default": 3600,
-          "description": "Seconds a joined member stays present after it joins, before a heartbeat.",
+          "description": "Seconds a joined member stays present after joining, until a proven call.",
           "env": "MEMBERS_JOIN_TTL",
           "exclusiveMinimum": 0,
           "title": "Join Ttl",

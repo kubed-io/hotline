@@ -210,7 +210,7 @@ async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
         "Read a2a://agents/_index.md to inspect."
     )
     unknown = await hub.directory.unknown(
-        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS, bound=False
+        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS
     )
     assert unknown.text_for(WORDS) == (
         "Unknown agent 'nobody'. Available agents: assistant. "

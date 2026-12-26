@@ -126,28 +126,22 @@ paths:
   /agents:
     get:
       operationId: agents
-      summary: Every agent's card, filtered by selection, namespace, status and label.
+      summary: Every agent's card, filtered by selection, namespace and status.
       description: 'Whatever its status, unless `status` says otherwise: the rows of `a2a://agents`.
 
-        Members follow the configured agents; `label` keeps the members with every pair.
+        Members follow the configured agents. A selection (`Hotline-Agents`, else
 
-        A selection (`Hotline-Agents`, else `agents`) lists the agents it names, members
+        `agents`) lists the agents it names, members included; `namespace` and
 
-        included; `label`, `namespace` and `status` filter them further. The
-
-        query is decoded once, so in a URL a literal comma in a label value is `%252C`
-
-        and a literal space `%2520` (`%20` and `+` decode to a raw space, which is
-
-        refused); in the header they are `%2C` and `%20`.'
+        `status` filter them further.'
       tags:
       - agents
       parameters:
       - name: Hotline-Agents
         in: header
         required: false
-        description: 'A selection in MCP-23''s grammar: [alias=]address, globs and label:KEY[=VALUE] items,
-          '';'' for AND, '','' or a repeat for OR.'
+        description: 'A selection in MCP-23''s grammar: [alias=]address and glob items, '';'' for AND,
+          '','' or a repeat for OR.'
         schema:
           type: string
       - name: agents
@@ -173,12 +167,6 @@ paths:
           - offline
           - all
           type: string
-      - name: label
-        in: query
-        required: false
-        description: KEY=VALUE, repeatable; every pair must match, a key once (else 400).
-        schema:
-          type: string
       - name: Hotline-Tenant
         in: header
         required: false
@@ -194,7 +182,7 @@ paths:
           type: string
       responses:
         '200':
-          description: Every agent's card, filtered by selection, namespace, status and label.
+          description: Every agent's card, filtered by selection, namespace and status.
           content:
             application/json:
               schema:
@@ -540,393 +528,6 @@ paths:
           content:
             application/json:
               schema: *id001
-  /members/register:
-    post:
-      operationId: register_member
-      summary: Joins a name, or registers a session with its `member_id`.
-      description: 'Every call mints a new token and returns it once; a holder of the name, or an
-
-        earlier registration of the session, keeps its `member_key` and loses its
-
-        token. Without `member_id` it is a join and `name` is required; with one,
-
-        `harness` is required and `alias` optional.'
-      tags:
-      - members
-      parameters:
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Registration'
-      responses:
-        '200':
-          description: Joins a name, or registers a session with its `member_id`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Joined'
-        '400':
-          description: The body isn't a join or a registration, or the tenant isn't a slug.
-          content:
-            application/json:
-              schema: *id001
-        '409':
-          description: The name is taken, or the member_id is a joined member's.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
-  /members/{member_key}:
-    delete:
-      operationId: leave
-      summary: 'Ends a member''s presence. Idempotent: leaving again is a 204.'
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      responses:
-        '204':
-          description: The member has left; a second leave is the same.
-        '400':
-          description: The tenant isn't a slug.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member, or its record expired.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
-  /members/{member_key}/heartbeat:
-    post:
-      operationId: heartbeat
-      summary: Refreshes a member's presence, and may change its title, status or binding.
-      description: 'A lapsed presence is revived while the record lives. The token is checked
-
-        before the body.'
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Heartbeat'
-      responses:
-        '204':
-          description: The presence is refreshed.
-        '400':
-          description: The body isn't a heartbeat, or the tenant isn't a slug.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded, or the member left.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member, or its record expired.
-          content:
-            application/json:
-              schema: *id001
-        '409':
-          description: That member_id is bound to another member.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
-  /members/{member_key}/inbox/ack:
-    post:
-      operationId: ack
-      summary: Acknowledges messages a take returned, removing them from the member's box.
-      description: An id already acknowledged is not counted.
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AckRequest'
-      responses:
-        '200':
-          description: Acknowledges messages a take returned, removing them from the member's box.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Acked'
-        '400':
-          description: The body isn't valid for this call, or the tenant isn't a slug.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded, or the member left.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member, or its record expired.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
-  /members/{member_key}/inbox/take:
-    post:
-      operationId: take
-      summary: Takes the member's mail, waiting for some when the box is empty.
-      description: 'Up to `count` messages come back, and the call waits up to `wait` seconds when
-
-        the box is empty. Mail taken and not acknowledged within 30 seconds is handed
-
-        over again by a later take. Taking starts each message''s task.'
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TakeRequest'
-      responses:
-        '200':
-          description: The messages taken.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Taken'
-        '204':
-          description: There is no mail.
-        '400':
-          description: The body isn't valid for this call, or the tenant isn't a slug.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded, or the member left.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member, or its record expired.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
-  /members/{member_key}/send:
-    post:
-      operationId: send
-      summary: Sends a message as the member, whose address is the sender.
-      description: 'A send to an agent whose one open mail task the member holds answers that
-
-        task: it comes back `completed`. Otherwise the message opens a task of its
-
-        own.'
-      tags:
-      - members
-      parameters:
-      - name: member_key
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Hotline-Member-Token
-        in: header
-        required: false
-        description: The member's current token (MBR-22).
-        schema:
-          type: string
-      - name: Hotline-Tenant
-        in: header
-        required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
-          are each tenant''s own.'
-        schema:
-          type: string
-      - name: tenant
-        in: query
-        required: false
-        description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/MemberSend'
-      responses:
-        '200':
-          description: Sends a message as the member, whose address is the sender.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Sent'
-        '400':
-          description: The body isn't a send, its text is blank, or the tenant is no slug.
-          content:
-            application/json:
-              schema: *id001
-        '403':
-          description: The token is missing, wrong or superseded, or the member left.
-          content:
-            application/json:
-              schema: *id001
-        '404':
-          description: No such member, agent or conversation.
-          content:
-            application/json:
-              schema: *id001
-        '409':
-          description: The agent is offline, or the task it answers has ended.
-          content:
-            application/json:
-              schema: *id001
-        '503':
-          description: Hotline's store is busy; try again.
-          content:
-            application/json:
-              schema: *id001
   /openapi.json:
     get:
       operationId: openapi_json
@@ -990,33 +591,6 @@ paths:
 security: []
 components:
   schemas:
-    AckRequest:
-      additionalProperties: false
-      description: The message ids to acknowledge, as a take returned them.
-      examples:
-      - ids:
-        - 1734960000000-0
-      properties:
-        ids:
-          items:
-            type: string
-          maxItems: 1000
-          title: Ids
-          type: array
-      required:
-      - ids
-      title: AckRequest
-      type: object
-    Acked:
-      description: How many messages an ack removed.
-      properties:
-        acked:
-          title: Acked
-          type: integer
-      required:
-      - acked
-      title: Acked
-      type: object
     AgentCard:
       properties:
         name:
@@ -1154,12 +728,6 @@ components:
           type: array
         capabilities:
           $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentCapabilities'
-        labels:
-          additionalProperties:
-            type: string
-          description: 'A member''s labels: shown, never a credential. Empty for a configured agent.'
-          title: Labels
-          type: object
       required:
       - namespace
       - name
@@ -1169,7 +737,6 @@ components:
       - status
       - skills
       - capabilities
-      - labels
       title: AgentView
       type: object
     Artifact:
@@ -1399,51 +966,6 @@ components:
           title: Taskscomponent
       title: HealthComponents
       type: object
-    Heartbeat:
-      additionalProperties: false
-      description: What a heartbeat may change; nothing given changes nothing but the presence.
-      properties:
-        title:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          title: Title
-        status:
-          anyOf:
-          - enum:
-            - online
-            - busy
-            type: string
-          - type: 'null'
-          default: null
-          title: Status
-        member_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          title: Member Id
-      title: Heartbeat
-      type: object
-    Joined:
-      description: 'What a register or join answers: the key, the token (once) and the address.'
-      properties:
-        member_key:
-          title: Member Key
-          type: string
-        member_token:
-          title: Member Token
-          type: string
-        address:
-          title: Address
-          type: string
-      required:
-      - member_key
-      - member_token
-      - address
-      title: Joined
-      type: object
     JsonRpcError:
       properties:
         code:
@@ -1521,87 +1043,6 @@ components:
           - type: 'null'
           default: null
       title: JsonRpcResponse
-      type: object
-    MailMessage:
-      description: One message a take hands over.
-      properties:
-        id:
-          description: The message id, for an ack.
-          title: Id
-          type: string
-        from:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          description: The sender's address.
-          title: From
-        task_id:
-          title: Task Id
-          type: string
-        context_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          title: Context Id
-        text:
-          title: Text
-          type: string
-        state:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          description: 'A notice of your own task (MAIL-22): the state it reached. Absent on a message
-            to you.'
-          title: State
-        pending_inputs:
-          anyOf:
-          - items:
-              additionalProperties: true
-              type: object
-            type: array
-          - type: 'null'
-          default: null
-          description: 'A notice of a task waiting on your input: what it waits on, answered with send_message''s
-            task_id and inputs.'
-          title: Pending Inputs
-      required:
-      - id
-      - task_id
-      - text
-      title: MailMessage
-      type: object
-    MemberSend:
-      additionalProperties: false
-      description: 'A member''s send: a message to ``to``, which answers the mail it holds from
-
-        ``to`` when it has some (#15).'
-      examples:
-      - text: Hello
-        to: default/assistant
-      properties:
-        to:
-          description: The address to send to.
-          minLength: 1
-          title: To
-          type: string
-        text:
-          description: The message; not blank.
-          title: Text
-          type: string
-        context_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          description: Continue this conversation.
-          title: Context Id
-      required:
-      - to
-      - text
-      title: MemberSend
       type: object
     PendingInputView:
       additionalProperties: false
@@ -1715,92 +1156,6 @@ components:
       - reason
       title: RefuseRequest
       type: object
-    Registration:
-      additionalProperties: false
-      description: 'A join or a session''s registration (MBR-3, MBR-20). Without ``member_id`` it is
-
-        a join: ``name`` is required and ``alias`` refused. With one it is a session
-
-        registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
-
-        Every refusal''s text is fixed: it quotes nothing the client sent.'
-      examples:
-      - name: alice
-        namespace: default
-      properties:
-        member_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          title: Member Id
-        harness:
-          anyOf:
-          - pattern: ^[a-z][a-z0-9-]{0,31}$
-            type: string
-          - type: 'null'
-          default: null
-          title: Harness
-        namespace:
-          pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
-          title: Namespace
-          type: string
-        name:
-          anyOf:
-          - pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
-            type: string
-          - type: 'null'
-          default: null
-          title: Name
-        alias:
-          anyOf:
-          - pattern: ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$
-            type: string
-          - type: 'null'
-          default: null
-          title: Alias
-        title:
-          default: ''
-          title: Title
-          type: string
-        status:
-          default: online
-          enum:
-          - online
-          - busy
-          title: Status
-          type: string
-        labels:
-          additionalProperties:
-            type: string
-          title: Labels
-          type: object
-        accepts:
-          anyOf:
-          - type: string
-          - type: 'null'
-          default: null
-          description: 'Who may send to this member: a selection of senders (TNT-12).'
-          title: Accepts
-      required:
-      - namespace
-      title: Registration
-      type: object
-    Sent:
-      description: 'What a send answers: its task, which an answer has completed.'
-      properties:
-        task_id:
-          title: Task Id
-          type: string
-        state:
-          description: 'The task''s state: `completed` for an answer.'
-          title: State
-          type: string
-      required:
-      - task_id
-      - state
-      title: Sent
-      type: object
     Started:
       description: Whether every component has started.
       properties:
@@ -1827,42 +1182,6 @@ components:
       - engine
       - prefix
       title: StoreHealth
-      type: object
-    TakeRequest:
-      additionalProperties: false
-      description: 'What an inbox take asks (MBR-3): up to ``count`` messages, waiting up to
-
-        ``wait`` seconds when there is none. Types are strict, so ``"2"`` and ``true``
-
-        are refused rather than coerced.'
-      properties:
-        count:
-          default: 10
-          description: At most this many messages; 1 to 1000.
-          maximum: 1000
-          minimum: 1
-          title: Count
-          type: integer
-        wait:
-          anyOf:
-          - type: integer
-          - type: number
-          default: 0
-          description: Seconds to wait when the box is empty; capped by the hub.
-          title: Wait
-      title: TakeRequest
-      type: object
-    Taken:
-      description: What a take answers when there is mail.
-      properties:
-        messages:
-          items:
-            $ref: '#/components/schemas/MailMessage'
-          title: Messages
-          type: array
-      required:
-      - messages
-      title: Taken
       type: object
     TaskState:
       description: A task's state, as the domain and Hotline's own JSON write it.

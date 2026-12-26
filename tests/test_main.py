@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -118,84 +117,7 @@ def test_serve_is_the_default_command(capsys) -> None:
     assert "server.port (arg --port)" in named
 
 
-def test_help_lists_the_member_command(capsys) -> None:
+def test_help_lists_no_member_or_hook_command(capsys) -> None:
     assert cli(["--help"], {}) == 0
-    assert any(
-        line.lstrip().startswith("member")
-        for line in capsys.readouterr().out.splitlines()
-    )
-
-
-def test_member_take_loads_neither_fastmcp_nor_the_hub() -> None:
-    """``hotline member take`` over HTTP is a light client: it imports neither FastMCP
-    nor the hub (a hook runs it on every prompt). It is the member CLI that runs, not
-    only ``schema``."""
-    code = (
-        "import sys, io, contextlib\n"
-        "from kubed.hotline.main import cli\n"
-        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/',\n"
-        "       'HOTLINE_MEMBER_KEY': 'mbr_' + '0' * 32,\n"
-        "       'HOTLINE_MEMBER_TOKEN': 'mtk_x'}\n"
-        "err = io.StringIO()\n"
-        "with contextlib.redirect_stderr(err):\n"
-        "    code = cli(['member', 'take'], env)\n"
-        "assert code == 1 and 'unreachable' in err.getvalue(), (code, err.getvalue())\n"
-        "bad = [m for m in ('fastmcp', 'kubed.hotline.hub') if m in sys.modules]\n"
-        "sys.exit(f'imported: {bad}' if bad else 0)\n"
-    )
-    ran = subprocess.run(
-        [sys.executable, "-c", code], check=False, capture_output=True, text=True
-    )
-    assert ran.returncode == 0, ran.stderr
-
-
-def test_hook_is_a_command_of_its_own(monkeypatch) -> None:
-    from kubed.hotline import hooks
-
-    seen = []
-    monkeypatch.setattr(hooks, "handle", lambda event, env: seen.append(event) or 0)
-    assert cli(["hook", "claude", "Stop"], {}) == 0
-    assert seen == ["Stop"]
-
-
-@pytest.mark.parametrize("argv", [["hook"], ["hook", "claude", "Bogus"]])
-def test_a_bad_hook_command_line_exits_1_with_usage(argv, capsys) -> None:
-    """Never 2, which blocks a ``Stop`` or a prompt."""
-    from kubed.hotline import hooks
-
-    assert cli(argv, {}) == 1
-    assert capsys.readouterr().err.strip() == hooks.USAGE
-
-
-def test_help_lists_the_hook_command(capsys) -> None:
-    assert cli(["--help"], {}) == 0
-    assert any(
-        line.lstrip().startswith("hook")
-        for line in capsys.readouterr().out.splitlines()
-    )
-
-
-def test_a_hook_loads_neither_fastmcp_nor_the_hub(tmp_path) -> None:
-    """A hook runs on every prompt: it is a light client."""
-    code = (
-        "import sys, io, contextlib, json, os\n"
-        "from kubed.hotline.main import cli\n"
-        "env = {'HOTLINE_URL': 'http://127.0.0.1:1/',\n"
-        "       'XDG_STATE_HOME': os.environ['XDG_STATE_HOME']}\n"
-        "sys.stdin = io.StringIO(json.dumps({'session_id': 'S'}))\n"
-        "out = io.StringIO()\n"
-        "with contextlib.redirect_stdout(out):\n"
-        "    rc = cli(['hook', 'claude', 'PostToolBatch'], env)\n"
-        "assert rc == 0 and out.getvalue() == '', (rc, out.getvalue())\n"
-        "bad = [m for m in ('fastmcp', 'kubed.hotline.hub') if m in sys.modules]\n"
-        "sys.exit(f'imported: {bad}' if bad else 0)\n"
-    )
-    ran = subprocess.run(
-        [sys.executable, "-c", code],
-        check=False,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "XDG_STATE_HOME": str(tmp_path)},
-    )
-    assert ran.returncode == 0, ran.stderr
-    assert (tmp_path / "hotline/hooks/claude/S.json").is_file()
+    words = [line.split()[:1] for line in capsys.readouterr().out.splitlines()]
+    assert [w for w in words if w in (["member"], ["hook"])] == []

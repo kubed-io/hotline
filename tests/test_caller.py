@@ -17,6 +17,7 @@ from kubed.hotline.caller import (
     CARRIED_TENANT,
     CARRIED_TOOLS,
     Caller,
+    _ascii,
     agent_of,
     caller_of,
     carried,
@@ -127,11 +128,10 @@ def test_carried_overwrites_and_mints() -> None:
     assert first[CARRIED_TASK] != second[CARRIED_TASK]
 
 
-def test_the_carried_selection_is_ascii_whatever_the_label() -> None:
-    request = _request(query="agents=label:team=%E2%82%AC&agents=x")
-    text = carried(request)[CARRIED_AGENTS]
-    assert text == "label:team=%E2%82%AC,x"
-    assert text.isascii()
+def test_the_carried_selection_is_ascii() -> None:
+    # A valid selection is ASCII, so the carry is seen keeping a raw text latin-1.
+    assert _ascii("ops/\u20ac,x") == "ops/%E2%82%AC,x"
+    assert _ascii(None) is None
 
 
 def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,10 +211,6 @@ def test_the_header_still_beats_the_query() -> None:
 def test_a_query_comma_may_be_encoded() -> None:
     both = selection_of(_request(query="agents=ops/a%2Cops/b"))
     assert _items(both) == A_AND_B
-    label = selection_of(_request(query="agents=label:k=a%252Cb"))
-    assert label.items is not None and len(label.items) == 1
-    assert label.matches("x", "y", {"k": "a,b"})
-    assert not label.matches("x", "y", {"k": "a"})
 
 
 def test_blank_repeats_are_no_selection() -> None:

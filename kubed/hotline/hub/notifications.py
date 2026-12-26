@@ -310,8 +310,8 @@ class Notifications:
     async def _release_next(self, tenant: str, key: str) -> None:
         """A presence ended (MCP-32): what ``a2a://inbox/_next`` gave and the member
         never read past is acknowledged, so its box can empty. Only ``next_reader``'s
-        holdings go, never a hook's take. A store failure is one WARNING by type, and
-        the end goes on; cancellation aside, never raises."""
+        holdings go, never another reader's take. A store failure is one WARNING by
+        type, and the end goes on; cancellation aside, never raises."""
         box = box_name(tenant, key)
         try:
             held = await self._inbox.pending(box, next_reader(key))
