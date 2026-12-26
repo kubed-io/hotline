@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
 - An MCP connection needs a `Hotline-Agent` name to send; any request with a name makes that name's inbox.
 - Mail goes to a name's inbox; an A2A send to an inbox nobody reads returns at once, `submitted`.
+- A notifier pauses while an inbox is read, not while a member is present.
 
 ### Removed
 

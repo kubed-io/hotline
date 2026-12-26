@@ -36,11 +36,9 @@ async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -
     await mail.expire(tenant, task_id, box)
 
 
-async def lapse(
-    tenant: str, member_key: str, notifications: Inject[Notifications]
-) -> None:
-    """A member's ``lapse:`` timer (MAIL-21, MAIL-16): ``Notifications.lapsed``."""
-    await notifications.lapsed(tenant, member_key)
+async def lapse(tenant: str, inbox: str, notifications: Inject[Notifications]) -> None:
+    """An inbox's ``lapse:`` timer (MAIL-30, STA-1): ``Notifications.lapsed``."""
+    await notifications.lapsed(tenant, inbox)
 
 
 async def notify(

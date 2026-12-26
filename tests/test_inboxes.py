@@ -17,8 +17,8 @@ from kubed.hotline.hub import inboxes as inboxes_module
 from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import inbox_index_key, inbox_record_key, live_key
 from kubed.hotline.main import create_app
-from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import seconds_left
+from tests.conftest import AGENTS, BACKENDS, covering
+from tests.fakes import docketed, seconds_left
 
 pytestmark = pytest.mark.unit
 
@@ -171,3 +171,25 @@ async def test_a_failing_touch_never_raises(
     assert "Broken" in text
     assert "example.com" not in text
     assert "docs" not in text
+
+
+async def test_a_read_that_isnt_made_live_arms_no_lapse(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``jobs/x`` is covered, so a read that is made live arms its ``lapse:``."""
+    app = state(notifiers=covering("jobs"))
+    docket = docketed(app)
+    inboxes, store = await app.resolve(Inboxes), await app.resolve(Store)
+    real = store.update
+
+    async def update(key: str, *args: Any, **kwargs: Any) -> Any:
+        if key == live_key(T, "jobs/x"):
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "update", update)
+        await inboxes.read(T, "jobs/x")
+    assert docket.replaced == []
+    await inboxes.read(T, "jobs/x")
+    assert docket.replaced == [("t:default:lapse:jobs/x", ("default", "jobs/x"))]

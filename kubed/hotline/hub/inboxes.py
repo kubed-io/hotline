@@ -1,5 +1,6 @@
 """Inboxes (MAIL-23): a name that is used has one. A touch makes it, an inbox read and
-landing mail keep it, and a read keeps it live for ``LIVE_FOR`` seconds (MAIL-30).
+landing mail keep it, and a read keeps it live for ``LIVE_FOR`` seconds (MAIL-30) and
+moves its ``lapse:`` timer to the end of that (``Notifications.seen``).
 
 A name a configured agent holds has no inbox, in any tenant, whatever its ``tenants``
 (MAIL-15). ``touch``, ``landed`` and ``read`` never fail what called them: a failure
@@ -15,6 +16,7 @@ from time import monotonic
 from ..backends.registry import BackendRegistry
 from ..config import canonical
 from . import records
+from .notifications import Notifications
 from .records import InboxRecords
 
 log = logging.getLogger(__name__)
@@ -31,9 +33,15 @@ class Inboxes:
     """The inboxes of every tenant, over ``InboxRecords``. The record writes are
     throttled per replica, from a map of monotonic times; liveness is not."""
 
-    def __init__(self, records: InboxRecords, backends: BackendRegistry) -> None:
+    def __init__(
+        self,
+        records: InboxRecords,
+        backends: BackendRegistry,
+        notifications: Notifications,
+    ) -> None:
         self._records = records
         self._configured = backends.addresses
+        self._notifications = notifications
         self._touched: dict[tuple[str, str], float] = {}
 
     def _written(self, tenant: str, address: str) -> bool:
@@ -79,17 +87,19 @@ class Inboxes:
 
     async def read(self, tenant: str, address: str) -> None:
         """``address``'s inbox was read: its record is written again, and it is live
-        for ``LIVE_FOR`` seconds from now, or longer if it already was. Never raises,
-        cancellation aside."""
+        for ``LIVE_FOR`` seconds from now, or longer if it already was; its ``lapse:``
+        timer follows the expiry kept. Never raises, cancellation aside."""
         address = canonical(address)
         if address in self._configured:
             return
         await self._refresh(tenant, address)
         until = records.clock() + timedelta(seconds=LIVE_FOR)
         try:
-            await self._records.set_live(tenant, address, until)
+            kept = await self._records.set_live(tenant, address, until)
         except Exception as exc:  # noqa: BLE001 - the read went well
             log.warning("an inbox wasn't made live (%s)", type(exc).__name__)
+            return
+        await self._notifications.seen(tenant, address, kept)
 
     async def live(self, tenant: str, addresses: list[str]) -> list[bool]:
         """Whether each of ``addresses`` is live."""

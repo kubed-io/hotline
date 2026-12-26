@@ -25,7 +25,6 @@ from kubed.hotline.hub import MemberRecords, Members, TaskRecords
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
-from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
 from kubed.hotline.views import MessageView
 from tests import member_setup
@@ -448,21 +447,16 @@ async def aged(app: Any, member_key: str) -> None:
 async def test_renewal_writes_once_a_minute(
     engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review Focus 5: many proven calls within a minute write the presence once and
-    arm one lapse timer, however they interleave."""
+    """Review Focus 5: many proven calls within a minute write the presence once,
+    however they interleave."""
     app = build(engine)
     wrote: list[bool] = []
-    noted: list[str] = []
-    renew, present = MemberRecords.renew_presence, Notifications.present
+    renew = MemberRecords.renew_presence
 
     async def spy_renew(self: Any, *args: Any, **kwargs: Any) -> bool:
         got = await renew(self, *args, **kwargs)
         wrote.append(got)
         return got
-
-    async def spy_present(self: Any, tenant: str, key: str, ttl: int) -> None:
-        noted.append(key)
-        await present(self, tenant, key, ttl)
 
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         docs = await join(
@@ -470,7 +464,6 @@ async def test_renewal_writes_once_a_minute(
         )
         await aged(app, docs["member_key"])
         monkeypatch.setattr(MemberRecords, "renew_presence", spy_renew)
-        monkeypatch.setattr(Notifications, "present", spy_present)
         sent = {
             "to": "cluster/docs",
             "message": "x",
@@ -480,7 +473,6 @@ async def test_renewal_writes_once_a_minute(
         await asyncio.gather(*(call(client, "send_message", **sent) for _ in range(5)))
         await call(client, "send_message", **sent)
     assert sorted(wrote) == [False] * 5 + [True]
-    assert noted == [docs["member_key"]]
 
 
 async def test_a_fresh_presence_is_not_written_again(

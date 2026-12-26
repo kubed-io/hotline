@@ -1244,6 +1244,14 @@ class InboxRecords:
         await self._store.update(live_key(tenant, address), write, create=True, ttl=ttl)
         return kept[0]
 
+    async def live_until(self, tenant: str, address: str) -> datetime | None:
+        """The expiry ``address``'s ``live:`` key holds while it is still to come;
+        None when the inbox is not live."""
+        if not is_key_safe(address):
+            return None
+        when = _expiry(await self._store.get(live_key(tenant, address)))
+        return when if when is not None and when > clock() else None
+
     async def live(self, tenant: str, addresses: list[str]) -> list[bool]:
         """Whether each of ``addresses`` is live: its ``live:`` key is there and its
         expiry is still to come."""

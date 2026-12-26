@@ -45,7 +45,6 @@ from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
 from ..notifiers import NotifierRegistry
 from .inboxes import Inboxes
 from .member_records import MemberRecords
-from .notifications import Notifications
 
 log = logging.getLogger(__name__)
 
@@ -99,14 +98,12 @@ class Members:
         records: MemberRecords,
         settings: MembersSettings,
         backends: BackendRegistry,
-        notifications: Notifications,
         notifiers: NotifierRegistry,
         inboxes: Inboxes,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
-        self._notifications = notifications
         self._notifiers = notifiers
         self._inboxes = inboxes
 
@@ -159,8 +156,8 @@ class Members:
         )
 
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
-        """Where a presence starts: its ``lapse:`` timer is set (MAIL-7, MAIL-16).
-        The record is written, so a visible presence has one."""
+        """Where a presence starts. The record is written, so a visible presence has
+        one."""
         await self._records.set_presence(
             record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
@@ -174,7 +171,6 @@ class Members:
             return
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
-        await self._notifications.present(record.tenant, record.member_key, ttl)
         # A member's name has an inbox (MAIL-23): Task 8 removes this with members.
         await self._inboxes.touch(record.tenant, f"{record.namespace}/{record.name}")
 
@@ -579,9 +575,8 @@ class Members:
     async def renew(self, record: MemberRecord) -> None:
         """Renews the presence of a member a request just proved (MBR-26): written
         only when it is gone (a lapse) or ``RENEW_EVERY`` seconds old and held by the
-        record's token, and the lapse timer moved only then
-        (``Notifications.present``). The record is never written, so it lives
-        ``record_ttl`` from its last join.
+        record's token. The record is never written, so it lives ``record_ttl`` from
+        its last join.
 
         It never raises, cancellation aside: a failure is one WARNING naming its
         type, and the call that proved the member goes on."""
@@ -603,8 +598,6 @@ class Members:
             raise
         except Exception as exc:  # noqa: BLE001 - the proven call goes on
             log.warning("a member's presence wasn't renewed (%s)", type(exc).__name__)
-            return
-        await self._notifications.present(tenant, key, ttl)
 
     async def heartbeat(
         self, tenant: str, key: str, token: str | None, change: Heartbeat
@@ -673,7 +666,6 @@ class Members:
             await self._records.drop_presence(tenant, key, record.token_hash)
             return
         await self._records.refresh(updated)
-        await self._notifications.present(tenant, key, ttl)
 
     async def _retitle(self, record: MemberRecord) -> MemberRecord:
         """A heartbeat's title renames a session it no longer names (MBR-1), as a
@@ -794,8 +786,6 @@ class Members:
             tenant, key, record.token_hash, stale=seen if still else None
         )
         await self._records.refresh(updated)
-        # Where a presence ends: its lapse goes (MAIL-16).
-        await self._notifications.absent(tenant, key)
         return updated
 
     # -- read ---------------------------------------------------------------
