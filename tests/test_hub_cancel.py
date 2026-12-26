@@ -1583,7 +1583,7 @@ UNARMED = "an unused expiry wasn't cleaned up (timed out)"
 UNCLEANED = "a cancelled turn's cleanup failed (timed out)"
 UNNOTED = "what its call returned wasn't noted (timed out)"
 UNABANDONED = "a cancelled call's task wasn't abandoned (timed out)"
-UNWITHDRAWN = "a cancelled wait's mail wasn't cancelled (timed out)"
+UNWITHDRAWN = "a cancelled wait's task wasn't cancelled (timed out)"
 
 
 class Unreachable:

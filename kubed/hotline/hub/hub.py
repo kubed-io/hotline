@@ -1679,11 +1679,11 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait on mail, cancelled (MCP-17, MAIL-3): the mail task is
-        cancelled as ``cancel`` does, unless the hub is stopping (a stop ends the
-        wait, not the mail). Its message stays in its box. Never raises: a task
-        already ended or missing is left, and any other failure is one warning naming
-        its type."""
+        """A path A wait cancelled (MCP-17): on mail (MAIL-3), or on a task behind its
+        queue's head (MCP-12). The task is cancelled as ``cancel`` does, unless the
+        hub is stopping (a stop ends the wait, not the task); mail's message stays in
+        its box. Never raises: a task already ended or missing is left, and any other
+        failure is one warning naming its type."""
         if self._stopping:
             return
         try:
@@ -1692,7 +1692,7 @@ class Hub:
             return
         except Exception as exc:  # noqa: BLE001 - the caller's cancellation goes on
             log.warning(
-                "task %s: a cancelled wait's mail wasn't cancelled (%s)",
+                "task %s: a cancelled wait's task wasn't cancelled (%s)",
                 task_id,
                 type(exc).__name__,
             )

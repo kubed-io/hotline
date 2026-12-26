@@ -86,6 +86,8 @@ POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task
 # MCP-13: a send that took longer than the wait. A template: ``_answer`` writes it in
 # the request's prefix (GW-11), as kubed-mcp writes no path A result.
 STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+# The states MCP-13 returns with ``STILL_WORKING``.
+RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -287,7 +289,7 @@ async def _deliver(
                             member_key=caller.member_key,
                         )
                         accepted(a.record)
-                        if not a.mail:
+                        if not (a.mail or a.waits):
                             record = await hub.run_turn(
                                 a.record.tenant,
                                 a.record.task_id,
@@ -306,22 +308,26 @@ async def _deliver(
                             message_id_for(request_id),
                         )
                         raise
-                    if a.mail:
-                        # Mail runs no turn, and a worker is never held for an
-                        # unanswered one: the wait is bounded, as path B's is. A
-                        # cancel of the wait (``tasks/cancel``) cancels the mail
-                        # task, shielded; its message stays in its box (MAIL-3).
+                    if a.mail or a.waits:
+                        # Mail runs no turn, and a task behind its queue's head
+                        # runs on Docket once it is the head (STA-18): a worker is
+                        # never held for either, so the wait is bounded, as path
+                        # B's is (MCP-12). A cancel of the wait (``tasks/cancel``)
+                        # cancels the task, shielded; mail's message stays in its
+                        # box (MAIL-3).
                         try:
                             settled = await hub.settle(a.record, wait_seconds)
                         except anyio.get_cancelled_exc_class():
-                            what = "a cancelled wait's mail wasn't cancelled"
+                            what = "a cancelled wait's task wasn't cancelled"
                             with shielded(what, a.record.task_id):
                                 await hub.withdraw(
                                     a.record.tenant, caller.agent, a.record.task_id
                                 )
                             raise
                         returned.record = settled
-                        return _answer(settled, via)
+                        if a.mail or settled.state in RUNNING:
+                            return _answer(settled, via)
+                        record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
                 returned.record = record
                 if stopped:
@@ -437,7 +443,7 @@ async def _waited(
 def _answer(record: TaskRecord, via: str) -> TaskView:
     """The view of a send's task, which names how to poll one still running."""
     view = TaskView.of(record, via=via)
-    if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
+    if record.state in RUNNING:
         text = STILL_WORKING.format(task_id=record.task_id)
         return view.model_copy(update={"status_message": hints.written(text)})
     return view

@@ -1184,3 +1184,15 @@ async def test_cancelling_a_stuck_head_lets_the_next_run(
     done = await records.get(DEFAULT_TENANT, second.record.task_id)
     assert done is not None and done.state == TaskState.COMPLETED
     assert scripted.sent == ["more"]
+
+
+async def test_a_redelivered_leg_of_a_waiting_task_still_waits(hub) -> None:
+    """A path A leg redelivered under the same carried id finds its task, which
+    still waits behind the head (MCP-12)."""
+    first = await new_task(hub)
+    request = SendRequest(to="assistant", message="more", context_id=first.context_id)
+    tid = carried()
+    leg = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=tid)
+    again = await hub.accept(DEFAULT_TENANT, "alice", request, task_id=tid)
+    assert (leg.waits, again.waits) == (True, True)
+    assert again.record.task_id == leg.record.task_id == tid
