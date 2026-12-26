@@ -162,16 +162,17 @@ def test_queue_false_needs_conversation_continuity(continuity: dict) -> None:
 
 
 def test_metadata_past_16_pairs_fails_the_load_naming_the_agent() -> None:
-    """Hotline's three keys count, but a key the agent shares with them counts once
+    """Hotline's four keys count, but a key the agent shares with them counts once
     (BCK-3)."""
-    own = {f"k{i}": "v" for i in range(13)}
-    clash = {**own, "hotline_task_id": "x"}
+    own = {f"k{i}": "v" for i in range(12)}
+    clash = {**own, "hotline_tenant": "x"}
     assert agents({**AGENT, "body": {"metadata": clash}}).agents[0].name == "assistant"
     with pytest.raises(
         ValueError,
-        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's",
+        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's "
+        r"four$",
     ):
-        agents({**AGENT, "body": {"metadata": {**own, "k13": "v"}}})
+        agents({**AGENT, "body": {"metadata": {**own, "k12": "v"}}})
 
 
 def test_metadata_that_is_no_object_fails_the_load() -> None:
@@ -245,9 +246,9 @@ def test_an_agent_sets_only_what_its_kind_allows() -> None:
     assert resolve(config.agents[0], config.backends[0]).model == "gpt-5"
     with pytest.raises(
         ValueError,
-        match="agent assistant: timeout is not a per-agent setting of openai_responses",
+        match="agent assistant: stream is not a per-agent setting of openai_responses",
     ):
-        agents({**AGENT, "timeout": 5})
+        agents({**AGENT, "stream": True})
 
 
 def test_the_agents_setting_wins_over_the_backends() -> None:
@@ -865,3 +866,55 @@ def test_a_record_outlives_its_presence() -> None:
 def test_mail_never_outlives_the_record() -> None:
     with pytest.raises(ValidationError, match="message_ttl must be at most record_ttl"):
         MembersSettings(record_ttl=3600, message_ttl=7200)
+
+
+def test_an_agent_sets_its_own_job_timeout_over_its_backends() -> None:
+    config = agents(
+        n8n("slow", "a", job_timeout=7200),
+        n8n("plain", "b"),
+        backends=[{**N8N, "job_timeout": 1800}],
+    )
+    resolved = {
+        agent.name: resolve(agent, config.backends[0]) for agent in config.agents
+    }
+    assert (resolved["slow"].job_timeout, resolved["plain"].job_timeout) == (7200, 1800)
+    assert config.backends[0].job_timeout == 1800
+    assert agents(n8n("x", "x"), backends=[N8N]).backends[0].job_timeout == 3600
+
+
+def test_task_ttl_must_outlast_the_default_job_timeout() -> None:
+    with pytest.raises(ValueError) as info:
+        agents(
+            n8n("a", "a"),
+            backends=[N8N],
+            hub={"task_ttl": 3600},
+            members={"answer_timeout": 60},
+        )
+    assert str(info.value).endswith(
+        "hub.task_ttl must be greater than every job_timeout"
+    )
+
+
+def test_an_agents_job_timeout_must_be_under_the_default_task_ttl() -> None:
+    with pytest.raises(
+        ValueError, match=r"hub\.task_ttl must be greater than every job_timeout"
+    ):
+        agents(n8n("a", "a", job_timeout=90000), backends=[N8N])
+
+
+def test_an_events_secret_is_read_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("EVENTS_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
+    config = agents(
+        n8n("a", "a"), backends=[{**N8N, "events_secret": {"env": "EVENTS_SECRET"}}]
+    )
+    secret = config.backends[0].events_secret
+    assert isinstance(secret, SecretStr)
+    assert secret.get_secret_value() == "whsec_dGVzdC1zZWNyZXQ="
+
+
+def test_an_events_secret_that_is_not_base64_fails_without_quoting_it() -> None:
+    with pytest.raises(
+        ValueError, match="events_secret is not a Standard Webhooks"
+    ) as i:
+        agents(backends=[{**N8N, "events_secret": "not*base64-s3cr3t!"}])
+    assert "s3cr3t" not in str(i.value)

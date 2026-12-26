@@ -136,6 +136,11 @@ class Line:
     async def cancel(self, task: BackendTask) -> None:
         await self.backend.cancel(self.agent, task)
 
+    async def check(
+        self, task: BackendTask, payload: Mapping[str, Any] | None = None
+    ) -> TurnResult:
+        return await self.backend.check(self.agent, task, payload)
+
 
 class BackendRegistry:
     """The configured agents, each resolved on its backend entry (BCK-27), with the
@@ -153,6 +158,7 @@ class BackendRegistry:
         build: Build,
     ) -> None:
         named = {backend.name: backend for backend in backends}
+        self._backends = named
         self._agents: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {
             (agent.namespace, agent.name): (
                 agent,
@@ -186,6 +192,19 @@ class BackendRegistry:
         """The agent's resolved config (BCK-27). Builds nothing; ``KeyError`` for an
         unknown agent."""
         return self._agents[(namespace, name)][1]
+
+    def entry(self, name: str) -> tuple[BackendConfig, type[Backend]]:
+        """The backends entry named ``name`` and its kind's class, unbuilt (BCK-1).
+        ``KeyError`` for an unknown name."""
+        backend = self._backends[name]
+        return backend, self._kinds[backend.kind]
+
+    async def built(self, kind: str) -> Backend:
+        """The backend of ``kind``, built once as ``line`` builds it. ``KeyError``
+        for a kind no backends entry names: it is never built."""
+        if all(backend.kind != kind for backend in self._backends.values()):
+            raise KeyError(kind)
+        return await self._build(self._kinds[kind])
 
     async def line(self, name: str, namespace: str = "default") -> Line:
         """The agent at ``namespace``/``name`` and its backend, built. ``KeyError``."""

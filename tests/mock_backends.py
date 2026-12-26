@@ -34,6 +34,7 @@ class FakeTask:
     task_id: str = "tsk_1"
     context_id: str = "ctx_1"
     caller: str = "default/alice"
+    tenant: str = "default"
     backend_state: dict[str, Any] = field(default_factory=dict)
     pending_inputs: list[PendingInput] = field(default_factory=list)
 
@@ -156,7 +157,8 @@ class _Mock:
 
 
 class N8nMock(_Mock):
-    """An n8n standalone Agent's webhook channel."""
+    """An n8n standalone Agent's webhook channel. ``delay`` holds every
+    ``POST /responses`` that long."""
 
     PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
 
@@ -173,6 +175,8 @@ class N8nMock(_Mock):
         self.arguments: dict[str, Any] = {"to": "ana@example.com"}
         self.answered_items: list[dict[str, Any]] = []
         self.adds = ""
+        # How long every ``POST /responses`` is held before it is answered.
+        self.delay = 0.0
         base = "/agent-webhook/assistant"
         self.app = Starlette(
             routes=[
@@ -195,6 +199,8 @@ class N8nMock(_Mock):
 
     async def _responses(self, request: Request) -> Response:
         body = await self._seen(request)
+        if self.delay:
+            await anyio.sleep(self.delay)
         if refused := self._refused(request):
             return refused
         if body.get("stream") is True:
@@ -278,12 +284,17 @@ class ReAsk(N8nMock):
 
 class OpenAIMock(_Mock):
     """An OpenAI-style Responses endpoint. Build it inside a test: it holds an
-    event, which needs a running loop."""
+    event, which needs a running loop.
 
-    def __init__(self, require_auth: bool = True, stuck: bool = False) -> None:
+    A background create answers ``queued``, and ``GET /v1/responses/{id}`` answers
+    ``in_progress`` until ``finish(id)``; a "deploy" asks its approval at once,
+    background or not, so the answer's turn is the job. ``script`` makes the next GET answer a
+    status of its own, and ``delay`` holds every create and GET that long."""
+
+    def __init__(self, require_auth: bool = True) -> None:
         super().__init__()
         self.require_auth = require_auth
-        self.stuck = stuck
+        self.delay = 0.0
         self.arrived = anyio.Event()
         # An input of "gated", or an approval answered with the reason "gated", waits
         # on ``gate`` and is counted in ``waiting`` while it does: a test holds a turn
@@ -296,13 +307,16 @@ class OpenAIMock(_Mock):
         self.closed = False
         self.cancelled: list[str] = []
         self._chain: dict[str, int] = {}
-        self._polls: dict[str, int] = {}
+        # A background response's status, by its id.
+        self._jobs: dict[str, str] = {}
+        # What the next GETs answer before any job is read: a status and headers.
+        self._script: list[tuple[int, dict[str, str]]] = []
         self._conversations: dict[str, int] = {}
         self.app = Starlette(
             routes=[
                 Route("/v1/conversations", self._conversation, methods=["POST"]),
                 Route("/v1/responses", self._responses, methods=["POST"]),
-                Route("/v1/responses/{id}", self._poll, methods=["GET"]),
+                Route("/v1/responses/{id}", self._check, methods=["GET"]),
                 Route("/v1/responses/{id}/cancel", self._cancel, methods=["POST"]),
             ]
         )
@@ -327,12 +341,20 @@ class OpenAIMock(_Mock):
         finally:
             self._held.discard(scope)
 
+    def finish(self, response_id: str, status: str = "completed") -> None:
+        """The background response ``response_id`` is ``status`` from now on."""
+        self._jobs[response_id] = status
+
+    def script(self, status: int, headers: dict[str, str] | None = None) -> None:
+        """The next GET not yet scripted answers ``status`` with ``headers``: a
+        ``3xx`` with no body, anything else an error body."""
+        self._script.append((status, headers or {}))
+
     def release(self) -> None:
         """Lets every held handler go, at a test's end, so the server's teardown
-        isn't left waiting on a turn: sets ``gate``, ends a ``hang`` or a slow
-        cancel (each then answers as it would have), and answers a ``stuck`` poll
-        ``completed``. It records no cancel and never sets ``closed``: those stay
-        what the client did."""
+        isn't left waiting on a turn: sets ``gate``, and ends a ``hang`` or a slow
+        cancel (each then answers as it would have). It records no cancel and never
+        sets ``closed``: those stay what the client did."""
         self.released = True
         self.gate.set()
         for scope in list(self._held):
@@ -349,6 +371,8 @@ class OpenAIMock(_Mock):
 
     async def _responses(self, request: Request) -> Response:
         body = await self._seen(request)
+        if self.delay:
+            await anyio.sleep(self.delay)
         given = body.get("input")
         if given == "leak":
             return _error(
@@ -390,8 +414,9 @@ class OpenAIMock(_Mock):
             await self._hang()
         if given == "garbage":
             return PlainTextResponse("not json")
-        if body.get("background") is True:
-            self._polls[response_id] = 0
+        asks = given in ("deploy", "deploy twice") and "tools" in body
+        if body.get("background") is True and not asks:
+            self._jobs[response_id] = "in_progress"
             return JSONResponse(_response(response_id, [], "queued"))
         if isinstance(given, list):
             answer = next(
@@ -406,7 +431,7 @@ class OpenAIMock(_Mock):
                 why = (answer or {}).get("reason", "")
                 output = [_message(f"not deployed: {why}")]
             return JSONResponse(_response(response_id, output))
-        if given in ("deploy", "deploy twice") and "tools" in body:
+        if asks:
             # "deploy twice" asks two approvals: ``mcpr_<n>`` and ``mcpr_<n>b``.
             ids = [f"mcpr_{self._count}"]
             if given == "deploy twice":
@@ -472,17 +497,25 @@ class OpenAIMock(_Mock):
         yield event("response.output_item.done", item=item)
         yield event("response.completed", response=_response(response_id, [item]))
 
-    async def _poll(self, request: Request) -> Response:
+    async def _check(self, request: Request) -> Response:
         await self._seen(request)
+        if self.delay:
+            await anyio.sleep(self.delay)
         if refused := self._refused(request):
             return refused
+        if self._script:
+            status, headers = self._script.pop(0)
+            if 300 <= status < 400:
+                return Response(status_code=status, headers=headers)
+            answer = _error(status, f"http_{status}")
+            answer.headers.update(headers)
+            return answer
         response_id = request.path_params["id"]
-        if response_id not in self._polls:
+        status = self._jobs.get(response_id)
+        if status is None:
             return _error(404, "response_not_found")
-        self._polls[response_id] += 1
-        if (self.stuck and not self.released) or self._polls[response_id] == 1:
-            return JSONResponse(_response(response_id, [], "in_progress"))
-        return JSONResponse(_response(response_id, [_message("done")]))
+        output = [_message("done")] if status == "completed" else []
+        return JSONResponse(_response(response_id, output, status))
 
     async def _cancel(self, request: Request) -> Response:
         await self._seen(request)

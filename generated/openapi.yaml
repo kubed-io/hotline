@@ -447,6 +447,77 @@ paths:
           content:
             application/json:
               schema: *id001
+  /backends/{name}/events:
+    post:
+      operationId: backend_event
+      summary: Takes a backend's signed event about a background job.
+      description: 'Signed as Standard Webhooks sign one, under the backends entry''s
+
+        `events_secret`. An event of an unknown type, a body that is not a JSON
+
+        object, and a repeat of a delivery are read and do nothing. A body over
+
+        1 MiB is refused unread.'
+      tags:
+      - backends
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: webhook-id
+        in: header
+        required: false
+        description: 'The delivery''s id: a repeat of one already read does nothing.'
+        schema:
+          type: string
+      - name: webhook-timestamp
+        in: header
+        required: false
+        description: When it was signed, in whole seconds; within 5 minutes of now.
+        schema:
+          type: string
+      - name: webhook-signature
+        in: header
+        required: false
+        description: 'Space-separated v1,<base64> entries: one must be the HMAC-SHA256 of <webhook-id>.<webhook-timestamp>.<body>
+          under the backend''s events_secret.'
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventBody'
+      responses:
+        '200':
+          description: Takes a backend's signed event about a background job.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventRead'
+        '401':
+          description: A webhook header is missing, or the signature is wrong or stale.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No backend of that name takes events.
+          content:
+            application/json:
+              schema: *id001
+        '413':
+          description: The body is over 1 MiB.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; the sender's retry is read.
+          content:
+            application/json:
+              schema: *id001
   /config.schema.json:
     get:
       operationId: config_schema_json
@@ -822,6 +893,42 @@ components:
       required:
       - error
       title: Error
+      type: object
+    EventBody:
+      additionalProperties: true
+      description: 'A backend''s event, as OpenAI sends it: its ``type`` and its ``data``.'
+      examples:
+      - created_at: 1767225600
+        data:
+          id: resp_0123456789abcdef
+        id: evt_0123456789abcdef
+        object: event
+        type: response.completed
+      properties:
+        type:
+          description: response.completed, response.failed, response.incomplete or response.cancelled
+            are read; any other does nothing.
+          title: Type
+          type: string
+        data:
+          additionalProperties: true
+          description: 'The response: its id alone, or the whole response.'
+          title: Data
+          type: object
+      required:
+      - type
+      - data
+      title: EventBody
+      type: object
+    EventRead:
+      description: An event read, acted on or not.
+      properties:
+        ok:
+          default: true
+          description: Always true.
+          title: Ok
+          type: boolean
+      title: EventRead
       type: object
     Health:
       properties:

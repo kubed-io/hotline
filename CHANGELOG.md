@@ -20,12 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
+- `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 
 ### Changed
 
+- `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
+- An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.16.
 - A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.

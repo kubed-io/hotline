@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
+import re
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime
@@ -17,7 +19,7 @@ from typing import Any
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
-from ..backends.base import TurnResult
+from ..backends.base import SLUG, TurnResult
 from ..config import PARK_MARGIN, HubSettings, MembersSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
@@ -35,6 +37,7 @@ from ..domain import (
     topic,
     utc_now,
 )
+from .jobs import Jobs
 from .notices import Notices, due, mark, owed
 from .turns import Turns
 
@@ -52,6 +55,8 @@ CONTEXT_INDEX_MAX = 100
 # it, has room to fire.
 OPEN_MARGIN = 60
 OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
+# Seconds a delivered event's note lives, so its repeat is ignored (BCK-35, STA-1).
+DELIVERY_TTL = 24 * 60 * 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -73,10 +78,29 @@ def finished(old: TaskRecord, result: TurnResult, status: str | None) -> TaskRec
             k: v for k, v in result.backend_state.items() if k != "sent_turn"
         },
         "runner_key": None,
+        "job": None,
     }
     if result.message is not None:
         update["messages"] = [*old.messages, result.message]
     return old.model_copy(update=update)
+
+
+def pending_at(old: TaskRecord, result: TurnResult, status: str) -> TaskRecord:
+    """``old`` with the pending ``result`` applied (BCK-32): still ``working`` at its
+    turn, waiting on ``result.job`` with no runner, ``status`` its status, and the
+    backend's state less the hub's ``sent_turn`` mark. Its messages, artifacts and
+    pending inputs stay as they are until the job's result."""
+    return old.model_copy(
+        update={
+            "state": TaskState.WORKING,
+            "job": result.job,
+            "runner_key": None,
+            "status_message": status,
+            "backend_state": {
+                k: v for k, v in result.backend_state.items() if k != "sent_turn"
+            },
+        }
+    )
 
 
 def is_key_safe(part: str) -> bool:
@@ -130,6 +154,34 @@ def mcp_task_key(tenant: str, mcp_task_id: str) -> str:
     """The park index of an MCP task parked at an input (MCP-15, STA-13): the
     Hotline task it waits on, and whose."""
     return tenant_key(tenant, f"mcp:{mcp_task_id}")
+
+
+def backend_key(backend: str, rest: str) -> str:
+    """``b:<backend>:<rest>``: a key of a backend's events, the one kind with no
+    tenant segment (STA-1, TNT-4). An event names a backend and its job, never a
+    tenant, so the value names the tenant instead. ``rest`` holds a backend's id, so
+    one no key can hold is refused here.
+
+    Raises:
+        ValueError: ``backend`` is no slug, or ``rest`` no key can hold.
+    """
+    if not re.fullmatch(SLUG, backend):
+        raise ValueError("a backend's name is a slug")
+    if not is_key_safe(rest):
+        raise ValueError("no key can hold that id")
+    return ":".join(("b", backend, rest))
+
+
+def response_key(backend: str, job: str) -> str:
+    """The response index of ``backend``'s job ``job`` (STA-1)."""
+    return backend_key(backend, f"resp:{job}")
+
+
+def delivery_key(backend: str, webhook_id: str) -> str:
+    """The note of ``backend``'s delivery ``webhook_id`` (STA-1): its SHA-256, so any
+    id fits a key."""
+    digest = hashlib.sha256(webhook_id.encode()).hexdigest()
+    return backend_key(backend, "evt:" + digest)
 
 
 def caller_index_key(tenant: str, caller: str) -> str:
@@ -220,6 +272,7 @@ class TaskRecords:
         members: MembersSettings,
         notices: Notices,
         turns: Turns,
+        jobs: Jobs,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -227,6 +280,7 @@ class TaskRecords:
         self._members = members
         self._notices = notices
         self._turns = turns
+        self._jobs = jobs
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -580,20 +634,24 @@ class TaskRecords:
         A write that settles a member's task in a state its sender has not been told,
         once its call has returned, marks it told and mails it (MAIL-22): the one
         write that wins posts it. A write that moves a mail task out of ``submitted``
-        takes it off its box's notification series."""
+        takes it off its box's notification series. A write that ends a task still
+        waiting on a job queues the job's one cancel (``_end_job``, BCK-16)."""
         seen: list[TaskRecord] = []
+        before: list[TaskRecord] = []
         mailed: list[bool] = []
         left: list[bool] = []
         ended: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
+            before.clear()
             mailed.clear()
             left.clear()
             ended.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
+            before.append(old)
             new = change(old)
             if new is None:
                 seen.append(old)
@@ -649,9 +707,20 @@ class TaskRecords:
                 )
         if new.queue and ended:
             await self._next_in_queue(new)
+        if ended:
+            await self._end_job(before[0], new)
         if mailed:
             await self._notices.post(new)
         return new
+
+    async def _end_job(self, old: TaskRecord, new: TaskRecord) -> None:
+        """The write that ended ``old`` as ``new`` while it waited on a job (BCK-32),
+        other than with its result (which clears ``job``), queues that job's one
+        cancel (``unjob:``, BCK-16). Best effort: ``Jobs.unjob`` logs a failure by
+        type, and the ending write stands."""
+        if old.job is None or new.job is None:
+            return
+        await self._jobs.unjob(new.tenant, new.task_id, new.turn)
 
     async def _next_in_queue(self, record: TaskRecord) -> None:
         """The write that ended ``record`` takes it out of its queue and starts the
@@ -746,6 +815,59 @@ class TaskRecords:
         if isinstance(task_id, str) and isinstance(caller, str):
             return task_id, caller
         return None
+
+    async def index_job(
+        self, backend: str, job: str, tenant: str, task_id: str
+    ) -> None:
+        """Notes that ``tenant``'s task ``task_id`` waits on ``backend``'s job
+        ``job``, for ``hub.task_ttl``: the response index an event finds its task by
+        (STA-1, BCK-32).
+
+        Raises:
+            ValueError: no key can hold ``job``.
+        """
+        indexed = {"tenant": tenant, "task_id": task_id}
+        await self._store.update(
+            response_key(backend, job),
+            lambda _old: indexed,
+            create=True,
+            ttl=self._settings.task_ttl,
+        )
+
+    async def job_task(self, backend: str, job: str) -> tuple[str, str] | None:
+        """The ``(tenant, task_id)`` waiting on ``backend``'s job ``job``, if noted;
+        None for a job or a backend no key can hold, which names nothing stored. The
+        one lookup that starts outside a tenant (TNT-4): its caller acts only in the
+        tenant it names."""
+        if not (is_key_safe(job) and re.fullmatch(SLUG, backend)):
+            return None
+        value = await self._store.get(response_key(backend, job))
+        if not isinstance(value, dict):
+            return None
+        tenant, task_id = value.get("tenant"), value.get("task_id")
+        if isinstance(tenant, str) and isinstance(task_id, str):
+            return tenant, task_id
+        return None
+
+    async def first_delivery(self, backend: str, webhook_id: str) -> bool:
+        """Notes ``backend``'s delivery ``webhook_id`` for ``DELIVERY_TTL``, if it is
+        not noted yet: True for its first delivery, False for a repeat (BCK-35)."""
+        first = False
+
+        def note(old: Any) -> Any:
+            nonlocal first
+            first = old is None
+            return True if first else Store.KEEP
+
+        await self._store.update(
+            delivery_key(backend, webhook_id), note, create=True, ttl=DELIVERY_TTL
+        )
+        return first
+
+    async def forget_delivery(self, backend: str, webhook_id: str) -> None:
+        """Drops the note of ``backend``'s delivery ``webhook_id``, so its retry is
+        read (BCK-35)."""
+        await self._store.delete(delivery_key(backend, webhook_id))
 
     async def wait(
         self, tenant: str, task_id: str, *, after: int, timeout: float

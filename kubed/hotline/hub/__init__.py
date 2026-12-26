@@ -5,6 +5,7 @@ from __future__ import annotations
 from .directory import Directory
 from .hub import Accepted, Hub
 from .inputs import InputTimers, input_key
+from .jobs import Jobs, check_key, job_key, unjob_key
 from .mail import Mail, MailTimers
 from .member_records import MemberRecords
 from .members import Member, Members
@@ -18,6 +19,7 @@ __all__ = [
     "Directory",
     "Hub",
     "InputTimers",
+    "Jobs",
     "Mail",
     "MailTimers",
     "Member",
@@ -28,6 +30,9 @@ __all__ = [
     "Notifications",
     "TaskRecords",
     "Turns",
+    "check_key",
     "input_key",
+    "job_key",
     "turn_key",
+    "unjob_key",
 ]

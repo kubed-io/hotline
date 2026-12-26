@@ -52,6 +52,18 @@ class RefuseRequest(BaseModel):
     )
 
 
+class Delivery(BaseModel):
+    """One delivery of a backend's signed event (BCK-35): its three Standard Webhooks
+    headers, each empty when missing, and the raw body the signature covers."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    webhook_id: str
+    timestamp: str
+    signature: str
+    body: bytes
+
+
 class TaskQuery(BaseModel):
     """Which of a caller's tasks to list (A2A-13)."""
 

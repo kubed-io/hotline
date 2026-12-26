@@ -20,7 +20,7 @@ from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, config, serving, stored
+from tests.served import BACKENDS, ENDS, config, serving, stored
 
 pytestmark = pytest.mark.unit
 
@@ -41,11 +41,13 @@ def build(
 
 
 async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
-    app: QuickMCP = build(
-        engine,
-        {"answer_timeout": 1, "message_ttl": 30},
-        task_ttl=60,
-        input_timeout=30,
+    app: QuickMCP = create_app(
+        {
+            **config(engine, task_ttl=60, input_timeout=30),
+            "backends": [{**b, "job_timeout": 1} for b in BACKENDS],  # CFG-15
+            "members": {"answer_timeout": 1, "message_ttl": 30},
+            "notifiers": [],
+        }
     )
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         joined = await member_setup.join(app, "default", "idle")

@@ -15,6 +15,7 @@ from kubed.hotline.a2a.routes import base_url
 from kubed.hotline.a2a.wire import JsonRpcRequest
 from kubed.hotline.config import A2ASettings
 from kubed.hotline.domain.commands import RefuseRequest
+from kubed.hotline.http.events import EventBody
 from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -136,6 +137,7 @@ async def test_a_body_with_a_required_field_has_an_example_that_loads(http) -> N
     models = (
         JsonRpcRequest,
         RefuseRequest,
+        EventBody,
     )
     needed = {name for name in bodies if schemas[name].get("required")}
     assert needed == {m.__name__ for m in models}

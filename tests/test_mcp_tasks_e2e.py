@@ -34,7 +34,16 @@ from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
-from tests.served import ENDS, config, n8n_config, posts, serving, stored
+from tests.served import (
+    AGENTS,
+    ENDS,
+    TOOL,
+    config,
+    n8n_config,
+    posts,
+    serving,
+    stored,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -282,8 +291,8 @@ async def test_a_value_that_doesnt_fit_is_refused(engine) -> None:
 # cancel_task (MCP-8), listed to a client without MCP tasks (MCP-4).
 
 
-async def test_cancel_task_cancels(engine, fast_polls) -> None:
-    app, mock = create_app(config(engine)), OpenAIMock(stuck=True)
+async def test_cancel_task_cancels(engine) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
     async with (
         serving(app, mock) as served,
         served.mcp(mode="legacy") as client,
@@ -1111,3 +1120,61 @@ async def test_cancelling_a_waiting_mcp_task_leaves_the_head_alone(engine) -> No
     assert cancelled.status_message == "cancelled by the caller"
     assert held == 1, "the head still runs"
     assert [p.json["input"] for p in seen] == ["gated"]
+
+
+# A path A send whose turn goes to the background (MCP-12, BCK-32, STA-19).
+
+# ``deployer`` in the background: it asks its approval at once, and the answer's
+# turn is the background job.
+NIGHTLY = {
+    "name": "nightly",
+    "description": "Deploys in the background, once a deploy is approved.",
+    "backend": "openai",
+    "model": "gpt-5",
+    "body": {"tools": [TOOL], "background": True},
+}
+
+
+@pytest.mark.parametrize(
+    ("to", "message", "job"),
+    [
+        pytest.param("worker", "work", "resp_1", id="a-first-send"),
+        pytest.param("nightly", "deploy", "resp_2", id="a-resumed-leg"),
+    ],
+)
+async def test_a_background_job_on_path_a_returns_working_and_completes_later(
+    engine, fast_checks, to: str, message: str, job: str
+) -> None:
+    """The execution waits on a pending task only ``wait_seconds``, then returns it
+    working, as MCP-13 does, and holds no worker: the job is finished only once the
+    call's wait is long over, and its checks bring the result to a later read. A
+    resumed leg (``nightly``'s approval answered) waits the same way."""
+    app = create_app({**config(engine), "agents": [*AGENTS, NIGHTLY]})
+    mock = OpenAIMock()
+    sent = {"to": to, "message": message, "wait_seconds": 0}
+
+    def checked() -> bool:
+        return any(r.method == "GET" and r.path.endswith(job) for r in mock.requests)
+
+    async with serving(app, mock) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(client, "send_message", sent)
+            if to == "nightly":
+                [key] = (await until_asked(task)).input_requests
+                await update(
+                    task, key, {"action": "accept", "content": {"mcpr_1": True}}
+                )
+            # Checked, so pending and unfinished: only now does it finish.
+            await until(checked, timeout=ENDS)
+            mock.finish(job)
+            out = (await task.result()).structured_content
+            task_id = out["task_id"]
+            read = await client.read_resource(f"a2a://tasks/{task_id}?wait={ENDS:g}")
+            cancelled = list(mock.cancelled)
+    later = json.loads(read[0].text)
+    assert (out["state"], out["status_message"]) == (
+        "working",
+        f"Still working; read a2a://tasks/{task_id}?wait=30 for completion.",
+    )
+    assert (later["state"], later["message"]) == ("completed", "done")
+    assert cancelled == []

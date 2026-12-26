@@ -7,7 +7,7 @@ it is written on a wire is each surface's.
 from __future__ import annotations
 
 from .cards import AgentCapabilities, AgentCard, AgentSkill, AgentStatus
-from .commands import RefuseRequest, SendRequest, TaskQuery
+from .commands import Delivery, RefuseRequest, SendRequest, TaskQuery
 from .content import (
     Artifact,
     DataPart,
@@ -20,7 +20,10 @@ from .content import (
 from .errors import (
     MCP_WORDS,
     AgentOffline,
+    BadSignature,
+    BodyTooLarge,
     ContextNotFound,
+    EventsOff,
     Given,
     HotlineError,
     InvalidRequest,
@@ -98,9 +101,13 @@ __all__ = [
     "AgentStatus",
     "AgentTool",
     "Artifact",
+    "BadSignature",
+    "BodyTooLarge",
     "ContextNotFound",
     "ContextRecord",
     "DataPart",
+    "Delivery",
+    "EventsOff",
     "Given",
     "Heartbeat",
     "HotlineError",

@@ -91,3 +91,12 @@ async def test_a_query_secret_is_in_no_log_record_at_debug(
     assert logging.getLogger("kubed.hotline").isEnabledFor(logging.DEBUG)
     leaked = [r for r in caplog.records if "sv-secret-sig" in r.getMessage()]
     assert leaked == []
+
+
+async def test_an_agent_sets_its_own_timeout_and_job_timeout() -> None:
+    slow = {**ASSISTANT, "timeout": 900, "job_timeout": 7200}
+    mcp = create_app({"backends": [N8N], "agents": [slow, OPS]})
+    registry = await mcp.resolve(BackendRegistry)
+    own, neighbour = registry.resolved("assistant"), registry.resolved("ops")
+    assert (own.timeout, own.job_timeout) == (900, 7200)
+    assert (neighbour.timeout, neighbour.job_timeout) == (300, 3600)
