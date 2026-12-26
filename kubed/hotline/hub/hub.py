@@ -403,18 +403,18 @@ class Hub:
         outside it is unknown, and so is an answer to its task's pending inputs; an
         answer to mail passes it (MAIL-33).
 
-        ``bound`` says ``caller`` is a member proven by its key and token: only then
-        do its labels count for an agent's ``accepts`` (TNT-13). An agent whose
-        ``accepts`` leave the caller out is refused as if it were not there, before
-        anything else of the request is read; an answer (below) still lands.
+        An agent whose ``accepts`` leave the caller's address out (TNT-13) is refused
+        as if it were not there, before anything else of the request is read; an
+        answer (below) still lands.
 
-        ``member_key`` is the key that proved a ``bound`` caller: its own box, where
-        its task's states go (MAIL-22). A ``bound`` caller with none is resolved by its
+        ``bound`` says ``caller`` is a member proven by its key and token, and
+        ``member_key`` is the key that proved it: its own box, where its task's
+        states go (MAIL-22). A ``bound`` caller with none is resolved by its
         address here.
 
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
-        is written, where there is no Docket (``hotline member`` on the store). Mail
+        is written, where there is no Docket (outside a serving app). Mail
         needs Docket for its expiry whoever calls, and is refused the same way at its
         arm. An answer needs none.
 
@@ -460,7 +460,7 @@ class Hub:
         )
         try:
             card = await self.directory.require(
-                tenant, request.to, scope=scope, caller=caller, bound=bound
+                tenant, request.to, scope=scope, caller=caller
             )
         except UnknownAgent:
             if answers:
@@ -501,7 +501,7 @@ class Hub:
             box = await self._mail.box_for(tenant, card.namespace, card.name)
             if box is None:
                 raise await self.directory.unknown(
-                    tenant, request.to, scope, caller=caller, bound=bound
+                    tenant, request.to, scope, caller=caller
                 )
         if box is None:
             opened, _ = await self._open(

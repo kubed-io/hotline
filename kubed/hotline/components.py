@@ -203,17 +203,16 @@ class McpComponent(Component):
 
 
 class MembersComponent(Component):
-    """The members' directory (CFG-13): its config section and its control plane."""
+    """The members' directory (CFG-13): its config section."""
 
     section = MembersSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .http import inbox, members
+        from .http import inbox
         from .hub import MemberRecords, Members
 
         mcp.singleton(MemberRecords)
         mcp.singleton(Members)
-        members.register(mcp)
         inbox.register(mcp)
 
 

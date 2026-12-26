@@ -1,5 +1,5 @@
-"""A member's Agent Card declares the Mail extension with its labels and presence
-(A2A-19), and a configured agent's card does not."""
+"""A member's Agent Card declares the Mail extension with its presence and waiting
+mail (A2A-19), and a configured agent's card does not."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ async def service(app) -> Members:
 @pytest.fixture
 async def joined(service) -> Joined:
     return await service.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x", labels={"role": "code"})
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
     )
 
 
@@ -46,11 +46,7 @@ async def test_a_member_card_declares_the_mail_extension(client, joined) -> None
         {
             "uri": MAIL_EXTENSION,
             "required": False,
-            "params": {
-                "labels": {"role": "code"},
-                "presence": "online",
-                "waiting": 0,
-            },
+            "params": {"presence": "online", "waiting": 0},
         }
     ]
     assert card["capabilities"]["streaming"] is False
@@ -77,13 +73,13 @@ async def test_a_member_card_declares_waiting(
     from kubed.hotline.domain import SendRequest
 
     params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
-    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 0}
+    assert params == {"presence": "online", "waiting": 0}
     for text in ("one", "two"):
         await hub.send(
             DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message=text), wait=0
         )
     params = (await client.get(CARD)).json()["capabilities"]["extensions"][0]["params"]
-    assert params == {"labels": {"role": "code"}, "presence": "online", "waiting": 2}
+    assert params == {"presence": "online", "waiting": 2}
 
 
 async def test_the_a2a_sdk_parses_a_member_card(client, joined) -> None:

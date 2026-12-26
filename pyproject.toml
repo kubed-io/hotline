@@ -92,8 +92,7 @@ Changelog = "https://github.com/kubed-io/hotline/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/kubed-io/hotline/wiki"
 
 [project.scripts]
-# The object is the entry point: kubed-mcp's Cli (its CLI-2), whose ``member`` and
-# ``hook`` commands parse their own arguments.
+# The object is the entry point: kubed-mcp's Cli (its CLI-2).
 hotline = "kubed.hotline.main:cli"
 # The same command under the package's name, which is the one `uvx kubed-hotline` runs.
 kubed-hotline = "kubed.hotline.main:cli"
@@ -120,7 +119,6 @@ packages = [
   "kubed.hotline.backends",
   "kubed.hotline.domain",
   "kubed.hotline.http",
-  "kubed.hotline.hooks",
   "kubed.hotline.hub",
   "kubed.hotline.mcp",
   "kubed.hotline.notifiers",

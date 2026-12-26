@@ -56,7 +56,7 @@ async def test_the_tools_are_served(mcp) -> None:
         ("cancel_task", {"task_id"}, {"task_id"}),
         (
             "join",
-            {"namespace", "member_id", "name", "title", "labels", "accepts"},
+            {"namespace", "member_id", "name", "title", "accepts"},
             {"namespace", "member_id"},
         ),
         ("leave", {"member_id"}, {"member_id"}),

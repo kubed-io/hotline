@@ -1,5 +1,5 @@
 """The Members service: register, join, heartbeat, bind, leave, find (MBR-1, MBR-2,
-MBR-15 to MBR-17, MBR-20 to MBR-22, MAIL-15)."""
+MBR-21, MBR-22, MAIL-15)."""
 
 from __future__ import annotations
 
@@ -70,11 +70,6 @@ BAD: list[dict[str, Any]] = [
     {"namespace": "ops", "member_id": "claude:" + "x" * 201, "harness": "claude"},
     {"namespace": "ops", "member_id": "claude:s"},
     {"namespace": "ops", "name": "a", "harness": "Claude" + SECRET},
-    {"namespace": "ops", "name": "a", "labels": {f"k{i}": SECRET for i in range(33)}},
-    {"namespace": "ops", "name": "a", "labels": {"-x" + SECRET: "v"}},
-    {"namespace": "ops", "name": "a", "labels": {"k": SECRET * 100}},
-    {"namespace": "ops", "name": "a", "labels": {"k" + SECRET: 5}},
-    {"namespace": "ops", "name": "a", "labels": {"k": "a\n" + SECRET}},
     {"namespace": "ops", "name": "a", "status": "offline"},
     {"namespace": "ops", "name": "a", SECRET: 1},
     {"namespace": "ops", "name": "a", "title": "a\x07" + SECRET},
@@ -103,10 +98,8 @@ def test_slug_of() -> None:
 
 
 async def test_join_holds_a_name_and_returns_credentials(service: Members) -> None:
-    labels = {"role": "code", "number": "245"}
     got = await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="selenium-flow", name="code-245", labels=labels),
+        DEFAULT_TENANT, Registration(namespace="selenium-flow", name="code-245")
     )
     assert isinstance(got, Joined)
     assert got.address == "selenium-flow/code-245"
@@ -116,7 +109,6 @@ async def test_join_holds_a_name_and_returns_credentials(service: Members) -> No
     assert found is not None
     assert found.online
     assert found.record.status == "online"
-    assert found.record.labels == labels
     assert found.record.joined is True
     assert got.member_token not in found.record.model_dump_json()
 
@@ -140,10 +132,10 @@ async def test_a_join_keeps_its_accepts_and_a_rejoin_replaces_them(
 
 
 async def test_a_registration_keeps_its_accepts(service: Members) -> None:
-    got = await service.register(DEFAULT_TENANT, session(accepts="label:team=party"))
+    got = await service.register(DEFAULT_TENANT, session(accepts="ops/a"))
     ns, name = got.address.split("/")
     found = await service.find(DEFAULT_TENANT, ns, name)
-    assert found is not None and found.record.accepts == "label:team=party"
+    assert found is not None and found.record.accepts == "ops/a"
     again = await service.register(DEFAULT_TENANT, session())
     found = await service.find(DEFAULT_TENANT, *again.address.split("/"))
     assert found is not None and found.record.accepts is None
@@ -181,9 +173,7 @@ async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:
 
 
 async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
-    first = await service.register(
-        DEFAULT_TENANT, join(labels={"a": "1"}, member_id=None)
-    )
+    first = await service.register(DEFAULT_TENANT, join(title="first"))
     await service.heartbeat(
         DEFAULT_TENANT, first.member_key, first.member_token, Heartbeat()
     )
@@ -194,12 +184,12 @@ async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
         first.member_token,
         Heartbeat(member_id="claude:s1"),
     )
-    second = await service.register(DEFAULT_TENANT, join(labels={"b": "2"}))
+    second = await service.register(DEFAULT_TENANT, join(title="second"))
     assert second.member_key == first.member_key
     assert second.member_token != first.member_token
     found = await service.find(DEFAULT_TENANT, "ops", "code-1")
     assert found is not None
-    assert found.record.labels == {"b": "2"}
+    assert found.record.title == "second"
     assert found.record.member_id is None
     assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") is None
     with pytest.raises(MemberForbidden):
@@ -1241,7 +1231,7 @@ async def test_a_register_inside_its_sessions_bind_registers_beside_it(
     """The BOUND ruling: an id is bound once the joined record carries it, so a
     register that lands between a bind's claim and its write is not refused. It
     makes the session a member of its own, and the joined member keeps its name and
-    token; a session's hooks bind or register, never both (MBR-16)."""
+    token (MBR-1)."""
     job = await service.register(DEFAULT_TENANT, join())
     seen: dict[str, Joined] = {}
 
@@ -1526,7 +1516,7 @@ async def test_renaming_a_member_onto_a_covered_box_is_name_taken(state) -> None
         await service.register(DEFAULT_TENANT, session("claude:r1", alias="future"))
 
 
-# --- Tenants (TNT-4, TNT-7, MBR-15, MBR-20) ---
+# --- Tenants (TNT-4, TNT-7) ---
 
 
 async def test_the_same_name_in_two_tenants_is_two_members(service) -> None:

@@ -11,7 +11,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import httpx2
 import pytest
 from fastmcp import Client
 from kubed.mcp import QuickMCP, ToolError
@@ -435,29 +434,6 @@ async def test_a_lost_answer_is_acknowledged_by_the_next_read(mcp) -> None:
     assert retried["message"]["id"] == kept
     assert f"a2a://inbox/{lost}" not in index
     assert await ids_of(mcp, member) == [kept]
-
-
-async def test_a_hook_retakes_what_next_gave_once_idle(
-    mcp, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """MCP-32: what ``_next`` gave and nobody acknowledged is a hook's to retake
-    (``POST /members/{key}/inbox/take``) once it has been idle ``RETAKE_IDLE``, and
-    never before."""
-    member = await joined_member(mcp)
-    take = f"/members/{member.member_key}/inbox/take"
-    auth = {TOKEN_HEADER: member.member_token}
-    web = httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=mcp.server.http_app()),
-        base_url="http://test",
-    )
-    async with web, mailed(mcp, "hi"):
-        async with over_http(mcp, headers_of(member)) as client:
-            given = await read_next(client)
-        early = await web.post(take, json={}, headers=auth)
-        monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
-        late = await web.post(take, json={}, headers=auth)
-    assert early.status_code == 204
-    assert [m["id"] for m in late.json()["messages"]] == [given["message"]["id"]]
 
 
 @pytest.mark.parametrize(

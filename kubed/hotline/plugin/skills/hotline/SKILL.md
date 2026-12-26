@@ -82,8 +82,7 @@ sending to its `from` with `send_message(to=<from>, task_id=<its task_id>,
 message=...)`. Every message is a task of its own and nothing replaces another. A
 send without `task_id` answers only when exactly one message from that sender
 waits, so pass it. Anonymous callers share one identity; their messages are
-answered by `task_id` like any other. In a Claude Code session with Hotline's
-hooks, mail arrives in the context the same shape, and is answered the same way.
+answered by `task_id` like any other.
 When you are a member with mail waiting, a `send_message` result ends with a link to
 `a2a://inbox/_next` and how many messages wait.
 

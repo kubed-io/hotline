@@ -58,8 +58,8 @@ AGENTS: list[dict[str, Any]] = [
 SELECTED = {"Hotline-Tools": "agents", "Hotline-Agents": "a, ns/b"}
 EVERY = ["cancel_task", "join", "leave", "send_message"]
 BAD = (
-    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name, "
-    "a glob or label:KEY[=VALUE], joined with ';'."
+    "Hotline-Agents item 1 'Bad' must be [alias=]name, [alias=]namespace/name "
+    "or a glob, joined with ';'."
 )
 CONFLICT = "Hotline-Agents item 2 's=a' names 'a' again as 's'; it is 'r' already."
 SENDS_A = (
@@ -231,14 +231,12 @@ async def test_repeated_query_selections_are_or_when_served(app) -> None:
 
 
 async def test_a_selection_lists_members_as_tools(app) -> None:
-    """MCP-23, MCP-25: a glob or label reaches a member; no selection does not."""
+    """MCP-23, MCP-25: a glob reaches a member; no selection does not."""
     await (await app.resolve(Members)).register(
-        DEFAULT_TENANT,
-        Registration(namespace="ops", name="x", labels={"team": "party"}),
+        DEFAULT_TENANT, Registration(namespace="ops", name="x")
     )
     for agents, listed in (
         ("ops/*", ["x"]),
-        ("label:team=party, a", ["a", "x"]),
         ("*/*", ["a", "b", "c", "x"]),
         (None, ["a", "b", "c"]),
     ):
