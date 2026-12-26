@@ -37,7 +37,12 @@ class RefuseRequest(BaseModel):
         extra="forbid",
         hide_input_in_errors=True,
         json_schema_extra={
-            "examples": [{"task_id": "tsk_0123456789abcdef", "reason": "not for me"}]
+            "examples": [
+                {
+                    "task_id": "tsk_0123456789abcdef0123456789abcdef",
+                    "reason": "not for me",
+                }
+            ]
         },
     )
 

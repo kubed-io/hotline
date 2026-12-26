@@ -8,16 +8,10 @@ nothing the client sent: no key, name, label or token, and no store detail.
 
 from __future__ import annotations
 
-import json
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING
 
 from kubed.mcp.openapi import Param
-from kubed.mcp.store import StoreConflict, StoreUnavailable
-from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -25,30 +19,19 @@ from ..caller import tenant_of
 from ..domain import (
     Acked,
     AckRequest,
-    AgentOffline,
-    ContextBusy,
-    ContextNotFound,
     Heartbeat,
-    HotlineError,
-    InvalidRequest,
     Joined,
-    MemberForbidden,
-    MemberNotFound,
     MemberSend,
-    NameTaken,
-    NoScheduler,
-    NoWake,
     Registration,
     SendRequest,
     Sent,
     Taken,
     TakeRequest,
-    UnknownAgent,
     WakeClaim,
-    WakeConflict,
     WakeView,
 )
 from ..hub import Hub, Mail, Members, Wakes
+from .errors import read_body, refusals
 from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
@@ -56,109 +39,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-M = TypeVar("M", bound=BaseModel)
-
 MEMBER_TOKEN = Param(
     "Hotline-Member-Token",
     in_="header",
     description="The member's current token (MBR-22).",
 )
-BUSY = "Hotline's store is busy; try again."
-
-# The hub's texts for these name what the client sent: the route's are fixed.
-FIXED: tuple[tuple[type[Exception], str], ...] = (
-    (UnknownAgent, "no such agent"),
-    (ContextNotFound, "no such conversation with that agent"),
-    (ContextBusy, "the conversation is busy with an earlier task"),
-    (AgentOffline, "the agent is offline"),
-    (NoScheduler, "the scheduler isn't available; try again."),
-)
-
-# One table: a refusal's type to its status and error name. The first match wins, so
-# a subclass goes before its parent. A refusal keeps its own text (the hub's are
-# fixed), except the store's, which is the fixed ``BUSY``.
-REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
-    (MemberNotFound, 404, "not_found"),
-    (MemberForbidden, 403, "forbidden"),
-    (NameTaken, 409, "conflict"),
-    (UnknownAgent, 404, "unknown_agent"),
-    (ContextNotFound, 404, "context_not_found"),
-    (ContextBusy, 409, "context_busy"),
-    (AgentOffline, 409, "agent_offline"),
-    (NoWake, 404, "no_wake"),
-    (WakeConflict, 409, "wake_conflict"),
-    (NoScheduler, 503, "unavailable"),
-    (InvalidRequest, 400, "invalid_request"),
-    (ValidationError, 400, "invalid_request"),
-    (StoreConflict, 503, "unavailable"),
-    (StoreUnavailable, 503, "unavailable"),
-)
-
-
-def _body(error: str, detail: str, status: int) -> JSONResponse:
-    return JSONResponse({"error": error, "detail": detail}, status_code=status)
-
-
-def _detail(refused: Exception) -> str:
-    """The text of a refusal. A validation error is each error's location (only the
-    model's own field names) and message, never its input."""
-    if isinstance(refused, ValidationError):
-        parts = []
-        for found in refused.errors(include_input=False, include_url=False):
-            where = ".".join(str(p) for p in found["loc"] if p in _FIELDS)
-            parts.append(f"{where}: {found['msg']}" if where else found["msg"])
-        return "; ".join(parts) or "the request is not valid"
-    if isinstance(refused, StoreConflict | StoreUnavailable):
-        return BUSY
-    for kind, text in FIXED:
-        if isinstance(refused, kind):
-            return text
-    return str(refused)
-
-
-_FIELDS = (
-    set(Registration.model_fields)
-    | set(Heartbeat.model_fields)
-    | set(TakeRequest.model_fields)
-    | set(AckRequest.model_fields)
-    | set(MemberSend.model_fields)
-    | set(WakeClaim.model_fields)
-)
-
-
-@dataclass
-class Outcome:
-    response: Response | None = None
-
-
-@contextmanager
-def refusals() -> Iterator[Outcome]:
-    """Runs a handler's body; a refusal becomes ``outcome.response``, so no handler
-    has a try ladder of its own. Logged at INFO by type only."""
-    outcome = Outcome()
-    try:
-        yield outcome
-    except (HotlineError, ValidationError, StoreConflict, StoreUnavailable) as refused:
-        for kind, status, name in REFUSALS:
-            if isinstance(refused, kind):
-                log.info("a members route refused a call: %s", type(refused).__name__)
-                outcome.response = _body(name, _detail(refused), status)
-                return
-        raise
-
-
-async def _read(request: Request, model: type[M], empty_ok: bool) -> M:
-    """The body as ``model``. A body that isn't JSON, or isn't an object, is a 400."""
-    raw = await request.body()
-    if empty_ok and not raw.strip():
-        return model.model_validate({})
-    try:
-        data: Any = json.loads(raw)
-    except (ValueError, RecursionError):
-        raise InvalidRequest("the body is not JSON") from None
-    if not isinstance(data, dict):
-        raise InvalidRequest("the body is not a JSON object")
-    return model.model_validate(data)
 
 
 def _token(request: Request) -> str | None:
@@ -197,7 +82,7 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            reg = await _read(request, Registration, empty_ok=False)
+            reg = await read_body(request, Registration, empty_ok=False)
             members = await mcp.resolve(Members)
             joined = await members.register(tenant, reg)
             out.response = JSONResponse(
@@ -233,7 +118,7 @@ def register(mcp: QuickMCP) -> None:
             members = await mcp.resolve(Members)
             key = request.path_params["member_key"]
             await members.authorise(tenant, key, _token(request))
-            change = await _read(request, Heartbeat, empty_ok=True)
+            change = await read_body(request, Heartbeat, empty_ok=True)
             await members.heartbeat(tenant, key, _token(request), change)
             out.response = Response(status_code=204)
         assert out.response is not None
@@ -293,7 +178,7 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            ask = await _read(request, TakeRequest, empty_ok=True)
+            ask = await read_body(request, TakeRequest, empty_ok=True)
             mail = await mcp.resolve(Mail)
             key = request.path_params["member_key"]
             got = await mail.take(
@@ -326,7 +211,7 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            ask = await _read(request, AckRequest, empty_ok=False)
+            ask = await read_body(request, AckRequest, empty_ok=False)
             mail = await mcp.resolve(Mail)
             key = request.path_params["member_key"]
             count = await mail.ack(tenant, key, _token(request), ask.ids)
@@ -357,7 +242,7 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            ask = await _read(request, MemberSend, empty_ok=False)
+            ask = await read_body(request, MemberSend, empty_ok=False)
             members = await mcp.resolve(Members)
             hub = await mcp.resolve(Hub)
             key = request.path_params["member_key"]
@@ -404,7 +289,7 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            ask = await _read(request, WakeClaim, empty_ok=False)
+            ask = await read_body(request, WakeClaim, empty_ok=False)
             wakes = await mcp.resolve(Wakes)
             key = request.path_params["member_key"]
             view = await wakes.claim(tenant, key, ask)

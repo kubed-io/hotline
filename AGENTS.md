@@ -26,6 +26,8 @@ is the overview.
 | `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`: agents, tasks and the inbox), visibility, instructions, `hints.py` (a result's links, and Hotline's own writes of the gateway prefix) |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
+| `kubed/hotline/http/inbox.py` | `POST /inbox/refuse` (HTTP-6) |
+| `kubed/hotline/http/errors.py` | The plain routes' refusals: `refusals()`, the table of a refusal's type to its status, and `read_body` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
 | `kubed/hotline/hooks/` | `hotline hook claude <event>`: `claude.py` (Claude Code's input, events and output JSON), `session.py` (harness-neutral: bind or register, heartbeat, take, ack, leave), `state.py` (the per-session state file), `__init__.py` (`run`) |
 | `kubed/hotline/workspace.py` | The namespace a session takes when it names none: `HOTLINE_NAMESPACE`, else its git remote's repository |

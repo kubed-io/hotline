@@ -90,7 +90,7 @@ When you are a member with mail waiting, a `send_message` result ends with a lin
 A message with a `state` is news of your own task, not a message to answer: the reply
 to a send that returned before it came (`completed`, its `text` the reply), a task
 waiting on your input (`input_required`, with `pending_inputs`: answer with
-`send_message(task_id=..., inputs=...)`), or why it ended (`failed`, `cancelled`).
+`send_message(task_id=..., inputs=...)`), or why it ended (`failed`, `cancelled`, or `rejected`: a refused message, its `status_message` the reason).
 
 ## When it fails
 

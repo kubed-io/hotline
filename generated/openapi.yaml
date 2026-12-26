@@ -499,6 +499,63 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+  /inbox/refuse:
+    post:
+      operationId: refuse_message
+      summary: 'Refuses a mail message: its task ends `rejected` with `reason`.'
+      description: 'The sender is told the reason as it is told an answer. Only a mail task that
+
+        has not ended can be refused.'
+      tags:
+      - inbox
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefuseRequest'
+      responses:
+        '200':
+          description: 'Refuses a mail message: its task ends `rejected` with `reason`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        '400':
+          description: The body isn't a refusal, its reason is missing, empty or over 1,000 characters,
+            or the tenant isn't a slug.
+          content:
+            application/json:
+              schema: *id001
+        '404':
+          description: No such mail task.
+          content:
+            application/json:
+              schema: *id001
+        '409':
+          description: The task has ended.
+          content:
+            application/json:
+              schema: *id001
+        '503':
+          description: Hotline's store is busy; try again.
+          content:
+            application/json:
+              schema: *id001
   /members/register:
     post:
       operationId: register_member
@@ -1258,6 +1315,39 @@ components:
       - wake
       title: AgentView
       type: object
+    Artifact:
+      additionalProperties: false
+      properties:
+        artifact_id:
+          title: Artifact Id
+          type: string
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Name
+        parts:
+          items:
+            discriminator:
+              mapping:
+                data: '#/components/schemas/DataPart'
+                text: '#/components/schemas/TextPart'
+              propertyName: kind
+            oneOf:
+            - $ref: '#/components/schemas/TextPart'
+            - $ref: '#/components/schemas/DataPart'
+          title: Parts
+          type: array
+        metadata:
+          additionalProperties: true
+          title: Metadata
+          type: object
+      required:
+      - artifact_id
+      - parts
+      title: Artifact
+      type: object
     ComponentFailed:
       description: What ``/health`` reports for a component whose ``health()`` failed.
       properties:
@@ -1272,6 +1362,26 @@ components:
       required:
       - status
       title: ComponentFailed
+      type: object
+    DataPart:
+      additionalProperties: false
+      properties:
+        kind:
+          const: data
+          default: data
+          title: Kind
+          type: string
+        data:
+          title: Data
+        mime_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Mime Type
+      required:
+      - data
+      title: DataPart
       type: object
     Error:
       description: The body of an answer a route's ``errors`` describe.
@@ -1636,6 +1746,54 @@ components:
       - text
       title: MemberSend
       type: object
+    PendingInputView:
+      additionalProperties: false
+      description: 'A pending input as a caller sees it (DOM-7, MCP-11): ``PendingInput``''s
+
+        fields, with the schema of the value that answers it. Not a subclass: the field
+
+        would shadow ``PendingInput.value_schema()``.'
+      properties:
+        input_id:
+          title: Input Id
+          type: string
+        kind:
+          enum:
+          - approval
+          - question
+          title: Kind
+          type: string
+        prompt:
+          title: Prompt
+          type: string
+        options:
+          items:
+            type: string
+          title: Options
+          type: array
+        required:
+          title: Required
+          type: boolean
+        metadata:
+          additionalProperties: true
+          title: Metadata
+          type: object
+        value_schema:
+          additionalProperties: true
+          description: 'The JSON Schema of the value that answers this input: a boolean for an approval,
+            one of options for a choice, text for a question.'
+          title: Value Schema
+          type: object
+      required:
+      - input_id
+      - kind
+      - prompt
+      - options
+      - required
+      - metadata
+      - value_schema
+      title: PendingInputView
+      type: object
     Readiness:
       description: 'Whether a component can serve now: ``ok``, ``degraded`` or ``failed``.'
       properties:
@@ -1675,6 +1833,30 @@ components:
       - status
       - components
       title: Ready
+      type: object
+    RefuseRequest:
+      additionalProperties: false
+      description: 'A refusal of the mail task ``task_id`` (MAIL-35): it ends ``rejected`` with
+
+        ``reason`` as its status message.'
+      examples:
+      - reason: not for me
+        task_id: tsk_0123456789abcdef0123456789abcdef
+      properties:
+        task_id:
+          description: The mail task to refuse.
+          title: Task Id
+          type: string
+        reason:
+          description: Why; the sender is told it.
+          maxLength: 1000
+          minLength: 1
+          title: Reason
+          type: string
+      required:
+      - task_id
+      - reason
+      title: RefuseRequest
       type: object
     Registration:
       additionalProperties: false
@@ -1825,6 +2007,65 @@ components:
       - messages
       title: Taken
       type: object
+    TaskState:
+      description: A task's state, as the domain and Hotline's own JSON write it.
+      enum:
+      - submitted
+      - working
+      - input_required
+      - completed
+      - failed
+      - cancelled
+      - rejected
+      title: TaskState
+      type: string
+    TaskView:
+      additionalProperties: false
+      description: 'A task as a caller sees it (MCP-11): never its ``backend_state``.'
+      properties:
+        task_id:
+          title: Task Id
+          type: string
+        context_id:
+          title: Context Id
+          type: string
+        agent:
+          title: Agent
+          type: string
+        state:
+          $ref: '#/components/schemas/TaskState'
+        message:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: The text of the agent's latest message, or null (DOM-10).
+          title: Message
+        artifacts:
+          items:
+            $ref: '#/components/schemas/Artifact'
+          title: Artifacts
+          type: array
+        pending_inputs:
+          items:
+            $ref: '#/components/schemas/PendingInputView'
+          title: Pending Inputs
+          type: array
+        status_message:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Status Message
+      required:
+      - task_id
+      - context_id
+      - agent
+      - state
+      - message
+      - artifacts
+      - pending_inputs
+      - status_message
+      title: TaskView
+      type: object
     TelemetryHealth:
       description: The signals that are on.
       properties:
@@ -1839,6 +2080,21 @@ components:
       required:
       - signals
       title: TelemetryHealth
+      type: object
+    TextPart:
+      additionalProperties: false
+      properties:
+        kind:
+          const: text
+          default: text
+          title: Kind
+          type: string
+        text:
+          title: Text
+          type: string
+      required:
+      - text
+      title: TextPart
       type: object
     WakeClaim:
       additionalProperties: false

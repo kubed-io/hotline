@@ -193,12 +193,13 @@ class MembersComponent(Component):
     section = MembersSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .http import members
+        from .http import inbox, members
         from .hub import MemberRecords, Members
 
         mcp.singleton(MemberRecords)
         mcp.singleton(Members)
         members.register(mcp)
+        inbox.register(mcp)
 
 
 class TasksComponent(Component):
