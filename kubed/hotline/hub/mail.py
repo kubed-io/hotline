@@ -246,7 +246,7 @@ class Mail:
                 TaskState.WORKING,
             ):
                 return None
-            # ``TaskRecords.update`` clears the pair key once this write wins.
+            # ``TaskRecords.update`` takes it off its open list once this write wins.
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,

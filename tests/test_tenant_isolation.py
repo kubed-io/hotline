@@ -500,10 +500,14 @@ async def test_a_context_id_is_not_portable_across_tenants(
     assert page.tasks == []
 
 
-# Pair, supersede and answer (MAIL-3, MAIL-4, MAIL-5).
+# Open lists and answers (MAIL-3, MAIL-4, MAIL-5, MAIL-33).
 
 
-async def test_pair_supersede_and_answer_never_cross(
+async def open_ids(records, tenant: str, caller: str = "repo/asker") -> list[str]:
+    return [r.task_id for r in await records.open_tasks(tenant, caller, "repo/peer")]
+
+
+async def test_open_lists_and_answers_never_cross(
     app, hub, docket, records, world
 ) -> None:
     docket.provided["mail"] = await app.resolve(Mail)
@@ -515,9 +519,7 @@ async def test_pair_supersede_and_answer_never_cross(
     assert opened[WORK] != opened[PERSONAL]
     # A->B in each tenant is its own open task, and its own timer.
     for tenant in TENANTS:
-        assert (
-            await records.pair(tenant, "repo/asker", "repo/peer") == (opened[tenant][0])
-        )
+        assert await open_ids(records, tenant) == opened[tenant]
         assert f"t:{tenant}:expire:{opened[tenant][0]}" in docket.timers
     assert len([k for k in docket.timers if ":expire:" in k]) == 2
     # B's send to A in personal completes personal's task only.
@@ -528,17 +530,21 @@ async def test_pair_supersede_and_answer_never_cross(
     assert answered.state == TaskState.COMPLETED
     work_task = await records.get(WORK, opened[WORK][0])
     assert work_task is not None and work_task.state == TaskState.SUBMITTED
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == opened[WORK][0]
-    # A supersede in work leaves personal alone.
+    assert await open_ids(records, WORK) == opened[WORK]
+    assert await open_ids(records, PERSONAL) == []
+    # A second send in work keeps the first open, and leaves personal alone.
     again = await hub.send(WORK, "repo/asker", ask, wait=0)
     old = await records.get(WORK, opened[WORK][0])
-    assert old is not None and old.state == TaskState.CANCELLED
+    assert old is not None and old.state == TaskState.SUBMITTED
     assert again.state == TaskState.SUBMITTED
+    assert await open_ids(records, WORK) == [opened[WORK][0], again.task_id]
+    assert await open_ids(records, PERSONAL) == []
     # Two timers, one a tenant: firing personal's fails its task and work's stays.
     fresh = await hub.send(PERSONAL, "repo/asker", ask, wait=0)
     key = f"t:{PERSONAL}:expire:{fresh.task_id}"
     expiring = sorted(k for k in docket.timers if ":expire:" in k)
-    assert expiring == sorted([key, f"t:{WORK}:expire:{again.task_id}"])
+    work_keys = [f"t:{WORK}:expire:{i}" for i in (opened[WORK][0], again.task_id)]
+    assert expiring == sorted([key, *work_keys])
     await docket.fire(key)
     ended = await records.get(PERSONAL, fresh.task_id)
     assert ended is not None and ended.state == TaskState.FAILED
@@ -659,54 +665,33 @@ async def test_a_queued_turn_and_an_expire_timer_run_in_their_tenant(
         assert await records.get(held, mine.task_id) is None
 
 
-# A stale pair is released in its tenant (MAIL-4).
+# A task off the open list is answered in no tenant (MAIL-4).
 
 
-async def test_a_stale_pair_is_released_in_its_own_tenant(
-    hub, records, world, monkeypatch
+async def test_a_task_no_longer_open_is_answered_in_no_tenant(
+    hub, records, world
 ) -> None:
     asked = SendRequest(to="repo/peer", message="q")
 
-    async def stale(tenant: str, caller: str = "repo/asker") -> str:
-        """A pair that names a task that is no longer an unanswered mail task. It is
-        not over, so nothing but the hub's own release clears the pair."""
-        made = await hub.send(tenant, caller, asked, wait=0)
-        moved = await records.update(
+    async def moved(tenant: str) -> str:
+        """A mail task that is no longer submitted or working, but not over."""
+        made = await hub.send(tenant, "repo/asker", asked, wait=0)
+        await records.update(
             tenant,
             made.task_id,
             lambda old: old.model_copy(update={"state": TaskState.INPUT_REQUIRED}),
         )
-        assert moved is not None
-        assert await records.pair(tenant, caller, "repo/peer") == made.task_id
+        assert await open_ids(records, tenant) == []
         return made.task_id
 
-    held = {tenant: await stale(tenant) for tenant in (PERSONAL, WORK)}
-    released: list[str] = []
-    real = TaskRecords.release_pair
-
-    async def spy(self: TaskRecords, tenant: str, *args: Any) -> None:
-        released.append(tenant)
-        await real(self, tenant, *args)
-
-    monkeypatch.setattr(TaskRecords, "release_pair", spy)
-    # An answer finds the pair stale and releases it, in personal only.
+    held = {tenant: await moved(tenant) for tenant in (PERSONAL, WORK)}
     answer = SendRequest(to="repo/asker", message="a")
-    await hub.send(PERSONAL, "repo/peer", answer, wait=0)
-    assert await records.pair(PERSONAL, "repo/asker", "repo/peer") is None
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == held[WORK]
-    assert released and set(released) == {PERSONAL}
-    # A new send over a stale pair ends it as superseded, and releases it, in its own
-    # tenant too: work's is as it was.
-    released.clear()
-    again = await stale(PERSONAL, "alice")
-    released.clear()
-    await hub.send(PERSONAL, "alice", asked, wait=0)
-    assert released and set(released) == {PERSONAL}
-    superseded = await records.get(PERSONAL, again)
-    assert superseded is not None and superseded.state == TaskState.INPUT_REQUIRED
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == held[WORK]
-    work_task = await records.get(WORK, held[WORK])
-    assert work_task is not None and work_task.state == TaskState.INPUT_REQUIRED
+    reply = await hub.send(PERSONAL, "repo/peer", answer, wait=0)
+    assert reply.task_id not in held.values()
+    assert (reply.tenant, reply.state) == (PERSONAL, TaskState.SUBMITTED)
+    for tenant, task_id in held.items():
+        kept = await records.get(tenant, task_id)
+        assert kept is not None and kept.state == TaskState.INPUT_REQUIRED
 
 
 # The agent that lists its tenants (TNT-5, CFG-8).
@@ -812,8 +797,8 @@ async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
     )
     for tenant in TENANTS:
         page = await tasks_of(records, tenant)
-        open_ones = [t for t in page if t.state == TaskState.SUBMITTED]
-        assert len(open_ones) == 1, tenant
+        assert [t.state for t in page] == [TaskState.SUBMITTED] * 3, tenant
         mine = {s.task_id for s in sent if s.tenant == tenant}
         assert {t.task_id for t in page} == mine
-        assert await records.pair(tenant, "alice", "repo/same") == open_ones[0].task_id
+        listed = await records.open_tasks(tenant, "alice", "repo/same")
+        assert {r.task_id for r in listed} == mine

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from a2a.types import TaskState as A2AState
+from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
@@ -21,6 +22,7 @@ from tests.served import ENDS, Served, config, serving, stored
 
 pytestmark = pytest.mark.unit
 
+KEY = "Hotline-Member-Key"
 TOKEN = "Hotline-Member-Token"
 
 
@@ -154,7 +156,9 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
     assert record.state == TaskState.COMPLETED
 
 
-async def test_a_second_send_supersedes_the_first(engine) -> None:
+async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> None:
+    """Two sends under the anonymous caller, as two clients that share a name: each
+    is a task of its own, and both stay open (MAIL-33)."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         joined = await join(served, "default", "helper")
@@ -174,7 +178,75 @@ async def test_a_second_send_supersedes_the_first(engine) -> None:
             while len(taken) < 2:
                 taken += await take(served, joined)
     assert first != second
-    assert old.state == TaskState.CANCELLED
-    assert old.status_message == "superseded by a newer message"
-    assert new.state != TaskState.CANCELLED
+    assert (old.state, new.state) == (TaskState.SUBMITTED, TaskState.SUBMITTED)
     assert [m["text"] for m in taken] == ["one", "two"]
+
+
+async def test_a_member_answers_each_message_by_its_task_id(engine) -> None:
+    """Two messages wait in a member's box; it answers each by the ``task_id`` its
+    mail names, over MCP as a model would, and each sender's task gets its own."""
+    app = build(engine, {"answer_timeout": 30})
+    async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
+        joined = await join(served, "default", "helper")
+        member = {KEY: joined["member_key"], TOKEN: joined["member_token"]}
+        async with asyncio.timeout(ENDS):
+            asked = [
+                (
+                    await c.call_tool(
+                        "send_message",
+                        {"to": "helper", "message": text, "wait_seconds": 0},
+                    )
+                ).structured_content["task_id"]
+                for text in ("one", "two")
+            ]
+            taken: list[dict[str, Any]] = []
+            while len(taken) < 2:
+                taken += await take(served, joined)
+            async with served.mcp(member, mode="legacy") as helper:
+                for message in reversed(taken):
+                    done = await helper.call_tool(
+                        "send_message",
+                        {
+                            "to": message["from"],
+                            "task_id": message["task_id"],
+                            "message": f"re {message['text']}",
+                        },
+                    )
+                    assert done.structured_content["task_id"] == message["task_id"]
+            records = [await stored(app, task_id) for task_id in asked]
+    assert [(r.state, r.messages[-1].parts[0].text) for r in records] == [
+        (TaskState.COMPLETED, "re one"),
+        (TaskState.COMPLETED, "re two"),
+    ]
+
+
+async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
+    engine,
+) -> None:
+    """Path A: the answer runs as an MCP task, and its result is the task it
+    completed."""
+    app = build(engine, {"answer_timeout": 30})
+    async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
+        joined = await join(served, "default", "helper")
+        member = {KEY: joined["member_key"], TOKEN: joined["member_token"]}
+        async with asyncio.timeout(ENDS):
+            for text in ("one", "two"):
+                await c.call_tool(
+                    "send_message", {"to": "helper", "message": text, "wait_seconds": 0}
+                )
+            taken: list[dict[str, Any]] = []
+            while len(taken) < 2:
+                taken += await take(served, joined)
+            first = taken[0]
+            async with served.mcp(member) as helper:
+                task = await call_tool_task(
+                    helper,
+                    "send_message",
+                    {"to": first["from"], "task_id": first["task_id"], "message": "ok"},
+                )
+                done = (await task.result()).structured_content
+            record = await stored(app, first["task_id"])
+            other = await stored(app, taken[1]["task_id"])
+    assert (done["task_id"], done["state"]) == (first["task_id"], "completed")
+    assert record.state == TaskState.COMPLETED
+    assert other.state == TaskState.WORKING

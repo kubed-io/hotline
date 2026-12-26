@@ -756,12 +756,12 @@ async def test_a_task_lives_under_its_tenants_key(records, store) -> None:
     assert await records.get("work", t.task_id) == t
 
 
-def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
+def test_context_open_and_answer_keys_carry_the_tenant() -> None:
     from kubed.hotline.hub import records as r
 
     assert r.task_key("work", "tsk_1") == "t:work:task:tsk_1"
     assert r.context_key("work", "alice", "ns/a", "c1") == "t:work:ctx:alice:ns/a:c1"
-    assert r.pair_key("work", "alice", "ns/a") == "t:work:pair:default/alice:ns/a"
+    assert r.open_key("work", "alice", "ns/a") == "t:work:open:default/alice:ns/a"
     assert r.answer_key("work", "msg_1") == "t:work:ans:msg_1"
     assert r.caller_index_key("work", "alice") == "t:work:idx:caller:alice"
     assert (
@@ -771,17 +771,17 @@ def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
 
 
 async def test_default_has_the_same_layout(records, store) -> None:
-    t = task(tenant="default")
+    t = task(tenant="default", box="mbr_1")
     await records.create(t)
     await records.claim_context(
         "default", "alice", "ns/a", "c1", task_id="tsk_1", expected=None
     )
-    await records.claim_pair("default", "alice", "ns/a", "tsk_1")
     await records.remember_answer("default", "msg_1", "tsk_1")
     keys = await keys_of(store)
     assert keys
     assert all(k.startswith("t:default:") for k in keys)
     assert f"t:default:task:{t.task_id}" in keys
+    assert "t:default:open:default/alice:default/assistant" in keys
 
 
 async def test_a_task_of_another_tenant_is_missing(records) -> None:
@@ -796,17 +796,21 @@ async def test_a_task_of_another_tenant_is_missing(records) -> None:
     assert (await records.list("work", t.caller, TaskQuery(agent=t.agent))).total == 1
 
 
-async def test_contexts_pairs_and_answers_are_per_tenant(records) -> None:
+async def test_contexts_open_lists_and_answers_are_per_tenant(records) -> None:
     claim = records.claim_context
     assert await claim("work", "a", "ns/x", "c1", task_id="t1", expected=None)
     assert await records.context("personal", "a", "ns/x", "c1") is None
     assert await claim("personal", "a", "ns/x", "c1", task_id="t2", expected=None)
     assert (await records.context("work", "a", "ns/x", "c1")).latest_task_id == "t1"
     assert (await records.context("personal", "a", "ns/x", "c1")).latest_task_id == "t2"
-    assert await records.claim_pair("work", "a", "ns/x", "t1") is None
-    assert await records.pair("personal", "a", "ns/x") is None
-    assert await records.claim_pair("personal", "a", "ns/x", "t2") is None
-    assert await records.pair("work", "a", "ns/x") == "t1"
+    work = task(tenant="work", caller="a", agent="ns/x", box="mbr_1")
+    await records.create(work)
+    assert await records.open_tasks("personal", "a", "ns/x") == []
+    personal = task(tenant="personal", caller="a", agent="ns/x", box="mbr_1")
+    await records.create(personal)
+    assert [r.task_id for r in await records.open_tasks("work", "a", "ns/x")] == [
+        work.task_id
+    ]
     await records.remember_answer("work", "m1", "t1")
     assert await records.answered("personal", "m1") is None
     assert await records.answered("work", "m1") == "t1"
@@ -854,11 +858,10 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
     from kubed.hotline.domain import MemberRecord, hash_token
 
     for tenant in ("work", "personal"):
-        await records.create(task(tenant=tenant))
+        await records.create(task(tenant=tenant, box="mbr_1"))
         await records.claim_context(
             tenant, "alice", "ns/a", "c1", task_id="t1", expected=None
         )
-        await records.claim_pair(tenant, "alice", "ns/a", "t1")
         await records.remember_answer(tenant, "m1", "t1")
         now = utc_now()
         m = MemberRecord(
@@ -878,6 +881,7 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
         await members.index(tenant, m.member_key)
     keys = await keys_of(store)
     assert len(keys) > 10
+    assert "t:work:open:default/alice:default/assistant" in keys
     assert all(k.startswith(("t:work:", "t:personal:", "inbox:t:")) for k in keys), keys
 
 
@@ -929,3 +933,151 @@ def test_a_task_record_requires_and_round_trips_its_tenant() -> None:
         )
     t = task(tenant="work")
     assert TaskRecord.model_validate(t.model_dump(mode="json")).tenant == "work"
+
+
+ASKER, ANSWERER = "ops/x", "default/alice"
+
+
+def mail(**overrides: Any) -> TaskRecord:
+    return task(caller=ASKER, agent="alice", box="mbr_1", **overrides)
+
+
+def open_key_of() -> str:
+    return records_module.open_key(DEFAULT_TENANT, ASKER, ANSWERER)
+
+
+async def open_ids(records) -> list[str]:
+    found = await records.open_tasks(DEFAULT_TENANT, ASKER, ANSWERER)
+    return [r.task_id for r in found]
+
+
+async def end(records, task_id: str) -> None:
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
+    )
+
+
+async def test_a_mail_task_joins_the_open_list_and_leaves_when_it_ends(
+    records, store
+) -> None:
+    a, b = mail(), mail()
+    await records.create(a)
+    await records.create(b)
+    assert await open_ids(records) == [a.task_id, b.task_id]
+    await end(records, a.task_id)
+    assert await open_ids(records) == [b.task_id]
+    await end(records, b.task_id)
+    assert await open_ids(records) == []
+    assert await store.get(open_key_of()) is None
+
+
+async def test_a_task_with_no_box_never_joins_the_open_list(records, store) -> None:
+    await records.create(task(caller=ASKER, agent="alice"))
+    assert await open_ids(records) == []
+    assert await store.get(open_key_of()) is None
+
+
+async def test_the_open_list_skips_and_prunes_ended_ids(records, store) -> None:
+    done = mail(state=TaskState.COMPLETED)
+    await records.create(done)
+    await store.put(open_key_of(), ["tsk_gone", done.task_id], ttl=600)
+    fresh = mail()
+    await records.create(fresh)
+    assert await open_ids(records) == [fresh.task_id]
+    assert await store.get(open_key_of()) == [fresh.task_id]
+
+
+async def test_an_ended_id_in_the_list_is_skipped_by_the_reader(records, store) -> None:
+    done = mail(state=TaskState.COMPLETED)
+    await records.create(done)
+    await store.put(open_key_of(), [done.task_id], ttl=600)
+    assert await open_ids(records) == []
+
+
+async def test_creating_a_mail_task_twice_lists_it_once(records) -> None:
+    a = mail()
+    await records.create(a)
+    await records.create(a)
+    assert await open_ids(records) == [a.task_id]
+
+
+@pytest.mark.usefixtures("racy")
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_mail_creates_at_once_both_join(records, round_: int) -> None:
+    a, b = mail(), mail()
+    await asyncio.gather(records.create(a), records.create(b))
+    assert sorted(await open_ids(records)) == sorted([a.task_id, b.task_id])
+
+
+async def test_the_open_list_lives_answer_timeout_plus_60(app, records) -> None:
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.config import MembersSettings
+
+    await records.create(mail())
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    ttl = await conn.ttl(store._full(open_key_of()))
+    limit = (await app.resolve(MembersSettings)).answer_timeout + 60
+    assert 0 < ttl <= limit
+    assert ttl > limit - 30
+
+
+async def test_a_failed_drop_does_not_fail_the_update(
+    records, store, monkeypatch, caplog
+) -> None:
+    a = mail()
+    await records.create(a)
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":open:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    with caplog.at_level("WARNING"):
+        out = await records.update(
+            DEFAULT_TENANT,
+            a.task_id,
+            lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
+        )
+    assert out is not None and out.state == TaskState.CANCELLED
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text
+
+
+async def test_the_open_list_is_capped(records, store, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "OPEN_MAX", 3)
+    made = [mail() for _ in range(5)]
+    for t in made:
+        await records.create(t)
+    expected = [t.task_id for t in made[2:]]
+    assert await store.get(open_key_of()) == expected
+    assert await open_ids(records) == expected
+
+
+async def test_a_failed_join_does_not_fail_the_create(
+    records, store, monkeypatch, caplog
+) -> None:
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":open:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    a = mail()
+    with caplog.at_level("WARNING"):
+        out = await records.create(a)
+    assert out.task_id == a.task_id
+    assert await records.get(DEFAULT_TENANT, a.task_id) is not None
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text

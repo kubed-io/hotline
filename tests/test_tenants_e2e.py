@@ -221,10 +221,8 @@ async def test_mail_in_a_tenant_wakes_nobody_else_and_expires_in_its_tenant(
                 _, sender[tenant] = await a2a_client(
                     served.http, "helper", tenant=tenant, polling=True
                 )
-            # Personal first: a second send supersedes the first in personal only,
-            # and the member answers the second well before any timer.
-            old = await a2a_send(sender[PERSONAL], "old")
-            new = await a2a_send(sender[PERSONAL], "new")
+            # Personal first: the member answers well before any timer.
+            asked = await a2a_send(sender[PERSONAL], "ask")
             taken = await take(served, members[PERSONAL], 1)
             message = taken[-1]
             answered = await served.http.post(
@@ -246,15 +244,13 @@ async def test_mail_in_a_tenant_wakes_nobody_else_and_expires_in_its_tenant(
 
             await until(failed, timeout=ENDS)
             expired = await stored(app, mine.id, "default/a2a", tenant=WORK)
-            superseded = await stored(app, old.id, "default/a2a", tenant=PERSONAL)
-            untouched = await stored(app, new.id, "default/a2a", tenant=PERSONAL)
+            untouched = await stored(app, asked.id, "default/a2a", tenant=PERSONAL)
             await missing(app, mine.id, "default/a2a", PERSONAL)
-            await missing(app, new.id, "default/a2a", WORK)
-    assert message["text"] == "new"
+            await missing(app, asked.id, "default/a2a", WORK)
+    assert message["text"] == "ask"
     assert mail["text"] == "ping"
     assert nobody == []
     assert expired.status_message.startswith("no answer from")
-    assert superseded.state == TaskState.CANCELLED
     assert untouched.state == TaskState.COMPLETED
 
 

@@ -438,7 +438,7 @@ async def test_a_members_message_in_default_is_from_its_bare_name(app) -> None:
     assert message["from"] == "x"
 
 
-async def test_an_answer_to_the_shown_from_reaches_the_pair(app) -> None:
+async def test_an_answer_to_the_shown_from_reaches_the_open_task(app) -> None:
     sender, recipient, message, task_id = await sent_from_default(app)
     async with over_http(app, creds(recipient)) as client:
         await client.call_tool(

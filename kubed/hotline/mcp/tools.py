@@ -503,7 +503,10 @@ async def send_message(
     ] = None,
     task_id: Annotated[
         str | None,
-        Field(description="The task waiting on input that this answers."),
+        Field(
+            description="The task this answers: one of yours waiting on input, or a "
+            "message in your inbox, by its task_id."
+        ),
     ] = None,
     inputs: Annotated[
         dict[str, StrictBool | StrictStr] | None,

@@ -30,11 +30,10 @@ from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
-# The reasons of a cancel the sender made itself: its cancel, its hang-up, its newer
-# message. It knows: no mail.
+# The reasons of a cancel the sender made itself: its cancel, its hang-up. It knows:
+# no mail.
 CANCELLED_BY_CALLER = "cancelled by the caller"
-SUPERSEDED = "superseded by a newer message"
-_OWN = frozenset({CANCELLED_BY_CALLER, SUPERSEDED})
+_OWN = frozenset({CANCELLED_BY_CALLER})
 
 # The states a sender must see.
 NOTICE_STATES = TERMINAL_STATES | INTERRUPTED_STATES
