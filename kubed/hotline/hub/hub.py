@@ -134,6 +134,13 @@ def turn_of(record: TaskRecord, message_id: str) -> int | None:
     return users.index(message_id) + 1 if message_id in users else None
 
 
+def _answered_with(record: TaskRecord, message_id: str) -> bool:
+    """Whether ``record`` holds the agent message ``message_id``: an answer made."""
+    return any(
+        m.message_id == message_id and m.role == "agent" for m in record.messages
+    )
+
+
 def message_id_for(request_id: str | None) -> str:
     """The id of a request's user message: ``msg_`` and the hex of the request's
     carried id (``tsk_<hex>``), so a redelivered request finds its own message; a
@@ -159,6 +166,8 @@ NO_INPUT = (
     "Task '{task}' is {state} and takes no input. "
     "Send with {context} to start a new turn."
 )
+# An answer by task_id to a mail task already answered, or ended (MCP-9).
+ANSWERED = "Task '{task}' is {state} and takes no answer."
 # MCP-35's refusals: a key that isn't pending, a value its input doesn't take.
 NOT_THOSE_INPUTS = (
     "Task '{task}' has pending inputs {pending}: pass {inputs} with those keys."
@@ -405,7 +414,8 @@ class Hub:
         redelivered answer finds itself.
 
         ``scope`` is the session's ``Hotline-Agents`` selection (MCP-24): an agent
-        outside it is unknown, an answer's too.
+        outside it is unknown, and so is an answer to its task's pending inputs; an
+        answer to mail passes it (MAIL-33).
 
         ``bound`` says ``caller`` is a member proven by its key and token: only then
         do its labels count for an agent's ``accepts`` (TNT-13). An agent whose
@@ -438,6 +448,11 @@ class Hub:
         posted. A send refused before the create leaves no task, and its expiry is
         disarmed; a post that fails fails the task (``_post``).
 
+        A send whose ``task_id`` names a mail task the caller received from ``to``
+        answers that task, first of all (``_answer_mail``, MAIL-33): it needs no card,
+        so it passes the asker's accept list and the session's selection, and no
+        Docket. One already answered, or ended, is ``TaskTerminal``.
+
         A send without ``task_id`` to the sender of the one open mail task it holds
         answers it: completes it and returns it (``_complete``). With none or several
         open, it is a new message, or an unknown agent. Its redelivery (the same
@@ -448,6 +463,9 @@ class Hub:
             HotlineError: one of MCP-9's refusals, by its type.
         """
         message_id = message_id_for(task_id)
+        answered = await self._answer_mail(tenant, caller, request, message_id)
+        if answered is not None:
+            return answered
         # A send to the sender of an open mail task answers it, before anything else:
         # the sender needn't be an agent at all. A configured agent never sent mail,
         # so a send to one asks the store nothing for it.
@@ -557,6 +575,49 @@ class Hub:
             raise
         # The mail is in its box: a wake never fails the send that caused it (MAIL-7).
         await self._wakes.landed(record)
+
+    async def _answer_mail(
+        self, tenant: str, caller: str, request: SendRequest, message_id: str
+    ) -> Accepted | None:
+        """The answer by ``task_id`` (MAIL-33, MCP-9): ``request`` names, with a
+        message and no inputs, a mail task ``caller`` received from ``request.to``.
+        That task is completed with the message (``_complete``), or returned as it is
+        when this is the same answer delivered again. None for any other request, and
+        for a ``task_id`` that names no such task, which goes on as before; one no key
+        can hold is never asked for.
+
+        Raises:
+            TaskTerminal: the task was answered by another message, or has ended.
+        """
+        task_id = request.task_id
+        if task_id is None or request.inputs is not None or not request.message:
+            return None
+        if not is_key_safe(task_id):
+            return None
+        record = await self._records.get(tenant, task_id)
+        if (
+            record is None
+            or record.box is None
+            or canonical(record.caller) != canonical(request.to)
+            or canonical(record.agent) != canonical(caller)
+        ):
+            return None
+        if record.state in _UNANSWERED:
+            done = await self._complete(
+                tenant, task_id, request.to, caller, request.message, message_id
+            )
+            if done is not None:
+                return Accepted(done, 1)
+            # Another write won: a racing answer, a cancel, an expiry, or this same
+            # answer delivered twice at once.
+            record = await self._records.get(tenant, task_id)
+            if record is None:
+                return None
+        if _answered_with(record, message_id) or (
+            await self._records.answered(tenant, message_id) == task_id
+        ):
+            return Accepted(record, 1)  # a redelivery of an answer made
+        raise TaskTerminal.worded(ANSWERED, task=task_id, state=f"{record.state}")
 
     async def _answered(
         self, tenant: str, caller: str, to: str, text: str, message_id: str

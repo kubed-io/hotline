@@ -23,6 +23,7 @@ from kubed.hotline.domain import (
     Registration,
     SendRequest,
     TaskNotAcceptingInput,
+    TaskNotFound,
     TaskState,
     TaskTerminal,
     UnknownAgent,
@@ -1498,13 +1499,22 @@ async def test_a_send_without_task_id_answers_the_only_open_task(
     assert [k for k, _ in docket.added] == [expire_key(DEFAULT_TENANT, asked.task_id)]
 
 
-async def test_an_answer_needs_no_matching_context(hub: Hub, service) -> None:
+@pytest.mark.parametrize("by_id", [False, True], ids=["alone", "by_task_id"])
+async def test_an_answer_needs_no_matching_context(
+    hub: Hub, service, by_id: bool
+) -> None:
+    # The context is the asker's, never the answerer's: an unrelated one is ignored.
     await enrol(service)
     asked = await mailed(hub, "q")
     answer = await hub.send(
         DEFAULT_TENANT,
         "ops/x",
-        SendRequest(to="alice", message="a", context_id="ctx_unrelated"),
+        SendRequest(
+            to="alice",
+            message="a",
+            context_id="ctx_unrelated",
+            task_id=asked.task_id if by_id else None,
+        ),
         wait=0,
     )
     assert answer.task_id == asked.task_id
@@ -1670,6 +1680,157 @@ async def test_an_expiry_takes_the_task_off_the_open_list(
     assert await open_ids(records) == []
 
 
+# --- An answer by task_id (MAIL-33, MCP-9) ---
+
+
+def by_id(asked, text: str, to: str = "alice") -> SendRequest:
+    """The answer to the mail task ``asked``, naming it."""
+    return SendRequest(to=to, message=text, task_id=asked.task_id)
+
+
+async def test_two_sends_are_each_answered_by_their_task_id(
+    hub: Hub, docket, records, service
+) -> None:
+    await enrol(service)
+    a, b = await mailed(hub, "a"), await mailed(hub, "b")
+    done = await hub.send(DEFAULT_TENANT, "ops/x", by_id(b, "for b"), wait=0)
+    assert (done.task_id, done.state, said(done)) == (
+        b.task_id,
+        TaskState.COMPLETED,
+        ["for b"],
+    )
+    assert expire_key(DEFAULT_TENANT, b.task_id) in docket.cancelled
+    still = await records.get(DEFAULT_TENANT, a.task_id)
+    assert still is not None and still.state == TaskState.SUBMITTED
+    assert await open_ids(records) == [a.task_id]
+    done = await hub.send(DEFAULT_TENANT, "ops/x", by_id(a, "for a"), wait=0)
+    assert (done.task_id, done.state, said(done)) == (
+        a.task_id,
+        TaskState.COMPLETED,
+        ["for a"],
+    )
+    assert await open_ids(records) == []
+
+
+async def test_an_answer_by_task_id_to_an_ended_task_is_task_terminal(
+    hub: Hub, records, service
+) -> None:
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    await hub.cancel(DEFAULT_TENANT, "alice", asked.task_id)
+    with pytest.raises(TaskTerminal) as refused:
+        await hub.send(DEFAULT_TENANT, "ops/x", by_id(asked, "late"), wait=0)
+    assert str(refused.value) == (
+        f"Task '{asked.task_id}' is cancelled and takes no answer."
+    )
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
+    assert stored is not None and stored.state == TaskState.CANCELLED
+    assert said(stored) == []
+
+
+async def test_a_redelivered_answer_by_task_id_returns_the_same_task(
+    hub: Hub, records, store, service
+) -> None:
+    from kubed.hotline.hub.records import answer_key
+
+    await enrol(service)
+    asked = await mailed(hub, "q")
+    request = by_id(asked, "done")
+    first = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
+    again = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
+    # Without its note, the record holding its message still finds it.
+    await store.delete(answer_key(DEFAULT_TENANT, "msg_ans"))
+    late = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
+    for got in (first, again, late):
+        assert got.record.task_id == asked.task_id
+        assert got.record.state == TaskState.COMPLETED
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
+    assert stored is not None and said(stored) == ["done"]
+    assert await records.get(DEFAULT_TENANT, "tsk_ans") is None
+
+
+async def test_an_answer_by_task_id_passes_the_askers_accept_list_and_selection(
+    hub: Hub, service
+) -> None:
+    from kubed.hotline.domain import Selection
+
+    # alice2's accept list leaves ops/x out, and so does ops/x's selection.
+    await enrol(service)
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="default", name="alice2", accepts="ops/y"),
+    )
+    scope = Selection.parse("assistant")
+    with pytest.raises(UnknownAgent):
+        await hub.send(
+            DEFAULT_TENANT,
+            "ops/x",
+            SendRequest(to="alice2", message="hi"),
+            wait=0,
+            scope=scope,
+        )
+    asked = await hub.send(
+        DEFAULT_TENANT, "alice2", SendRequest(to="ops/x", message="q"), wait=0
+    )
+    done = await hub.send(
+        DEFAULT_TENANT,
+        "ops/x",
+        by_id(asked, "ok", to="alice2"),
+        wait=0,
+        scope=scope,
+    )
+    assert (done.task_id, done.state) == (asked.task_id, TaskState.COMPLETED)
+
+
+@pytest.mark.parametrize(
+    ("caller", "to"), [("ops/y", "alice"), ("ops/x", "ops/y")], ids=["bob", "to"]
+)
+async def test_a_task_id_of_another_pairs_mail_is_not_found(
+    hub: Hub, records, service, caller: str, to: str
+) -> None:
+    # Every name is a member, so the lookup passes and the task is what is missing.
+    await enrol(service)
+    await enrol(service, "y")
+    await enrol(service, "alice", "default")
+    asked = await mailed(hub, "q")
+    with pytest.raises(TaskNotFound) as refused:
+        await hub.send(DEFAULT_TENANT, caller, by_id(asked, "mine", to=to), wait=0)
+    assert str(refused.value) == f"Task '{asked.task_id}' not found."
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+    assert said(stored) == []
+
+
+@pytest.mark.parametrize(
+    ("asker", "to"), [("alice", "default/alice"), ("default/alice", "alice")]
+)
+async def test_an_answer_by_task_id_reads_to_canonically(
+    hub: Hub, service, asker: str, to: str
+) -> None:
+    await enrol(service)
+    asked = await hub.send(
+        DEFAULT_TENANT, asker, SendRequest(to="ops/x", message="q"), wait=0
+    )
+    done = await hub.send(DEFAULT_TENANT, "ops/x", by_id(asked, "ok", to=to), wait=0)
+    assert (done.task_id, done.state) == (asked.task_id, TaskState.COMPLETED)
+
+
+async def test_an_answer_by_task_id_no_key_can_hold_is_not_found(
+    hub: Hub, service
+) -> None:
+    # ``to`` is a member, so the lookup passes: the id is never handed to the store.
+    await enrol(service)
+    await enrol(service, "alice", "default")
+    with pytest.raises(TaskNotFound) as refused:
+        await hub.send(
+            DEFAULT_TENANT,
+            "ops/x",
+            SendRequest(to="alice", message="ok", task_id="tsk_ x"),
+            wait=0,
+        )
+    assert str(refused.value) == "Task 'tsk_ x' not found."
+
+
 # --- Answers shown to the sender ---
 
 
@@ -1785,6 +1946,25 @@ async def test_two_answers_race_to_one_completion(
     assert len(said(stored)) == 1
     # The loser found nothing open: alice is no agent, so it is unknown.
     assert sorted(type(r).__name__ for r in results) == ["TaskRecord", "UnknownAgent"]
+
+
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_answers_by_task_id_race_to_one_completion(
+    hub: Hub, records, service, racy, round_
+) -> None:
+    await enrol(service)
+    asked = await mailed(hub)
+    results = await asyncio.gather(
+        hub.send(DEFAULT_TENANT, "ops/x", by_id(asked, "a"), wait=0),
+        hub.send(DEFAULT_TENANT, "ops/x", by_id(asked, "b"), wait=0),
+        return_exceptions=True,
+    )
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert len(said(stored)) == 1
+    assert sorted(type(r).__name__ for r in results) == ["TaskRecord", "TaskTerminal"]
+    [lost] = [r for r in results if isinstance(r, TaskTerminal)]
+    assert str(lost) == f"Task '{asked.task_id}' is completed and takes no answer."
 
 
 @pytest.mark.parametrize("round_", range(6))
@@ -1996,8 +2176,9 @@ async def test_a_follow_up_without_a_docket_keeps_the_open_task(
     assert [m["text"] for m in await waiting(inbox, key)] == ["first"]
 
 
+@pytest.mark.parametrize("by_id", [False, True], ids=["alone", "by_task_id"])
 async def test_an_answer_without_a_docket_still_works(
-    hub: Hub, docket, records, service, monkeypatch
+    hub: Hub, docket, records, service, monkeypatch, by_id: bool
 ) -> None:
     await enrol(service)
     asked = await mailed(hub, "q")
@@ -2007,8 +2188,12 @@ async def test_an_answer_without_a_docket_still_works(
 
     monkeypatch.setattr(hub._turns, "_docket", gone)
     monkeypatch.setattr(hub._mail._timers, "_docket", gone)
+    task_id = asked.task_id if by_id else None
     answer = await hub.send(
-        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="done"), wait=0
+        DEFAULT_TENANT,
+        "ops/x",
+        SendRequest(to="alice", message="done", task_id=task_id),
+        wait=0,
     )
     assert answer.task_id == asked.task_id and answer.state == TaskState.COMPLETED
 
