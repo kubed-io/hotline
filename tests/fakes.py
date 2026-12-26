@@ -8,7 +8,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
+from kubed.hotline.backends import (
+    Backend,
+    BackendTask,
+    JobEvent,
+    Progress,
+    TurnResult,
+)
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     PendingInput,
@@ -173,8 +179,11 @@ class Scripted(Backend):
     waits on ``gate`` when given, and raises ``raises`` when given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
 
     ``check`` plays ``checks`` in order, one per call, raising an item that is an
-    exception; ``checked`` holds the ``backend_state`` each was handed. It waits on
-    ``gate`` too, and never raises ``raises``.
+    exception; ``checked`` holds the ``backend_state`` each was handed, and
+    ``payloads`` the ``payload``. It waits on ``gate`` too, and never raises
+    ``raises``.
+
+    ``event`` plays ``events`` in order, one per call: what the body said.
     """
 
     kind = "scripted"
@@ -195,6 +204,8 @@ class Scripted(Backend):
         self.cancel_handed: list[dict[str, Any]] = []
         self.checks: list[TurnResult | Exception] = []
         self.checked: list[dict[str, Any]] = []
+        self.payloads: list[dict[str, Any] | None] = []
+        self.events: list[JobEvent | None] = []
 
     async def _next(self) -> TurnResult:
         if self.gate is not None:
@@ -238,12 +249,16 @@ class Scripted(Backend):
         payload: Mapping[str, Any] | None = None,
     ) -> TurnResult:
         self.checked.append(dict(task.backend_state))
+        self.payloads.append(None if payload is None else dict(payload))
         if self.gate is not None:
             await self.gate.wait()
         checked = self.checks.pop(0)
         if isinstance(checked, Exception):
             raise checked
         return checked
+
+    def event(self, entry: Any, body: Mapping[str, Any]) -> JobEvent | None:
+        return self.events.pop(0)
 
 
 def agent_tools(tools: list[Any]) -> list[Any]:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
@@ -38,12 +39,14 @@ from ..backends import (
     Answer,
     Backend,
     BackendRegistry,
+    JobEvent,
     Line,
     Progress,
     TurnResult,
     UnknownInputError,
     webhooks,
 )
+from ..backends.base import SLUG
 from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
@@ -122,6 +125,7 @@ EVENTS_OFF = "no such backend takes events"
 UNFREED = "its claimed conversation wasn't freed"
 UNNOTED = "what its call returned wasn't noted"
 UNPENDED = "its pending result wasn't written"
+UNFORGOTTEN = "an event's delivery note wasn't forgotten"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -1610,11 +1614,18 @@ class Hub:
         )
 
     async def _store_checked(
-        self, record: TaskRecord, result: TurnResult, line: Line
+        self,
+        record: TaskRecord,
+        result: TurnResult,
+        line: Line,
+        *,
+        event: bool = False,
     ) -> None:
-        """Stores a check's result on ``record``'s pending task, while it is still
-        ``working`` at that turn with that ``job``; when it applied, the job limit
-        goes (BCK-33)."""
+        """Stores a check's result, or an ``event``'s, on ``record``'s pending task,
+        while it is still ``working`` at that turn with that ``job``: the first write
+        to land wins, and the other writes nothing (BCK-35). When it applied, the job
+        limit goes (BCK-33), and for an event the ``check:`` timer too, as an event
+        runs under neither (BCK-32)."""
         job = record.job
         won = False
 
@@ -1626,7 +1637,7 @@ class Hub:
         await self._store_result(record, result, line, _secrets_of(line), pending)
         if won:
             await self._jobs.drop(
-                record.tenant, record.task_id, record.turn, limit=True
+                record.tenant, record.task_id, record.turn, check=event, limit=True
             )
 
     async def job_lapsed(
@@ -1685,16 +1696,21 @@ class Hub:
     async def job_event(self, backend: str, delivery: Delivery, *, now: float) -> None:
         """A signed event to the backends entry ``backend`` (BCK-35), in order: the
         entry and its secret, the signature (``webhooks.verify``), the delivery note,
-        made before anything is acted on (a repeat stops here), and the backend's
-        reading of the body (a body that is not a JSON object, or that it reads
-        nothing from, stops here).
+        made before anything is acted on (a repeat stops here), the backend's reading
+        of the body (a body that is not a JSON object, or that it reads nothing from,
+        stops here), then the task it names and what it does to it (``_on_event``).
+
+        Only a note this delivery wrote is forgotten: a note write that failed may
+        have failed on another delivery's.
 
         Raises:
             EventsOff: no entry ``backend``, one without ``events_secret``, or a kind
                 whose ``event`` is ``Backend``'s, which reads nothing.
             BadSignature: a header is missing, the signature wrong or stale.
-            StoreUnavailable: the store failed after the note, which is forgotten,
-                best effort, so the sender's retry is read.
+            StoreUnavailable: the store failed, or the check couldn't be armed. The
+                note, when this delivery wrote it, is forgotten, best effort, so the
+                sender's retry is read. Any other failure after the note, a
+                cancellation too, forgets it as well, and is raised as it is.
         """
         try:
             entry, kind = self._backends.entry(backend)
@@ -1704,27 +1720,89 @@ class Hub:
         if not isinstance(secret, SecretStr) or kind.event is Backend.event:
             raise EventsOff(EVENTS_OFF)
         webhooks.verify(secret, delivery, now)
+        noted = False
         try:
-            if not await self._records.first_delivery(backend, delivery.webhook_id):
+            noted = await self._records.first_delivery(backend, delivery.webhook_id)
+            if not noted:
                 return
             body = _json_object(delivery.body)
             if body is None:
                 return
             built = await self._backends.built(entry.kind)
-            if built.event(entry, body) is None:
+            found = built.event(entry, body)
+            if found is not None:
+                await self._on_event(backend, found)
+        except BaseException as exc:
+            if noted:
+                # Shielded: a hang-up may leave the event unacted on too, and its
+                # retry must then be read.
+                with cleanup.shielded(UNFORGOTTEN, None):
+                    await self._forget_delivery(backend, delivery.webhook_id)
+            if isinstance(exc, StoreConflict | StoreUnavailable):
+                raise StoreUnavailable("an event's store write failed") from exc
+            raise
+
+    async def _on_event(self, backend: str, found: JobEvent) -> None:
+        """What an event does to the task it names (BCK-35), when it is one
+        (``_event_task``): a whole response that is the job's result is applied as a
+        check's would be (``_store_checked``), with no request. An event with only
+        the job's id, or whose response is still unfinished, arms the task's
+        ``check:`` now (``Jobs.check_now``), and the check brings the result.
+
+        Raises:
+            StoreUnavailable: the check couldn't be armed.
+        """
+        record = await self._event_task(backend, found)
+        if record is None:
+            return
+        payload = found.payload
+        # ``check`` takes the job's id from the payload's: only the task's own job's.
+        if payload is not None and payload.get("id") == record.job:
+            line = await self._line(record.agent)
+            result = await line.check(record, payload)
+            if result.job is None:
+                await self._store_checked(record, result, line, event=True)
                 return
-        except (StoreConflict, StoreUnavailable) as exc:
-            await self._forget_delivery(backend, delivery.webhook_id)
-            raise StoreUnavailable("an event's store write failed") from exc
+        try:
+            await self._jobs.check_now(record.tenant, record.task_id, record.turn)
+        except Exception as exc:
+            raise StoreUnavailable("an event's check wasn't armed") from exc
+
+    async def _event_task(self, backend: str, found: JobEvent) -> TaskRecord | None:
+        """The task an event names (BCK-35): the response index's under
+        ``found.job``, else, for a whole response, the one its metadata names
+        (``found.tenant`` and ``found.task_id``, read from a body signed with the
+        backend's secret). None unless it is an agent's on ``backend``, and
+        ``working`` waiting on ``found.job``: anything else changes nothing."""
+        named = await self._records.job_task(backend, found.job)
+        whole = found.payload is not None
+        if named is None and whole and found.tenant and found.task_id:
+            named = (found.tenant, found.task_id)
+        if named is None:
+            return None
+        tenant, task_id = named
+        if not (re.fullmatch(SLUG, tenant) and is_key_safe(task_id)):
+            return None
+        record = await self._records.get(tenant, task_id)
+        if record is None or not _waits_on(record, record.turn, found.job):
+            return None
+        return record if self._on_backend(record.agent, backend) else None
+
+    def _on_backend(self, agent: str, backend: str) -> bool:
+        """Whether the configured agent at ``agent`` is on the backends entry
+        ``backend``; never for an agent the config no longer has."""
+        namespace, name = address(agent)
+        try:
+            return self._backends.resolved(name, namespace).backend == backend
+        except KeyError:
+            return False
 
     async def _forget_delivery(self, backend: str, webhook_id: str) -> None:
         """Best effort: drops a delivery's note, logging a failure by type."""
         try:
             await self._records.forget_delivery(backend, webhook_id)
         except Exception as exc:  # noqa: BLE001 - best effort (BCK-35)
-            log.warning(
-                "an event's delivery note wasn't forgotten (%s)", type(exc).__name__
-            )
+            log.warning("%s (%s)", UNFORGOTTEN, type(exc).__name__)
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
