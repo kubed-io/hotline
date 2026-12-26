@@ -1,4 +1,4 @@
-"""The whole mail path end to end (MAIL-3 to MAIL-6, MBR-24): the real composition, its
+"""The whole mail path end to end (MAIL-23, MAIL-27, MBR-24): the real composition, its
 lifespan and Docket worker, and members speaking through the hub and MCP. Nothing inside
 Hotline is faked, and no backend is reached: mail runs no turn."""
 
@@ -13,7 +13,8 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.caller import A2A_ANONYMOUS
-from kubed.hotline.domain import TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import Inboxes
 from kubed.hotline.main import create_app
 from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
@@ -85,6 +86,8 @@ async def test_an_a2a_sender_gets_the_members_answer(engine) -> None:
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served:
         joined = await member_setup.join(app, "default", "helper")
+        # A live inbox, so the blocking send waits for the answer (A2A-18).
+        await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "helper")
         async with asyncio.timeout(ENDS):
             _, client = await a2a_client(served.http, "helper")
             sending = asyncio.create_task(a2a_send(client, "ping"))

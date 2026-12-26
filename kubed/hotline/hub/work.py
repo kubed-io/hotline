@@ -45,14 +45,14 @@ async def lapse(
 
 async def notify(
     tenant: str,
-    member_key: str,
+    inbox: str,
     notification_id: str,
     n: int,
     notifications: Inject[Notifications],
 ) -> None:
-    """Repeat ``n`` of a box's notification series (MAIL-36, MAIL-38):
+    """Repeat ``n`` of an inbox's notification series (MAIL-36, MAIL-38):
     ``Notifications.repeat``, in its tenant."""
-    await notifications.repeat(tenant, member_key, notification_id, n)
+    await notifications.repeat(tenant, inbox, notification_id, n)
 
 
 async def input_lapse(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:

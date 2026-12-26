@@ -71,8 +71,8 @@ def register(mcp: QuickMCP) -> None:
         """Every agent's card, filtered by selection, namespace and status.
 
         Whatever its status, unless `status` says otherwise: the rows of `a2a://agents`.
-        Members follow the configured agents. A selection (`Hotline-Agents`, else
-        `agents`) lists the agents it names, members included; `namespace` and
+        Inboxes follow the configured agents. A selection (`Hotline-Agents`, else
+        `agents`) lists the agents it names, inboxes included; `namespace` and
         `status` filter them further.
         """
         try:

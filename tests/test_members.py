@@ -24,7 +24,7 @@ from kubed.hotline.domain import (
     slug_of,
     token_matches,
 )
-from kubed.hotline.hub import Directory, MemberRecords, Members
+from kubed.hotline.hub import MemberRecords, Members
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from tests.conftest import covering
@@ -114,21 +114,18 @@ async def test_join_holds_a_name_and_returns_credentials(service: Members) -> No
 
 
 async def test_a_join_keeps_its_accepts_and_a_rejoin_replaces_them(
-    service: Members, app
+    service: Members,
 ) -> None:
-    directory = await app.resolve(Directory)
     await service.register(DEFAULT_TENANT, join("x", accepts="*/cluster-*"))
     found = await service.find(DEFAULT_TENANT, "ops", "x")
     assert found is not None
     assert found.record.accepts == "*/cluster-*"
-    assert directory.member_card(found).accepts == "*/cluster-*"
     await service.register(DEFAULT_TENANT, join("x", accepts="ops/*"))
     found = await service.find(DEFAULT_TENANT, "ops", "x")
     assert found is not None and found.record.accepts == "ops/*"
     await service.register(DEFAULT_TENANT, join("x"))
     found = await service.find(DEFAULT_TENANT, "ops", "x")
     assert found is not None and found.record.accepts is None
-    assert directory.member_card(found).accepts is None
 
 
 async def test_a_registration_keeps_its_accepts(service: Members) -> None:
@@ -1277,7 +1274,7 @@ async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
         await service.leave(DEFAULT_TENANT, key, "t")
 
 
-# -- boxes (MAIL-4, MAIL-6, MAIL-15) -------------------------------------------
+# -- boxes (MAIL-15, MAIL-23) -----------------------------------------------
 
 
 def covered(record_ttl: int) -> dict[str, int]:

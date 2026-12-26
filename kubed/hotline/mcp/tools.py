@@ -259,7 +259,7 @@ async def deliver(
                         # never held for either, so the wait is bounded, as path
                         # B's is (MCP-12). A cancel of the wait (``tasks/cancel``)
                         # cancels the task, shielded; mail's message stays in its
-                        # box (MAIL-3).
+                        # box (MAIL-23).
                         try:
                             settled = await hub.settle(a.record, wait_seconds)
                         except anyio.get_cancelled_exc_class():

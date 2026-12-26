@@ -106,7 +106,7 @@ async def unseen(app, headers: dict[str, str], task_id: str) -> None:
 
 async def take(app, member: Any) -> list[dict[str, Any]]:
     inbox = await app.resolve(Inbox)
-    box = box_name(DEFAULT_TENANT, member.member_key)
+    box = box_name(DEFAULT_TENANT, member.address)
     return [m for _, m in await inbox.take(box, reader="the-test", count=10)]
 
 

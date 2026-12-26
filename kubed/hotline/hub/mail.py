@@ -1,10 +1,10 @@
-"""Mail: a message to a member, waiting in its box (MAIL-3, MAIL-4, MAIL-27).
+"""Mail: a message to an inbox, waiting in its box (MAIL-23, MAIL-27).
 
-``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by the
-member's ``member_key`` (MAIL-6), which ``Members.box_for`` hands out. A mail task
-runs no turn: it waits ``mail.answer_timeout`` for an answer and fails when none
-comes. Its message is never taken once it is that old, and the task's end never
-removes it. The box lives ``mail.inbox_ttl`` after its latest message.
+``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by its
+inbox's address. A mail task runs no turn: it waits ``mail.answer_timeout`` for an
+answer and fails when none comes. Its message is never taken once it is that old,
+and the task's end never removes it. The box lives ``mail.inbox_ttl`` after its
+latest message.
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ from ..domain import (
     TextPart,
     tenant_key,
 )
-from .member_records import BOX_MAX, next_reader
+from .inboxes import Inboxes
+from .member_records import BOX_MAX, MemberRecords, next_reader
 from .members import Members
 from .records import TaskRecords, box_name, is_key_safe
 from .turns import resolved
@@ -134,6 +135,8 @@ class Mail:
         settings: MailSettings,
         hub: HubSettings,
         timers: MailTimers,
+        inboxes: Inboxes,
+        member_records: MemberRecords,
     ) -> None:
         self._inbox = inbox
         self._records = records
@@ -141,27 +144,18 @@ class Mail:
         self._settings = settings
         self._hub = hub
         self._timers = timers
-
-    async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
-        """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
-        return await self._members.box_for(tenant, namespace, name)
-
-    async def waiting(self, tenant: str, namespace: str, name: str) -> int:
-        """The mail in the box at the address now: ``Inbox.size``, taken or not and
-        not yet acknowledged (A2A-19). Reads only: a covered name nobody holds gets no
-        key here, and counts 0."""
-        key = await self._members.key_of(tenant, namespace, name)
-        return 0 if key is None else await self._inbox.size(box_name(tenant, key))
+        self._inboxes = inboxes
+        self._member_records = member_records
 
     async def unread(self, tenant: str, namespace: str, name: str) -> int:
         """The mail at the address that ``_next`` has not given yet (MCP-33): the
         box's size less what ``next_reader`` holds, so another reader's take still
         counts, as ``next``'s ``remaining`` counts it. A ``_next`` read now gives at
-        most this many. Reads only: an address with no key counts 0."""
+        most this many. Reads only: an address with no member counts 0."""
         key = await self._members.key_of(tenant, namespace, name)
         if key is None:
             return 0
-        box = box_name(tenant, key)
+        box = box_name(tenant, f"{namespace}/{name}")
         size = await self._inbox.size(box)
         held = await self._inbox.pending(box, next_reader(key))
         return max(size - len(held), 0)
@@ -188,9 +182,10 @@ class Mail:
 
     async def post(self, record: TaskRecord) -> None:
         """Puts the mail task ``record`` in its box (``arm`` came first, then the
-        record) (MAIL-3, MAIL-27): the box expires ``inbox_ttl`` after its latest
+        record) (MAIL-23, MAIL-27): the box expires ``inbox_ttl`` after its latest
         message, and the message is never taken once it is ``answer_timeout`` old,
         however busy the box. The message is ``{task_id, context_id, from, text}``.
+        Then the inbox is kept (``Inboxes.landed``, which never raises).
 
         Raises whatever the box or the queue raised. A send that fails leaves no
         message, and its timer is left armed: the caller fails the task at once
@@ -216,6 +211,7 @@ class Mail:
             ttl=self._settings.inbox_ttl,
             max_age=self._settings.answer_timeout,
         )
+        await self._inboxes.landed(record.tenant, record.box)
 
     async def expire(self, tenant: str, task_id: str, box: str) -> None:
         """The ``expire:`` timer fired (MAIL-27): the task waited ``answer_timeout``
@@ -244,7 +240,10 @@ class Mail:
 
         await self._records.update(tenant, task_id, fail)
 
-    # -- the member's side (MAIL-3, MBR-5) ----------------------------
+    # -- the member's side (MBR-5) ------------------------------------------
+    #
+    # A member reads the box of the inbox it holds now (``MemberRecords.inbox_of``):
+    # the bridge until Task 6 of kubed-io/hotline#150 reads inboxes by name.
 
     async def take(
         self,
@@ -276,17 +275,20 @@ class Mail:
         if not _is_wait(wait):
             raise InvalidRequest(BAD_WAIT)
         await self._active(tenant, key, token)
+        inbox = await self._member_records.inbox_of(tenant, key)
+        if inbox is None:
+            return []
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(wait, self._hub.max_wait)
         # Retake before take, so a dead reader's mail isn't left behind a queue.
-        box = box_name(tenant, key)
+        box = box_name(tenant, inbox)
         given = await self._inbox.retake(box, reader=key, idle=RETAKE_IDLE, count=count)
         if len(given) < count:
             owed = 0 if given else max(deadline - loop.time(), 0)
             given += await self._inbox.take(
                 box, reader=key, count=count - len(given), wait=owed
             )
-        return [await self._start(tenant, key, *m) for m in given]
+        return [await self._start(tenant, inbox, *m) for m in given]
 
     async def _active(self, tenant: str, key: str, token: str | None) -> None:
         """``Members.authorise``, and a member that has left is refused as
@@ -294,15 +296,15 @@ class Mail:
         await self._members.identify(tenant, key, token)
 
     async def _start(
-        self, tenant: str, key: str, message_id: str, body: Any
+        self, tenant: str, inbox: str, message_id: str, body: Any
     ) -> dict[str, Any]:
-        """The wire message for ``body``. Its task moves from ``submitted`` to
-        ``working``; one in any other state, or gone, is left as it is, and the
-        message is delivered all the same."""
+        """The wire message for ``body``, from ``inbox``'s box. Its task moves from
+        ``submitted`` to ``working``; one in any other state, or gone, is left as it
+        is, and the message is delivered all the same."""
         task_id = body.get("task_id") if isinstance(body, dict) else None
 
         def start(old: TaskRecord) -> TaskRecord | None:
-            if old.box != key or old.state != TaskState.SUBMITTED:
+            if old.box != inbox or old.state != TaskState.SUBMITTED:
                 return None
             return old.model_copy(update={"state": TaskState.WORKING})
 
@@ -320,7 +322,8 @@ class Mail:
             InvalidRequest: an id isn't one a take returns.
         """
         await self._active(tenant, key, token)
-        return await self._ack(tenant, key, ids)
+        inbox = await self._member_records.inbox_of(tenant, key)
+        return 0 if inbox is None else await self._ack(tenant, inbox, ids)
 
     async def withdraw(self, record: TaskRecord) -> int:
         """Removes the mail task ``record``'s message from its box, taken or not
@@ -336,10 +339,10 @@ class Mail:
             return 0
         return await self._ack(record.tenant, record.box, ids)
 
-    async def _ack(self, tenant: str, key: str, ids: list[str]) -> int:
-        """``ack`` for a key already proved: removes ``ids``."""
+    async def _ack(self, tenant: str, inbox: str, ids: list[str]) -> int:
+        """``ack`` in ``inbox``'s box, for a key already proved: removes ``ids``."""
         try:
-            removed = await self._inbox.ack(box_name(tenant, key), ids)
+            removed = await self._inbox.ack(box_name(tenant, inbox), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
         return removed
@@ -379,7 +382,10 @@ class Mail:
         """Up to ``count`` messages of the member's box, oldest first, each ``{id,
         from, task_id, context_id, text}``, taken or not. Nothing is taken, acked or
         started, and a box nobody sent to is not made."""
-        given = await self._inbox.peek(box_name(tenant, key), count)
+        inbox = await self._member_records.inbox_of(tenant, key)
+        if inbox is None:
+            return []
+        given = await self._inbox.peek(box_name(tenant, inbox), count)
         return [_wire(*m) for m in given]
 
     async def message(
@@ -389,7 +395,10 @@ class Mail:
         isn't a message id is None before the store is asked. Nothing is taken."""
         if not MESSAGE_ID.fullmatch(message_id):
             return None
-        for found in await self._inbox.peek(box_name(tenant, key), BOX_MAX):
+        inbox = await self._member_records.inbox_of(tenant, key)
+        if inbox is None:
+            return None
+        for found in await self._inbox.peek(box_name(tenant, inbox), BOX_MAX):
             if found[0] == message_id:
                 return _wire(*found)
         return None
@@ -404,11 +413,14 @@ class Mail:
         message under ``next_reader`` for the retry to acknowledge, unseen. So the
         size is read before the take, and a task that doesn't start is logged by
         type and the message delivered all the same, as a take delivers it."""
-        box = box_name(tenant, key)
+        inbox = await self._member_records.inbox_of(tenant, key)
+        if inbox is None:
+            return None, 0
+        box = box_name(tenant, inbox)
         reader = next_reader(key)
         held = await self._inbox.pending(box, reader)
         if held:
-            await self._ack(tenant, key, held)
+            await self._ack(tenant, inbox, held)
         size = await self._inbox.size(box)
         given = await self._inbox.retake(box, reader=reader, idle=RETAKE_IDLE, count=1)
         if not given:
@@ -416,7 +428,7 @@ class Mail:
         if not given:
             return None, size
         try:
-            message = await self._start(tenant, key, *given[0])
+            message = await self._start(tenant, inbox, *given[0])
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - the message is delivered anyway

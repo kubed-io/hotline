@@ -25,12 +25,11 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     AgentCard,
     AgentSkill,
-    Registration,
     Selection,
     TaskQuery,
     TaskState,
 )
-from kubed.hotline.hub import Hub, Members, Turns
+from kubed.hotline.hub import Directory, Hub, Inboxes, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.agent_tools import agent_tool, describe
 from tests.conftest import BACKENDS
@@ -151,16 +150,9 @@ def test_describe() -> None:
     )
 
 
-def test_a_members_tool_names_no_skill() -> None:
-    """A member's ``mail`` skill says nothing a tool does not (MCP-26)."""
-    member = card(
-        namespace="ops",
-        name="x",
-        kind="member",
-        description="A live session.",
-        skills=[AgentSkill(id="mail", name="x", description="A live session.")],
-    )
-    text = describe(member)
+def test_an_inboxs_tool_names_no_skill() -> None:
+    """An inbox's ``mail`` skill says nothing a tool does not (MCP-26)."""
+    text = describe(Directory.inbox_card("ops/x", False))
     assert "Skills:" not in text
     assert text.endswith(
         "Sends a message to ops/x through Hotline; pass context_id to continue a conversation."
@@ -231,14 +223,13 @@ async def test_repeated_query_selections_are_or_when_served(app) -> None:
     assert names == ["a", "b", "c"]
 
 
-async def test_a_selection_lists_members_as_tools(app) -> None:
-    """MCP-23, MCP-25: a glob reaches a member; no selection does not."""
-    await (await app.resolve(Members)).register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
+async def test_a_selection_lists_inboxes_as_tools(app) -> None:
+    """MCP-23, MCP-25: a glob reaches an inbox, the caller's own too; no selection
+    does not."""
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     for agents, listed in (
         ("ops/*", ["x"]),
-        ("*/*", ["a", "b", "c", "x"]),
+        ("*/*", ["a", "b", "c", CALLER, "x"]),
         (None, ["a", "b", "c"]),
     ):
         headers = {"Hotline-Tools": "agents"}
@@ -250,23 +241,19 @@ async def test_a_selection_lists_members_as_tools(app) -> None:
     assert tools["a"].description.endswith("conversation.")
     headers = {"Hotline-Tools": "agents", "Hotline-Agents": "ops/*"}
     async with over_http(app, headers) as client:
-        (member,) = agent_tools(await client.list_tools())
-    assert "Skills:" not in member.description
-    assert member.description == (
-        "A live session.\nSends a message to ops/x through Hotline; pass "
-        "context_id to continue a conversation."
+        (inbox,) = agent_tools(await client.list_tools())
+    assert inbox.description == (
+        "An inbox; mail to it waits until it is read.\nSends a message to ops/x "
+        "through Hotline; pass context_id to continue a conversation."
     )
 
 
-async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
+async def test_a_send_to_an_inbox_outside_the_selection_is_a_ghost(
     app, scripted
 ) -> None:
-    members = await app.resolve(Members)
-    for name in ("x", "cluster-15"):
-        await members.register(
-            DEFAULT_TENANT,
-            Registration(namespace="cluster" if "-" in name else "ops", name=name),
-        )
+    inboxes = await app.resolve(Inboxes)
+    for address in ("ops/x", "cluster/cluster-15"):
+        await inboxes.read(DEFAULT_TENANT, address)
     headers = {"Hotline-Agents": "*/cluster-*"}
     async with over_http(app, headers) as client:
         texts = []
@@ -274,7 +261,7 @@ async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
             with pytest.raises(ToolError) as refused:
                 await client.call_tool("send_message", {"to": to, "message": "hi"})
             texts.append(str(refused.value).replace(to, "<to>"))
-        # A selected member takes the mail.
+        # A selected inbox takes the mail.
         sent = await client.call_tool(
             "send_message", {"to": "cluster/cluster-15", "message": "hi"}
         )
@@ -286,12 +273,10 @@ async def test_a_send_to_a_member_outside_the_selection_is_a_ghost(
     assert scripted.sent == []
 
 
-async def test_a2a_agents_under_a_selection_shows_members(app) -> None:
+async def test_a2a_agents_under_a_selection_shows_inboxes(app) -> None:
     import json
 
-    await (await app.resolve(Members)).register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     async with over_http(app, {"Hotline-Agents": "ops/*"}) as client:
         result = await client.read_resource("a2a://agents/_index.json")
     assert [row["name"] for row in json.loads(result[0].text)] == ["ops/x"]

@@ -1,7 +1,8 @@
 """What a presence starts and ends (MAIL-7, MAIL-21, MCP-32): a join and a heartbeat
 replace the ``lapse:`` timer, a leave cancels it, and a presence that ends, by a leave or
 a lapse, acknowledges what ``a2a://inbox/_next`` gave. And the notifications of mail
-that waits for an absent member (MAIL-36 to MAIL-38): repeats, pauses and resumes.
+that waits in an inbox nobody reads (MAIL-36 to MAIL-38): repeats, pauses while the
+inbox is live, and resumes.
 
 A send goes in through ``Hub.send``, the one entry both the MCP tool and the member
 route call; ``FakeDocket`` holds the timers, and a webhook answers on
@@ -37,6 +38,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.domain.commands import RefuseRequest
 from kubed.hotline.hub import (
     Hub,
+    Inboxes,
     MemberRecords,
     Members,
     Notifications,
@@ -270,10 +272,9 @@ async def test_a_presence_that_ends_acks_what_next_gave(
     ending acknowledges that message, so the box is empty and no hook gets the
     message again."""
     joined = await absent_with_mail(hub, service, members, "one")
-    key = joined.member_key
     await read_and_answer(app, joined)
     await ends(how, app, docket, joined)
-    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
+    assert await inbox.size(box_name(DEFAULT_TENANT, joined.address)) == 0
     taken = await a_hooks_take(how, app, service, joined, monkeypatch)
     assert taken == []
 
@@ -293,7 +294,7 @@ async def test_a_presence_that_ends_leaves_a_hooks_take_alone(
     """MCP-32: only ``<key>:next``'s holdings go. A message a hook took (the take
     route's reader, the key) stays in the box, held by the hook, after the end."""
     joined = await absent_with_mail(hub, service, members, "one", "two")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.member_key)
+    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.address)
     [hooked] = await mail.take(DEFAULT_TENANT, key, joined.member_token, count=1)
     given = await read_and_answer(app, joined)
     assert (hooked["text"], given["text"]) == ("one", "two")
@@ -336,7 +337,7 @@ async def test_a_store_failure_in_the_leave_ack_never_blocks_the_end(
     assert warned.exc_info is None
     record = await members.get(DEFAULT_TENANT, key)
     assert record is not None and record.left == (how == "leave")
-    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
+    assert await inbox.size(box_name(DEFAULT_TENANT, joined.address)) == 1
 
 
 async def test_a_lapse_that_finds_the_presence_still_there_does_nothing(
@@ -345,7 +346,7 @@ async def test_a_lapse_that_finds_the_presence_still_there_does_nothing(
     """A ``lapse:`` timer that fires while the member is present again releases
     nothing: what ``_next`` gave stays held."""
     joined = await absent_with_mail(hub, service, members, "one")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.member_key)
+    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.address)
     await read_and_answer(app, joined)
     await docket.fire(lapse_key(DEFAULT_TENANT, key))
     (present,) = await members.present(DEFAULT_TENANT, [key])
@@ -413,7 +414,7 @@ async def mail_from(hub: Hub, sender: str, to: str = "web/x") -> TaskRecord:
 
 
 async def series_of(app: Any, joined: Any) -> NotificationSeries | None:
-    return await (await app.resolve(TaskRecords)).series(T, joined.member_key)
+    return await (await app.resolve(TaskRecords)).series(T, joined.address)
 
 
 async def first_repeat(app: Any, joined: Any) -> tuple[str, str]:
@@ -421,15 +422,15 @@ async def first_repeat(app: Any, joined: Any) -> tuple[str, str]:
     series = await series_of(app, joined)
     assert series is not None
     nid = series.notification_id
-    return nid, repeat_key(T, joined.member_key, nid, 0)
+    return nid, repeat_key(T, joined.address, nid, 0)
 
 
 def nth(joined: Any, nid: str, n: int) -> str:
-    return repeat_key(T, joined.member_key, nid, n)
+    return repeat_key(T, joined.address, nid, n)
 
 
 def _ours(joined: Any, key: str) -> bool:
-    return key.startswith(f"t:{T}:notify:{joined.member_key}:")
+    return key.startswith(f"t:{T}:notify:{joined.address}:")
 
 
 def repeats(docket: FakeDocket, joined: Any) -> list[str]:
@@ -650,9 +651,6 @@ async def test_a_taken_refused_or_expired_message_stops_the_series(
     nid, first = await first_repeat(app, joined)
     await docket.fire(first)
     await stop(app, hub, docket, joined, task)
-    # A take proves the member, which renews its presence: absent again, so only
-    # the empty box stops the series.
-    await lapse(members, joined)
     await docket.fire(nth(joined, nid, 1))
     assert [s["repeat"] for s in hook.sent] == [0]
     assert repeats(docket, joined) == []
@@ -685,13 +683,13 @@ async def test_a_series_left_listing_only_taken_tasks_sends_and_arms_nothing(
     assert repeats(docket, joined) == []
 
 
-async def test_a_repeat_while_the_member_is_present_sends_and_arms_nothing(
+async def test_a_repeat_while_the_inbox_is_live_sends_and_arms_nothing(
     app, hub, docket, notifications, service, members, hook
 ) -> None:
     joined = await absent(service, members)
     await mail_from(hub, "alice")
     _, first = await first_repeat(app, joined)
-    await beat(service, joined)
+    await (await app.resolve(Inboxes)).read(T, joined.address)
     await docket.fire(first)
     assert hook.requests == []
     assert repeats(docket, joined) == []
@@ -709,8 +707,6 @@ async def test_a_leave_or_a_lapse_with_mail_waiting_resumes_the_same_series_at_o
     await docket.fire(first)
     second = nth(joined, nid, 1)
     await beat(service, joined)
-    await docket.fire(second)  # while present: nothing
-    assert len(hook.sent) == 1 and repeats(docket, joined) == []
     at = datetime.now(UTC)
     if how == "leave":
         await leave(service, joined)
@@ -723,23 +719,6 @@ async def test_a_leave_or_a_lapse_with_mail_waiting_resumes_the_same_series_at_o
     assert [(s["notification_id"], s["repeat"]) for s in hook.sent] == [
         (nid, 0),
         (nid, 1),
-    ]
-
-
-async def test_a_member_present_at_landing_that_leaves_sends_repeat_0_at_the_leave(
-    app, hub, docket, notifications, service, members, hook
-) -> None:
-    joined = await join(service, "x", namespace="web")
-    task = await mail_from(hub, "alice")
-    assert queued(docket, joined) == [] and repeats(docket, joined) == []
-    nid, first = await first_repeat(app, joined)
-    at = datetime.now(UTC)
-    await leave(service, joined)
-    assert repeats(docket, joined) == [first]
-    assert near(docket.whens[first], at, 0)
-    await docket.fire(first)
-    assert [(s["notification_id"], s["repeat"], s["task_id"]) for s in hook.sent] == [
-        (nid, 0, task.task_id)
     ]
 
 
@@ -815,7 +794,7 @@ async def test_an_uncovered_name_starts_no_series(
     uncovered = await join(service)  # ops/x
     await lapse(members, uncovered)
     await send(hub, "ops/x")
-    assert await inbox.size(box_name(T, uncovered.member_key)) == 1
+    assert await inbox.size(box_name(T, uncovered.address)) == 1
     assert await series_of(app, uncovered) is None
     assert queued(docket, uncovered) == []
 
@@ -823,8 +802,9 @@ async def test_an_uncovered_name_starts_no_series(
 async def test_no_docket_means_no_notification_and_no_error(
     app, docket, caplog, capsys
 ) -> None:
-    """Outside a serving app there is no Docket. A member present when mail landed
-    leaves: the resume has no timer to queue, and says so at DEBUG only."""
+    """Outside a serving app there is no Docket. Mail lands, and its member leaves:
+    neither the landing nor the resume has a timer to queue, and each says so at
+    DEBUG only."""
     from kubed.mcp.tasks import Docket
 
     requests: list[httpx2.Request] = []
@@ -837,7 +817,6 @@ async def test_no_docket_means_no_notification_and_no_error(
     transport = httpx2.MockTransport(answer)
     app.override(httpx2.AsyncClient, httpx2.AsyncClient(transport=transport))
     joined = await join(await app.resolve(Members), "x", namespace="web")
-    await mail_from(await app.resolve(Hub), "alice")
 
     async def gone() -> Any:
         raise LookupError("Docket")
@@ -845,6 +824,7 @@ async def test_no_docket_means_no_notification_and_no_error(
     (await app.resolve(NotificationTimers))._docket = gone
     capsys.readouterr()
     caplog.set_level(logging.DEBUG)
+    await mail_from(await app.resolve(Hub), "alice")
     await member_setup.leave(app, joined.model_dump())
     assert capsys.readouterr().err == ""
     assert warnings(caplog) == []

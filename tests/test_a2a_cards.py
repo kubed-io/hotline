@@ -18,7 +18,7 @@ from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 
 from kubed.hotline.config import address
 from kubed.hotline.domain import DEFAULT_TENANT
-from kubed.hotline.hub import Directory
+from kubed.hotline.hub import Directory, Inboxes
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
 from tests.conftest import AGENTS, BACKENDS
@@ -157,6 +157,17 @@ async def test_the_card_has_no_metadata() -> None:
     answer = await get_card(app, card_path("assistant"))
     assert "metadata" not in answer.json()
     assert "metadata" not in await read_card(app, "a2a://agents/default/assistant")
+
+
+async def test_an_inbox_card_is_served_on_a2a() -> None:
+    app = app_of()
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    answer = await get_card(app, card_path("docs"))
+    assert answer.status_code == 200
+    assert answer.json()["capabilities"] == {
+        "streaming": True,
+        "pushNotifications": False,
+    }
 
 
 # --- Multi-slash addresses (ruling 6) ---

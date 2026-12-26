@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`.
 - `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
 - An MCP connection needs a `Hotline-Agent` name to send; any request with a name makes that name's inbox.
+- Mail goes to a name's inbox; an A2A send to an inbox nobody reads returns at once, `submitted`.
 
 ### Removed
 
@@ -44,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
 - Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
 - A member's notices: a finished task no longer reaches its sender's inbox as mail.
+- The Mail extension on member cards.
 
 ### Fixed
 

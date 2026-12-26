@@ -14,13 +14,12 @@ from kubed.hotline.domain import (
     EVERY,
     AgentOffline,
     NotAccepted,
-    Registration,
     Selection,
     SendRequest,
     TaskState,
     UnknownAgent,
 )
-from kubed.hotline.hub import Directory, Hub, Mail, Members
+from kubed.hotline.hub import Directory, Hub, Inboxes
 from kubed.hotline.main import create_app
 from tests.conftest import BACKENDS
 from tests.fakes import FakeDocket
@@ -58,27 +57,8 @@ async def hub(app) -> Hub:
 
 
 @pytest.fixture
-async def members(app) -> Members:
-    return await app.resolve(Members)
-
-
-@pytest.fixture
 async def directory(app) -> Directory:
     return await app.resolve(Directory)
-
-
-async def join(
-    members: Members,
-    address: str,
-    *,
-    accepts: str | None = None,
-    tenant: str = DEFAULT_TENANT,
-) -> Any:
-    namespace, name = address.split("/")
-    return await members.register(
-        tenant,
-        Registration(namespace=namespace, name=name, accepts=accepts),
-    )
 
 
 async def send(
@@ -133,24 +113,13 @@ async def test_a_caller_inside_accepts_is_accepted(hub) -> None:
     assert accepted.record.agent == "default/guarded"
 
 
-async def test_a_caller_is_matched_by_its_address(hub, members) -> None:
-    await join(members, "ops/x", accepts="ops/p")
-    await join(members, "ops/p")
-    await join(members, "ops/q")
-    assert (await send(hub, "ops/p", "ops/x")).record.agent == "ops/x"
-    await refused_text(hub, "ops/q", "ops/x")
-
-
-async def test_the_listing_leaves_out_agents_that_refuse_the_caller(
-    hub, members
-) -> None:
-    await join(members, "cluster/cluster-15")
-    await join(members, "ops/x", accepts="*/cluster-*")
+async def test_the_listing_leaves_out_agents_that_refuse_the_caller(app, hub) -> None:
+    await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "cluster/cluster-15")
     scope = Selection.parse("*/*")
     listed = "Available agents in this session's Hotline-Agents selection: "
     wanted = f"{listed}assistant, cluster/cluster-15. Read a2a://agents/_index.md to inspect."
-    refused = await refused_text(hub, "ops/y", "ops/x", scope=scope)
-    assert refused == f"Unknown agent 'ops/x'. {wanted}"
+    refused = await refused_text(hub, "ops/y", "guarded", scope=scope)
+    assert refused == f"Unknown agent 'guarded'. {wanted}"
     ghost = await ghost_text(hub, "ops/y", "ops/ghost", scope=scope)
     assert ghost == f"Unknown agent 'ops/ghost'. {wanted}"
 
@@ -172,36 +141,6 @@ async def test_a_refused_empty_or_follow_up_send_reads_as_a_ghost(hub) -> None:
     assert follow == want
 
 
-async def test_an_answer_passes_accepts(hub, members) -> None:
-    await join(members, "ops/x", accepts="*/cluster-*")
-    await join(members, "ops/y")
-    asked = await send(hub, "ops/x", "ops/y", "question")
-    answered = await send(hub, "ops/y", "ops/x", "answer")
-    assert answered.record.task_id == asked.record.task_id
-    assert answered.record.state == TaskState.COMPLETED
-    with pytest.raises(NotAccepted):
-        await send(hub, "ops/y", "ops/x", "again")
-
-
-async def test_a_boxless_member_reads_as_a_ghost_for_the_caller(
-    hub, members, monkeypatch
-) -> None:
-    """A member whose box is gone reads as an agent that is not there, and lists
-    only the agents that accept the caller."""
-    await join(members, "ops/x", accepts="ops/y")
-
-    async def none(*args: Any, **kwargs: Any) -> None:
-        return None
-
-    monkeypatch.setattr(Mail, "box_for", none)
-    with pytest.raises(UnknownAgent) as refused:
-        await send(hub, "ops/y", "ops/x")
-    assert str(refused.value) == (
-        "Unknown agent 'ops/x'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
-    )
-
-
 async def test_discovery_is_unchanged(directory) -> None:
     card = await directory.card(DEFAULT_TENANT, "guarded")
     assert card.accepts == "*/cluster-*"
@@ -209,8 +148,7 @@ async def test_discovery_is_unchanged(directory) -> None:
     assert names == ["assistant", "guarded"]
 
 
-async def test_a_stale_agent_tool_lists_only_accepting_agents(app, members) -> None:
-    await join(members, "ops/x", accepts="*/cluster-*")
+async def test_a_stale_agent_tool_lists_only_accepting_agents(app) -> None:
     headers = {
         "Hotline-Tools": "agents",
         "Hotline-Agents": "*/*",
@@ -219,5 +157,5 @@ async def test_a_stale_agent_tool_lists_only_accepting_agents(app, members) -> N
     async with over_http(app, headers) as client:
         with pytest.raises(ToolError) as refused:
             await client.call_tool("nobody", {"message": "hi"})
-    assert "ops/x" not in str(refused.value)
+    assert "guarded" not in str(refused.value)
     assert "Unknown agent 'nobody'" in str(refused.value)

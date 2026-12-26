@@ -512,7 +512,7 @@
         "inbox_ttl": {
           "arg": "--mail-inbox-ttl",
           "default": 604800,
-          "description": "Seconds an inbox is kept after its latest message, with what it holds.",
+          "description": "Seconds an inbox is kept after its last read or mail, with what it holds.",
           "env": "MAIL_INBOX_TTL",
           "exclusiveMinimum": 0,
           "title": "Inbox Ttl",

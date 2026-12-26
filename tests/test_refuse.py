@@ -43,9 +43,9 @@ async def mailed(hub: Hub, text: str = "hi", **kwargs):
     )
 
 
-async def in_box(app, key: str) -> list[str]:
+async def in_box(app, inbox_address: str) -> list[str]:
     inbox = await app.resolve(Inbox)
-    return [m["task_id"] for _, m in await inbox.peek(box_name(T, key), 100)]
+    return [m["task_id"] for _, m in await inbox.peek(box_name(T, inbox_address), 100)]
 
 
 async def test_a_refused_message_ends_rejected_with_its_reason(
@@ -71,9 +71,9 @@ async def test_a_refused_message_leaves_its_box_taken_or_not(
     asked = await mailed(hub, "refuse me")
     if taken:
         await mail.take(T, joined.member_key, joined.member_token, count=2)
-    assert await in_box(app, joined.member_key) == [kept.task_id, asked.task_id]
+    assert await in_box(app, joined.address) == [kept.task_id, asked.task_id]
     await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    assert await in_box(app, joined.member_key) == [kept.task_id]
+    assert await in_box(app, joined.address) == [kept.task_id]
     again = await mail.take(T, joined.member_key, joined.member_token, count=10)
     assert [m["task_id"] for m in again] == ([] if taken else [kept.task_id])
 
@@ -120,7 +120,7 @@ async def test_an_ended_task_keeps_its_message_when_refused(app, hub: Hub) -> No
     await hub.cancel(T, "alice", asked.task_id)
     with pytest.raises(TaskTerminal):
         await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    assert await in_box(app, joined.member_key) == [asked.task_id]
+    assert await in_box(app, joined.address) == [asked.task_id]
 
 
 async def test_an_unknown_id_a_key_unsafe_id_or_a_turn_task_is_not_found(

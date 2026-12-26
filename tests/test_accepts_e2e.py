@@ -28,6 +28,19 @@ def build(engine: dict[str, Any]) -> QuickMCP:
     return create_app({**config(engine), "members": {}})
 
 
+def guarded(engine: dict[str, Any]) -> QuickMCP:
+    """The app with a configured agent ``guarded`` that takes only the cluster."""
+    agents = config(engine)["agents"]
+    entry = {
+        "name": "guarded",
+        "description": "Takes only the cluster.",
+        "backend": "openai",
+        "model": "gpt-5",
+        "accepts": CLUSTER,
+    }
+    return create_app({**config(engine), "agents": [*agents, entry]})
+
+
 async def join(
     served: Served,
     address: str,
@@ -78,21 +91,7 @@ async def refused_mcp(
 
 
 async def test_mcp_send_reads_as_a_ghost(engine) -> None:
-    app = create_app(
-        {
-            **config(engine),
-            "agents": [
-                *config(engine)["agents"],
-                {
-                    "name": "guarded",
-                    "description": "Takes only the cluster.",
-                    "backend": "openai",
-                    "model": "gpt-5",
-                    "accepts": CLUSTER,
-                },
-            ],
-        }
-    )
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             headers = {"Hotline-Agent": "ops/y"}
@@ -105,30 +104,28 @@ async def test_mcp_send_reads_as_a_ghost(engine) -> None:
 
 
 async def test_the_agents_mode_tool_reads_as_a_ghost(engine) -> None:
-    app = build(engine)
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
             headers = {
                 "Hotline-Tools": "agents",
                 "Hotline-Agents": "*/*",
                 "Hotline-Agent": "ops/y",
             }
-            refused = await refused_mcp(served, headers, "x", {"message": "hi"})
+            refused = await refused_mcp(served, headers, "guarded", {"message": "hi"})
             ghost = await refused_mcp(served, headers, "ghost", {"message": "hi"})
-    assert "Unknown agent 'ops/x'" in refused
-    assert refused.replace("'ops/x'", "'ghost'") == ghost
+    assert "Unknown agent 'guarded'" in refused
+    assert refused.replace("'guarded'", "'ghost'") == ghost
 
 
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 async def test_a2a_send_reads_as_a_ghost(engine, method: str) -> None:
-    app = build(engine)
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            refused = await a2a(served, "/agents/ops/x/a2a", method, "ops/y")
+            refused = await a2a(served, "/agents/guarded/a2a", method, "ops/y")
             ghost = await a2a(served, "/agents/ops/ghost/a2a", method, "ops/y")
-            card = await served.http.get("/agents/ops/x/.well-known/agent-card.json")
+            card = await served.http.get("/agents/guarded/.well-known/agent-card.json")
     assert (refused.status_code, refused.json()) == (404, NO_AGENT)
     assert (ghost.status_code, ghost.json()) == (404, NO_AGENT)
     assert card.status_code == 200

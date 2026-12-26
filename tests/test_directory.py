@@ -21,16 +21,18 @@ from kubed.hotline.config import AgentEntry
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     AgentCapabilities,
+    AgentCard,
     AgentOffline,
     AgentSkill,
     InvalidSelection,
-    Registration,
     Selection,
     TaskState,
     UnknownAgent,
 )
-from kubed.hotline.hub import Directory, Members
+from kubed.hotline.hub import Directory, Inboxes
 from kubed.hotline.main import create_app
+from kubed.hotline.notifiers import NotifierRegistry
+from tests.conftest import covering
 
 pytestmark = pytest.mark.unit
 
@@ -133,14 +135,18 @@ async def test_configured_skills_replace_the_default() -> None:
 
 async def test_streaming_is_offered_whatever_the_kind_does() -> None:
     with BACKENDS.add("plain", PlainBackend):
-        members = await create_app({}).resolve(Members)
+        app = create_app({})
+        inboxes, notifiers = (
+            await app.resolve(Inboxes),
+            await app.resolve(NotifierRegistry),
+        )
         registry = BackendRegistry(
             [PlainConfig(name="p", kind="plain", url="http://x.example.com")],
             [AgentEntry(name="a", description="A.", backend="p")],
             discover(),
             build=never,
         )
-        card = await Directory(registry, members).card(DEFAULT_TENANT, "a")
+        card = await Directory(registry, inboxes, notifiers).card(DEFAULT_TENANT, "a")
     assert card.capabilities.streaming is True
     assert card.capabilities.approvals is False
     assert card.metadata == {}
@@ -319,19 +325,16 @@ async def test_a_shared_name_renames_only_the_agents_a_glob_gives() -> None:
         await d.select(DEFAULT_TENANT, Selection.parse("reviewer, ops/reviewer"))
 
 
-async def test_a_member_joining_leaves_an_exact_item_as_it_is() -> None:
+async def test_an_inbox_appearing_leaves_an_exact_item_as_it_is() -> None:
     app = create_app({"backends": [BACKEND], "agents": [agent("reviewer")]})
     d = await app.resolve(Directory)
     scope = Selection.parse("reviewer, ops/*")
     before = [t.tool for t in await d.select(DEFAULT_TENANT, scope)]
-    service = await app.resolve(Members)
-    await service.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="reviewer")
-    )
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/reviewer")
     after = [(t.tool, t.card.kind) for t in await d.select(DEFAULT_TENANT, scope)]
     assert before == ["reviewer"]
     assert [t for t, _ in after] == ["reviewer", "ops__reviewer"]
-    assert (await d.require(DEFAULT_TENANT, "reviewer", scope=scope)).kind != "member"
+    assert (await d.require(DEFAULT_TENANT, "reviewer", scope=scope)).kind != "inbox"
 
 
 async def test_an_exact_item_decides_whatever_the_item_order() -> None:
@@ -417,13 +420,112 @@ async def test_an_empty_match_selects_nothing() -> None:
     )
 
 
-async def test_members_false_keeps_configured_agents_under_a_selection() -> None:
+async def test_inboxes_false_keeps_configured_agents_under_a_selection() -> None:
     app = create_app({"backends": [BACKEND], "agents": ROSTER})
     d = await app.resolve(Directory)
-    service = await app.resolve(Members)
-    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     scope = Selection.parse("*/*")
     wide = await d.cards(DEFAULT_TENANT, status="all", scope=scope)
-    assert "member" in {c.kind for c in wide}
-    narrow = await d.cards(DEFAULT_TENANT, status="all", scope=scope, members=False)
-    assert narrow and "member" not in {c.kind for c in narrow}
+    assert "inbox" in {c.kind for c in wide}
+    narrow = await d.cards(DEFAULT_TENANT, status="all", scope=scope, inboxes=False)
+    assert narrow and "inbox" not in {c.kind for c in narrow}
+
+
+# Inboxes (MAIL-23, DOM-1, MCP-23).
+
+
+async def test_a_glob_selects_the_tenants_inboxes() -> None:
+    app = create_app({"backends": [BACKEND], "agents": ROSTER})
+    d, inboxes = await app.resolve(Directory), await app.resolve(Inboxes)
+    for name in ("web/a", "web/b"):
+        await inboxes.touch(DEFAULT_TENANT, name)
+
+    async def chosen() -> dict[str, tuple[str, str]]:
+        tools = await d.select(DEFAULT_TENANT, Selection.parse("web/*"))
+        return {t.tool: (t.card.kind, t.card.status) for t in tools}
+
+    assert await chosen() == {"a": ("inbox", "offline"), "b": ("inbox", "offline")}
+    await inboxes.read(DEFAULT_TENANT, "web/a")
+    assert await chosen() == {"a": ("inbox", "online"), "b": ("inbox", "offline")}
+
+
+async def test_an_exact_item_reaches_a_covered_name() -> None:
+    app = create_app(
+        {"backends": [BACKEND], "agents": ROSTER, "notifiers": covering("jobs")}
+    )
+    d = await app.resolve(Directory)
+    description = "An inbox; mail to it waits until it is read."
+    assert await d.card(DEFAULT_TENANT, "jobs/x") == AgentCard(
+        namespace="jobs",
+        name="x",
+        title="x",
+        description=description,
+        kind="inbox",
+        status="offline",
+        skills=[AgentSkill(id="mail", name="x", description=description)],
+        capabilities=AgentCapabilities(
+            streaming=True, multi_turn=True, approvals=False
+        ),
+    )
+    assert [
+        t.tool for t in await d.select(DEFAULT_TENANT, Selection.parse("jobs/x"))
+    ] == ["x"]
+    assert await d.select(DEFAULT_TENANT, Selection.parse("jobs/*")) == []
+
+
+async def test_an_inbox_named_for_a_member_tool_is_never_listed() -> None:
+    """No agent has a membership tool's name (MCP-4): an inbox a caller made as
+    ``join`` or ``leave`` is in no glob and no listing."""
+    app = create_app({"backends": [BACKEND], "agents": ROSTER})
+    d, inboxes = await app.resolve(Directory), await app.resolve(Inboxes)
+    for name in ("join", "ops/leave", "ops/x"):
+        await inboxes.touch(DEFAULT_TENANT, name)
+    chosen = await d.select(DEFAULT_TENANT, Selection.parse("*, ops/*"))
+    assert [t.tool for t in chosen] == [
+        "default__assistant",
+        "reviewer",
+        "ops__assistant",
+        "x",
+    ]
+    listed = addresses(await d.cards(DEFAULT_TENANT, status="all"))
+    assert listed[-1] == "ops/x" and "default/join" not in listed
+    assert "ops/leave" not in listed
+
+
+async def test_inbox_cards_filter_by_namespace_and_kind() -> None:
+    app = create_app({"backends": [BACKEND], "agents": ROSTER})
+    d, inboxes = await app.resolve(Directory), await app.resolve(Inboxes)
+    await inboxes.touch(DEFAULT_TENANT, "ops/one")
+    await inboxes.read(DEFAULT_TENANT, "dev/two")
+    assert addresses(await d.cards(DEFAULT_TENANT, kind="inbox", status="all")) == [
+        "dev/two",
+        "ops/one",
+    ]
+    assert addresses(await d.cards(DEFAULT_TENANT, kind="inbox")) == ["dev/two"]
+    ops = await d.cards(DEFAULT_TENANT, namespace="ops", status="all")
+    assert addresses(ops) == ["ops/assistant", "ops/one"]
+    none = await d.cards(DEFAULT_TENANT, inboxes=False, status="all", kind="inbox")
+    assert none == []
+
+
+async def test_the_default_agent_counts_configured_agents_only() -> None:
+    from kubed.hotline.a2a.service import A2A
+
+    app = create_app({"backends": [BACKEND], "agents": ROSTER[:1]})
+    for name in ("ops/one", "ops/two"):
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, name)
+    a2a = await app.resolve(A2A)
+    assert await a2a.default_agent(DEFAULT_TENANT) == "default/assistant"
+
+
+async def test_card_require_and_select_of_an_inbox_are_per_tenant() -> None:
+    app = create_app({"backends": [BACKEND], "agents": ROSTER})
+    d = await app.resolve(Directory)
+    await (await app.resolve(Inboxes)).touch("work", "ops/w")
+    assert (await d.require("work", "ops/w")).kind == "inbox"
+    for door in (d.require, d.card):
+        with pytest.raises(UnknownAgent):
+            await door("personal", "ops/w")
+    scope = Selection.parse("*/w")
+    assert [t.tool for t in await d.select("work", scope)] == ["w"]
+    assert await d.select("personal", scope) == []

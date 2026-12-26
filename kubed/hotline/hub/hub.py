@@ -119,7 +119,7 @@ class Accepted:
 
     @property
     def mail(self) -> bool:
-        """The task is mail to a member's box: it runs no turn (MAIL-3)."""
+        """The task is mail to an inbox: it runs no turn (MAIL-23)."""
         return self.record.box is not None
 
 
@@ -418,12 +418,12 @@ class Hub:
         its conversation busy (MAIL-32): a claim another sender beat is read and made
         again, so two senders racing on one conversation are both accepted.
 
-        A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
+        A new task for an inbox is mail (MAIL-23): the ``expire:`` timer is armed
         first (``Mail.arm``), then the task is recorded, then its message is posted
-        (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
-        turn: a member takes it (``Mail.take``) and answers it by sending a message.
+        in the box of its address (``Mail.post``), so a crash at any point is ended by
+        the expiry. It runs no turn: its reader answers it by sending a message.
 
-        Every send to a member is a task of its own (MAIL-32): one already open from
+        Every send to an inbox is a task of its own (MAIL-32): one already open from
         the same sender stays open. The order for mail: the new task's expiry is
         armed (a Docket that fails there has written nothing); the task is created,
         which puts it on the open list of its pair (``open_tasks``); its message is
@@ -471,7 +471,7 @@ class Hub:
                 if answered is not None:
                     return answered
             raise
-        if answers and card.kind == "member":
+        if answers and card.kind == "inbox":
             answered = await self._answered(
                 tenant, caller, request.to, request.message or "", message_id
             )
@@ -487,18 +487,13 @@ class Hub:
             await self._turns.ready()
         if request.task_id is not None:
             return await self._answer(tenant, caller, agent, request, message_id)
-        box = None
-        if card.kind == "member":
-            box = await self._mail.box_for(tenant, card.namespace, card.name)
-            if box is None:
-                raise await self.directory.unknown(
-                    tenant, request.to, scope, caller=caller
-                )
-        if box is None:
+        if card.kind != "inbox":
             opened, _ = await self._open(
                 tenant, caller, agent, shown, request, message_id, task_id
             )
             return opened
+        # The box is the address (MAIL-23).
+        box = agent
         new = task_id or new_id("tsk")
         # The expiry first, so every later crash is ended by it (MAIL-27), and a send
         # refused for it destroys nothing.
@@ -791,7 +786,7 @@ class Hub:
         box: str | None = None,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
-        ``box`` is the member key of mail (MAIL-3). Also says whether this call made
+        ``box`` is mail's inbox, its address (MAIL-23). Also says whether this call made
         the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(tenant, task_id)
@@ -1460,11 +1455,17 @@ class Hub:
         wait: float | None = None,
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
+        early: bool = False,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
         it is, never as an error (MCP-13), and so is one whose wait the bus's closing
         stopped (the server stopping), with a warning.
+
+        With ``early``, a new mail task to an inbox that isn't live is returned as it
+        was posted, ``submitted``, without the wait (A2A-18): nobody reads it to
+        answer in time. A liveness read that fails is logged by type, and the send
+        waits as usual.
 
         ``accepted`` is called with the accepted task before its turn is queued.
 
@@ -1499,12 +1500,21 @@ class Hub:
             with cleanup.shielded(what, task_id):
                 await self._end_unrun(tenant, task_id, message_id, self._ended(), what)
             raise
+        box = a.record.box
+        if early and box is not None and a.record.task_id == request_id:
+            try:
+                [live] = await self._inboxes.live(tenant, [box])
+            except Exception as exc:  # noqa: BLE001 - the mail is posted: wait for it
+                log.warning("an inbox's liveness wasn't read (%s)", type(exc).__name__)
+                live = True
+            if not live:
+                return a.record
         return await self.settle(a.record, wait)
 
     async def enqueue(self, a: Accepted, message_id: str) -> None:
         """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
-        mail, which a member takes (MAIL-3), or for a task that waits behind its
-        queue's head, whose fallback is armed (STA-18).
+        mail, which its inbox's reader answers (MAIL-23), or for a task that waits
+        behind its queue's head, whose fallback is armed (STA-18).
 
         A turn that can't be queued would never run: the task is failed, best effort,
         and the queue's error raised (``message_id`` is the request's message)."""
@@ -1685,7 +1695,7 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait cancelled (MCP-17): on mail (MAIL-3), or on a task behind its
+        """A path A wait cancelled (MCP-17): on mail (MAIL-23), or on a task behind its
         queue's head (MCP-12). The task is cancelled as ``cancel`` does, unless the
         hub is stopping (a stop ends the wait, not the task); mail's message stays in
         its box. Never raises: a task already ended or missing is left, and any other

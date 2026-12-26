@@ -159,7 +159,7 @@ def test_nothing_below_the_doors_reads_every_agent_but_the_registry() -> None:
     assert hits == []
 
 
-# Tasks, contexts, mail and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-3).
+# Tasks, contexts, mail and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-23).
 
 ENDS = 5.0
 WORK, PERSONAL = "work", "personal"
@@ -579,7 +579,7 @@ async def test_an_agent_tool_sends_in_the_callers_tenant(
     assert await records.get(DEFAULT_TENANT, task_id) is None
 
 
-# The races hold inside a tenant (MAIL-3, MAIL-4).
+# The races hold inside a tenant (MAIL-23).
 
 
 async def test_racing_sends_in_a_tenant_all_stay_open_and_touch_no_other(
@@ -781,8 +781,9 @@ async def test_a_name_a_configured_agent_holds_can_be_joined_in_a_tenant_it_isnt
         PERSONAL, Registration(namespace="default", name="wk")
     )
     assert joined.member_key
+    # Its name has no inbox in any tenant (MAIL-15), so no card lists the member.
     personal = await directory.cards(PERSONAL, status="all")
-    assert [(c.name, c.kind) for c in personal if c.name == "wk"] == [("wk", "member")]
+    assert [c.name for c in personal if c.name == "wk"] == []
     work = await directory.cards(WORK, status="all")
     assert [(c.name, c.kind) for c in work if c.name == "wk"] == [
         ("wk", "openai_responses")

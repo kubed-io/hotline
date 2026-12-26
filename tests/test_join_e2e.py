@@ -289,9 +289,7 @@ async def test_a_join_after_leave_revives_the_same_member(engine) -> None:
         a = await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
         await call(client, "leave", member_id="claude:s-1")
         b = await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
-        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/docs")
     assert (b["member_key"], b["presence"]) == (a["member_key"], "online")
-    assert row["_meta"][STATUS] == "online"
 
 
 async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
@@ -301,9 +299,9 @@ async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
         await member_setup.runner_joined(served.app, "cluster", "job", "claude:r-1")
         with pytest.raises(ToolError) as refused:
             await call(client, "leave", member_id="claude:r-1")
-        row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/job")
+        stays = await present(served.app, "cluster/job")
     assert str(refused.value) == BOUND
-    assert row["_meta"][STATUS] == "online"
+    assert stays
 
 
 # --- a tool call proven by member_id, and renewal (MBR-26) ---
@@ -454,9 +452,11 @@ async def test_headers_win_over_a_member_id_argument(engine) -> None:
     assert got == ["cluster/hdr"] * 3
 
 
-async def status_of(client: Client, address: str) -> str:
-    row = agents_row(await read(client, "a2a://agents/_index.json"), address)
-    return row["_meta"][STATUS]
+async def present(app: Any, address: str) -> bool:
+    """Whether the member at ``address`` has a live presence."""
+    namespace, name = address.split("/")
+    found = await (await app.resolve(Members)).find(DEFAULT_TENANT, namespace, name)
+    return found is not None and found.online
 
 
 async def test_a_proven_call_revives_a_lapsed_presence(engine) -> None:
@@ -464,7 +464,7 @@ async def test_a_proven_call_revives_a_lapsed_presence(engine) -> None:
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
         async with asyncio.timeout(ENDS):
-            while await status_of(client, "cluster/docs") != "offline":
+            while await present(app, "cluster/docs"):
                 await asyncio.sleep(0.1)
         await call(
             client,
@@ -474,8 +474,8 @@ async def test_a_proven_call_revives_a_lapsed_presence(engine) -> None:
             wait_seconds=0,
             member_id="claude:s-1",
         )
-        revived = await status_of(client, "cluster/docs")
-    assert revived == "online"
+        revived = await present(app, "cluster/docs")
+    assert revived
 
 
 async def aged(app: Any, member_key: str) -> None:
@@ -849,11 +849,11 @@ async def test_a_read_renews_the_presence(engine) -> None:
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         got = await join(client, namespace="cluster", member_id="claude:a", name="a")
         async with asyncio.timeout(ENDS):
-            while await status_of(client, "cluster/a") != "offline":
+            while await present(app, "cluster/a"):
                 await asyncio.sleep(0.1)
         await read(client, got["next"])
-        revived = await status_of(client, "cluster/a")
-    assert revived == "online"
+        revived = await present(app, "cluster/a")
+    assert revived
 
 
 async def test_every_logger_that_quotes_a_read_masks_its_grant(
@@ -952,30 +952,6 @@ async def names_in(client: Client) -> set[str]:
     return {r["name"] for r in await read(client, "a2a://agents/_index.json")}
 
 
-async def test_a_retitled_session_is_renamed_and_keeps_its_mail(engine) -> None:
-    """A rename works as if the session had that name the whole time: mail sent to
-    the old name before it is the new name's, and the old name is gone."""
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        a = await join(
-            client, namespace="cluster", member_id="claude:s-1", title="Fix the docs"
-        )
-        await mail_to(client, "cluster/fix-the-docs", "before")
-        b = await join(
-            client, namespace="cluster", member_id="claude:s-1", title="Ship the docs"
-        )
-        got = await read(client, b["next"])
-        listed = await names_in(client)
-        free = await join(
-            client, namespace="cluster", member_id="claude:s-2", title="Fix the docs"
-        )
-    assert a["address"] == "cluster/fix-the-docs"
-    assert (b["member_key"], b["address"]) == (a["member_key"], "cluster/ship-the-docs")
-    assert got["message"]["text"] == "before"
-    assert "cluster/ship-the-docs" in listed
-    assert "cluster/fix-the-docs" not in listed
-    assert free["address"] == "cluster/fix-the-docs"  # released, no redirect
-
-
 async def test_a_suffixed_name_stays_while_its_title_does(engine) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         await join(client, namespace="cluster", member_id="claude:s-1", name="docs")
@@ -1017,8 +993,8 @@ async def test_two_renames_at_once_leave_one_name_held(engine) -> None:
             join(client, namespace="cluster", member_id="claude:s-1", title="Alpha"),
             join(client, namespace="cluster", member_id="claude:s-1", title="Beta"),
         )
-        listed = await names_in(client)
-        [held] = {"cluster/alpha", "cluster/beta"} & listed
+        names = ("cluster/alpha", "cluster/beta", "cluster/start")
+        [held] = [n for n in names if await present(served.app, n)]
         [free] = {"cluster/alpha", "cluster/beta"} - {held}
         other = await join(
             client,
@@ -1026,7 +1002,6 @@ async def test_two_renames_at_once_leave_one_name_held(engine) -> None:
             member_id="claude:s-2",
             title=free.removeprefix("cluster/").title(),
         )
-    assert "cluster/start" not in listed
     assert other["address"] == free
 
 
@@ -1072,8 +1047,8 @@ async def test_every_agents_row_carries_its_title(engine) -> None:
         await join(client, namespace="cluster", member_id="claude:s-2", name="bare")
         rows = await read(client, "a2a://agents/_index.json")
     titles = {r["name"]: r["_meta"][TITLE] for r in rows}
-    assert titles["cluster/docs"] == "Docs"
-    assert titles["cluster/bare"] == ""
+    # A member's name is an inbox, which has no title (MCP-7).
+    assert titles["cluster/docs"] == titles["cluster/bare"] == ""
     assert titles["assistant"] == "The Assistant"
     assert titles["worker"] == "worker"  # a configured title defaults to the name
     assert all(TITLE in r["_meta"] for r in rows)

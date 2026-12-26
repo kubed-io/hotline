@@ -198,7 +198,7 @@ class MailSettings(BaseModel):
     inbox_ttl: int = Item(
         604800,
         gt=0,
-        doc="Seconds an inbox is kept after its latest message, with what it holds.",
+        doc="Seconds an inbox is kept after its last read or mail, with what it holds.",
         env="MAIL_INBOX_TTL",
         arg="--mail-inbox-ttl",
     )

@@ -25,7 +25,7 @@ members:
 
 mail:
   answer_timeout: 3600   # seconds mail waits for an answer (< hub.task_ttl)
-  inbox_ttl: 604800      # seconds an inbox is kept after its latest message
+  inbox_ttl: 604800      # seconds an inbox is kept after its last read or mail
 
 # store: {engine: memory}   # or redis, with a redis: section
 

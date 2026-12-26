@@ -97,6 +97,13 @@ class MemberRecords:
         value = await self._store.get(member_key_of(tenant, key))
         return None if value is None else _ours(tenant, value)
 
+    async def inbox_of(self, tenant: str, key: str) -> str | None:
+        """The bridge from a member's key to its inbox, the address it holds now
+        (MAIL-23), or None: a member's reads find their box by it until Task 6 of
+        kubed-io/hotline#150 reads inboxes by name, which deletes this."""
+        record = await self.get(tenant, key)
+        return None if record is None else f"{record.namespace}/{record.name}"
+
     async def get_many(self, tenant: str, keys: list[str]) -> list[MemberRecord | None]:
         found = await self._store.get_many(member_key_of(tenant, k) for k in keys)
         return [None if v is None else _ours(tenant, v) for v in found]
@@ -248,7 +255,7 @@ class MemberRecords:
     ) -> str:
         """Writes the claim when none exists; returns the key that holds it after.
         Another key's is returned and nothing is written: the caller reuses it or
-        refuses. A holder with no record is a covered name's box (MAIL-6): it is never
+        refuses. A holder with no record is a covered name's box (MAIL-23): it is never
         taken over, a joiner adopts its key (``adoptable``). A registration marks
         its claim ``by`` its token hash, so a rename's release can tell it apart."""
         return await self._claim(
@@ -257,7 +264,7 @@ class MemberRecords:
 
     async def adoptable(self, tenant: str, namespace: str, name: str) -> str | None:
         """The key a name claim holds while no member record carries it: a covered
-        name's box, which a join adopts (MAIL-6). None otherwise."""
+        name's box, which a join adopts (MAIL-23). None otherwise."""
         key = await self.key_of(tenant, namespace, name)
         if key is None or await self._store.get(member_key_of(tenant, key)) is not None:
             return None

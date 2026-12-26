@@ -1,9 +1,10 @@
-"""A member's whole mail path end to end (MBR-5, MAIL-3), in a named tenant: the real
+"""A member's whole mail path end to end (MBR-5, MAIL-23), in a named tenant: the real
 composition, its lifespan and Docket worker. Every step goes through a door a real
 client uses: the session joins, reads and answers over MCP as the ``hotline`` plugin
 does (``join`` with its ``member_id``, the one-use read address, ``send_message``), its
-presence lapses and it joins again, and the sender reads its task over MCP. Nothing reads the store, and no backend is
-reached: mail runs no turn. Takes ``engine``."""
+presence lapses and it joins again, and the sender reads its task over MCP. Only the
+wait for the lapse asks ``Members``, and no backend is reached: mail runs no turn.
+Takes ``engine``."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 from fastmcp import Client
 
+from kubed.hotline.hub import Members
 from kubed.hotline.main import create_app
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
@@ -43,14 +45,10 @@ async def read(client: Client, uri: str) -> dict[str, Any]:
     return json.loads(first.text)
 
 
-async def status(served: Served, address: str) -> str | None:
-    """The status ``GET /agents`` lists for ``address`` in the tenant, or None."""
-    reply = await served.http.get("/agents", headers=IN_WORK)
-    assert reply.status_code == 200, reply.text
-    listed = {
-        f"{a['namespace']}/{a['name']}": a["status"] for a in reply.json()["agents"]
-    }
-    return listed.get(address)
+async def present(served: Served, namespace: str, name: str) -> bool:
+    """Whether the member at the address has a live presence in the tenant."""
+    found = await (await served.app.resolve(Members)).find("work", namespace, name)
+    return found is not None and found.online
 
 
 async def test_a_member_joins_lapses_takes_its_mail_and_answers(engine) -> None:
@@ -87,7 +85,7 @@ async def test_a_member_joins_lapses_takes_its_mail_and_answers(engine) -> None:
 
             # 3. The idle session's presence lapses.
             async def offline() -> bool:
-                return await status(served, "cluster/docs") == "offline"
+                return not await present(served, "cluster", "docs")
 
             await until(offline, timeout=LATE)
 
@@ -96,7 +94,6 @@ async def test_a_member_joins_lapses_takes_its_mail_and_answers(engine) -> None:
             back = await call(
                 session, "join", namespace="cluster", member_id=SESSION, name="docs"
             )
-            present = await status(served, "cluster/docs")
             taken = await read(session, back["next"])
             working = await read(sender, f"a2a://tasks/{task_id}")
             drained = await read(session, taken["next"])
@@ -113,8 +110,7 @@ async def test_a_member_joins_lapses_takes_its_mail_and_answers(engine) -> None:
             done = await read(sender, f"a2a://tasks/{task_id}")
     assert joined["address"] == "cluster/docs"
     assert (sent["state"], waiting["state"]) == ("submitted", "submitted")
-    assert back["member_key"] == key
-    assert present == "online"
+    assert (back["member_key"], back["presence"]) == (key, "online")
     assert taken["message"] | {"id": "i", "context_id": "c"} == {
         "id": "i",
         "from": "dev/alice",

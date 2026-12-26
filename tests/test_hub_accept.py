@@ -36,8 +36,9 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
-from kubed.hotline.hub import Accepted
+from kubed.hotline.hub import Accepted, Inboxes
 from kubed.hotline.hub.hub import message_id_for, turn_of
+from kubed.hotline.hub.records import box_name
 from tests.conftest import UNKEYABLE
 
 pytestmark = pytest.mark.unit
@@ -825,3 +826,60 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     assert got is not None
     assert got.state == TaskState.INPUT_REQUIRED
     assert len(got.messages) == 1, "the answer was not appended"
+
+
+# Mail to an inbox (MAIL-23, MAIL-27).
+
+
+@pytest.fixture
+def sent(monkeypatch) -> list[tuple[str, Any, Any]]:
+    """Each ``Inbox.send``'s box and lifetimes; the send goes on to the real one."""
+    from kubed.mcp.queue import Inbox
+
+    seen: list[tuple[str, Any, Any]] = []
+    real = Inbox.send
+
+    async def spy(self: Inbox, box: str, message: Any, **kw: Any) -> str:
+        seen.append((box, kw.get("ttl"), kw.get("max_age")))
+        return await real(self, box, message, **kw)
+
+    monkeypatch.setattr(Inbox, "send", spy)
+    return seen
+
+
+async def mail_to_docs(app, hub) -> Accepted:
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    return await hub.accept(
+        DEFAULT_TENANT, "default/alice", SendRequest(to="docs", message="hi")
+    )
+
+
+async def test_mail_to_an_inbox_waits_in_its_box(app, hub, records, sent) -> None:
+    a = await mail_to_docs(app, hub)
+    assert (a.record.state, a.record.box) == (TaskState.SUBMITTED, "default/docs")
+    assert sent == [(box_name("default", "default/docs"), 604800, 3600)]
+    waiting = await records.inbox_mail(DEFAULT_TENANT, "default/docs")
+    assert [r.task_id for r in waiting] == [a.record.task_id]
+
+
+async def test_mail_to_an_unknown_name_is_an_unknown_agent(
+    app, hub, records, docket, sent
+) -> None:
+    with pytest.raises(UnknownAgent):
+        await hub.accept(
+            DEFAULT_TENANT, "default/alice", SendRequest(to="nobody", message="hi")
+        )
+    page = await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="nobody"))
+    assert (page.tasks, sent, docket.added) == ([], [], [])
+    assert not await (await app.resolve(Inboxes)).exists(DEFAULT_TENANT, "nobody")
+
+
+async def test_an_ended_mail_task_leaves_its_inbox_list(app, hub, records) -> None:
+    a = await mail_to_docs(app, hub)
+    done = await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="alice", message="pong", task_id=a.record.task_id),
+    )
+    assert done.record.state == TaskState.COMPLETED
+    assert await records.inbox_mail(DEFAULT_TENANT, "default/docs") == []

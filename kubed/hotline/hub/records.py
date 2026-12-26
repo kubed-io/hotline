@@ -105,14 +105,14 @@ def open_key(tenant: str, caller: str, agent: str) -> str:
     return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
 
 
-def series_key(tenant: str, member_key: str) -> str:
-    """The key of the notification series of ``member_key``'s box (STA-1)."""
-    return tenant_key(tenant, f"notify:{member_key}")
+def series_key(tenant: str, inbox: str) -> str:
+    """The key of the notification series of ``inbox``, an address (STA-1)."""
+    return tenant_key(tenant, f"notify:{canonical(inbox)}")
 
 
-def repeat_key(tenant: str, member_key: str, notification_id: str, n: int) -> str:
+def repeat_key(tenant: str, inbox: str, notification_id: str, n: int) -> str:
     """The Docket key of the series ``notification_id``'s repeat ``n`` (STA-1)."""
-    return tenant_key(tenant, f"notify:{member_key}:{notification_id}:{n}")
+    return tenant_key(tenant, f"notify:{canonical(inbox)}:{notification_id}:{n}")
 
 
 def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
@@ -306,6 +306,14 @@ class TaskRecords:
                     stored.task_id,
                     type(exc).__name__,
                 )
+            try:
+                await self._join_inbox(stored)
+            except Exception as exc:  # noqa: BLE001 - the task is stored; its list is a hint
+                log.warning(
+                    "task %s: it wasn't put on its inbox's list (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
         # A redelivered create joins only when its first join failed (STA-17).
         if stored.queue and stored.state == TaskState.SUBMITTED and stored.turn == 0:
             try:
@@ -353,6 +361,54 @@ class TaskRecords:
             write,
             ttl=self._mail.answer_timeout + OPEN_MARGIN,
         )
+
+    async def _join_inbox(self, record: TaskRecord) -> None:
+        """Appends ``record`` to its inbox's open mail list, once (STA-1); the oldest
+        ids are dropped past ``INBOX_MAIL_MAX``."""
+
+        def write(ids: Any) -> list[str]:
+            kept = [i for i in ids or [] if i != record.task_id]
+            return [*kept, record.task_id][-INBOX_MAIL_MAX:]
+
+        assert record.box is not None  # only mail joins
+        await self._store.update(
+            inbox_mail_key(record.tenant, record.box),
+            write,
+            create=True,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def _leave_inbox(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its inbox's open mail list; an emptied list is
+        deleted."""
+
+        def write(ids: Any) -> Any:
+            kept = [i for i in ids or [] if i != record.task_id]
+            if len(kept) == len(ids or []):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        assert record.box is not None  # only mail leaves
+        await self._store.update(
+            inbox_mail_key(record.tenant, record.box),
+            write,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def inbox_mail(self, tenant: str, inbox: str) -> list[TaskRecord]:
+        """The mail tasks of ``inbox``, an address, that are still submitted or
+        working, oldest first."""
+        inbox = canonical(inbox)
+        ids = await self._store.get(inbox_mail_key(tenant, inbox)) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box == inbox
+            and r.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        ]
 
     async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
         """The queue at ``key`` as stored, and the ids in it whose task has ended or
@@ -499,8 +555,7 @@ class TaskRecords:
             if old is None or not kept:
                 series = NotificationSeries(
                     tenant=tenant,
-                    member_key=key,
-                    address=canonical(record.agent),
+                    address=key,
                     notification_id=new_id("ntf"),
                     repeat=0,
                     waiting=[record.task_id],
@@ -537,7 +592,7 @@ class TaskRecords:
         )
 
     async def series(self, tenant: str, key: str) -> NotificationSeries | None:
-        """The notification series of the member ``key``'s box, if any."""
+        """The notification series of the inbox ``key``, if any."""
         return _series_of(tenant, await self._store.get(series_key(tenant, key)))
 
     async def waiting(self, series: NotificationSeries) -> list[TaskRecord]:
@@ -549,14 +604,14 @@ class TaskRecords:
             r
             for r in records
             if r is not None
-            and r.box == series.member_key
+            and r.box == series.address
             and r.state == TaskState.SUBMITTED
         ]
 
     async def advance(
         self, tenant: str, key: str, notification_id: str, n: int
     ) -> NotificationSeries | None:
-        """Moves the series ``notification_id`` of the member ``key``'s box to repeat
+        """Moves the series ``notification_id`` of the inbox ``key`` to repeat
         ``n + 1``, by compare-and-set, while its ``repeat`` is at most ``n``. The
         series written, else None: there is none, it is another series, or repeat
         ``n`` went out already."""
@@ -656,6 +711,14 @@ class TaskRecords:
             except Exception as exc:  # noqa: BLE001 - readers skip an ended id
                 log.warning(
                     "task %s: it wasn't taken off its open list (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
+            try:
+                await self._leave_inbox(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an ended id
+                log.warning(
+                    "task %s: it wasn't taken off its inbox's list (%s)",
                     new.task_id,
                     type(exc).__name__,
                 )

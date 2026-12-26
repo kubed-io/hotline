@@ -16,11 +16,10 @@ from typing import NamedTuple
 from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
-from ..config import A2ASettings, canonical, display
+from ..config import A2ASettings, canonical
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
-    AgentOffline,
     InvalidRequest,
     Selection,
     SendRequest,
@@ -28,7 +27,7 @@ from ..domain import (
     TaskRecord,
     WatchStopped,
 )
-from ..hub import Hub, Mail
+from ..hub import Hub
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
@@ -212,45 +211,30 @@ UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 class A2A:
     """Every method takes the agent the URL named and the request's caller."""
 
-    def __init__(self, hub: Hub, settings: A2ASettings, mail: Mail) -> None:
+    def __init__(self, hub: Hub, settings: A2ASettings) -> None:
         self._hub = hub
-        self._mail = mail
         self.settings = settings
 
     async def card(
         self, tenant: str, agent: str, *, base_url: str, scope: Selection = EVERY
     ) -> wire.AgentCard:
         """The card of the agent at the address ``agent`` in ``tenant``, its interface
-        under ``base_url``; outside ``default`` it declares the tenant (A2A-5).
+        under ``base_url``; outside ``default`` it declares the tenant (A2A-5). An
+        inbox's is served whether or not it is live (A2A-18).
 
         Raises:
             UnknownAgent: no such agent, or none in ``scope``.
             AgentOffline: the agent is disabled.
         """
         card = await self._hub.directory.require(tenant, agent, scope=scope)
-        if card.status == "offline":
-            # ``require`` lets an offline member through, to take mail (MAIL-3); its
-            # card stays a 404 here (A2A-5).
-            raise AgentOffline(
-                f"Agent '{display(card.namespace, card.name)}' is currently offline."
-            )
-        waiting = (
-            await self._mail.waiting(tenant, card.namespace, card.name)
-            if card.kind == "member"
-            else None
-        )
         return card_of(
-            card,
-            base_url=base_url,
-            version=package_version(),
-            tenant=tenant,
-            waiting=waiting,
+            card, base_url=base_url, version=package_version(), tenant=tenant
         )
 
     async def default_agent(self, tenant: str) -> str | None:
         """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of
         the sole configured agent of ``tenant`` whatever its status, or None (A2A-6)."""
-        cards = await self._hub.directory.cards(tenant, status="all", members=False)
+        cards = await self._hub.directory.cards(tenant, status="all", inboxes=False)
         if self.settings.default_agent is not None:
             chosen = canonical(self.settings.default_agent)
             held = {canonical(f"{c.namespace}/{c.name}") for c in cards}
@@ -264,7 +248,8 @@ class A2A:
     ) -> wire.SendMessageResponse:
         """The task, once it is terminal or waiting on an input, or as it is after
         ``hub.max_wait``; with ``configuration.returnImmediately``, as the hub read it
-        once the turn was queued, which may already be settled (A2A-9).
+        once the turn was queued, which may already be settled (A2A-9). Mail to an
+        inbox that isn't live is returned at once, ``submitted`` (A2A-18).
 
         A failure once the hub accepted the send names the task to poll with
         GetTask, never "try again", which would start a second one.
@@ -285,7 +270,12 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.tenant, caller.agent, request, wait=wait, accepted=accepted
+                caller.tenant,
+                caller.agent,
+                request,
+                wait=wait,
+                accepted=accepted,
+                early=True,
             )
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)

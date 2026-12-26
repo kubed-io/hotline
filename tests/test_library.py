@@ -17,10 +17,10 @@ from kubed.mcp.protocol import INTERNAL_ERROR, INVALID_PARAMS, MCPError
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, Registration
-from kubed.hotline.hub import Directory, Members
+from kubed.hotline.hub import Directory, Inboxes, Members
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import docketed
+from tests.fakes import CALLER, docketed
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -98,16 +98,12 @@ async def test_the_folder_lists_every_agent_with_its_status(app) -> None:
 
 
 async def test_a_rows_name_is_the_address_to_send_to() -> None:
-    """A row outside ``default`` is named ``namespace/name``, as ``to`` takes it; a
-    member's kind is in its ``_meta``, and a description's whitespace is made
+    """A row outside ``default`` is named ``namespace/name``, as ``to`` takes it; an
+    inbox's kind is in its ``_meta``, and a description's whitespace is made
     single spaces."""
     wordy = {**OPS_A, "description": "Line one.\n\n  Line two."}
     app = app_of([*AGENTS, wordy])
-    members = await app.resolve(Members)
-    await members.register(
-        DEFAULT_TENANT,
-        Registration(namespace="repo", name="peer"),
-    )
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "repo/peer")
     async with Client(app.server) as client:
         listed = json.loads(await read_text(client, INDEX_JSON))
     rows = {row["uri"]: row for row in listed}
@@ -119,11 +115,11 @@ async def test_a_rows_name_is_the_address_to_send_to() -> None:
     peer = rows["a2a://agents/repo/peer"]
     assert (peer["name"], peer["description"]) == (
         "repo/peer",
-        "peer (online). A live session.",
+        "peer (offline). An inbox; mail to it waits until it is read.",
     )
     assert peer["_meta"] == {
-        "io.kubed.hotline/status": "online",
-        "io.kubed.hotline/kind": "member",
+        "io.kubed.hotline/status": "offline",
+        "io.kubed.hotline/kind": "inbox",
         "io.kubed.hotline/title": "",
     }
 
@@ -238,13 +234,13 @@ async def test_a_card_read_refuses_a_bad_header_with_its_text() -> None:
 
 async def test_a_directory_read_and_completion_keep_the_tenant_and_selection() -> None:
     app = app_of()
-    members = await app.resolve(Members)
-    await members.register(DEFAULT_TENANT, Registration(namespace="repo", name="peer"))
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "repo/peer")
     read = {"uri": "a2a://agents"}
 
     async with over_http(app, {}) as client:
         mine = await ext_request(client, "resources/directory/read", **read)
-        assert await names(client) == ["assistant", "reviewer"]
+        # The caller's own name is an inbox too (MAIL-23).
+        assert await names(client) == ["assistant", "reviewer", CALLER]
         assert await names(client, "repo") == ["peer"]
     assert "a2a://agents/repo/peer" in {row["uri"] for row in mine["resources"]}
 

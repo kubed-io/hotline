@@ -65,9 +65,10 @@ MEMBERS = {
     WORK: ["peer", "asker", "workonly"],
     PERSONAL: ["peer", "asker", "homeonly"],
 }
+# The caller ``alice`` has an inbox in each tenant it reads (MAIL-23).
 NAMES = {
-    WORK: {"assistant", "wk", "peer", "asker", "workonly"},
-    PERSONAL: {"assistant", "peer", "asker", "homeonly"},
+    WORK: {"assistant", "wk", "peer", "asker", "workonly", "alice"},
+    PERSONAL: {"assistant", "peer", "asker", "homeonly", "alice"},
 }
 ONLY = {WORK: "workonly", PERSONAL: "homeonly"}
 
@@ -268,7 +269,7 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     inbox = await app.resolve(Inbox)
     for name in MEMBERS[theirs]:
         member = world[theirs][name]
-        assert await inbox.size(box_name(theirs, member.member_key)) == 0
+        assert await inbox.size(box_name(theirs, member.address)) == 0
     for caller in ("default/alice", "repo/workonly", "repo/homeonly"):
         assert await tasks_of(records, theirs, caller) == []
     assert await records.get(theirs, task_id) is None
@@ -282,7 +283,7 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     assert not any(f"t:{theirs}:task:" in k for k in await keys_of(store))
     # The sender's peer holds the one message.
     peer = world[sender]["peer"]
-    assert await inbox.size(box_name(sender, peer.member_key)) == 1
+    assert await inbox.size(box_name(sender, peer.address)) == 1
 
 
 # A member's key and token in another tenant (TNT-7).
@@ -292,7 +293,7 @@ async def test_a_take_is_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     inbox = await app.resolve(Inbox)
     peer = world[WORK]["peer"]
-    box = box_name(WORK, peer.member_key)
+    box = box_name(WORK, peer.address)
     # The work member's key and token in personal: no such member; the mail stays.
     async with mcp_in(
         app,
@@ -313,7 +314,7 @@ async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
-    assert await inbox.size(box_name(PERSONAL, there.member_key)) == 0
+    assert await inbox.size(box_name(PERSONAL, there.address)) == 0
 
 
 # Get, list, cancel and subscribe (MCP-29, A2A-3, A2A-4).
@@ -396,7 +397,7 @@ async def test_a_context_id_is_not_portable_across_tenants(
     assert page.tasks == []
 
 
-# Open lists and answers (MAIL-3, MAIL-4, MAIL-33).
+# Open lists and answers (MAIL-23, MAIL-33).
 
 
 async def open_ids(records, tenant: str, caller: str = "repo/asker") -> list[str]:
@@ -539,7 +540,7 @@ async def test_a_queued_turn_and_an_expire_timer_run_in_their_tenant(
         assert await records.get(held, mine.task_id) is None
 
 
-# A task off the open list is answered in no tenant (MAIL-4).
+# A task off the open list is answered in no tenant (MAIL-23).
 
 
 async def test_a_task_no_longer_open_is_answered_in_no_tenant(

@@ -17,9 +17,9 @@ from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
 from kubed.hotline.domain.selection import SHAPE
-from kubed.hotline.hub import Hub, Members
+from kubed.hotline.hub import Hub, Inboxes, Members
 from kubed.hotline.hub.records import box_name
-from tests.fakes import agent_tools
+from tests.fakes import CALLER, agent_tools
 from tests.test_agent_tools import over_http
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER
 
@@ -49,7 +49,7 @@ def creds(joined: Any, **more: str) -> dict[str, str]:
 async def mail_of(app, joined: Any) -> list[dict[str, Any]]:
     inbox = await app.resolve(Inbox)
     taken = await inbox.take(
-        box_name(DEFAULT_TENANT, joined.member_key), reader="the-test", count=10
+        box_name(DEFAULT_TENANT, joined.address), reader="the-test", count=10
     )
     return [message for _, message in taken]
 
@@ -73,15 +73,16 @@ async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     assert names == ["cluster-16", "p", "cluster-15", "cancel_task"]
 
 
-async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None:
+async def test_the_agents_mode_lists_inboxes_only_under_a_selection(app) -> None:
     await join(app, "cluster", "cluster-15")
     async with over_http(app, {MODE: "agents"}, mode="legacy") as client:
         none = [tool.name for tool in agent_tools(await client.list_tools())]
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
         every = [tool.name for tool in agent_tools(await client.list_tools())]
-    # R1: no selection keeps the configured agents; any item, even */*, reaches members.
+    # R1: no selection keeps the configured agents; any item, even */*, reaches
+    # inboxes, the caller's own too.
     assert none == ["assistant", "reviewer", "cancel_task"]
-    assert every == ["assistant", "reviewer", "cluster-15", "cancel_task"]
+    assert every == ["assistant", "reviewer", CALLER, "cluster-15", "cancel_task"]
 
 
 async def test_a2a_agents_is_the_selection(app) -> None:
@@ -110,7 +111,8 @@ async def test_a_member_tool_sends_mail(app) -> None:
 
 async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
     await join(app, "ops", "x")
-    await join(app, "cluster", "cluster-15")
+    # Live, so the refusals list it.
+    await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "cluster/cluster-15")
     async with over_http(app, {AGENTS: "*/cluster-*"}, mode="legacy") as client:
         texts = [
             (

@@ -310,7 +310,7 @@ def test_no_module_lists_keys() -> None:
 
 
 async def test_a_name_claim_is_not_taken_from_a_record_less_holder(members) -> None:
-    # A record-less name claim is an open box: its key is adopted (MAIL-6), never
+    # A record-less name claim is an open box: its key is adopted (MAIL-23), never
     # replaced. A member id claim still is, as before.
     dead, new = new_id("mbr"), new_id("mbr")
     assert (

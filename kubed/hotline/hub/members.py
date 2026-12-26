@@ -44,6 +44,7 @@ from ..domain import (
 )
 from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
 from ..notifiers import NotifierRegistry
+from .inboxes import Inboxes
 from .member_records import MemberRecords
 from .notifications import Notifications
 
@@ -105,12 +106,14 @@ class Members:
         backends: BackendRegistry,
         notifications: Notifications,
         notifiers: NotifierRegistry,
+        inboxes: Inboxes,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
         self._notifications = notifications
         self._notifiers = notifiers
+        self._inboxes = inboxes
 
     # -- register and join --------------------------------------------------
 
@@ -205,6 +208,8 @@ class Members:
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
         await self._notifications.present(record.tenant, record.member_key, ttl)
+        # A member's name has an inbox (MAIL-23): Task 8 removes this with members.
+        await self._inboxes.touch(record.tenant, f"{record.namespace}/{record.name}")
 
     async def _update_if(
         self,
@@ -242,7 +247,7 @@ class Members:
             raise NameTaken("that name belongs to a configured agent")
 
         def replace(old: MemberRecord) -> MemberRecord:
-            # The holder's key stays (mail waiting for it stays reachable, MAIL-6);
+            # The holder's key stays (mail waiting for it stays reachable, MAIL-23);
             # its binding is the replaced session's.
             return old.model_copy(
                 update={
@@ -279,7 +284,7 @@ class Members:
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
         # A claim with no record is a covered name's box: its key is adopted, so the
-        # mail waiting in it stays reachable (MAIL-6).
+        # mail waiting in it stays reachable (MAIL-23).
         adopting = holder_key is not None
         key = holder_key if holder_key is not None else new_id("mbr")
         now = utc_now()
@@ -364,7 +369,7 @@ class Members:
         first_name = None
         if old is None:
             # A covered name's box has a key already: the registration takes it
-            # (MAIL-6).
+            # (MAIL-23).
             # Only the first name tried can: later derived names hang off the key.
             first_name = reg.alias or slug_of(reg.title)
             if first_name and not self._reserved(tenant, namespace, first_name):
@@ -845,7 +850,7 @@ class Members:
 
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The member key whose box takes mail for ``namespace/name``, or None when
-        the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
+        the name has none (MAIL-15, MAIL-23). A member's record gives its key,
         online or not. A name a notifier covers (MAIL-41) that no configured
         agent or membership tool holds and no member has gets a key with no record,
         living ``record_ttl`` and renewed by each call; a later join adopts it."""

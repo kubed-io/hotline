@@ -35,7 +35,7 @@ from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
-from tests.fakes import Scripted, completed, docketed, naming
+from tests.fakes import CALLER, Scripted, completed, docketed, naming
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
@@ -202,7 +202,7 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
         with pytest.raises(ToolError) as unknown:
             await client.call_tool("send_message", {"to": "nobody", "message": "hi"})
     rows = json.loads(result.content[0].text)
-    assert [row["name"] for row in rows] == ["assistant", "reviewer"]
+    assert [row["name"] for row in rows] == ["assistant", "reviewer", CALLER]
     assert str(missing.value) == "Task 'tsk_1' not found."
     assert str(unknown.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
@@ -721,7 +721,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
     await member_in(mcp, "personal", "p")
     inbox = await mcp.resolve(Inbox)
     await inbox.send(
-        box_name("work", work.member_key), {"task_id": "tsk_gone", "text": "hi"}
+        box_name("work", work.address), {"task_id": "tsk_gone", "text": "hi"}
     )
 
     async def agents(headers: dict[str, str]) -> list[str]:
@@ -745,7 +745,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
         empty = json.loads((await client.read_resource(NEXT))[0].text)
     assert got["message"]["text"] == "hi"
     assert empty["message"] is None
-    assert await inbox.size(box_name("work", work.member_key)) == 0
+    assert await inbox.size(box_name("work", work.address)) == 0
 
 
 async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:

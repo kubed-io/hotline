@@ -607,7 +607,7 @@ async def test_an_entry_that_is_no_message_is_the_plain_miss(
     id; ``_next`` misses it once, and its next read moves on."""
     member = await joined_member(mcp)
     inbox = await mcp.resolve(Inbox)
-    box = box_name(DEFAULT_TENANT, member.member_key)
+    box = box_name(DEFAULT_TENANT, member.address)
     odd = await inbox.send(box, {"from": "ops/odd", "text": "odd words"})
     async with mailed(mcp, "hi"):
         uri = f"a2a://inbox/{odd}"
@@ -639,7 +639,7 @@ async def test_an_entry_that_is_no_message_is_not_a_row(
     row (and no completion), logged once naming only its id, as its read misses."""
     member = await joined_member(mcp)
     inbox = await mcp.resolve(Inbox)
-    box = box_name(DEFAULT_TENANT, member.member_key)
+    box = box_name(DEFAULT_TENANT, member.address)
     odd = await inbox.send(box, {"from": 5, "task_id": None, "text": "odd words"})
     async with mailed(mcp, "hi") as [task_id]:
         [_, message_id] = await ids_of(mcp, member)
