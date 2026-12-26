@@ -466,3 +466,44 @@ async def test_a_check_and_an_event_together_apply_once(
             None,
             {"id": job, "status": "completed"},
         ]
+
+
+async def test_a_body_over_a_mebibyte_is_413_and_nothing_is_noted(engine) -> None:
+    """HTTP-7: a body over 1 MiB, told by a true ``Content-Length``, is refused before
+    its signature is checked and before its delivery is noted."""
+    app, mock = create_app(signed_config(engine)), OpenAIMock()
+    body = b"x" * (1024 * 1024 + 1)
+    async with serving(app, mock) as served:
+        reply = await served.http.post(
+            "/backends/openai/events",
+            content=body,
+            headers=signed(body, webhook_id="msg_big"),
+        )
+        store = await app.resolve(Store)
+        noted = await store.get(
+            "b:openai:evt:" + hashlib.sha256(b"msg_big").hexdigest()
+        )
+    assert reply.status_code == 413
+    assert reply.json()["error"] == "too_large"
+    assert "msg_big" not in reply.text
+    assert noted is None
+
+
+async def test_a_chunked_body_over_a_mebibyte_is_413(engine) -> None:
+    """HTTP-7: a body sent in pieces with no ``Content-Length`` is read only up to
+    1 MiB, then refused."""
+    app, mock = create_app(signed_config(engine)), OpenAIMock()
+    piece = b"x" * 65536
+
+    async def pieces():
+        for _ in range(17):  # 17 x 64 KiB: one piece past 1 MiB
+            yield piece
+
+    async with serving(app, mock) as served:
+        reply = await served.http.post(
+            "/backends/openai/events",
+            content=pieces(),
+            headers=signed(b""),
+        )
+    assert reply.status_code == 413
+    assert reply.json()["error"] == "too_large"

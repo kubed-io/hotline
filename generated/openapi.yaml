@@ -455,7 +455,9 @@ paths:
 
         `events_secret`. An event of an unknown type, a body that is not a JSON
 
-        object, and a repeat of a delivery are read and do nothing.'
+        object, and a repeat of a delivery are read and do nothing. A body over
+
+        1 MiB is refused unread.'
       tags:
       - backends
       parameters:
@@ -503,6 +505,11 @@ paths:
               schema: *id001
         '404':
           description: No backend of that name takes events.
+          content:
+            application/json:
+              schema: *id001
+        '413':
+          description: The body is over 1 MiB.
           content:
             application/json:
               schema: *id001

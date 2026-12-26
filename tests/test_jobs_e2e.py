@@ -113,9 +113,10 @@ async def test_a_slow_agent_with_its_own_timeout_outlasts_its_neighbour(
 async def test_a2a_send_to_a_background_agent_completes_by_an_event(
     engine, slow_checks
 ) -> None:
-    """A2A's door end to end (BCK-35): the send answers ``working``, OpenAI's id-only
-    signed event arms a check at once, and ``GetTask`` reads ``completed``. The first
-    scheduled check is a minute out, so only the event can have brought it."""
+    """A2A's door end to end (BCK-35): ``GetTask`` reads ``working`` while the job
+    waits, OpenAI's id-only signed event arms a check at once, and ``GetTask`` then
+    reads ``completed``. The first scheduled check is a minute out, so only the event
+    can have brought it."""
     from a2a.types import GetTaskRequest
     from a2a.types import TaskState as A2AState
 
@@ -132,6 +133,7 @@ async def test_a2a_send_to_a_background_agent_completes_by_an_event(
                 return (await stored(app, task.id, "default/a2a")).job == "resp_1"
 
             await until(pending, timeout=ENDS)
+            waiting = await client.get_task(GetTaskRequest(id=task.id))
             mock.finish("resp_1")
             body = event()
             reply = await served.http.post(
@@ -145,7 +147,7 @@ async def test_a2a_send_to_a_background_agent_completes_by_an_event(
             await until(done, timeout=ENDS)
             read = await client.get_task(GetTaskRequest(id=task.id))
         gets = [r for r in mock.requests if r.method == "GET"]
-    assert A2AState.Name(task.status.state) == "TASK_STATE_WORKING"
+    assert A2AState.Name(waiting.status.state) == "TASK_STATE_WORKING"
     assert reply.status_code == 200
     assert A2AState.Name(read.status.state) == "TASK_STATE_COMPLETED"
     assert len(gets) == 1

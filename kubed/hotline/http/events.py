@@ -15,12 +15,33 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..domain import Delivery
+from ..domain import BodyTooLarge, Delivery
 from ..hub import Hub
 from .errors import refusals
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
+
+
+# HTTP-7: the most of an event's body the route reads. A body past it, whatever its
+# Content-Length says or doesn't, is refused before its signature is checked.
+MAX_BODY = 1024 * 1024
+TOO_LARGE = "an event's body may be at most 1 MiB"
+
+
+async def capped(request: Request) -> bytes:
+    """The body, read in pieces up to ``MAX_BODY``. ``BodyTooLarge`` past it: a
+    ``Content-Length`` over the limit is refused unread, and a missing or false one
+    is caught by the count."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_BODY:
+        raise BodyTooLarge(TOO_LARGE)
+    body = bytearray()
+    async for piece in request.stream():
+        body += piece
+        if len(body) > MAX_BODY:
+            raise BodyTooLarge(TOO_LARGE)
+    return bytes(body)
 
 
 WEBHOOK_ID = Param(
@@ -86,6 +107,7 @@ def register(mcp: QuickMCP) -> None:
         errors={
             401: "A webhook header is missing, or the signature is wrong or stale.",
             404: "No backend of that name takes events.",
+            413: "The body is over 1 MiB.",
             503: "Hotline's store is busy; the sender's retry is read.",
         },
         tags=["backends"],
@@ -96,14 +118,15 @@ def register(mcp: QuickMCP) -> None:
 
         Signed as Standard Webhooks sign one, under the backends entry's
         `events_secret`. An event of an unknown type, a body that is not a JSON
-        object, and a repeat of a delivery are read and do nothing.
+        object, and a repeat of a delivery are read and do nothing. A body over
+        1 MiB is refused unread.
         """
         with refusals() as out:
             delivery = Delivery(
                 webhook_id=request.headers.get(WEBHOOK_ID.name, ""),
                 timestamp=request.headers.get(WEBHOOK_TIMESTAMP.name, ""),
                 signature=request.headers.get(WEBHOOK_SIGNATURE.name, ""),
-                body=await request.body(),
+                body=await capped(request),
             )
             hub = await mcp.resolve(Hub)
             await hub.job_event(request.path_params["name"], delivery, now=time())
