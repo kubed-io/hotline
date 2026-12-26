@@ -20,20 +20,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ..domain import (
-    AckRequest,
     AgentOffline,
     ContextNotFound,
-    Heartbeat,
     HotlineError,
     InvalidRequest,
     MemberForbidden,
     MemberNotFound,
-    MemberSend,
     NameTaken,
     NoScheduler,
     RefuseRequest,
-    Registration,
-    TakeRequest,
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
@@ -96,14 +91,7 @@ def _detail(refused: Exception) -> str:
     return str(refused)
 
 
-_FIELDS = (
-    set(Registration.model_fields)
-    | set(Heartbeat.model_fields)
-    | set(TakeRequest.model_fields)
-    | set(AckRequest.model_fields)
-    | set(MemberSend.model_fields)
-    | set(RefuseRequest.model_fields)
-)
+_FIELDS = set(RefuseRequest.model_fields)
 
 
 @dataclass

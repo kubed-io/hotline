@@ -150,29 +150,11 @@ async def test_a_member_tools_name_is_refused(engine, name: str) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         with pytest.raises(ToolError) as joined:
             await join(client, namespace="cluster", member_id="claude:s-1", name=name)
-        registered = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:s-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "alias": name,
-            },
-        )
-        # A runner's join: a name and no member_id.
-        runner = await served.http.post(
-            "/members/register", json={"namespace": "cluster", "name": name}
-        )
         derived = await join(
             client, namespace="cluster", member_id="claude:s-2", title=name.title()
         )
         listed = {t.name for t in await client.list_tools()}
     assert str(joined.value) == "that name belongs to a Hotline tool"
-    for refused in (registered, runner):
-        assert (refused.status_code, refused.json()["detail"]) == (
-            409,
-            "that name belongs to a Hotline tool",
-        )
     assert derived["name"].startswith(f"{name}-")
     assert len(derived["name"]) == len(name) + 5
     assert {"join", "leave"} <= listed
@@ -203,16 +185,6 @@ async def test_a_label_holding_the_session_id_is_refused(engine, value: str) -> 
                 labels={"session": value},
             )
         rows = await read(client, "a2a://agents/_index.json")
-        # A session's registration over HTTP is the same registration.
-        http = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:s-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "labels": {"session": value},
-            },
-        )
         # Another value, the harness's included, is a label like any other.
         got = await join(
             client,
@@ -222,10 +194,6 @@ async def test_a_label_holding_the_session_id_is_refused(engine, value: str) -> 
         )
     assert str(refused.value) == "Value error, a label value is never the session id"
     assert "s-1" not in json.dumps(rows)
-    assert (http.status_code, http.json()["detail"]) == (
-        400,
-        "Value error, a label value is never the session id",
-    )
     assert got["presence"] == "online"
 
 
@@ -359,7 +327,7 @@ async def test_a_join_after_leave_revives_the_same_member(engine) -> None:
 
 async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
     """A SessionEnd never leaves a runner-joined member: the runner's job owns it
-    (MBR-16, MBR-25). ``leave`` refuses it as ``join`` does, and it stays online."""
+    (MBR-25). ``leave`` refuses it as ``join`` does, and it stays online."""
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
         await member_setup.runner_joined(served.app, "cluster", "job", "claude:r-1")
         with pytest.raises(ToolError) as refused:
@@ -462,7 +430,7 @@ async def test_an_unknown_or_left_member_id_is_refused(
 
 async def test_a_runner_joined_member_is_never_proven_by_member_id(engine) -> None:
     """Its ``member_id`` is no credential: only the runner's token proves it, as a
-    ``join`` by that ``member_id`` is refused (MBR-1, MBR-16)."""
+    ``join`` by that ``member_id`` is refused (MBR-1, MBR-26)."""
     app = build(engine)
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         await member_setup.runner_joined(served.app, "cluster", "job", "claude:r-1")
@@ -1071,35 +1039,6 @@ async def test_no_title_or_an_alias_keeps_the_name_it_gives(engine) -> None:
     assert aliased["address"] == "cluster/x"
 
 
-async def test_a_heartbeats_title_renames_a_registered_session(engine) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        reg = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:s-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "title": "Old work",
-            },
-        )
-        got = reg.json()
-        await mail_to(client, "cluster/old-work", "before")
-        beat = await served.http.post(
-            f"/members/{got['member_key']}/heartbeat",
-            json={"title": "New work"},
-            headers={"Hotline-Member-Token": got["member_token"]},
-        )
-        listed = await names_in(client)
-        taken = await served.http.post(
-            f"/members/{got['member_key']}/inbox/take",
-            json={},
-            headers={"Hotline-Member-Token": got["member_token"]},
-        )
-    assert beat.status_code == 204
-    assert "cluster/new-work" in listed and "cluster/old-work" not in listed
-    assert [m["text"] for m in taken.json()["messages"]] == ["before"]
-
-
 async def test_two_renames_at_once_leave_one_name_held(engine) -> None:
     """Two joins of one session at once, with different titles: the name its record
     ends with is held, and the other is free again."""
@@ -1154,46 +1093,6 @@ async def test_a_rename_to_a_reserved_name_takes_the_suffix(
     slug = title.lower()
     assert got["name"].startswith(f"{slug}-")
     assert len(got["name"]) == len(slug) + 5
-
-
-async def test_a_heartbeats_title_never_renames_an_alias(engine) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        reg = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:s-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "alias": "mine",
-                "title": "Old work",
-            },
-        )
-        got = reg.json()
-        beat = await served.http.post(
-            f"/members/{got['member_key']}/heartbeat",
-            json={"title": "New work"},
-            headers={"Hotline-Member-Token": got["member_token"]},
-        )
-        listed = await names_in(client)
-    assert beat.status_code == 204
-    assert "cluster/mine" in listed and "cluster/new-work" not in listed
-
-
-async def test_a_runner_joined_member_keeps_its_name_whatever_its_title(
-    engine,
-) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        got = await member_setup.runner_joined(
-            served.app, "cluster", "job", "claude:s-1"
-        )
-        beat = await served.http.post(
-            f"/members/{got['member_key']}/heartbeat",
-            json={"title": "Another title"},
-            headers={"Hotline-Member-Token": got["member_token"]},
-        )
-        listed = await names_in(client)
-    assert beat.status_code == 204
-    assert "cluster/job" in listed and "cluster/another-title" not in listed
 
 
 async def test_every_agents_row_carries_its_title(engine) -> None:

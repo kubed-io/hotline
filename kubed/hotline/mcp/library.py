@@ -109,9 +109,9 @@ MESSAGE_DESCRIPTION = (
 NEXT_DESCRIPTION = (
     "Takes your next message: each read acknowledges the one it gave you before, then "
     "answers {message, uri, remaining, inbox}. Read it until its message is null, "
-    "which acknowledges the last one. remaining counts mail taken elsewhere too, such "
-    "as by a hook, so it can stay above 0 with no message. Never listed; it answers "
-    "at once and takes no ?wait=."
+    "which acknowledges the last one. remaining also counts mail another reader took "
+    "and has not acknowledged, so it can stay above 0 with no message. Never "
+    "listed; it answers at once and takes no ?wait=."
 )
 # The inbox's folder by the address that reads: ``a2a://inbox`` itself is a miss.
 INBOX = "a2a://inbox"

@@ -1,6 +1,6 @@
 """Accept lists on every door, end to end (A2A-7, MBR-5, MCP-30): the real composition,
 its lifespan and Docket worker. A caller an agent's ``accepts`` refuse reads exactly
-what it reads for an agent that isn't there, on the MCP tools, the members route and
+what it reads for an agent that isn't there, on the MCP tools and
 A2A; an answer always lands; and only a member bound by its key and token lends its
 labels. The module takes ``engine``, so it runs on the memory engine and, with a Redis
 at hand, on Redis too."""
@@ -20,9 +20,7 @@ from tests.served import ENDS, Served, config, serving
 
 pytestmark = pytest.mark.unit
 
-TOKEN = "Hotline-Member-Token"
 CLUSTER = "*/cluster-*"
-GHOST_TEXT = {"error": "unknown_agent", "detail": "no such agent"}
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
 PARTY = {"team": "party"}
@@ -127,25 +125,6 @@ async def test_the_agents_mode_tool_reads_as_a_ghost(engine) -> None:
     assert refused.replace("'ops/x'", "'ghost'") == ghost
 
 
-async def test_the_members_route_reads_as_a_ghost(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            sender = await join(served, "ops/y")
-            replies = []
-            for to in ("ops/x", "ops/ghost"):
-                replies.append(
-                    await served.http.post(
-                        f"/members/{sender['member_key']}/send",
-                        json={"to": to, "text": "hi"},
-                        headers={TOKEN: sender["member_token"]},
-                    )
-                )
-    assert [r.status_code for r in replies] == [404, 404]
-    assert [r.json() for r in replies] == [GHOST_TEXT, GHOST_TEXT]
-
-
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 async def test_a2a_send_reads_as_a_ghost(engine, method: str) -> None:
     app = build(engine)
@@ -184,7 +163,7 @@ async def test_a2a_default_endpoint_refusal_is_no_default(engine) -> None:
     assert accepted.json()["result"]["task"]["id"]
 
 
-@pytest.mark.parametrize("door", ["mcp", "a2a", "members"])
+@pytest.mark.parametrize("door", ["mcp", "a2a"])
 async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
@@ -202,21 +181,13 @@ async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
                     ).structured_content
                 state = done["state"]
                 landed = done["task_id"]
-            elif door == "a2a":
+            else:
                 reply = await a2a(
                     served, "/agents/ops/x/a2a", "SendMessage", "ops/y", text="answer"
                 )
                 assert reply.status_code == 200, reply.text
                 task = reply.json()["result"]["task"]
                 state, landed = task["status"]["state"], task["id"]
-            else:
-                reply = await served.http.post(
-                    f"/members/{answerer['member_key']}/send",
-                    json={"to": "ops/x", "text": "answer"},
-                    headers={TOKEN: answerer["member_token"]},
-                )
-                assert reply.status_code == 200, reply.text
-                state, landed = reply.json()["state"], reply.json()["task_id"]
     assert landed == task_id
     assert state in ("completed", "TASK_STATE_COMPLETED")
 
@@ -243,18 +214,13 @@ async def test_an_accepted_caller_still_sends_through_every_door(engine) -> None
 
 
 async def test_only_a_bound_member_lends_its_labels(engine) -> None:
-    """R2 end to end: the labels of ``ops/p`` count over its key and token, on the
-    members route and MCP, and not for a bare ``Hotline-Agent`` address."""
+    """R2 end to end: the labels of ``ops/p`` count over its key and token on MCP,
+    and not for a bare ``Hotline-Agent`` address."""
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             await join(served, "ops/x", accepts="label:team=party")
             party = await join(served, "ops/p", labels=PARTY)
-            routed = await served.http.post(
-                f"/members/{party['member_key']}/send",
-                json={"to": "ops/x", "text": "hi"},
-                headers={TOKEN: party["member_token"]},
-            )
             async with served.mcp(
                 member_setup.member_headers(party), mode="legacy"
             ) as client:
@@ -265,7 +231,6 @@ async def test_only_a_bound_member_lends_its_labels(engine) -> None:
                 served, {"Hotline-Agent": "ops/p"}, "send_message", sent("ops/x")
             )
             over_a2a = await a2a(served, "/agents/ops/x/a2a", "SendMessage", "ops/p")
-    assert routed.status_code == 200, routed.text
     assert bound["state"] == "submitted"
     assert "Unknown agent 'ops/x'" in asserted
     assert (over_a2a.status_code, over_a2a.json()) == (404, NO_AGENT)

@@ -45,7 +45,6 @@ TOKEN = "Hotline-Member-Token"
 TOOLS = "Hotline-Tools"
 SELECT = "Hotline-Agents"
 CONFIGURED = {"assistant", "deployer", "worker", "streamer"}
-GHOST_TEXT = {"error": "unknown_agent", "detail": "no such agent"}
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 PARTY = "label:team=party"
 
@@ -88,17 +87,6 @@ async def send_as(
     """A send as ``member`` over MCP: the task it made or answered."""
     return await member_setup.answer(
         served, held(member), to, text, tenant=member[TENANT]
-    )
-
-
-async def route_send(
-    served: Served, member: dict[str, str], to: str, text: str
-) -> httpx2.Response:
-    """A send as ``member`` through the members route."""
-    return await served.http.post(
-        f"/members/{member[KEY]}/send",
-        json={"to": to, "text": text},
-        headers={TOKEN: member[TOKEN], TENANT: member[TENANT]},
     )
 
 
@@ -196,7 +184,6 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             peers = {t: await join(served, t, "repo/peer") for t in TENANTS}
-            askers = {t: await join(served, t, "repo/asker") for t in TENANTS}
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
@@ -204,10 +191,6 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
                         "send_message", sent("repo/peer", f"mcp {tenant}")
                     )
                 assert over_mcp.structured_content["state"] == "submitted"
-                over_http = await route_send(
-                    served, askers[tenant], "repo/peer", f"http {tenant}"
-                )
-                assert over_http.status_code == 200, over_http.text
                 over_a2a = await a2a_post(served, "repo/peer", tenant, f"a2a {tenant}")
                 assert over_a2a.status_code == 200, over_a2a.text
             mail = {t: await take(served, peers[t]) for t in TENANTS}
@@ -221,7 +204,6 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
         assert sorted((m["from"], m["text"]) for m in mail[tenant]) == [
             ("a2a", f"a2a {tenant}"),
             ("alice", f"mcp {tenant}"),
-            ("repo/asker", f"http {tenant}"),
         ]
     assert again == {WORK: [], PERSONAL: []}
 
@@ -480,12 +462,10 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
             texts = []
             for to in ("ops/x", "ops/ghost"):
                 over_mcp = await refusal(served, y[WORK], "send_message", sent(to, "x"))
-                over_http = await route_send(served, y[WORK], to, "x")
                 over_a2a = await a2a_post(served, to, WORK, "x", caller="ops/y")
                 texts.append(
                     (
                         over_mcp.replace(f"'{to}'", "'<to>'"),
-                        (over_http.status_code, over_http.json()),
                         (over_a2a.status_code, over_a2a.json()),
                     )
                 )
@@ -521,8 +501,7 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
     refused, ghost = texts
     assert refused == ghost
     assert refused[0].startswith("Unknown agent '<to>'")
-    assert refused[1] == (404, GHOST_TEXT)
-    assert refused[2] == (404, NO_AGENT)
+    assert refused[1] == (404, NO_AGENT)
     assert landed["agent"] == "ops/x"
     assert insider.status_code == 200, insider.text
     assert insider.json()["result"]["task"]["status"]["state"] == (

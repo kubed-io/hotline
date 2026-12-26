@@ -849,7 +849,7 @@ def _query(agent: str):
     return TaskQuery(agent=agent)
 
 
-# --- Taking and acknowledging (MAIL-3, MBR-4) ---
+# --- Taking and acknowledging (MAIL-3) ---
 
 STRANGER = "mbr_" + "0" * 32
 

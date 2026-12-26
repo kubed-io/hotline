@@ -1,5 +1,5 @@
 """How an end-to-end test gets a member and its mail, through the app's services
-(``Members``, ``Mail``) and MCP: no ``/members`` route. Test support, not a test module."""
+(``Members``, ``Mail``) and MCP: no member route. Test support, not a test module."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ async def join(
     accepts: str | None = None,
     labels: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """A join by name (MBR-3): ``member_key``, ``member_token`` and ``address``."""
+    """A join by name (MBR-24): ``member_key``, ``member_token`` and ``address``."""
     registration = Registration(
         namespace=namespace, name=name, accepts=accepts, labels=labels or {}
     )

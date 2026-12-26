@@ -2,7 +2,7 @@
 
 ``Hotline-Agent`` (and ``?agent=``) is a name or ``namespace/name``; a bare name is in
 ``default``. So ``alice`` and ``default/alice`` are one caller and ``ops/alice`` another.
-Each test builds its callers through a door (MCP, A2A, the member routes) and reads back
+Each test builds its callers through a door (MCP, A2A) and reads back
 through a door, never through a hub seeded with a bare name. The module takes ``engine``,
 so it runs on the memory engine and on Redis.
 """
@@ -26,7 +26,7 @@ from kubed.mcp.store import Store
 
 from kubed.hotline.caller import BAD_AGENT
 from kubed.hotline.config import canonical
-from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskQuery, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
 from kubed.hotline.hub import Hub, Members, TaskRecords
 from kubed.hotline.hub.member_records import box_name
 from tests.a2a_client import rpc
@@ -412,26 +412,3 @@ async def test_an_encoded_slash_is_a_slash_only_in_the_query(app) -> None:
         with pytest.raises(MCPError) as refused:
             await read_in(client, task_id)
     assert refused.value.error.message == BAD_AGENT
-
-
-@pytest.mark.parametrize("value", BAD)
-async def test_a_bad_address_never_reaches_the_member_routes(app, value) -> None:
-    """The member routes read only the key and the token: the caller is the member's
-    address, so a header they do not read is neither refused nor taken for the sender."""
-    await join(app, "ops", "bob")
-    sender = await join(app, "ops", "x")
-    asgi = app.server.http_app()
-    transport = httpx2.ASGITransport(app=asgi)
-    async with (
-        asgi.router.lifespan_context(asgi),
-        httpx2.AsyncClient(transport=transport, base_url="http://test") as web,
-    ):
-        sent = await web.post(
-            f"/members/{sender.member_key}/send",
-            json={"to": "ops/bob", "text": "hi"},
-            headers={"Hotline-Member-Token": sender.member_token, AGENT: value},
-        )
-    assert sent.status_code == 200, sent.text
-    hub = await app.resolve(Hub)
-    page = await hub.list_tasks(DEFAULT_TENANT, "ops/x", TaskQuery(agent="ops/bob"))
-    assert [t.caller for t in page.tasks] == ["ops/x"]

@@ -16,9 +16,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    StrictFloat,
-    StrictInt,
-    StrictStr,
     field_validator,
     model_validator,
 )
@@ -132,7 +129,7 @@ def token_matches(record: MemberRecord, token: str | None) -> bool:
 
 
 class Registration(BaseModel):
-    """A join or a session's registration (MBR-3). Without ``member_id`` it is
+    """A join or a session's registration (MBR-24). Without ``member_id`` it is
     a join: ``name`` is required and ``alias`` refused. With one it is a session
     registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
     Every refusal's text is fixed: it quotes nothing the client sent."""
@@ -244,26 +241,6 @@ class Heartbeat(BaseModel):
         return _known_fields_only(cls, data)
 
 
-class TakeRequest(BaseModel):
-    """What an inbox take asks (MBR-3): up to ``count`` messages, waiting up to
-    ``wait`` seconds when there is none. Types are strict, so ``"2"`` and ``true``
-    are refused rather than coerced."""
-
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-    count: StrictInt = Field(
-        10, ge=1, le=1000, description="At most this many messages; 1 to 1000."
-    )
-    wait: StrictInt | StrictFloat = Field(
-        0, description="Seconds to wait when the box is empty; capped by the hub."
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _known(cls, data: Any) -> Any:
-        return _known_fields_only(cls, data)
-
-
 class MailMessage(BaseModel):
     """One message a take hands over."""
 
@@ -284,68 +261,3 @@ class MailMessage(BaseModel):
         description="A notice of a task waiting on your input: what it waits on, "
         "answered with send_message's task_id and inputs.",
     )
-
-
-class Taken(BaseModel):
-    """What a take answers when there is mail."""
-
-    messages: list[MailMessage]
-
-
-class AckRequest(BaseModel):
-    """The message ids to acknowledge, as a take returned them."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-        hide_input_in_errors=True,
-        json_schema_extra={"examples": [{"ids": ["1734960000000-0"]}]},
-    )
-
-    ids: list[StrictStr] = Field(max_length=1000)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _known(cls, data: Any) -> Any:
-        return _known_fields_only(cls, data)
-
-
-class Acked(BaseModel):
-    """How many messages an ack removed."""
-
-    acked: int
-
-
-class MemberSend(BaseModel):
-    """A member's send: a message to ``to``, which answers the mail it holds from
-    ``to`` when it has some (#15)."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-        hide_input_in_errors=True,
-        json_schema_extra={"examples": [{"to": "default/assistant", "text": "Hello"}]},
-    )
-
-    to: StrictStr = Field(min_length=1, description="The address to send to.")
-    text: StrictStr = Field(description="The message; not blank.")
-    context_id: StrictStr | None = Field(
-        None, description="Continue this conversation."
-    )
-
-    @field_validator("text")
-    @classmethod
-    def _text(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("text is not blank")
-        return value
-
-    @model_validator(mode="before")
-    @classmethod
-    def _known(cls, data: Any) -> Any:
-        return _known_fields_only(cls, data)
-
-
-class Sent(BaseModel):
-    """What a send answers: its task, which an answer has completed."""
-
-    task_id: str
-    state: str = Field(description="The task's state: `completed` for an answer.")

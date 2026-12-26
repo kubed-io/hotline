@@ -1,4 +1,4 @@
-"""The whole mail path end to end (MAIL-3 to MAIL-6, MBR-3): the real composition, its
+"""The whole mail path end to end (MAIL-3 to MAIL-6, MBR-24): the real composition, its
 lifespan and Docket worker, and members speaking through the hub and MCP. Nothing inside
 Hotline is faked, and no backend is reached: mail runs no turn."""
 

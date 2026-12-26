@@ -1,5 +1,5 @@
 """The Members service: register, join, heartbeat, bind, leave, find (MBR-1, MBR-2,
-MBR-16, MBR-21, MBR-22, MAIL-15)."""
+MBR-21, MBR-22, MAIL-15)."""
 
 from __future__ import annotations
 
@@ -1241,7 +1241,7 @@ async def test_a_register_inside_its_sessions_bind_registers_beside_it(
     """The BOUND ruling: an id is bound once the joined record carries it, so a
     register that lands between a bind's claim and its write is not refused. It
     makes the session a member of its own, and the joined member keeps its name and
-    token; a session's hooks bind or register, never both (MBR-16)."""
+    token (MBR-1)."""
     job = await service.register(DEFAULT_TENANT, join())
     seen: dict[str, Joined] = {}
 

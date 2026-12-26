@@ -81,8 +81,8 @@ def _view(
 
 def _invalid(refused: ValidationError) -> InvalidRequest:
     """``Registration``'s refusal as its fixed texts: each error's field, as the
-    model names it, and message, never the input (as the ``/members`` routes give
-    it)."""
+    model names it, and message, never the input (as ``POST /inbox/refuse``'s errors
+    give it)."""
     fields = set(Registration.model_fields)
     parts = []
     for found in refused.errors(include_input=False, include_url=False):

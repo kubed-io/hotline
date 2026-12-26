@@ -1,5 +1,5 @@
 """The members' directory: who is here, under which name, and for how long (MBR-1,
-MBR-2, MBR-16, MBR-21, MBR-22, MAIL-15).
+MBR-2, MBR-21, MBR-22, MAIL-15).
 
 Two rules keep a name to one key under a race, whatever the store:
 
@@ -49,7 +49,7 @@ from .notifications import Notifications
 
 log = logging.getLogger(__name__)
 
-# What a left member is told by every call that needs it present (MBR-3).
+# What a left member is told by every call that needs it present.
 LEFT = "the member has left"
 
 # Seconds a proof leaves a presence unwritten after its last write (MBR-26): many
@@ -356,7 +356,7 @@ class Members:
         old = None if held is None else await self._records.get(tenant, held)
         if old is not None and old.joined:
             if old.member_id == member_id and not old.left:
-                # A joined member keeps its name and its token (MBR-1, MBR-16).
+                # A runner-joined member is never proven by a session's id (MBR-26).
                 raise NameTaken(BOUND)
             # The claim is a stale bind (a join took the member since, or the
             # member left): let it go.
@@ -775,7 +775,7 @@ class Members:
             MemberNotFound: no member holds ``member_id`` (one that isn't a
                 ``member_id`` reaches no store), or its record is gone.
             NameTaken: a runner joined the member and bound it to the session
-                (``BOUND``): its job leaves it, never the session (MBR-16).
+                (``BOUND``): its job leaves it, never the session (MBR-26).
         """
         if not _a_member_id(member_id):
             raise MemberNotFound("no such member")
