@@ -165,14 +165,6 @@ class MembersSettings(BaseModel):
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )
-    answer_timeout: int = Item(
-        3600,
-        gt=0,
-        doc="Seconds a mail task waits for an answer before it fails; less than "
-        "hub.task_ttl.",
-        env="MEMBERS_ANSWER_TIMEOUT",
-        arg="--members-answer-timeout",
-    )
     record_ttl: int = Item(
         604800,
         gt=0,
@@ -181,14 +173,6 @@ class MembersSettings(BaseModel):
         env="MEMBERS_RECORD_TTL",
         arg="--members-record-ttl",
     )
-    message_ttl: int | None = Item(
-        None,
-        gt=0,
-        doc="Seconds a message waits in a member's inbox, whatever became of its task; "
-        "unset, record_ttl.",
-        env="MEMBERS_MESSAGE_TTL",
-        arg="--members-message-ttl",
-    )
 
     @model_validator(mode="after")
     def _a_record_outlives_its_presence(self) -> MembersSettings:
@@ -196,17 +180,28 @@ class MembersSettings(BaseModel):
             raise ValueError("record_ttl must be at least ttl and join_ttl")
         return self
 
-    @model_validator(mode="after")
-    def _mail_never_outlives_the_record(self) -> MembersSettings:
-        if self.message_ttl is not None and self.message_ttl > self.record_ttl:
-            raise ValueError("message_ttl must be at most record_ttl")
-        return self
 
-    @property
-    def mail_ttl(self) -> int:
-        """Seconds a box and a covered name's claim live: ``message_ttl``,
-        else ``record_ttl``."""
-        return self.record_ttl if self.message_ttl is None else self.message_ttl
+@config("mail")
+class MailSettings(BaseModel):
+    """How long a mail task waits for its answer, and an inbox for a reader (CFG-20)."""
+
+    model_config = STRICT
+
+    answer_timeout: int = Item(
+        3600,
+        gt=0,
+        doc="Seconds a mail task waits for an answer before it fails, and its message "
+        "for a reader; less than hub.task_ttl.",
+        env="MAIL_ANSWER_TIMEOUT",
+        arg="--mail-answer-timeout",
+    )
+    inbox_ttl: int = Item(
+        604800,
+        gt=0,
+        doc="Seconds an inbox is kept after its latest message, with what it holds.",
+        env="MAIL_INBOX_TTL",
+        arg="--mail-inbox-ttl",
+    )
 
 
 def _backend_entry() -> Any:
@@ -315,14 +310,10 @@ class HotlineConfig(BaseModel):
 
     @model_validator(mode="after")
     def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
-        """CFG-13: both sections are fields only on the composed config. A task must
+        """CFG-20: both sections are fields only on the composed config. A task must
         outlive the wait for its answer."""
-        members = getattr(self, "members", None)
+        mail = getattr(self, "mail", None)
         hub = getattr(self, "hub", None)
-        if (
-            members is not None
-            and hub is not None
-            and hub.task_ttl <= members.answer_timeout
-        ):
-            raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
+        if mail is not None and hub is not None and hub.task_ttl <= mail.answer_timeout:
+            raise ValueError("hub.task_ttl must be greater than mail.answer_timeout")
         return self

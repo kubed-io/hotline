@@ -969,7 +969,7 @@ async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
     from kubed.hotline.hub import Hub
     from tests import member_setup
 
-    app = create_app({**config(engine), "members": {"answer_timeout": 30}})
+    app = create_app({**config(engine), "mail": {"answer_timeout": 30}})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         joined = await member_setup.join(app, "default", "helper")
         hub = await app.resolve(Hub)

@@ -1,6 +1,7 @@
 """Posting mail: a send to a member is a task and a message in its box, and a timer
-that fails the task if nobody answers it (MAIL-3 to MAIL-5, MAIL-16's ``expire:``).
-The task waits ``answer_timeout``, the message ``message_ttl``: two lifetimes."""
+that fails the task if nobody answers it (MAIL-3, MAIL-4, MAIL-27, MAIL-16's
+``expire:``). The task and its message wait ``mail.answer_timeout``, the box
+``mail.inbox_ttl``."""
 
 from __future__ import annotations
 
@@ -42,18 +43,15 @@ from tests.served import config, serving
 
 pytestmark = pytest.mark.unit
 
-TTL = 120  # members.message_ttl
-ANSWER = 60  # members.answer_timeout
+TTL = 604800  # mail.inbox_ttl's default
+ANSWER = 3600  # mail.answer_timeout's default
 ENDS = 5.0
 
 
 @pytest.fixture
 def app(state):
     """Mail to ``ops`` needs a joined member; a notifier covers ``open``."""
-    return state(
-        members={"message_ttl": TTL, "answer_timeout": ANSWER},
-        notifiers=covering("open"),
-    )
+    return state(notifiers=covering("open"))
 
 
 @pytest.fixture
@@ -132,10 +130,11 @@ async def test_the_expiry_is_scheduled_at_answer_timeout(
     assert when <= after + timedelta(seconds=ANSWER)
 
 
-async def test_the_message_is_sent_with_message_ttl(
+async def test_the_message_is_sent_with_the_mail_lifetimes(
     hub: Hub, service, monkeypatch
 ) -> None:
-    """The box's expiry and the message's own age are both ``message_ttl``."""
+    """The box expires ``inbox_ttl`` after its latest message, and the message is
+    never taken once it is ``answer_timeout`` old (MAIL-27)."""
     await join(service)
     seen: list[Any] = []
     real = Inbox.send
@@ -148,15 +147,15 @@ async def test_the_message_is_sent_with_message_ttl(
     await hub.send(
         DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
     )
-    assert seen == [(TTL, TTL)]
+    assert seen == [(TTL, ANSWER)]
 
 
 @pytest.fixture
 def app_brief(state):
-    return state(members={"message_ttl": 1, "answer_timeout": 1})
+    return state(mail={"inbox_ttl": 1, "answer_timeout": 1})
 
 
-async def test_a_message_leaves_its_box_after_message_ttl(
+async def test_a_message_leaves_its_box_after_inbox_ttl(
     app_brief, scripted, docket
 ) -> None:
     from kubed.mcp.tasks import Docket
@@ -176,19 +175,25 @@ async def test_a_message_leaves_its_box_after_message_ttl(
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
 
 
-async def test_a_message_older_than_message_ttl_is_not_taken_from_a_busy_box(
-    app_brief, scripted, docket
+@pytest.fixture
+def app_aged(state):
+    """The box outlives the test; a message is over after a second."""
+    return state(mail={"inbox_ttl": 60, "answer_timeout": 1})
+
+
+async def test_a_message_older_than_answer_timeout_is_not_taken_from_a_busy_box(
+    app_aged, scripted, docket
 ) -> None:
-    """MAIL-5: a later send keeps the box alive, but not an older message in it."""
+    """MAIL-27: a later send keeps the box alive, but not an older message in it."""
     from kubed.mcp.tasks import Docket
 
     from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 
-    app_brief.override(OpenAIResponsesBackend, scripted)
-    app_brief.override(Docket, docket)
-    hub = await app_brief.resolve(Hub)
-    key = await join(await app_brief.resolve(Members))
-    inbox = await app_brief.resolve(Inbox)
+    app_aged.override(OpenAIResponsesBackend, scripted)
+    app_aged.override(Docket, docket)
+    hub = await app_aged.resolve(Hub)
+    key = await join(await app_aged.resolve(Members))
+    inbox = await app_aged.resolve(Inbox)
     await hub.send(
         DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="old"), wait=0
     )
@@ -999,7 +1004,7 @@ async def test_a_take_waits_no_longer_than_max_wait(
 
 @pytest.fixture
 def app_short(state):
-    return state(members={"message_ttl": TTL}, default_wait=0.05, max_wait=0.2)
+    return state(default_wait=0.05, max_wait=0.2)
 
 
 @pytest.fixture
@@ -1934,7 +1939,7 @@ async def test_an_answer_ends_a_senders_wait(hub: Hub, records, service) -> None
 
 
 async def test_an_a2a_sender_waits_for_the_members_answer(engine) -> None:
-    app = create_app(config(engine) | {"members": {"message_ttl": TTL}})
+    app = create_app(config(engine))
     service = await app.resolve(Members)
     mail = await app.resolve(Mail)
     hub = await app.resolve(Hub)

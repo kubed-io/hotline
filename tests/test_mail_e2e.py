@@ -27,14 +27,14 @@ pytestmark = pytest.mark.unit
 
 def build(
     engine: dict[str, Any],
-    members: dict[str, Any] | None = None,
+    mail: dict[str, Any] | None = None,
     notifiers: list[dict[str, Any]] | None = None,
     **hub: Any,
 ):
     return create_app(
         {
             **config(engine, **hub),
-            "members": members or {},
+            "mail": mail or {},
             "notifiers": notifiers or [],
         }
     )
@@ -43,12 +43,12 @@ def build(
 async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
     app: QuickMCP = build(
         engine,
-        {"answer_timeout": 1, "message_ttl": 30},
+        {"answer_timeout": 1},
         task_ttl=60,
         input_timeout=30,
     )
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "idle")
+        await member_setup.join(app, "default", "idle")
         async with asyncio.timeout(ENDS):
             sent = await c.call_tool(
                 "send_message", {"to": "idle", "message": "hi", "wait_seconds": 0}
@@ -61,11 +61,7 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
 
             await until(failed, timeout=ENDS)
             record = await stored(app, task_id)
-            [message] = await member_setup.take(
-                app, joined
-            )  # the message outlives its task
     assert record.status_message == "no answer from idle"
-    assert message["text"] == "hi"
 
 
 async def test_mail_to_a_covered_name_is_taken_after_the_join(engine) -> None:

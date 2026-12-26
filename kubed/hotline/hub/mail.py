@@ -1,10 +1,10 @@
-"""Mail: a message to a member, waiting in its box (MAIL-3 to MAIL-5).
+"""Mail: a message to a member, waiting in its box (MAIL-3, MAIL-4, MAIL-27).
 
 ``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by the
 member's ``member_key`` (MAIL-6), which ``Members.box_for`` hands out. A mail task
-runs no turn: it waits ``members.answer_timeout`` for an answer and fails when none
-comes. Its message lives apart, ``members.message_ttl`` (else ``record_ttl``) in the
-box, and the task's end never removes it.
+runs no turn: it waits ``mail.answer_timeout`` for an answer and fails when none
+comes. Its message is never taken once it is that old, and the task's end never
+removes it. The box lives ``mail.inbox_ttl`` after its latest message.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..config import HubSettings, MembersSettings, address, display
+from ..config import HubSettings, MailSettings, address, display
 from ..domain import (
     InvalidRequest,
     NoScheduler,
@@ -95,7 +95,8 @@ def _wire(message_id: str, body: Any) -> dict[str, Any]:
 
 
 def no_answer(agent: str) -> str:
-    """The reason of a mail task nobody answered (MAIL-5): ``agent`` is the record's."""
+    """The reason of a mail task nobody answered (MAIL-27): ``agent`` is the
+    record's."""
     return f"no answer from {display(*address(agent))}"
 
 
@@ -135,7 +136,7 @@ class Mail:
         inbox: Inbox,
         records: TaskRecords,
         members: Members,
-        settings: MembersSettings,
+        settings: MailSettings,
         hub: HubSettings,
         timers: MailTimers,
     ) -> None:
@@ -180,7 +181,7 @@ class Mail:
 
     async def arm(self, tenant: str, task_id: str, box: str) -> None:
         """Schedules ``expire:<task_id>`` at ``answer_timeout``, before the task
-        exists, so a crash at any later point is ended by it (MAIL-5): it fails a task
+        exists, so a crash at any later point is ended by it (MAIL-27): it fails a task
         still unanswered and touches no message."""
         await self._timers.schedule(tenant, task_id, box, self._due())
 
@@ -196,11 +197,10 @@ class Mail:
             )
 
     async def post(self, record: TaskRecord) -> None:
-        """Puts the mail task ``record`` in its box, living ``mail_ttl`` there
-        (``arm`` came first, then the record) (MAIL-3, MAIL-5): the box expires
-        ``mail_ttl`` after its latest message, and the message is never taken once
-        it is that old, however busy the box. The message is
-        ``{task_id, context_id, from, text}``.
+        """Puts the mail task ``record`` in its box (``arm`` came first, then the
+        record) (MAIL-3, MAIL-27): the box expires ``inbox_ttl`` after its latest
+        message, and the message is never taken once it is ``answer_timeout`` old,
+        however busy the box. The message is ``{task_id, context_id, from, text}``.
 
         Raises whatever the box or the queue raised. A send that fails leaves no
         message, and its timer is left armed: the caller fails the task at once
@@ -223,17 +223,17 @@ class Mail:
                 "text": text,
             },
             max_len=BOX_MAX,
-            ttl=self._settings.mail_ttl,
-            max_age=self._settings.mail_ttl,
+            ttl=self._settings.inbox_ttl,
+            max_age=self._settings.answer_timeout,
         )
 
     async def expire(self, tenant: str, task_id: str, box: str) -> None:
-        """The ``expire:`` timer fired (MAIL-5): the task waited ``answer_timeout``
+        """The ``expire:`` timer fired (MAIL-27): the task waited ``answer_timeout``
         for an answer. A task still ``submitted`` or ``working`` fails with ``no
         answer from <agent>``, by compare-and-set; a finished or a missing one is left
         as it is.
 
-        The message is not this timer's: it lives ``mail_ttl`` in the box, taken
+        The message is not this timer's: it is over by its own ``max_age``, taken
         or not, and nothing here acks or removes it.
         """
 

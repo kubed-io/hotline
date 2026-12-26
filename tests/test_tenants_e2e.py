@@ -36,8 +36,8 @@ TOKEN = "Hotline-Member-Token"
 AGENT = "default/assistant"
 
 
-def build(engine: dict[str, Any], members: dict[str, Any] | None = None) -> QuickMCP:
-    return create_app({**config(engine), "members": members or {}})
+def build(engine: dict[str, Any], mail: dict[str, Any] | None = None) -> QuickMCP:
+    return create_app({**config(engine), "mail": mail or {}})
 
 
 def in_tenant(tenant: str) -> dict[str, str]:
@@ -191,7 +191,7 @@ async def test_a_cancel_reaches_its_tenants_turn(engine) -> None:
 async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
     engine,
 ) -> None:
-    app = build(engine, {"answer_timeout": 1, "message_ttl": 30})
+    app = build(engine, {"answer_timeout": 1})
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             members = {

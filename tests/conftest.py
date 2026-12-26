@@ -135,6 +135,7 @@ def state(engine) -> Callable[..., Any]:
     def build(
         members: dict[str, Any] | None = None,
         notifiers: list[dict[str, Any]] | None = None,
+        mail: dict[str, Any] | None = None,
         **hub: Any,
     ):
         return create_app(
@@ -142,6 +143,7 @@ def state(engine) -> Callable[..., Any]:
                 **engine,
                 "hub": hub,
                 "members": members or {},
+                "mail": mail or {},
                 "backends": BACKENDS,
                 "agents": AGENTS,
                 "notifiers": notifiers or [],

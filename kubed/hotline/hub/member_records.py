@@ -288,7 +288,7 @@ class MemberRecords:
 
     async def claim_open(self, tenant: str, namespace: str, name: str, key: str) -> str:
         """A covered name's box: the claim for ``key`` with no record, living
-        ``mail_ttl``. Written only while there is no claim; returns the holder
+        ``record_ttl``. Written only while there is no claim; returns the holder
         (``key`` when written), so two racing callers agree on one."""
         seen: list[str] = []
 
@@ -301,14 +301,14 @@ class MemberRecords:
             name_key(tenant, namespace, name),
             write,
             create=True,
-            ttl=self._settings.mail_ttl,
+            ttl=self._record_ttl,
         )
         return seen[0]
 
     async def touch_open(
         self, tenant: str, namespace: str, name: str, key: str
     ) -> bool:
-        """Gives the claim ``mail_ttl`` more, while it names ``key``, and only
+        """Gives the claim ``record_ttl`` more, while it names ``key``, and only
         while no record carries ``key``: a member's claim keeps its own TTL. False
         when the claim names another key or is gone."""
         claim = name_key(tenant, namespace, name)
@@ -321,11 +321,11 @@ class MemberRecords:
             held.append(stored["key"] == key)
             return {"key": key} if held[0] else Store.KEEP
 
-        await self._store.update(claim, write, ttl=self._settings.mail_ttl)
+        await self._store.update(claim, write, ttl=self._record_ttl)
         if not (held and held[0]):
             return False
-        # A join may adopt the key between the check and the write: the claim then
-        # has mail_ttl for a moment, until this renews it.
+        # A join may adopt the key between the check and the write: the claim is
+        # then the member's, and this renews it as its own.
         if await self.get(tenant, key) is not None:
             await self._renew(claim, key)
         return True
@@ -334,7 +334,7 @@ class MemberRecords:
         self, tenant: str, namespace: str, name: str, key: str
     ) -> None:
         """Puts a claim an adopting join or registration wrote back to a covered
-        name's box (record-less, ``mail_ttl``), after that adoption failed.
+        name's box (record-less, ``record_ttl``), after that adoption failed.
         Only while the claim still names ``key`` and no record carries it."""
         await self.touch_open(tenant, namespace, name, key)
 

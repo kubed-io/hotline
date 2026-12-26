@@ -56,9 +56,15 @@ def build(
     engine: dict[str, Any],
     members: dict[str, Any] | None = None,
     notifiers: list[dict[str, Any]] | None = None,
+    mail: dict[str, Any] | None = None,
 ):
     return create_app(
-        {**config(engine), "members": members or {}, "notifiers": notifiers or []}
+        {
+            **config(engine),
+            "members": members or {},
+            "notifiers": notifiers or [],
+            "mail": mail or {},
+        }
     )
 
 
@@ -222,7 +228,7 @@ async def test_leave_is_offline_now_and_keeps_the_record(engine) -> None:
 async def test_leave_acks_what_next_gave_and_keeps_the_rest(engine) -> None:
     """#65's ack-on-leave, through ``leave``: the message ``_next`` gave is acked, and
     the other stays."""
-    app = build(engine, {"answer_timeout": 30})
+    app = build(engine, mail={"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         got = await join(
             client, namespace="cluster", member_id="claude:s-1", name="docs"

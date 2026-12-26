@@ -18,7 +18,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from ..backends.base import TurnResult
-from ..config import PARK_MARGIN, HubSettings, MembersSettings, canonical
+from ..config import PARK_MARGIN, HubSettings, MailSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -47,7 +47,7 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds the open list and a notification series outlive ``members.answer_timeout``,
+# Seconds the open list and a notification series outlive ``mail.answer_timeout``,
 # so a crash can't leave them for good while the timer, which ends the task and drops
 # it, has room to fire.
 OPEN_MARGIN = 60
@@ -217,14 +217,14 @@ class TaskRecords:
         store: Store,
         bus: Bus,
         settings: HubSettings,
-        members: MembersSettings,
+        mail: MailSettings,
         notices: Notices,
         turns: Turns,
     ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
-        self._members = members
+        self._mail = mail
         self._notices = notices
         self._turns = turns
 
@@ -305,7 +305,7 @@ class TaskRecords:
             return [*kept, record.task_id][-OPEN_MAX:]
 
         await self._store.update(
-            key, write, create=True, ttl=self._members.answer_timeout + OPEN_MARGIN
+            key, write, create=True, ttl=self._mail.answer_timeout + OPEN_MARGIN
         )
 
     async def _drop_open(self, record: TaskRecord) -> None:
@@ -320,7 +320,7 @@ class TaskRecords:
         await self._store.update(
             open_key(record.tenant, record.caller, record.agent),
             write,
-            ttl=self._members.answer_timeout + OPEN_MARGIN,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
         )
 
     async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
@@ -425,7 +425,7 @@ class TaskRecords:
         ]
 
     def _series_ttl(self) -> int:
-        return self._members.answer_timeout + OPEN_MARGIN
+        return self._mail.answer_timeout + OPEN_MARGIN
 
     async def join_series(
         self, record: TaskRecord

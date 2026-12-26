@@ -13,7 +13,6 @@ import pytest
 from kubed.mcp.queue import Inbox
 
 from kubed.hotline.backends import TurnResult
-from kubed.hotline.config import MembersSettings
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     Message,
@@ -157,8 +156,8 @@ async def test_a_notice_to_an_absent_member_lives_as_mail(
     )
     await members.leave(T, alice.member_key, alice.member_token)
     await hub.run_turn(T, sent.task_id, 1, runner="r")
-    ttl = (await app.resolve(MembersSettings)).mail_ttl
-    assert [(s["ttl"], s["max_age"]) for s in sends] == [(ttl, ttl)]
+    week = 604800  # mail.inbox_ttl's default
+    assert [(s["ttl"], s["max_age"]) for s in sends] == [(week, week)]
 
 
 async def session(app, member_id: str, title: str) -> Any:

@@ -496,6 +496,32 @@
       "title": "LoggingSettings",
       "type": "object"
     },
+    "MailSettings": {
+      "additionalProperties": false,
+      "description": "How long a mail task waits for its answer, and an inbox for a reader (CFG-20).",
+      "properties": {
+        "answer_timeout": {
+          "arg": "--mail-answer-timeout",
+          "default": 3600,
+          "description": "Seconds a mail task waits for an answer before it fails, and its message for a reader; less than hub.task_ttl.",
+          "env": "MAIL_ANSWER_TIMEOUT",
+          "exclusiveMinimum": 0,
+          "title": "Answer Timeout",
+          "type": "integer"
+        },
+        "inbox_ttl": {
+          "arg": "--mail-inbox-ttl",
+          "default": 604800,
+          "description": "Seconds an inbox is kept after its latest message, with what it holds.",
+          "env": "MAIL_INBOX_TTL",
+          "exclusiveMinimum": 0,
+          "title": "Inbox Ttl",
+          "type": "integer"
+        }
+      },
+      "title": "MailSettings",
+      "type": "object"
+    },
     "MembersSettings": {
       "additionalProperties": false,
       "description": "How long a member's presence and records live (CFG-13).",
@@ -518,15 +544,6 @@
           "title": "Join Ttl",
           "type": "integer"
         },
-        "answer_timeout": {
-          "arg": "--members-answer-timeout",
-          "default": 3600,
-          "description": "Seconds a mail task waits for an answer before it fails; less than hub.task_ttl.",
-          "env": "MEMBERS_ANSWER_TIMEOUT",
-          "exclusiveMinimum": 0,
-          "title": "Answer Timeout",
-          "type": "integer"
-        },
         "record_ttl": {
           "arg": "--members-record-ttl",
           "default": 604800,
@@ -535,22 +552,6 @@
           "exclusiveMinimum": 0,
           "title": "Record Ttl",
           "type": "integer"
-        },
-        "message_ttl": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "arg": "--members-message-ttl",
-          "default": null,
-          "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
-          "env": "MEMBERS_MESSAGE_TTL",
-          "title": "Message Ttl"
         }
       },
       "title": "MembersSettings",
@@ -982,6 +983,9 @@
     },
     "store": {
       "$ref": "#/$defs/StoreSettings"
+    },
+    "mail": {
+      "$ref": "#/$defs/MailSettings"
     },
     "hub": {
       "$ref": "#/$defs/HubSettings"

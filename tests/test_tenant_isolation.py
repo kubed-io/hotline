@@ -396,7 +396,7 @@ async def test_a_context_id_is_not_portable_across_tenants(
     assert page.tasks == []
 
 
-# Open lists and answers (MAIL-3, MAIL-4, MAIL-5, MAIL-33).
+# Open lists and answers (MAIL-3, MAIL-4, MAIL-33).
 
 
 async def open_ids(records, tenant: str, caller: str = "repo/asker") -> list[str]:

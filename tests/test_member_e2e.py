@@ -57,11 +57,8 @@ async def test_a_member_joins_lapses_takes_its_mail_and_answers(engine) -> None:
     app = create_app(
         {
             **config(engine),
-            "members": {
-                "ttl": TTL,
-                "join_ttl": TTL,
-                "answer_timeout": 60,
-            },
+            "members": {"ttl": TTL, "join_ttl": TTL},
+            "mail": {"answer_timeout": 60},
         }
     )
     mock = OpenAIMock()

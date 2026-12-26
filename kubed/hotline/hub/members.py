@@ -848,7 +848,7 @@ class Members:
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
         online or not. A name a notifier covers (MAIL-41) that no configured
         agent or membership tool holds and no member has gets a key with no record,
-        living ``mail_ttl`` and renewed by each call; a later join adopts it."""
+        living ``record_ttl`` and renewed by each call; a later join adopts it."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return None  # no key is built from what is not a slug
         opened = self._notifiers.covers(namespace, name)

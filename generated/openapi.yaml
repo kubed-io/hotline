@@ -916,6 +916,14 @@ components:
           - type: 'null'
           default: null
           title: Agents
+        mail:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Mail
         hub:
           anyOf:
           - additionalProperties: true

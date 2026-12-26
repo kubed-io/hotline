@@ -34,7 +34,7 @@ NOTIFICATION_ID = re.compile(r"ntf_[0-9a-f]{32}")
 
 @pytest.fixture
 def app(state):
-    return state(members={"message_ttl": 120, "answer_timeout": 60})
+    return state(mail={"inbox_ttl": 120, "answer_timeout": 60})
 
 
 def mail(box: str = BOX, **overrides: Any) -> TaskRecord:

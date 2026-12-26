@@ -516,7 +516,7 @@ class Hub:
             )
             return opened
         new = task_id or new_id("tsk")
-        # The expiry first, so every later crash is ended by it (MAIL-5), and a send
+        # The expiry first, so every later crash is ended by it (MAIL-27), and a send
         # refused for it destroys nothing.
         await self._mail.arm(tenant, new, box)
         try:

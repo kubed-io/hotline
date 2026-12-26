@@ -32,7 +32,7 @@ async def queued(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> No
 
 
 async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -> None:
-    """A mail's ``expire:`` timer (MAIL-5, MAIL-16): ``Mail.expire``, in its tenant."""
+    """A mail's ``expire:`` timer (MAIL-27, MAIL-16): ``Mail.expire``, in its tenant."""
     await mail.expire(tenant, task_id, box)
 
 

@@ -9,12 +9,17 @@
 > - MCP-41's text gains the plugin's `agent` option (the epic's ruling);
 > - the names `anonymous` and `a2a` are no names;
 > - a configured agent's name has no inbox in any tenant (MAIL-15);
-> - a read that may wait holds its name live for `hub.max_wait` + 90 s, and liveness only extends
->   (MAIL-30);
+> - a read that may wait holds its name live for its own wait, never past `hub.max_wait`, plus
+>   90 s, and liveness only extends (MAIL-30);
 > - MAIL-3's facts move into MAIL-23 and MCP-2's into MCP-37, as both rows go.
 >
 > The spec carries no history; this plan holds the order and the decisions. Line numbers were
 > checked against the branch at planning time.
+>
+> The epic's agent approved the plan with one change, made on 2026-12-26 before Task 1: a waiting
+> read held its name live for `hub.max_wait` + 90 s, so a `?wait=5` read kept a name live, and its
+> notifications paused, minutes after its reader hung up. It now holds it for its own wait, clamped
+> to `hub.max_wait`, plus 90 s (Decided 2 and 8, MAIL-30).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://ultrapowers/superpowers/subagent-driven-development/SKILL.md (recommended) or skill://ultrapowers/superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -70,11 +75,12 @@ resource libraries), pytest.
      it, as `open:` does, in calls of their own beside `_add_open` and `_drop_open`. The listing
      reads it.
    - `t:<tenant>:live:<inbox>`: present while the inbox is live (`live_key`). Its value is the
-     expiry, and its TTL runs to that expiry: 90 s (`LIVE_FOR`) after an inbox read, or
-     `hub.max_wait` + 90 s from the start of a `next` that may wait. Liveness only ever extends:
+     expiry, and its TTL runs to that expiry: 90 s (`LIVE_FOR`) after an inbox read. A `next` that
+     may wait holds it for its own wait, clamped to `hub.max_wait`, plus 90 s from its start
+     (Decided 8), so a `?wait=5` read leaves the name live about 95 s. Liveness only ever extends:
      a write keeps the later of the stored expiry and its own, by compare-and-set, so one reader
-     that finishes never cuts short another that still waits. A wait cut short (a hang-up)
-     leaves the name live at most `hub.max_wait` longer than it waited.
+     that finishes never cuts short another that still waits, and a replica whose clock is behind
+     never shortens it. A reader that hangs up leaves the name live at most 90 s more.
    - The box `box_name(tenant, inbox)` is `t:<tenant>:<inbox>` (the store adds `inbox:`). It moves
      from `member_records.py` to `records.py`, and `TaskRecord.box` holds the inbox's address.
    - `series_key(tenant, inbox)` and `repeat_key(tenant, inbox, …)` take the inbox in place of the
@@ -90,9 +96,9 @@ resource libraries), pytest.
        (`BackendRegistry.agents`). A configured agent's name has no inbox in any tenant, as
        MAIL-41's load check ignores `tenants`.
      - It never raises: a failure is one WARNING naming its type, cancellation aside.
-   - `landed(tenant, address)` and `read(tenant, address, *, hold: float = 0)` refresh the record,
-     throttled the same way.
-     - `read` also sets `live:` for `LIVE_FOR + hold`; liveness is never throttled.
+   - `landed(tenant, address)` and `read(tenant, address)` refresh the record, throttled the same
+     way.
+     - `read` also sets `live:` to now + `LIVE_FOR`; liveness is never throttled.
      - Neither raises.
    - `live(tenant, addresses) -> list[bool]`, `exists(tenant, address) -> bool` and
      `listing(tenant) -> list[str]` read; `listing` leaves out configured addresses.
@@ -168,9 +174,19 @@ resource libraries), pytest.
      (`mail.py:420`), and without it a reader that dies between its take and its compare-and-set
      strands a `submitted` message the notifier keeps announcing.
    - The waits hook `arrival` returns None when a message waits or `hub.max_wait` is 0. Otherwise
-     it calls `Inboxes.read(hold=hub.max_wait)` and returns
-     `Bus.wait_for(landed_topic, check, timeout=hub.max_wait)`, where `check` counts the inbox's
-     `submitted` tasks.
+     it returns a coroutine that waits on `Bus.wait_for(landed_topic, check, timeout=hub.max_wait)`,
+     where `check` counts the inbox's `submitted` tasks, and calls `Inboxes.read` at its start and
+     every `LIVE_FOR / 3` while it waits.
+     - kubed-mcp 0.16.1 hands the hook the caller and the variables, not the read's seconds
+       (`_libraries._pending`), and runs it under the read's own wait, clamped to the library's
+       cap, cancelling it when that wait ends (`item`'s docstring). So the renewals hold the name
+       live for exactly the read's own wait, never past `hub.max_wait`, and the `next` read that
+       follows the wait sets the last 90 s. A hang-up cancels the coroutine, and the name lapses
+       90 s after its last renewal.
+     - Ruling: renewals, not a hold computed from `?wait=`. Reading `wait=` from the URI in
+       `on_read_resource` would re-parse kubed-mcp's private `_wait` and stand in for an upstream
+       feature (AGENTS.md: `upstream/` is gone). The cost: one `live:` write every 30 s per
+       waiting reader.
    - Every inbox read (the folder, a message, `next`) calls `Inboxes.read`.
 9. **Liveness drives the notifications**, in two steps.
    - **Task 5**, where the box becomes the address, owns the series' keying:
@@ -363,8 +379,8 @@ either side added.
     - `refresh(tenant: str, address: str) -> None`;
     - `exists(tenant: str, addresses: list[str]) -> list[bool]`;
     - `listing(tenant: str) -> list[str]`;
-    - `set_live(tenant: str, address: str, seconds: float) -> datetime`: the expiry it keeps,
-      the later of the stored one and now + `seconds`;
+    - `set_live(tenant: str, address: str, until: datetime) -> datetime`: the expiry it keeps,
+      the later of the stored one and `until`;
     - `live(tenant: str, addresses: list[str]) -> list[bool]`.
   - `Inboxes(records: InboxRecords, backends: BackendRegistry)`, as Decided 3, with constants
     `TOUCH_EVERY`, `TOUCHED_MAX` and `LIVE_FOR = 90`.
@@ -387,8 +403,9 @@ either side added.
   - `test_a_forgotten_inbox_leaves_the_index`: two inboxes; delete one's record. `listing` gives
     the other alone, and the stored index no longer holds it.
   - `test_a_read_is_live_for_90_seconds`: after `read`, `live` is `[True]` and the `live:` key's
-    TTL is at most 90. After `read(hold=30)`, it is at most 120.
-  - `test_liveness_only_extends`: `read(hold=30)`, then `read()`. The TTL is still over 90.
+    TTL is at most 90.
+  - `test_liveness_only_extends`: a `read` at a patched clock of now + 30 s, then a `read` at now
+    (a replica whose clock is behind). The stored expiry is still now + 120.
   - `test_a_failing_touch_never_raises`: a store whose `update` raises; `touch` returns and logs
     one WARNING naming the type.
 - [ ] **Step 2: Run** `pytest tests/test_inboxes.py -v`. All fail.
@@ -601,8 +618,11 @@ either side added.
       does", citing MAIL-23 for MAIL-25, and stating the card of Decided 6.
     - DOM-1's `inbox` kind and status; the member wording of those two cells goes.
     - MCP-23's inbox paragraph up to "covers (MAIL-41)", and TNT-4's "So are inboxes".
-  - Delete MAIL-3, MAIL-4, MAIL-6, A2A-19, MAIL-41's Mismatch and MAIL-36's Mismatch: the box is
-    the address and Notifications reads liveness. Move their citations (Decided 12):
+  - Delete MAIL-3, MAIL-4, MAIL-6, A2A-19, MAIL-41's Mismatch, MAIL-36's Mismatch and MAIL-27's
+    (Task 1's, "the code's inbox is a member's box"): the box is the address, the inbox record
+    is what `mail.inbox_ttl` forgets, and Notifications reads liveness. `inbox_ttl`'s config doc
+    (Task 1: "kept after its latest message") then reads as MAIL-27 does: kept until nobody reads
+    it or sends to it for that long. Move their citations (Decided 12):
     - MAIL-3's to MAIL-23 (MCP-17 at `mcp-surface.md:537`, STA-13 at `state.md:206`, TNT-14 at
       `tenants.md:87`, `members.md:54`);
     - MAIL-6's (`state.md:36, 53, 61`, `members.md:37`) are dropped with their member wording.
@@ -691,6 +711,10 @@ either side added.
     gives the second, and the box is empty after.
   - `test_next_waits_for_mail`: `a2a://inbox/next?wait=5` as `docs`, and a send to `docs` 0.2 s
     later. The read answers that message, and `live` was `[True]` while it waited.
+  - `test_a_short_wait_holds_the_name_for_its_own_wait`: with `hub.max_wait` 300, a
+    `a2a://inbox/next?wait=` read as `docs` that times out. Its `live:` expiry is about the read's
+    start + its wait + 90 s, well under start + 390 (the epic's `?wait=5` case: about 95 s). Keep
+    the real wait at 0.2 s or under, or move a fake clock.
   - `test_two_waiting_readers_get_the_message_once`: the same with two readers; one gives the
     message, and the other `message: null` at its timeout.
   - `test_an_unnamed_or_other_reader_misses`: no `Hotline-Agent`, and `Hotline-Agent: bob`, each
@@ -778,8 +802,9 @@ either side added.
 - [ ] **Step 5: Spec.**
   - Built: MAIL-30. "a listen stream is open on it (MCP-43)" stays *(proposed)*; its last
     sentence is true through the card's status.
-  - MAIL-30 says what Decided 2 settles: a read that may wait holds the name live for
-    `hub.max_wait` plus 90 s from its start, and liveness only ever extends.
+  - MAIL-30 already says what Decided 2 settles (written with the epic's change before Task 1):
+    a read that may wait holds the name live for its own wait, clamped to `hub.max_wait`, plus
+    90 s, and liveness only ever extends. Check it still matches the code.
   - Delete MAIL-7 and MAIL-21, and move their citations (Decided 12).
   - STA-1:
     - the `lapse:` row is the inbox's: "a liveness's lapse (MAIL-30)", replaced by every inbox

@@ -29,7 +29,7 @@ REASON = "not for me"
 
 @pytest.fixture
 def app(state):
-    return state(members={"message_ttl": 120, "answer_timeout": 60})
+    return state(mail={"inbox_ttl": 120, "answer_timeout": 60})
 
 
 async def enrol(app, name: str = "x", namespace: str = "ops"):

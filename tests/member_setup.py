@@ -77,7 +77,7 @@ async def answer(
     tenant: str = DEFAULT_TENANT,
 ) -> dict[str, Any]:
     """The member's ``send_message`` over MCP, without waiting for a reply; it
-    answers mail when ``to`` has asked (MAIL-5). Its structured content."""
+    answers mail when ``to`` has asked (MAIL-33). Its structured content."""
     arguments: dict[str, Any] = {"to": to, "message": text, "wait_seconds": 0}
     if task_id is not None:
         arguments["task_id"] = task_id

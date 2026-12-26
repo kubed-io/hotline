@@ -336,7 +336,7 @@ async def test_a_live_holder_keeps_its_claim(members) -> None:
 
 
 async def test_refresh_keeps_claims_and_the_roster_past_their_ttl(state) -> None:
-    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2, "message_ttl": 1})
+    app = state(members={"ttl": 1, "join_ttl": 1, "record_ttl": 2})
     members = await app.resolve(MemberRecords)
     m = member(member_id="claude:s1")
     await members.write(m)

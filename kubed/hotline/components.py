@@ -28,6 +28,7 @@ from .config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
+    MailSettings,
     MembersSettings,
     display,
     execution_ttl,
@@ -111,6 +112,13 @@ class BackendsComponent(Component):
             }
             for agent in getattr(section, "agents", ())
         }
+
+
+class MailComponent(Component):
+    """Mail's lifetimes (CFG-20): its config section. ``Mail``, ``TaskRecords`` and
+    ``Notices`` take it, and ``HubComponent`` registers them."""
+
+    section = MailSettings
 
 
 class HubComponent(Component):

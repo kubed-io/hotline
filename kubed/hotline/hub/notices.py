@@ -18,7 +18,7 @@ from typing import Any
 
 from kubed.mcp.queue import Inbox
 
-from ..config import MembersSettings, address, display
+from ..config import MailSettings, address, display
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
@@ -88,14 +88,14 @@ def body(record: TaskRecord) -> dict[str, Any]:
 
 
 class Notices:
-    """Posts a member's task to its inbox (MAIL-22): mail as any other (MAIL-5),
-    living ``members.mail_ttl`` in the box."""
+    """Posts a member's task to its inbox (MAIL-22): mail as any other (MAIL-27),
+    its box living ``mail.inbox_ttl``."""
 
     def __init__(
         self,
         inbox: Inbox,
         members: MemberRecords,
-        settings: MembersSettings,
+        settings: MailSettings,
     ) -> None:
         self._inbox = inbox
         self._members = members
@@ -119,8 +119,8 @@ class Notices:
                 box_name(record.tenant, key),
                 body(record),
                 max_len=BOX_MAX,
-                ttl=self._settings.mail_ttl,
-                max_age=self._settings.mail_ttl,
+                ttl=self._settings.inbox_ttl,
+                max_age=self._settings.inbox_ttl,
             )
         except asyncio.CancelledError:
             raise

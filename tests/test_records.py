@@ -151,7 +151,7 @@ async def test_records_expire(state) -> None:
     from kubed.hotline.hub import TaskRecords
 
     records = await state(
-        task_ttl=2, context_ttl=1, input_timeout=1, members={"answer_timeout": 1}
+        task_ttl=2, context_ttl=1, input_timeout=1, mail={"answer_timeout": 1}
     ).resolve(TaskRecords)
     t = task()
     await records.create(t)
@@ -169,9 +169,7 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
 
     from kubed.hotline.hub import TaskRecords
 
-    app = state(
-        task_ttl=2, context_ttl=1, input_timeout=1, members={"answer_timeout": 1}
-    )
+    app = state(task_ttl=2, context_ttl=1, input_timeout=1, mail={"answer_timeout": 1})
     records = await app.resolve(TaskRecords)
     store = await app.resolve(Store)
     t = task()
@@ -1016,13 +1014,11 @@ async def test_two_mail_creates_at_once_both_join(records, round_: int) -> None:
 async def test_the_open_list_lives_answer_timeout_plus_60(app, records) -> None:
     from kubed.mcp.store import Store
 
-    from kubed.hotline.config import MembersSettings
-
     await records.create(mail())
     store = await app.resolve(Store)
     conn = await store._conn()
     ttl = await conn.ttl(store._full(open_key_of()))
-    limit = (await app.resolve(MembersSettings)).answer_timeout + 60
+    limit = 3600 + 60  # mail.answer_timeout's default, plus 60 s (STA-1)
     assert 0 < ttl <= limit
     assert ttl > limit - 30
 

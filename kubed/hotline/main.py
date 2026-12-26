@@ -18,6 +18,7 @@ from .components import (
     BackendsComponent,
     HttpComponent,
     HubComponent,
+    MailComponent,
     McpComponent,
     MembersComponent,
     TasksComponent,
@@ -32,6 +33,7 @@ def components() -> tuple[Component, ...]:
     """New instances each call: one load builds one server."""
     return (
         BackendsComponent(),
+        MailComponent(),
         HubComponent(),
         McpComponent(),
         A2AComponent(),

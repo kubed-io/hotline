@@ -37,7 +37,7 @@ CURSOR = f"{PREFIX}{NEXT}"
 
 
 def build(engine: dict[str, Any]):
-    return create_app({**config(engine), "members": {"answer_timeout": 30}})
+    return create_app({**config(engine), "mail": {"answer_timeout": 30}})
 
 
 class Seen:
@@ -110,7 +110,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         assert asked.structured_content["state"] == "submitted"
         [link] = links_of(asked)
         assert str(link.uri) == f"{PREFIX}a2a://tasks/{task_id}"
-        # Two more messages, from two more senders (MAIL-5).
+        # Two more messages, from two more senders (MAIL-3).
         for sender, text in (("dev/bob", "two"), ("dev/carol", "three")):
             async with served.mcp({**gateway, AGENT: sender}) as other:
                 await seen.send(
