@@ -146,3 +146,12 @@ class NoScheduler(HotlineError):
     """Docket isn't there: it resolves only while a server serves, so a turn or an
     expiry can't be scheduled. A send that needs one is refused before anything is
     written."""
+
+
+class EventsOff(HotlineError):
+    """The backend takes no events: no backends entry of that name, one without an
+    ``events_secret``, or a kind that reads no event (BCK-35)."""
+
+
+class BadSignature(HotlineError):
+    """An event's Standard Webhooks signature is missing, wrong or stale (BCK-35)."""

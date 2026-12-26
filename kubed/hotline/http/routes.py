@@ -1,7 +1,8 @@
 """The plain HTTP routes, for callers that speak neither MCP nor A2A (HTTP-2).
 
-``/health`` is kubed-mcp's, from what the components report. Epic 2's ``/peers/*``
-and ``/hooks/*`` join this package.
+``/health`` is kubed-mcp's, from what the components report. A backend's signed
+events are ``events``' (HTTP-7). Epic 2's ``/peers/*`` and ``/hooks/*`` join this
+package.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from ..caller import selection_of, tenant_of
 from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
+from . import events
 from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
@@ -50,6 +52,8 @@ STATUS = Param(
 
 
 def register(mcp: QuickMCP) -> None:
+    events.register(mcp)
+
     @mcp.route(
         "GET",
         "/agents",

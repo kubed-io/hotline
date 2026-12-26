@@ -29,6 +29,7 @@ from .base import (
     Backend,
     BackendTask,
     HttpBackendConfig,
+    JobEvent,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -49,6 +50,17 @@ _STARTED = frozenset({"response.created", "response.queued", "response.in_progre
 _UNFINISHED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 # The results after which the next answer is sent (BCK-11): any other stops them.
 _ANSWERED = frozenset({TaskState.COMPLETED, TaskState.INPUT_REQUIRED})
+
+# The event types a background response's end is told by (BCK-35); any other is
+# read as nothing.
+EVENT_TYPES = frozenset(
+    {
+        "response.completed",
+        "response.failed",
+        "response.incomplete",
+        "response.cancelled",
+    }
+)
 
 # The statuses of a response that runs no more: nothing is left to cancel (BCK-16).
 _TERMINAL = frozenset({"completed", "incomplete", "failed", "cancelled"})
@@ -510,6 +522,33 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
             unread = f"the agent's response could not be read: {type(exc).__name__}"
             result = failed(prior, unread)
         return _scrub(agent, self._pending(agent, result, seen, streamed=False))
+
+    def event(
+        self, entry: OpenAIResponsesConfig, body: Mapping[str, Any]
+    ) -> JobEvent | None:
+        """BCK-35: an event of ``EVENT_TYPES`` names its response by ``data.id``.
+        When ``data`` is a whole response (it has ``status`` and ``output``), it is
+        the payload, and its ``metadata``'s ``hotline_tenant`` and
+        ``hotline_task_id`` name the task (BCK-3). Anything else reads as None."""
+        if body.get("type") not in EVENT_TYPES:
+            return None
+        data = body.get("data")
+        if not isinstance(data, Mapping):
+            return None
+        job = data.get("id")
+        if not isinstance(job, str) or not job:
+            return None
+        if "status" not in data or "output" not in data:
+            return JobEvent(job=job)
+        metadata = data.get("metadata")
+        named = metadata if isinstance(metadata, Mapping) else {}
+        tenant, task_id = named.get("hotline_tenant"), named.get("hotline_task_id")
+        return JobEvent(
+            job=job,
+            tenant=tenant if isinstance(tenant, str) and tenant else None,
+            task_id=task_id if isinstance(task_id, str) and task_id else None,
+            payload=dict(data),
+        )
 
     def _pending(
         self,

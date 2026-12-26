@@ -19,6 +19,7 @@ second queued task (path A, STA-7).
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import traceback
@@ -30,15 +31,18 @@ from typing import Any
 
 import anyio
 from kubed.mcp.bus import Bus
-from kubed.mcp.store import StoreConflict
+from kubed.mcp.store import StoreConflict, StoreUnavailable
+from pydantic import SecretStr
 
 from ..backends import (
     Answer,
+    Backend,
     BackendRegistry,
     Line,
     Progress,
     TurnResult,
     UnknownInputError,
+    webhooks,
 )
 from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
@@ -48,6 +52,8 @@ from ..domain import (
     ContextNotFound,
     ContextRecord,
     DataPart,
+    Delivery,
+    EventsOff,
     Given,
     InvalidRequest,
     Message,
@@ -108,6 +114,9 @@ NO_INPUT_ANSWER = "no answer to its input in time; send again"
 BACKGROUND = "the agent is working in the background"
 # A pending task's job outlived the agent's ``job_timeout`` (BCK-34).
 JOB_LATE = "the agent did not finish within {seconds} s"
+
+# The refusal of an event to a backend that takes none (BCK-35): it names nothing.
+EVENTS_OFF = "no such backend takes events"
 
 # What a cleanup's warning says was left undone.
 UNFREED = "its claimed conversation wasn't freed"
@@ -245,6 +254,15 @@ def _answers(record: TaskRecord, request: SendRequest) -> dict[str, Answer]:
             raise _bad_value(p)
         answers[p.input_id] = value
     return answers
+
+
+def _json_object(body: bytes) -> dict[str, Any] | None:
+    """``body`` as a JSON object, or None when it is not one."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _secrets_of(line: Line) -> list[str]:
@@ -1663,6 +1681,50 @@ class Hub:
         ):
             return
         await self._tell_backend(record, "its job's cancel failed")
+
+    async def job_event(self, backend: str, delivery: Delivery, *, now: float) -> None:
+        """A signed event to the backends entry ``backend`` (BCK-35), in order: the
+        entry and its secret, the signature (``webhooks.verify``), the delivery note,
+        made before anything is acted on (a repeat stops here), and the backend's
+        reading of the body (a body that is not a JSON object, or that it reads
+        nothing from, stops here).
+
+        Raises:
+            EventsOff: no entry ``backend``, one without ``events_secret``, or a kind
+                whose ``event`` is ``Backend``'s, which reads nothing.
+            BadSignature: a header is missing, the signature wrong or stale.
+            StoreUnavailable: the store failed after the note, which is forgotten,
+                best effort, so the sender's retry is read.
+        """
+        try:
+            entry, kind = self._backends.entry(backend)
+        except KeyError:
+            raise EventsOff(EVENTS_OFF) from None
+        secret = entry.events_secret
+        if not isinstance(secret, SecretStr) or kind.event is Backend.event:
+            raise EventsOff(EVENTS_OFF)
+        webhooks.verify(secret, delivery, now)
+        try:
+            if not await self._records.first_delivery(backend, delivery.webhook_id):
+                return
+            body = _json_object(delivery.body)
+            if body is None:
+                return
+            built = await self._backends.built(entry.kind)
+            if built.event(entry, body) is None:
+                return
+        except (StoreConflict, StoreUnavailable) as exc:
+            await self._forget_delivery(backend, delivery.webhook_id)
+            raise StoreUnavailable("an event's store write failed") from exc
+
+    async def _forget_delivery(self, backend: str, webhook_id: str) -> None:
+        """Best effort: drops a delivery's note, logging a failure by type."""
+        try:
+            await self._records.forget_delivery(backend, webhook_id)
+        except Exception as exc:  # noqa: BLE001 - best effort (BCK-35)
+            log.warning(
+                "an event's delivery note wasn't forgotten (%s)", type(exc).__name__
+            )
 
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the

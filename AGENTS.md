@@ -28,6 +28,8 @@ is the overview.
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/http/inbox.py` | `POST /inbox/refuse` (HTTP-6) |
+| `kubed/hotline/http/events.py` | `POST /backends/{name}/events` (HTTP-7), public: a backend's signed events, handed to `Hub.job_event` |
+| `kubed/hotline/backends/webhooks.py` | The Standard Webhooks signature (`verify`, `key_of`), pure (BCK-35) |
 | `kubed/hotline/http/errors.py` | The plain routes' refusals: `refusals()`, the table of a refusal's type to its status, and `read_body` |
 | `kubed/hotline/member_cli.py` | `hotline member join`, `heartbeat`, `take`, `ack`, `send` and `leave`, over HTTP or straight to the store |
 | `kubed/hotline/hooks/` | `hotline hook claude <event>`: `claude.py` (Claude Code's input, events and output JSON), `session.py` (harness-neutral: bind or register, heartbeat, take, ack, leave), `state.py` (the per-session state file), `__init__.py` (`run`) |

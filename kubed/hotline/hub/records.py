@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import re
@@ -54,6 +55,8 @@ CONTEXT_INDEX_MAX = 100
 # it, has room to fire.
 OPEN_MARGIN = 60
 OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
+# Seconds a delivered event's note lives, so its repeat is ignored (BCK-35, STA-1).
+DELIVERY_TTL = 24 * 60 * 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -172,6 +175,13 @@ def backend_key(backend: str, rest: str) -> str:
 def response_key(backend: str, job: str) -> str:
     """The response index of ``backend``'s job ``job`` (STA-1)."""
     return backend_key(backend, f"resp:{job}")
+
+
+def delivery_key(backend: str, webhook_id: str) -> str:
+    """The note of ``backend``'s delivery ``webhook_id`` (STA-1): its SHA-256, so any
+    id fits a key."""
+    digest = hashlib.sha256(webhook_id.encode()).hexdigest()
+    return backend_key(backend, "evt:" + digest)
 
 
 def caller_index_key(tenant: str, caller: str) -> str:
@@ -838,6 +848,26 @@ class TaskRecords:
         if isinstance(tenant, str) and isinstance(task_id, str):
             return tenant, task_id
         return None
+
+    async def first_delivery(self, backend: str, webhook_id: str) -> bool:
+        """Notes ``backend``'s delivery ``webhook_id`` for ``DELIVERY_TTL``, if it is
+        not noted yet: True for its first delivery, False for a repeat (BCK-35)."""
+        first = False
+
+        def note(old: Any) -> Any:
+            nonlocal first
+            first = old is None
+            return True if first else Store.KEEP
+
+        await self._store.update(
+            delivery_key(backend, webhook_id), note, create=True, ttl=DELIVERY_TTL
+        )
+        return first
+
+    async def forget_delivery(self, backend: str, webhook_id: str) -> None:
+        """Drops the note of ``backend``'s delivery ``webhook_id``, so its retry is
+        read (BCK-35)."""
+        await self._store.delete(delivery_key(backend, webhook_id))
 
     async def wait(
         self, tenant: str, task_id: str, *, after: int, timeout: float
