@@ -70,12 +70,14 @@ async def test_a_refused_message_leaves_its_box_taken_or_not(
     kept = await mailed(hub, "keep")
     asked = await mailed(hub, "refuse me")
     if taken:
-        await mail.take(T, joined.member_key, joined.member_token, count=2)
-    assert await in_box(app, joined.address) == [kept.task_id, asked.task_id]
+        await mail.next(T, joined.address)
+    assert await in_box(app, joined.address) == (
+        [asked.task_id] if taken else [kept.task_id, asked.task_id]
+    )
     await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    assert await in_box(app, joined.address) == [kept.task_id]
-    again = await mail.take(T, joined.member_key, joined.member_token, count=10)
-    assert [m["task_id"] for m in again] == ([] if taken else [kept.task_id])
+    assert await in_box(app, joined.address) == ([] if taken else [kept.task_id])
+    given, _ = await mail.next(T, joined.address)
+    assert given is None if taken else given.task_id == kept.task_id
 
 
 async def test_refusing_disarms_the_expiry(app, hub: Hub, docket) -> None:

@@ -23,9 +23,8 @@ from ..caller import Caller
 # Listed beside the agent tools in the ``agents`` mode (MCP-4); no agent or member
 # takes either name, so the tuple lives in ``domain``, which the config reads too.
 from ..domain import MEMBER_TOOLS as MEMBER_TOOLS
-from ..domain import InvalidRequest, MemberRecord, Registration, hash_token
+from ..domain import InvalidRequest, MemberRecord, Registration
 from ..hub import Members
-from . import hints
 from .tools import refusals
 
 if TYPE_CHECKING:
@@ -54,10 +53,6 @@ class MembershipView(BaseModel):
     address: str = Field(description="<namespace>/<name>: where others send to it.")
     member_key: str
     presence: Literal["online", "offline"]
-    next: str | None = Field(
-        description="The address to read the session's next message at; null once it "
-        "has left."
-    )
 
 
 def _view(
@@ -65,17 +60,14 @@ def _view(
     name: str,
     member_key: str,
     presence: Literal["online", "offline"],
-    grant: str | None = None,
 ) -> MembershipView:
-    """The view; ``next`` is ``grant``'s read address (MCP-36), written in the
-    request's prefix (GW-11), or null."""
+    """The view."""
     return MembershipView(
         namespace=namespace,
         name=name,
         address=f"{namespace}/{name}",
         member_key=member_key,
         presence=presence,
-        next=None if grant is None else hints.written(f"a2a://inbox/{grant}"),
     )
 
 
@@ -131,12 +123,8 @@ async def join(
         except ValidationError as refused:
             raise _invalid(refused) from None
         joined = await members.register(caller.tenant, reg)
-        # The first read address, for this join's token: an earlier join's go stale.
-        grant = await members.grant(
-            caller.tenant, joined.member_key, hash_token(joined.member_token)
-        )
     joined_namespace, joined_name = joined.address.split("/", 1)
-    return _view(joined_namespace, joined_name, joined.member_key, "online", grant)
+    return _view(joined_namespace, joined_name, joined.member_key, "online")
 
 
 async def leave(

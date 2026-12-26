@@ -369,8 +369,7 @@ def bound_member() -> str | None:
 
 def bound_key() -> str | None:
     """The member key ``HotlineVisibility`` proved and bound to the live MCP call,
-    beside ``bound_member()``'s address, or None: what the inbox's hooks read for a
-    box once the key and token are proven (MCP-34)."""
+    beside ``bound_member()``'s address, or None: the ``Caller``'s ``member_key``."""
     from kubed.mcp.request import get_http_request
 
     try:
@@ -383,8 +382,8 @@ def bound_key() -> str | None:
 def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
     """The member key and token the request's headers carry, None for each that is
     absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
-    only a member's proof reads it (``HotlineVisibility`` and ``a2a://inbox``'s
-    hooks), and hands it straight to ``Members`` or ``Mail``."""
+    only a member's proof reads it (``HotlineVisibility``), and hands it straight to
+    ``Members``."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)

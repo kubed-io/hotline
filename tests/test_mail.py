@@ -18,8 +18,6 @@ from kubed.mcp.queue import Inbox
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     InvalidRequest,
-    MemberForbidden,
-    MemberNotFound,
     Registration,
     SendRequest,
     TaskNotAcceptingInput,
@@ -30,7 +28,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
-from kubed.hotline.hub.mail import expire_key, no_answer
+from kubed.hotline.hub.mail import READER, expire_key, no_answer
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
@@ -418,15 +416,15 @@ async def test_the_expiry_names_a_default_namespace_member_bare(
     assert stored is not None and stored.status_message == "no answer from x"
 
 
-async def test_firing_expiry_on_a_working_task_fails_it_and_keeps_the_message(
+async def test_firing_expiry_on_a_working_task_fails_it(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
-    """Changed: a taken, unanswered task used to be left working. Now it fails, and
-    the message stays for its member to ack."""
+    """Changed: a taken, unanswered task used to be left working. Now it fails."""
     wire(docket, hub, mail)
-    key, token = await enrol(service)
+    await enrol(service)
     record = await mailed(hub)
-    [taken] = await mail.take(DEFAULT_TENANT, key, token)
+    taken, _ = await mail.next(DEFAULT_TENANT, "ops/x")
+    assert taken is not None and taken.task_id == record.task_id
     assert (
         await records.get(DEFAULT_TENANT, record.task_id)
     ).state == TaskState.WORKING
@@ -434,23 +432,18 @@ async def test_firing_expiry_on_a_working_task_fails_it_and_keeps_the_message(
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None and stored.state == TaskState.FAILED
     assert stored.status_message == "no answer from ops/x"
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-    assert await mail.ack(DEFAULT_TENANT, key, token, [taken["id"]]) == 1
 
 
-async def test_an_expired_task_leaves_its_message_to_be_taken_later(
+async def test_an_expired_task_s_message_is_never_given(
     hub: Hub, docket, inbox, mail, records, service
 ) -> None:
-    """The IDE may be closed for hours: the inbox drains after the task failed."""
+    """``next`` gives only a ``submitted`` task's message, and acks the rest."""
     wire(docket, hub, mail)
-    key, token = await enrol(service)
+    await enrol(service)
     record = await mailed(hub, "still here")
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
-    [taken] = await mail.take(DEFAULT_TENANT, key, token)
-    assert taken["task_id"] == record.task_id
-    assert taken["text"] == "still here"
-    stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.state == TaskState.FAILED
+    assert await mail.next(DEFAULT_TENANT, "ops/x") == (None, 0)
+    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 0
 
 
 async def test_firing_expiry_on_a_finished_task_changes_nothing(
@@ -795,9 +788,7 @@ def _query(agent: str):
     return TaskQuery(agent=agent)
 
 
-# --- Taking and acknowledging (MAIL-23) ---
-
-STRANGER = "mbr_" + "0" * 32
+# --- Taking (MAIL-23, MAIL-28) ---
 
 
 async def enrol(service: Members, name: str = "x", namespace: str = "ops"):
@@ -814,6 +805,25 @@ async def mailed(hub: Hub, text: str = "hi", to: str = "ops/x"):
     )
 
 
+async def test_a_dead_readers_take_is_given_once_it_is_idle(
+    hub: Hub, inbox, mail, records, service, monkeypatch
+) -> None:
+    """A reader that took an entry and died before its compare-and-set strands it
+    only for ``RETAKE_IDLE``: the next ``next`` after that takes it again."""
+    await enrol(service)
+    record = await mailed(hub, "held")
+    box = box_name(DEFAULT_TENANT, "ops/x")
+    assert len(await inbox.take(box, reader=READER, count=1)) == 1  # then it died
+    assert await mail.next(DEFAULT_TENANT, "ops/x") == (None, 1)
+    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
+    given, waiting = await mail.next(DEFAULT_TENANT, "ops/x")
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert given is not None and (given.task_id, given.text) == (record.task_id, "held")
+    assert waiting == 0
+    assert stored is not None and stored.state == TaskState.WORKING
+    assert await inbox.size(box) == 0
+
+
 async def test_mail_is_never_queued(hub: Hub, records, service) -> None:
     await join(service)
     sent = await mailed(hub)
@@ -821,492 +831,11 @@ async def test_mail_is_never_queued(hub: Hub, records, service) -> None:
     assert stored is not None and not stored.queue
 
 
-async def test_a_take_gives_the_message_and_starts_the_task(
-    hub: Hub, docket, mail, records, service
-) -> None:
-    key, token = await enrol(service)
-    record = await mailed(hub, "hello")
-    taken = await mail.take(DEFAULT_TENANT, key, token)
-    [one] = taken
-    assert one["task_id"] == record.task_id
-    assert one["context_id"] == record.context_id
-    assert one["from"] == "alice"
-    assert one["text"] == "hello"
-    assert isinstance(one["id"], str)
-    stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.state == TaskState.WORKING
-    assert (
-        expire_key(DEFAULT_TENANT, record.task_id) in docket.timers
-    )  # taking isn't answering
-    assert docket.cancelled == []
-
-
-async def test_a_second_take_gives_nothing(hub: Hub, mail, service) -> None:
-    key, token = await enrol(service)
-    await mailed(hub)
-    assert len(await mail.take(DEFAULT_TENANT, key, token)) == 1
-    assert await mail.take(DEFAULT_TENANT, key, token) == []
-
-
-async def test_an_unacked_message_comes_again_after_the_idle_time(
-    hub: Hub, mail, records, service, monkeypatch
-) -> None:
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    key, token = await enrol(service)
-    record = await mailed(hub)
-    [first] = await mail.take(DEFAULT_TENANT, key, token)
-    [again] = await mail.take(DEFAULT_TENANT, key, token)
-    assert again["id"] == first["id"]
-    assert again["task_id"] == record.task_id
-    stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.state == TaskState.WORKING
-
-
-async def test_a_message_is_not_retaken_before_the_idle_time(
-    hub: Hub, mail, service
-) -> None:
-    key, token = await enrol(service)
-    await mailed(hub)
-    assert len(await mail.take(DEFAULT_TENANT, key, token)) == 1
-    assert mail_module.RETAKE_IDLE > 0
-    assert await mail.take(DEFAULT_TENANT, key, token) == []
-
-
-async def test_an_acked_message_does_not_come_back(
-    hub: Hub, mail, inbox, service, monkeypatch
-) -> None:
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    key, token = await enrol(service)
-    await mailed(hub)
-    [one] = await mail.take(DEFAULT_TENANT, key, token)
-    assert await mail.ack(DEFAULT_TENANT, key, token, [one["id"]]) == 1
-    assert await mail.take(DEFAULT_TENANT, key, token) == []
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 0
-
-
-async def test_a_take_delivers_a_message_whose_task_is_terminal(
-    hub: Hub, mail, inbox, records, service
-) -> None:
-    # Changed: a take used to ack and skip a message whose task had ended.
-    key, token = await enrol(service)
-    done = await mailed(hub, "one")
-    await records.update(
-        DEFAULT_TENANT,
-        done.task_id,
-        lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
-    )
-    [one] = await mail.take(DEFAULT_TENANT, key, token)
-    assert one["task_id"] == done.task_id
-    assert one["text"] == "one"
-    assert (
-        await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-    )  # delivered, not acked
-    stored = await records.get(DEFAULT_TENANT, done.task_id)
-    assert stored is not None and stored.state == TaskState.CANCELLED
-
-
-async def test_a_take_delivers_the_terminal_and_the_rest(
-    hub: Hub, mail, inbox, records, service
-) -> None:
-    key, token = await enrol(service)
-    dead = await mailed(hub, "dead")
-    await records.update(
-        DEFAULT_TENANT,
-        dead.task_id,
-        lambda old: old.model_copy(update={"state": TaskState.FAILED}),
-    )
-    other = await hub.send(
-        DEFAULT_TENANT, "bob", SendRequest(to="ops/x", message="alive"), wait=0
-    )
-    taken = await mail.take(DEFAULT_TENANT, key, token)
-    assert sorted(t["task_id"] for t in taken) == sorted([dead.task_id, other.task_id])
-    assert (await records.get(DEFAULT_TENANT, other.task_id)).state == TaskState.WORKING
-    assert (await records.get(DEFAULT_TENANT, dead.task_id)).state == TaskState.FAILED
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 2
-
-
-async def test_a_take_delivers_a_message_whose_task_is_gone(
-    hub: Hub, mail, inbox, records, service
-) -> None:
-    key, token = await enrol(service)
-    record = await mailed(hub)
-    await records._store.delete(f"t:default:task:{record.task_id}")
-    [one] = await mail.take(DEFAULT_TENANT, key, token)
-    assert one["task_id"] == record.task_id
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-
-
-async def test_a_take_waits_no_longer_than_max_wait(
-    app_short, service_short, mail_short
-) -> None:
-    key, token = await enrol(service_short)
-    async with asyncio.timeout(ENDS):
-        taken = await mail_short.take(DEFAULT_TENANT, key, token, wait=3600)
-    assert taken == []
-
-
-@pytest.fixture
-def app_short(state):
-    return state(default_wait=0.05, max_wait=0.2)
-
-
-@pytest.fixture
-async def service_short(app_short) -> Members:
-    return await app_short.resolve(Members)
-
-
-@pytest.fixture
-async def mail_short(app_short) -> Mail:
-    return await app_short.resolve(Mail)
-
-
-async def test_a_take_honours_count(hub: Hub, mail, service) -> None:
-    key, token = await enrol(service)
-    for n in range(3):
-        await hub.send(
-            DEFAULT_TENANT,
-            "c" + str(n),
-            SendRequest(to="ops/x", message=str(n)),
-            wait=0,
-        )
-    assert len(await mail.take(DEFAULT_TENANT, key, token, count=2)) == 2
-    assert len(await mail.take(DEFAULT_TENANT, key, token, count=2)) == 1
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        {"count": 0},
-        {"count": -1},
-        {"count": True},
-        {"count": 1.5},
-        {"count": "2"},
-        {"wait": -1},
-        {"wait": True},
-        {"wait": float("nan")},
-        {"wait": float("inf")},
-        {"wait": "1"},
-    ],
-)
-async def test_a_take_with_bad_arguments_is_invalid_before_any_store_call(
-    mail, service, arguments, monkeypatch
-) -> None:
-    key, token = await enrol(service)
-
-    async def touched(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("a bad take reads nothing")
-
-    monkeypatch.setattr(mail._members, "authorise", touched)
-    monkeypatch.setattr(mail._inbox, "take", touched)
-    monkeypatch.setattr(mail._inbox, "retake", touched)
-    with pytest.raises(InvalidRequest):
-        await mail.take(DEFAULT_TENANT, key, token, **arguments)
-
-
-async def test_a_retake_does_not_cancel_the_timer_either(
-    hub: Hub, docket, mail, service, monkeypatch
-) -> None:
-    # Changed: a retake used to retry the cancel a first take failed to make.
-    wire(docket, hub, mail)
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    key, token = await enrol(service)
-    record = await mailed(hub)
-    [first] = await mail.take(DEFAULT_TENANT, key, token)
-    [again] = await mail.take(DEFAULT_TENANT, key, token)
-    assert again["id"] == first["id"]
-    assert docket.cancelled == []
-    assert expire_key(DEFAULT_TENANT, record.task_id) in docket.timers
-
-
-async def test_a_failure_mid_batch_loses_nothing(
-    hub: Hub, mail, inbox, records, service, monkeypatch
-) -> None:
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    key, token = await enrol(service)
-    sent = [
-        await hub.send(
-            DEFAULT_TENANT, f"c{n}", SendRequest(to="ops/x", message=str(n)), wait=0
-        )
-        for n in range(3)
-    ]
-    real = records.update
-    calls = 0
-
-    async def failing(tenant: str, task_id: str, change: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("store down")
-        return await real(tenant, task_id, change)
-
-    monkeypatch.setattr(records, "update", failing)
-    with pytest.raises(RuntimeError):
-        await mail.take(DEFAULT_TENANT, key, token)
-    monkeypatch.setattr(records, "update", real)
-    again = await mail.take(DEFAULT_TENANT, key, token)
-    assert sorted(m["task_id"] for m in again) == sorted(r.task_id for r in sent)
-    for r in sent:
-        stored = await records.get(DEFAULT_TENANT, r.task_id)
-        assert stored is not None and stored.state == TaskState.WORKING
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 3
-
-
-async def test_a_take_delivers_messages_whose_tasks_are_gone_at_once(
-    app_short, service_short, mail_short
-) -> None:
-    # Changed: such messages used to be skipped, and the take looked again.
-    key, token = await enrol(service_short)
-    inbox = await app_short.resolve(Inbox)
-    for n in range(3):
-        await inbox.send(
-            box_name(DEFAULT_TENANT, "ops/x"),
-            {"task_id": f"tsk_gone{n}", "context_id": "c", "from": "a", "text": "x"},
-        )
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    taken = await mail_short.take(DEFAULT_TENANT, key, token, wait=3600)
-    assert [t["task_id"] for t in taken] == ["tsk_gone0", "tsk_gone1", "tsk_gone2"]
-    assert loop.time() - started < 5
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 3
-
-
-# --- Authorisation ---
-
-
-async def test_a_take_with_a_wrong_token_is_forbidden(
-    hub: Hub, mail, inbox, service
-) -> None:
-    key, _ = await enrol(service)
-    await mailed(hub)
-    for token in ("wrong", None):
-        with pytest.raises(MemberForbidden):
-            await mail.take(DEFAULT_TENANT, key, token)
-        with pytest.raises(MemberForbidden):
-            await mail.ack(DEFAULT_TENANT, key, token, [])
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-
-
-async def test_an_unknown_key_is_not_found_and_makes_no_box(mail, inbox, store) -> None:
-    for key in (STRANGER, "nonsense"):
-        with pytest.raises(MemberNotFound):
-            await mail.take(DEFAULT_TENANT, key, "t")
-        with pytest.raises(MemberNotFound):
-            await mail.ack(DEFAULT_TENANT, key, "t", [])
-    assert await inbox.size(box_name(DEFAULT_TENANT, STRANGER)) == 0
-    assert [k async for k in store.keys("inbox:")] == []
-
-
-async def test_an_open_key_nobody_joined_yet_cannot_be_taken(hub: Hub, mail) -> None:
-    record = await hub.send(
-        DEFAULT_TENANT, "alice", SendRequest(to="open/ghost", message="hi"), wait=0
-    )
-    assert record.box is not None
-    with pytest.raises(MemberNotFound):
-        await mail.take(DEFAULT_TENANT, record.box, "t")
-
-
-# --- Acknowledging ---
-
-
-async def test_ack_counts_what_it_removed(hub: Hub, mail, inbox, service) -> None:
-    key, token = await enrol(service)
-    await mailed(hub)
-    [one] = await mail.take(DEFAULT_TENANT, key, token)
-    assert await mail.ack(DEFAULT_TENANT, key, token, [one["id"]]) == 1
-    assert await mail.ack(DEFAULT_TENANT, key, token, [one["id"]]) == 0
-    assert await mail.ack(DEFAULT_TENANT, key, token, []) == 0
-
-
-async def test_ack_of_a_malformed_id_is_invalid(mail, service) -> None:
-    key, token = await enrol(service)
-    with pytest.raises(InvalidRequest) as seen:
-        await mail.ack(DEFAULT_TENANT, key, token, ["not an id"])
-    assert "not an id" not in str(seen.value)
-
-
-async def test_ack_touches_only_the_members_own_box(
-    hub: Hub, mail, inbox, service
-) -> None:
-    key, token = await enrol(service)
-    other, other_token = await enrol(service, "y")
-    await mailed(hub, to="ops/y")
-    [one] = await mail.take(DEFAULT_TENANT, other, other_token)
-    assert await mail.ack(DEFAULT_TENANT, key, token, [one["id"]]) == 0
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/y")) == 1
-
-
-# --- The inbox's reads: peek, one message, the _next cursor (#65, MCP-32) ---
-
-
 async def sent(hub: Hub, sender: str, text: str, to: str = "ops/x"):
     """A message from ``sender``."""
     return await hub.send(
         DEFAULT_TENANT, sender, SendRequest(to=to, message=text), wait=0
     )
-
-
-async def test_peek_lists_without_taking_or_starting(
-    hub: Hub, mail, records, service
-) -> None:
-    key, token = await enrol(service)
-    first = await sent(hub, "alice", "a")
-    second = await sent(hub, "bob", "b")
-    peeked = await mail.peek(DEFAULT_TENANT, key)
-    assert [m["text"] for m in peeked] == ["a", "b"]
-    assert [m["task_id"] for m in peeked] == [first.task_id, second.task_id]
-    assert [m["from"] for m in peeked] == ["alice", "bob"]
-    assert peeked[0]["context_id"] == first.context_id
-    assert all(isinstance(m["id"], str) for m in peeked)
-    for record in (first, second):
-        stored = await records.get(DEFAULT_TENANT, record.task_id)
-        assert stored is not None and stored.state == TaskState.SUBMITTED
-    taken = await mail.take(DEFAULT_TENANT, key, token)
-    assert [m["text"] for m in taken] == ["a", "b"]  # nothing was taken
-
-
-async def test_peek_honours_count(hub: Hub, mail, service) -> None:
-    key, _ = await enrol(service)
-    for n in range(3):
-        await sent(hub, f"c{n}", str(n))
-    assert [m["text"] for m in await mail.peek(DEFAULT_TENANT, key, count=2)] == [
-        "0",
-        "1",
-    ]
-
-
-async def test_message_finds_one_by_id_and_misses_others(
-    hub: Hub, mail, inbox, service, monkeypatch
-) -> None:
-    key, _ = await enrol(service)
-    other, _ = await enrol(service, "y")
-    record = await sent(hub, "alice", "hi")
-    [peeked] = await mail.peek(DEFAULT_TENANT, key)
-    assert await mail.message(DEFAULT_TENANT, key, peeked["id"]) == peeked
-    assert peeked["task_id"] == record.task_id and peeked["text"] == "hi"
-    assert await mail.message(DEFAULT_TENANT, key, "9-9") is None
-    assert await mail.message(DEFAULT_TENANT, other, peeked["id"]) is None
-
-    async def asked(*_: Any, **__: Any) -> Any:
-        raise AssertionError("a bad id reached the store")
-
-    monkeypatch.setattr(inbox, "peek", asked)
-    for bad in ("abc", "1-0-0", "1-x", "1" + "0" * 25 + "-0", "", "-1", "\u0661-0"):
-        assert await mail.message(DEFAULT_TENANT, key, bad) is None
-
-
-async def test_next_gives_the_oldest_and_starts_its_task(
-    hub: Hub, mail, records, service
-) -> None:
-    key, _ = await enrol(service)
-    first = await sent(hub, "alice", "a")
-    second = await sent(hub, "bob", "b")
-    given, remaining = await mail.next(DEFAULT_TENANT, key)
-    assert given is not None
-    assert given["text"] == "a" and given["task_id"] == first.task_id
-    assert given["from"] == "alice" and given["context_id"] == first.context_id
-    assert remaining == 1
-    started = await records.get(DEFAULT_TENANT, first.task_id)
-    assert started is not None and started.state == TaskState.WORKING
-    waiting_ = await records.get(DEFAULT_TENANT, second.task_id)
-    assert waiting_ is not None and waiting_.state == TaskState.SUBMITTED
-
-
-async def test_next_acks_what_it_gave_before(hub: Hub, mail, inbox, service) -> None:
-    key, _ = await enrol(service)
-    await sent(hub, "alice", "a")
-    await sent(hub, "bob", "b")
-    box = box_name(DEFAULT_TENANT, "ops/x")
-    a, remaining = await mail.next(DEFAULT_TENANT, key)
-    assert a is not None and a["text"] == "a" and remaining == 1
-    b, remaining = await mail.next(DEFAULT_TENANT, key)
-    assert b is not None and b["text"] == "b" and remaining == 0
-    assert await inbox.size(box) == 1  # a is acked, b is held
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert await inbox.size(box) == 0
-
-
-async def test_an_unread_next_comes_back_only_once_idle(
-    hub: Hub, mail, service, monkeypatch
-) -> None:
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    [taken] = await mail.take(DEFAULT_TENANT, key, token)  # a hook's, never acked
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)  # not idle yet
-    monkeypatch.setattr(mail_module, "RETAKE_IDLE", 0)
-    again, remaining = await mail.next(DEFAULT_TENANT, key)
-    assert again is not None and again["id"] == taken["id"] and remaining == 0
-
-
-async def test_next_never_acks_a_hooks_take(hub: Hub, mail, inbox, service) -> None:
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    [taken] = await mail.take(DEFAULT_TENANT, key, token)
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 1)
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-    assert await mail.ack(DEFAULT_TENANT, key, token, [taken["id"]]) == 1
-
-
-async def test_next_on_an_empty_box_makes_nothing(mail, service, store) -> None:
-    key, _ = await enrol(service)
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert [k async for k in store.keys("inbox:")] == []
-
-
-async def test_next_counts_what_remains_held_elsewhere(hub: Hub, mail, service) -> None:
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    await sent(hub, "bob", "b")
-    [held] = await mail.take(DEFAULT_TENANT, key, token, count=1)
-    assert held["text"] == "a"
-    given, remaining = await mail.next(DEFAULT_TENANT, key)
-    assert given is not None and given["text"] == "b"
-    assert remaining == 1  # the hook's take of a, not acked yet
-
-
-# --- The count a send's inbox link shows: what _next has not given yet (#66) ---
-
-
-async def test_unread_counts_the_whole_box(hub: Hub, mail, service) -> None:
-    await enrol(service)
-    for n in range(3):
-        await sent(hub, f"c{n}", str(n))
-    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 3
-    assert await mail.unread(DEFAULT_TENANT, "ops", "x") == 3
-
-
-async def test_unread_leaves_out_what_next_gave(hub: Hub, mail, service) -> None:
-    key, _ = await enrol(service)
-    for n in range(3):
-        await sent(hub, f"c{n}", str(n))
-    a, _ = await mail.next(DEFAULT_TENANT, key)
-    assert a is not None and a["text"] == "0"
-    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 2
-    b, _ = await mail.next(DEFAULT_TENANT, key)  # a is acked, b is held
-    assert b is not None and b["text"] == "1"
-    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 1
-
-
-async def test_unread_counts_a_hooks_take(hub: Hub, mail, service) -> None:
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    await sent(hub, "bob", "b")
-    [taken] = await mail.take(DEFAULT_TENANT, key, token, count=1)  # never acked
-    assert taken["text"] == "a"
-    assert await hub.unread(DEFAULT_TENANT, "ops/x") == 2
-
-
-async def test_unread_is_0_for_no_member_and_another_tenant(
-    hub: Hub, mail, service, store
-) -> None:
-    await enrol(service)
-    await sent(hub, "alice", "a")
-    before = {k async for k in store.keys("")}
-    assert await hub.unread(DEFAULT_TENANT, "ops/nobody") == 0
-    assert await hub.unread("other", "ops/x") == 0
-    assert await mail.unread("other", "ops", "x") == 0
-    assert {k async for k in store.keys("")} == before  # it reads only
 
 
 # --- A follow-up to a mail task ---
@@ -1331,58 +860,29 @@ async def test_a_follow_up_to_a_mail_task_is_refused_then_terminal(
 
 
 @pytest.mark.parametrize("round_", range(6))
-async def test_a_take_and_an_expiry_end_in_one_state(
+async def test_a_next_and_an_expiry_end_in_one_state(
     hub: Hub, docket, mail, inbox, records, service, racy, round_
 ) -> None:
     wire(docket, hub, mail)
-    key, token = await enrol(service)
+    await enrol(service)
     record = await mailed(hub)
     results = await asyncio.gather(
-        mail.take(DEFAULT_TENANT, key, token),
+        mail.next(DEFAULT_TENANT, "ops/x"),
         docket.fire(expire_key(DEFAULT_TENANT, record.task_id)),
         return_exceptions=True,
     )
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     # Either order leaves a failed task: the take's move to working loses a race
-    # to the expiry, or the expiry then fails the working task.
+    # to the expiry, or the expiry then fails the working task. The take acks the
+    # entry whichever won.
     assert stored.state == TaskState.FAILED
     assert stored.status_message == no_answer("ops/x")
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
+    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 0
     assert not any(isinstance(r, BaseException) for r in results)
 
 
 # --- The final review's rulings ---
-
-
-async def test_a_member_that_has_left_cannot_take_or_ack(
-    hub: Hub, mail, inbox, records, service
-) -> None:
-    key, token = await enrol(service)
-    record = await mailed(hub)
-    await service.leave(DEFAULT_TENANT, key, token)
-    with pytest.raises(MemberForbidden) as seen:
-        await mail.take(DEFAULT_TENANT, key, token)
-    assert str(seen.value) == "the member has left"
-    with pytest.raises(MemberForbidden):
-        await mail.ack(DEFAULT_TENANT, key, token, [])
-    assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 1
-    stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.state == TaskState.SUBMITTED
-
-
-async def test_a_take_with_a_huge_count_is_invalid(mail, service) -> None:
-    key, token = await enrol(service)
-    with pytest.raises(InvalidRequest):
-        await mail.take(DEFAULT_TENANT, key, token, count=10**30)
-    with pytest.raises(InvalidRequest):
-        await mail.take(DEFAULT_TENANT, key, token, count=1001)
-
-
-async def test_a_take_with_a_huge_wait_is_invalid(mail, service) -> None:
-    key, token = await enrol(service)
-    with pytest.raises(InvalidRequest):
-        await mail.take(DEFAULT_TENANT, key, token, wait=10**400)
 
 
 async def test_a_cleanup_failure_does_not_swallow_a_cancellation(
@@ -1898,14 +1398,14 @@ async def test_two_answers_by_task_id_race_to_one_completion(
 
 
 @pytest.mark.parametrize("round_", range(6))
-async def test_a_take_an_answer_and_an_expiry_end_in_one_state(
+async def test_a_next_an_answer_and_an_expiry_end_in_one_state(
     hub: Hub, docket, mail, records, service, racy, round_
 ) -> None:
     wire(docket, hub, mail)
-    key, token = await enrol(service)
+    await enrol(service)
     asked = await mailed(hub)
     results = await asyncio.gather(
-        mail.take(DEFAULT_TENANT, key, token),
+        mail.next(DEFAULT_TENANT, "ops/x"),
         hub.send(DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="r"), wait=0),
         docket.fire(expire_key(DEFAULT_TENANT, asked.task_id)),
         return_exceptions=True,
@@ -2139,18 +1639,10 @@ async def test_a_box_is_named_under_its_tenant(hub, inbox, mail, service) -> Non
     assert box_name("work", record.box) == f"t:work:{record.box}"
 
 
-async def test_take_and_ack_in_the_wrong_tenant_get_nothing(
-    hub, inbox, mail, service
-) -> None:
-    work = await service.register("work", Registration(namespace="ops", name="x"))
+async def test_next_in_the_wrong_tenant_gets_nothing(hub, inbox, mail) -> None:
     await inbox.send(box_name("work", "ops/x"), {"task_id": "tsk_gone"})
-    with pytest.raises(MemberNotFound):
-        await mail.take("personal", work.member_key, work.member_token)
-    with pytest.raises(MemberNotFound):
-        await mail.ack("personal", work.member_key, work.member_token, ["x"])
+    assert await mail.next("personal", "ops/x") == (None, 0)
     assert await inbox.size(box_name("work", "ops/x")) == 1
-    [got] = await mail.take("work", work.member_key, work.member_token)
-    assert got["task_id"] == "tsk_gone"
 
 
 async def test_the_expire_timer_key_and_arguments_carry_the_tenant(

@@ -1881,11 +1881,6 @@ class Hub:
         if canonical(agent) not in NO_NAMES:
             await self._inboxes.touch(tenant, agent)
 
-    async def unread(self, tenant: str, agent: str) -> int:
-        """How many messages in the box at ``agent`` the ``a2a://inbox/_next``
-        cursor has not given yet (MCP-33): ``Mail.unread``. Reads only."""
-        return await self._mail.unread(tenant, *address(agent))
-
     @staticmethod
     def _found(task_id: str, record: TaskRecord | None) -> TaskRecord:
         if record is None:

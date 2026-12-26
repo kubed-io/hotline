@@ -1,8 +1,7 @@
-"""What a member's presence starts and ends (MAIL-7, MAIL-21, MCP-32): the ``lapse:``
-timer, and the release of what ``a2a://inbox/_next`` gave when a presence ends. And the
-notifications of mail that waits in an inbox nobody reads (MAIL-36 to MAIL-38): a
-series starts when mail lands, repeats on keyed Docket timers, pauses while its inbox
-is live, and resumes at once when a presence ends.
+"""What a member's presence starts and ends (MAIL-7, MAIL-21): the ``lapse:`` timer.
+And the notifications of mail that waits in an inbox nobody reads (MAIL-36 to
+MAIL-38): a series starts when mail lands, repeats on keyed Docket timers, pauses
+while its inbox is live, and resumes at once when a presence ends.
 
 ``Notifications`` never fails what caused it: its own errors are logged by type.
 """
@@ -14,7 +13,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
-from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
 from ..config import address, display
@@ -27,8 +25,8 @@ from ..domain import (
     tenant_key,
 )
 from ..notifiers.registry import NotifierRegistry
-from .member_records import MemberRecords, next_reader
-from .records import InboxRecords, TaskRecords, box_name, repeat_key
+from .member_records import MemberRecords
+from .records import InboxRecords, TaskRecords, repeat_key
 from .turns import resolved
 
 log = logging.getLogger(__name__)
@@ -117,14 +115,12 @@ class Notifications:
     def __init__(
         self,
         records: MemberRecords,
-        inbox: Inbox,
         timers: NotificationTimers,
         tasks: TaskRecords,
         notifiers: NotifierRegistry,
         inboxes: InboxRecords,
     ) -> None:
         self._records = records
-        self._inbox = inbox
         self._timers = timers
         self._tasks = tasks
         self._notifiers = notifiers
@@ -149,8 +145,8 @@ class Notifications:
             )
 
     async def absent(self, tenant: str, key: str) -> None:
-        """The member left: its ``lapse:`` timer is cancelled, and what ``_next`` gave
-        is acknowledged. Never raises, cancellation aside."""
+        """The member left: its ``lapse:`` timer is cancelled, and its inbox's
+        notifications resume. Never raises, cancellation aside."""
         try:
             await self._timers.cancel_lapse(tenant, key)
         except asyncio.CancelledError:
@@ -162,26 +158,25 @@ class Notifications:
         await self._ended(tenant, key)
 
     async def lapsed(self, tenant: str, key: str) -> None:
-        """The ``lapse:`` timer fired: for a member still not present, what ``_next``
-        gave is acknowledged; one that is present again is left alone. Never raises,
+        """The ``lapse:`` timer fired: for a member still not present, its inbox's
+        notifications resume; one that is present again is left alone. Never raises,
         cancellation aside."""
         await self._ended(tenant, key)
 
     async def _ended(self, tenant: str, key: str) -> None:
         try:
-            inbox = await self._records.inbox_of(tenant, key)
-            if inbox is None:
+            record = await self._records.get(tenant, key)
+            if record is None:
                 return
             (present,) = await self._records.present(tenant, [key])
             if present:
                 return
-            await self._release_next(tenant, key, inbox)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - what ended the presence went well
             log.warning("member %s: its end wasn't noted (%s)", key, type(exc).__name__)
             return
-        await self._resume(tenant, inbox)
+        await self._resume(tenant, f"{record.namespace}/{record.name}")
 
     # -- notifications (MAIL-36 to MAIL-38) ----------------------------------
 
@@ -309,26 +304,6 @@ class Notifications:
         except Exception as exc:  # noqa: BLE001 - what ended the presence went well
             log.warning(
                 "an inbox's notifications weren't resumed (%s)", type(exc).__name__
-            )
-
-    async def _release_next(self, tenant: str, key: str, inbox: str) -> None:
-        """A presence ended (MCP-32): what ``a2a://inbox/_next`` gave and the member
-        never read past is acknowledged, so its box can empty. Only ``next_reader``'s
-        holdings go, never another reader's take. A store failure is one WARNING by
-        type, and the end goes on; cancellation aside, never raises. The box is the
-        member's inbox's (``MemberRecords.inbox_of``, the bridge Task 6 deletes)."""
-        box = box_name(tenant, inbox)
-        try:
-            held = await self._inbox.pending(box, next_reader(key))
-            if held:
-                await self._inbox.ack(box, held)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
-            log.warning(
-                "a presence that ended didn't acknowledge what a2a://inbox/_next "
-                "gave (%s)",
-                type(exc).__name__,
             )
 
 

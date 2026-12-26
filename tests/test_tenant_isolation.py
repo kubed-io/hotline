@@ -47,7 +47,7 @@ THEIRS = {WORK: PERSONAL, PERSONAL: WORK}
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
 TOKEN = "Hotline-Member-Token"
-NEXT = "a2a://inbox/_next"
+NEXT = "a2a://inbox/next"
 ENDS = 5.0
 PEER_A2A = "/agents/repo/peer/a2a"
 UNKNOWN_TASK = "Task '{}' not found."
@@ -294,23 +294,17 @@ async def test_a_take_is_in_its_tenant(app, world, web) -> None:
     inbox = await app.resolve(Inbox)
     peer = world[WORK]["peer"]
     box = box_name(WORK, peer.address)
-    # The work member's key and token in personal: no such member; the mail stays.
-    async with mcp_in(
-        app,
-        PERSONAL,
-        **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
-    ) as client:
-        with pytest.raises(MCPError) as missing:
-            await client.read_resource(NEXT)
-    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
+    # The work member's name in personal takes nothing; the mail stays.
+    async with mcp_in(app, PERSONAL, **{AGENT: peer.address}) as client:
+        got = json.loads((await client.read_resource(NEXT))[0].text)
+    assert got == {"message": None, "uri": None, "waiting": 0}
     assert await inbox.size(box) == 1
 
 
 async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
-    creds = {"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token}
-    async with mcp_in(app, WORK, **creds) as client:
+    async with mcp_in(app, WORK, **{AGENT: peer.address}) as client:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
@@ -460,9 +454,7 @@ async def test_a_member_is_unreachable_with_another_tenant(app, world) -> None:
         PERSONAL,
         **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
     ) as client:
-        with pytest.raises(MCPError) as missing:
-            await client.read_resource(NEXT)
-    assert missing.value.error.message == f"Resource not found: '{NEXT}'"
+        await client.read_resource("a2a://agents/_index.md")
     # Nothing changed: the member is still there, and still work's.
     still = await members.get(WORK, peer.member_key)
     assert still is not None and still.tenant == WORK

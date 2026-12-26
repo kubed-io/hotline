@@ -213,12 +213,7 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
             assert answered["state"] == "completed"
             mine = await a2a_send(sender[WORK], "ping")
             [mail] = await member_setup.take(app, members[WORK], tenant=WORK)
-            nobody = await (await app.resolve(Mail)).take(
-                PERSONAL,
-                members[PERSONAL]["member_key"],
-                members[PERSONAL]["member_token"],
-                wait=0,
-            )
+            nobody, _ = await (await app.resolve(Mail)).next(PERSONAL, "default/helper")
 
             async def failed() -> bool:
                 record = await stored(app, mine.id, "default/a2a", tenant=WORK)
@@ -231,7 +226,7 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
             await missing(app, asked.id, "default/a2a", WORK)
     assert message["text"] == "ask"
     assert mail["text"] == "ping"
-    assert nobody == []
+    assert nobody is None
     assert expired.status_message.startswith("no answer from")
     assert untouched.state == TaskState.COMPLETED
 

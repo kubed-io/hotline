@@ -118,6 +118,7 @@ async def test_the_resource_templates(mcp) -> None:
     """The card's template is declared with A2A off too: its read misses then."""
     templates = [
         "a2a://agents/{namespace}/{name}",
+        "a2a://inbox/next{?wait}",
         "a2a://inbox/{message_id}",
         "a2a://tasks/{task_id}{?wait}",
     ]
@@ -129,7 +130,12 @@ async def test_the_resource_templates(mcp) -> None:
 async def test_the_resources(mcp) -> None:
     """The folders are listed by their own address; their items by template."""
     listed = sorted(str(r.uri) for r in await mcp.server.list_resources())
-    assert listed == ["a2a://agents", "a2a://inbox", "skill://hotline/hotline/SKILL.md"]
+    assert listed == [
+        "a2a://agents",
+        "a2a://inbox",
+        "a2a://inbox/next",
+        "skill://hotline/hotline/SKILL.md",
+    ]
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:

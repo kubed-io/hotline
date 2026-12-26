@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import secrets
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -76,10 +75,6 @@ BOUND = (
     "This session is bound to a joined member; it heartbeats with that member's token."
 )
 
-# MCP-36: a one-use read address's grant, ``nxt_`` and 32 lowercase hex digits.
-GRANT_PREFIX = "nxt_"
-GRANT = re.compile(r"nxt_[0-9a-f]{32}")
-
 # MBR-24: a ``member_id`` a session joins over MCP with. It quotes nothing sent.
 MEMBER_ID_SHAPE = "member_id is <harness>:<session id>, the harness a lowercase slug"
 
@@ -129,34 +124,6 @@ class Members:
         if not (colon and session and re.fullmatch(HARNESS, harness)):
             raise InvalidRequest(MEMBER_ID_SHAPE)
         return harness
-
-    async def grant(self, tenant: str, member_key: str, token_hash: str) -> str:
-        """A new one-use read address's grant (MCP-36) for the member and the token
-        hash it holds now: only its SHA-256 is stored. A later join, which mints a
-        new token, ends it."""
-        grant = f"{GRANT_PREFIX}{secrets.token_hex(16)}"
-        await self._records.put_grant(tenant, grant, member_key, token_hash)
-        return grant
-
-    async def redeem(self, tenant: str, grant: str) -> MemberRecord:
-        """The member a read address's ``grant`` proves, renewed (MBR-26), and the
-        grant spent: it is taken before anything is checked, so it reads once.
-
-        Raises:
-            MemberNotFound: the grant is malformed (no store call), spent, unknown
-                or another tenant's; its record is gone or has left; or a later
-                join has replaced the token it was given for. One text for all.
-        """
-        if not GRANT.fullmatch(grant):
-            raise MemberNotFound("no such member")
-        entry = await self._records.take_grant(tenant, grant)
-        if entry is None:
-            raise MemberNotFound("no such member")
-        record = await self._records.get(tenant, entry["member_key"])
-        if record is None or record.left or record.token_hash != entry["token_hash"]:
-            raise MemberNotFound("no such member")
-        await self.renew(record)
-        return record
 
     async def register(self, tenant: str, reg: Registration) -> Joined:
         """A join without a ``member_id``, a session registering itself with one."""
@@ -827,8 +794,7 @@ class Members:
             tenant, key, record.token_hash, stale=seen if still else None
         )
         await self._records.refresh(updated)
-        # Where a presence ends: its lapse goes, and what ``_next`` gave is
-        # acknowledged (MAIL-16, MCP-32).
+        # Where a presence ends: its lapse goes (MAIL-16).
         await self._notifications.absent(tenant, key)
         return updated
 

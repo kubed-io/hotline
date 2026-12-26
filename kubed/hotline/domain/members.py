@@ -200,15 +200,3 @@ class Heartbeat(BaseModel):
     @classmethod
     def _known(cls, data: Any) -> Any:
         return _known_fields_only(cls, data)
-
-
-class MailMessage(BaseModel):
-    """One message a take hands over."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    id: str = Field(description="The message id, for an ack.")
-    from_: str | None = Field(None, alias="from", description="The sender's address.")
-    task_id: str
-    context_id: str | None = None
-    text: str

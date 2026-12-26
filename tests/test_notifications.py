@@ -1,7 +1,6 @@
-"""What a presence starts and ends (MAIL-7, MAIL-21, MCP-32): a join and a heartbeat
-replace the ``lapse:`` timer, a leave cancels it, and a presence that ends, by a leave or
-a lapse, acknowledges what ``a2a://inbox/_next`` gave. And the notifications of mail
-that waits in an inbox nobody reads (MAIL-36 to MAIL-38): repeats, pauses while the
+"""What a presence starts and ends (MAIL-7, MAIL-21): a join and a heartbeat replace
+the ``lapse:`` timer, and a leave cancels it. And the notifications of mail that waits
+in an inbox nobody reads (MAIL-36 to MAIL-38): repeats, pauses while the
 inbox is live, and resumes.
 
 A send goes in through ``Hub.send``, the one entry both the MCP tool and the member
@@ -45,8 +44,8 @@ from kubed.hotline.hub import (
     NotificationTimers,
     TaskRecords,
 )
+from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.mail import Mail, expire_key
-from kubed.hotline.hub.member_records import next_reader
 from kubed.hotline.hub.notifications import lapse_key
 from kubed.hotline.hub.records import box_name, repeat_key
 from tests import member_setup
@@ -186,173 +185,6 @@ async def test_no_docket_is_no_warning_on_a_leave(
     assert caplog.records == []
     record = await members.get(DEFAULT_TENANT, joined.member_key)
     assert record is not None and record.left
-
-
-# --- A presence that ends acknowledges what _next gave (MCP-32) ---
-
-NEXT = "a2a://inbox/_next"
-SECRET_URL = "redis://user:pass@db:6379"
-ENDINGS = ["leave", "lapse"]
-SENDERS = ("alice", "bob", "carol")
-
-
-async def absent_with_mail(
-    hub: Hub, service: Members, members: MemberRecords, *texts: str
-):
-    """A hookless member whose presence lapsed, and mail for it. Each message has a
-    sender of its own, so an answer to one finds the one task open from it
-    (MAIL-33)."""
-    joined = await join(service)
-    await lapse(members, joined)
-    for sender, text in zip(SENDERS[: len(texts)], texts, strict=True):
-        await hub.send(
-            DEFAULT_TENANT, sender, SendRequest(to="ops/x", message=text), wait=0
-        )
-    return joined
-
-
-async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:
-    """The member reads a2a://inbox/_next once and answers its sender over its own MCP
-    connection, then stops: it never reads ``_next`` again."""
-    import json
-
-    from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
-
-    headers = {KEY_HEADER: joined.member_key, TOKEN_HEADER: joined.member_token}
-    async with over_http(app, headers) as client:
-        got = json.loads((await client.read_resource(NEXT))[0].text)
-        given = got["message"]
-        assert given is not None
-        await client.call_tool(
-            "send_message", {"to": given["from"], "message": "ok", "wait_seconds": 0}
-        )
-    return given
-
-
-async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
-    """The presence ends: a leave, or the ``lapse:`` timer of a presence that
-    expired. The member's read renewed its presence (MBR-26), so a lapse is that
-    presence expiring too."""
-    key = joined.member_key
-    if how == "leave":
-        await member_setup.leave(app, joined.model_dump())
-    else:
-        await lapse(await app.resolve(MemberRecords), joined)
-        await docket.fire(lapse_key(DEFAULT_TENANT, key))
-
-
-async def a_hooks_take(
-    how: str, app: Any, service: Members, joined: Any, monkeypatch: Any
-) -> list[dict[str, Any]]:
-    """A hook's take afterwards, with nothing held back as too fresh. A member that
-    left takes as the next session to join its name."""
-    if how == "leave":
-        again = await join(service)
-        assert again.member_key == joined.member_key
-        joined = again
-    monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
-    return await (await app.resolve(Mail)).take(
-        DEFAULT_TENANT, joined.member_key, joined.member_token
-    )
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_presence_that_ends_acks_what_next_gave(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    members: MemberRecords,
-    how,
-    monkeypatch,
-) -> None:
-    """MCP-32: the member read ``_next`` once, answered, and stopped. Its presence
-    ending acknowledges that message, so the box is empty and no hook gets the
-    message again."""
-    joined = await absent_with_mail(hub, service, members, "one")
-    await read_and_answer(app, joined)
-    await ends(how, app, docket, joined)
-    assert await inbox.size(box_name(DEFAULT_TENANT, joined.address)) == 0
-    taken = await a_hooks_take(how, app, service, joined, monkeypatch)
-    assert taken == []
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_presence_that_ends_leaves_a_hooks_take_alone(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    mail: Mail,
-    members: MemberRecords,
-    how,
-) -> None:
-    """MCP-32: only ``<key>:next``'s holdings go. A message a hook took (the take
-    route's reader, the key) stays in the box, held by the hook, after the end."""
-    joined = await absent_with_mail(hub, service, members, "one", "two")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.address)
-    [hooked] = await mail.take(DEFAULT_TENANT, key, joined.member_token, count=1)
-    given = await read_and_answer(app, joined)
-    assert (hooked["text"], given["text"]) == ("one", "two")
-    await ends(how, app, docket, joined)
-    assert [m["id"] for m in await mail.peek(DEFAULT_TENANT, key)] == [hooked["id"]]
-    assert await inbox.pending(box, key) == [hooked["id"]]
-    assert await inbox.pending(box, next_reader(key)) == []
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_store_failure_in_the_leave_ack_never_blocks_the_end(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    members: MemberRecords,
-    how,
-    monkeypatch,
-    caplog,
-) -> None:
-    """A store that fails the acknowledgement is one WARNING by type, and the
-    presence ends all the same: the member has left, and the message waits."""
-    from kubed.mcp.store import StoreUnavailable
-
-    async def fails(*args: Any, **kwargs: Any) -> Any:
-        raise StoreUnavailable(SECRET_URL)
-
-    joined = await absent_with_mail(hub, service, members, "one")
-    key = joined.member_key
-    await read_and_answer(app, joined)
-    caplog.set_level(logging.WARNING)
-    with monkeypatch.context() as patched:
-        patched.setattr(Inbox, "pending", fails)
-        await ends(how, app, docket, joined)
-    [warned] = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert "StoreUnavailable" in warned.getMessage()
-    assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
-    assert warned.exc_info is None
-    record = await members.get(DEFAULT_TENANT, key)
-    assert record is not None and record.left == (how == "leave")
-    assert await inbox.size(box_name(DEFAULT_TENANT, joined.address)) == 1
-
-
-async def test_a_lapse_that_finds_the_presence_still_there_does_nothing(
-    app, hub, docket, notifications, service, inbox, members: MemberRecords
-) -> None:
-    """A ``lapse:`` timer that fires while the member is present again releases
-    nothing: what ``_next`` gave stays held."""
-    joined = await absent_with_mail(hub, service, members, "one")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.address)
-    await read_and_answer(app, joined)
-    await docket.fire(lapse_key(DEFAULT_TENANT, key))
-    (present,) = await members.present(DEFAULT_TENANT, [key])
-    assert present
-    assert len(await inbox.pending(box, next_reader(key))) == 1
-    assert await inbox.size(box) == 1
 
 
 # --- Notifications (MAIL-36 to MAIL-38) ---
@@ -624,9 +456,8 @@ async def test_a_lost_repeat_0_is_queued_again_by_the_next_message(
 
 
 async def taken(app: Any, hub: Hub, docket: FakeDocket, joined: Any, task: Any) -> None:
-    mail = await app.resolve(Mail)
-    [given] = await mail.take(T, joined.member_key, joined.member_token, count=1)
-    assert given["task_id"] == task.task_id
+    given, _ = await (await app.resolve(Mail)).next(T, joined.address)
+    assert given is not None and given.task_id == task.task_id
 
 
 async def refused(
@@ -697,7 +528,7 @@ async def test_a_repeat_while_the_inbox_is_live_sends_and_arms_nothing(
     assert series is not None and series.repeat == 0
 
 
-@pytest.mark.parametrize("how", ENDINGS)
+@pytest.mark.parametrize("how", ["leave", "lapse"])
 async def test_a_leave_or_a_lapse_with_mail_waiting_resumes_the_same_series_at_once(
     app, hub, docket, notifications, service, members, hook, how
 ) -> None:
@@ -723,7 +554,7 @@ async def test_a_leave_or_a_lapse_with_mail_waiting_resumes_the_same_series_at_o
 
 
 async def test_a_stale_timer_of_an_earlier_series_sends_nothing(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, service, members, hook, monkeypatch
 ) -> None:
     joined = await absent(service, members)
     first_task = await mail_from(hub, "alice")
@@ -731,6 +562,9 @@ async def test_a_stale_timer_of_an_earlier_series_sends_nothing(
     await docket.fire(first)
     stale = nth(joined, old, 1)
     await taken(app, hub, docket, joined, first_task)  # nothing waits: it ends
+    # The read kept the name live (MAIL-30) for 90 seconds; they pass.
+    after = records_module.clock() + timedelta(seconds=91)
+    monkeypatch.setattr(records_module, "clock", lambda: after)
     await lapse(members, joined)
     second_task = await mail_from(hub, "ops/bob")
     new, again = await first_repeat(app, joined)
@@ -766,7 +600,7 @@ async def test_a_crash_between_arming_and_advancing_loses_one_repeat_not_the_ser
 ) -> None:
     """``advance`` raises once (the brief's one patch of Hotline's own code): repeat
     0 has armed repeat 1 and sends nothing; repeat 1 goes out."""
-    from tests.test_inbox import failing_once
+    from tests.fakes import failing_once
 
     monkeypatch.setattr(
         TaskRecords,

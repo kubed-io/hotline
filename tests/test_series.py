@@ -134,8 +134,8 @@ async def register(app) -> tuple[str, str]:
 
 
 async def take(app, hub: Hub, key: str, token: str, task_id: str) -> None:
-    [given] = await (await app.resolve(Mail)).take(T, key, token, count=1)
-    assert given["task_id"] == task_id
+    given, _ = await (await app.resolve(Mail)).next(T, "ops/x")
+    assert given is not None and given.task_id == task_id
 
 
 async def answer(app, hub: Hub, key: str, token: str, task_id: str) -> None:

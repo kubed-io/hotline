@@ -36,7 +36,8 @@ class TaskRecord(BaseModel):
     )
     box: str | None = Field(
         None,
-        description="The member key whose box holds its mail; None for a turn.",
+        description="The inbox's address, <namespace>/<name>, whose box holds its "
+        "message; None for a turn.",
     )
     queue: bool = Field(
         False,

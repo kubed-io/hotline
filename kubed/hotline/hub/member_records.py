@@ -5,7 +5,6 @@ TTL.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 from collections.abc import Callable
@@ -39,27 +38,9 @@ def member_id_key(tenant: str, member_id: str) -> str:
     return tenant_key(tenant, f"mid:{member_id}")
 
 
-def grant_key(tenant: str, grant: str) -> str:
-    """A one-use read address's entry (MCP-36), by the grant's SHA-256: the grant
-    itself is never stored."""
-    digest = hashlib.sha256(grant.encode()).hexdigest()
-    return tenant_key(tenant, "grant:" + digest)
-
-
 def member_index_key(tenant: str) -> str:
     """The tenant's roster."""
     return tenant_key(tenant, "idx:members")
-
-
-# A box's cap: a send keeps at most this many messages, so a peek of this many reads
-# a whole box, which is how ``Mail.message`` finds one by its id.
-BOX_MAX = 10_000
-
-
-def next_reader(key: str) -> str:
-    """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, so a
-    ``_next`` read acks only what it gave."""
-    return f"{key}:next"
 
 
 def _age(at: Any, now: datetime) -> float:
@@ -96,13 +77,6 @@ class MemberRecords:
     async def get(self, tenant: str, key: str) -> MemberRecord | None:
         value = await self._store.get(member_key_of(tenant, key))
         return None if value is None else _ours(tenant, value)
-
-    async def inbox_of(self, tenant: str, key: str) -> str | None:
-        """The bridge from a member's key to its inbox, the address it holds now
-        (MAIL-23), or None: a member's reads find their box by it until Task 6 of
-        kubed-io/hotline#150 reads inboxes by name, which deletes this."""
-        record = await self.get(tenant, key)
-        return None if record is None else f"{record.namespace}/{record.name}"
 
     async def get_many(self, tenant: str, keys: list[str]) -> list[MemberRecord | None]:
         found = await self._store.get_many(member_key_of(tenant, k) for k in keys)
@@ -413,35 +387,6 @@ class MemberRecords:
 
         await self._store.update(presence_key(tenant, key), write, create=True, ttl=ttl)
         return bool(wrote and wrote[0])
-
-    async def put_grant(
-        self, tenant: str, grant: str, member_key: str, token_hash: str
-    ) -> None:
-        """Stores a read address's grant, by its hash, for the member and the token
-        it was given to, living ``join_ttl`` (MCP-36): a client joins again long
-        before, so an unread grant never waits a week."""
-        entry = {"member_key": member_key, "token_hash": token_hash}
-        await self._store.update(
-            grant_key(tenant, grant),
-            lambda _old: entry,
-            create=True,
-            ttl=self._settings.join_ttl,
-        )
-
-    async def take_grant(self, tenant: str, grant: str) -> dict[str, Any] | None:
-        """Deletes the grant's entry and returns it, or None when there is none: a
-        compare-and-delete, so of two takes of one grant only one gets it."""
-        taken: list[dict[str, Any]] = []
-
-        def take(stored: Any) -> Any:
-            taken.clear()
-            if stored is None:
-                return Store.KEEP
-            taken.append(stored)
-            return Store.DELETE
-
-        await self._store.update(grant_key(tenant, grant), take, create=True)
-        return taken[0] if taken else None
 
     async def drop_presence(
         self, tenant: str, key: str, token_hash: str, *, stale: str | None = None

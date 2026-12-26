@@ -35,23 +35,15 @@ async def join(
 async def take(
     app: Any, joined: dict[str, str], *, tenant: str = DEFAULT_TENANT
 ) -> list[dict[str, Any]]:
-    """The member's mail: a take that waits a second, repeated until it gives some."""
+    """The member's next message, as ``a2a://inbox/next`` gives it: a take of its
+    inbox, by its address, repeated until it gives one."""
     mail = await app.resolve(Mail)
     async with asyncio.timeout(ENDS):
         while True:
-            messages = await mail.take(
-                tenant, joined["member_key"], joined["member_token"], wait=1
-            )
-            if messages:
-                return messages
-
-
-async def ack(
-    app: Any, joined: dict[str, str], ids: list[str], *, tenant: str = DEFAULT_TENANT
-) -> int:
-    """Acknowledges mail the member took; how many went."""
-    mail = await app.resolve(Mail)
-    return await mail.ack(tenant, joined["member_key"], joined["member_token"], ids)
+            message, _ = await mail.next(tenant, joined["address"])
+            if message is not None:
+                return [message.model_dump(mode="json", by_alias=True)]
+            await asyncio.sleep(0.05)
 
 
 async def leave(
@@ -63,7 +55,7 @@ async def leave(
 
 
 def member_headers(joined: dict[str, str]) -> dict[str, str]:
-    """The headers that prove the member to MCP (MCP-34)."""
+    """The headers that prove the member to MCP (MBR-26)."""
     return {KEY: joined["member_key"], TOKEN: joined["member_token"]}
 
 

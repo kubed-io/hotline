@@ -524,7 +524,7 @@ async def send_message(
     if isinstance(view, types.InputRequiredResult):
         return view  # path A parked: fastmcp-tasks asks the form (MCP-15)
     said = [types.TextContent(type="text", text=forms.said(a)) for a in answered]
-    return hints.result(view, [*said, *await hints.links(hub, caller, view)])
+    return hints.result(view, [*said, *await hints.links(view)])
 
 
 async def cancel_task(
@@ -541,7 +541,7 @@ async def cancel_task(
         # ``Task '<id>' not found.`` or one already ended, pass to ``refusals``.
         record = await hub.cancel(caller.tenant, caller.agent, task_id)
         view = TaskView.of(record)
-    return hints.result(view, await hints.links(hub, caller, view))
+    return hints.result(view, await hints.links(view))
 
 
 TOOLS = (send_message, cancel_task)

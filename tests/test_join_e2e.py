@@ -21,12 +21,13 @@ from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import Store, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, TOOL_NAME, Registration
-from kubed.hotline.hub import Mail, MemberRecords, Members
+from kubed.hotline.hub import MemberRecords, Members, TaskRecords
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
 from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
+from kubed.hotline.views import MessageView
 from tests import member_setup
 from tests.conftest import covering
 from tests.fakes import CALLER
@@ -45,9 +46,6 @@ ARGUMENTS_LOGGER = "fastmcp.server.mixins.mcp_operations"
 pytestmark = pytest.mark.unit
 
 SKILL = "skill://hotline/hotline/SKILL.md"
-# MCP-36's one-use read address.
-ADDRESS = re.compile(r"a2a://inbox/nxt_[0-9a-f]{32}")
-GRANT = re.compile(r"nxt_[0-9a-f]{32}")
 # The tools as a text names them (`join`, `join(namespace)`) and the argument: the
 # plain words stay free for prose ("an input you leave out").
 NAMES_A_MEMBER_TOOL = re.compile(r"`(join|leave)\b|\bmember_id\b")
@@ -98,22 +96,15 @@ async def test_join_registers_the_session_and_says_who_it_is(engine) -> None:
         got = await join(
             client, namespace="cluster", member_id="claude:s-1", name="cluster-30"
         )
-    assert got | {"member_key": "k", "next": "n"} == {
+    assert got | {"member_key": "k"} == {
         "namespace": "cluster",
         "name": "cluster-30",
         "address": "cluster/cluster-30",
         "member_key": "k",
         "presence": "online",
-        "next": "n",
     }
     assert re.fullmatch(r"mbr_[0-9a-f]{32}", got["member_key"])
     assert "member_token" not in got
-
-
-async def test_join_gives_the_first_read_address(engine) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        got = await join(client, namespace="cluster", member_id="claude:s-1")
-    assert ADDRESS.fullmatch(got["next"])
 
 
 async def test_join_is_idempotent_per_member_id(engine) -> None:
@@ -221,49 +212,9 @@ async def test_leave_is_offline_now_and_keeps_the_record(engine) -> None:
         sent = await call(
             client, "send_message", to="cluster/docs", message="hi", wait_seconds=0
         )
-    assert left == {**got, "presence": "offline", "next": None}
+    assert left == {**got, "presence": "offline"}
     assert row["_meta"][STATUS] == "offline"
     assert sent["state"] == "submitted"  # mail is still accepted
-
-
-async def test_leave_acks_what_next_gave_and_keeps_the_rest(engine) -> None:
-    """#65's ack-on-leave, through ``leave``: the message ``_next`` gave is acked, and
-    the other stays."""
-    app = build(engine, mail={"answer_timeout": 30})
-    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        got = await join(
-            client, namespace="cluster", member_id="claude:s-1", name="docs"
-        )
-        # The same session over HTTP, for a token to read with until MCP-36's read
-        # address: the same member, its key kept.
-        again = await (await app.resolve(Members)).register(
-            DEFAULT_TENANT,
-            Registration(
-                member_id="claude:s-1",
-                harness="claude",
-                namespace="cluster",
-                alias="docs",
-            ),
-        )
-        token = again.member_token
-        assert again.member_key == got["member_key"]
-        for sender, text in (("dev/alice", "one"), ("dev/bob", "two")):
-            async with served.mcp({"Hotline-Agent": sender}) as them:
-                await call(
-                    them,
-                    "send_message",
-                    to="cluster/docs",
-                    message=text,
-                    wait_seconds=0,
-                )
-        proof = {"Hotline-Member-Key": got["member_key"], "Hotline-Member-Token": token}
-        async with served.mcp(proof) as member:
-            given = await read(member, "a2a://inbox/_next")
-        await call(client, "leave", member_id="claude:s-1")
-        mail = await app.resolve(Mail)
-        rest = await mail.peek(DEFAULT_TENANT, got["member_key"])
-    assert given["message"]["text"] == "one"
-    assert [m["text"] for m in rest] == ["two"]
 
 
 async def test_leaving_twice_changes_nothing(engine) -> None:
@@ -307,10 +258,10 @@ async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
 # --- a tool call proven by member_id, and renewal (MBR-26) ---
 
 
-async def froms(app: Any, member_key: str) -> list[str | None]:
-    """Who each message in the member's box is from, oldest first."""
-    mail = await app.resolve(Mail)
-    return [m["from"] for m in await mail.peek(DEFAULT_TENANT, member_key)]
+async def froms(app: Any, address: str) -> list[str]:
+    """Who each open message in the inbox of ``address`` is from, oldest first."""
+    found = await (await app.resolve(TaskRecords)).inbox_mail(DEFAULT_TENANT, address)
+    return [MessageView.of(record).from_ for record in found]
 
 
 @pytest.mark.parametrize("path", ["A", "B"])
@@ -337,7 +288,7 @@ async def test_a_send_with_member_id_goes_out_as_the_member(engine, path: str) -
         else:
             async with served.mcp(OFF) as client:
                 done = await call(client, "send_message", **sent)
-        got = await froms(app, ops["member_key"])
+        got = await froms(app, ops["address"])
     assert done["state"] == "submitted"
     assert got == ["cluster/docs"]
 
@@ -352,7 +303,7 @@ async def test_a_send_without_member_id_is_the_connection_caller(engine) -> None
         await call(
             client, "send_message", to="cluster/ops", message="hi", wait_seconds=0
         )
-        got = await froms(app, ops["member_key"])
+        got = await froms(app, ops["address"])
     assert got == [CALLER]
 
 
@@ -372,7 +323,7 @@ async def test_a_send_without_member_id_is_the_connection_caller(engine) -> None
 async def test_an_unknown_or_left_member_id_is_refused(
     engine, member_id: Any, text: str
 ) -> None:
-    """Refused as a bad header proof is (MCP-34), before ``send_message`` runs: no
+    """Refused as a bad proof (MBR-26), before ``send_message`` runs: no
     fallback to the connection's caller, and nothing is sent."""
     app = build(engine)
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
@@ -390,7 +341,7 @@ async def test_an_unknown_or_left_member_id_is_refused(
                 wait_seconds=0,
                 member_id=member_id,
             )
-        got = await froms(app, ops["member_key"])
+        got = await froms(app, ops["address"])
     assert str(refused.value) == text
     assert got == []
 
@@ -413,7 +364,7 @@ async def test_a_runner_joined_member_is_never_proven_by_member_id(engine) -> No
                 wait_seconds=0,
                 member_id="claude:r-1",
             )
-        got = await froms(app, ops["member_key"])
+        got = await froms(app, ops["address"])
     assert str(refused.value) == BOUND
     assert got == []
 
@@ -448,7 +399,7 @@ async def test_headers_win_over_a_member_id_argument(engine) -> None:
                     wait_seconds=0,
                     member_id=member_id,
                 )
-        got = await froms(app, ops["member_key"])
+        got = await froms(app, ops["address"])
     assert got == ["cluster/hdr"] * 3
 
 
@@ -627,8 +578,8 @@ async def test_a_member_id_reaches_no_log(
 
 async def test_a_nested_inbox_read_reads_only_the_proven_members_box(engine) -> None:
     """Review Focus 1: two chats behind one connection config. ``read_resource``
-    with one's ``member_id`` reads its box and never the other's; with none, or an
-    unknown one, there is no box at all."""
+    with one's ``member_id`` reads its box and never the other's; with none it reads
+    the connection's own name's, and an unknown one is refused."""
     app = build(engine)
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         await join(client, namespace="cluster", member_id="claude:a", name="a")
@@ -639,284 +590,23 @@ async def test_a_nested_inbox_read_reads_only_the_proven_members_box(engine) -> 
             )
 
         async def nested(**proof: Any) -> Any:
-            arguments = {"uri": "a2a://inbox/_next", **proof}
+            arguments = {"uri": "a2a://inbox/next", **proof}
             async with asyncio.timeout(ENDS):
                 got = await client.call_tool("read_resource", arguments)
             return json.loads(got.content[0].text)
 
         a = await nested(member_id="claude:a")
         b = await nested(member_id="claude:b")
-        with pytest.raises(ToolError) as bare:
-            await nested()
+        bare = await nested()
         with pytest.raises(ToolError) as unknown:
             await nested(member_id="claude:c")
         with pytest.raises(ToolError) as null:
             await nested(member_id=None)
     assert a["message"]["text"] == "for cluster/a"
     assert b["message"]["text"] == "for cluster/b"
-    assert str(bare.value) == "Resource not found: 'a2a://inbox/_next'"
+    assert bare == {"message": None, "uri": None, "waiting": 0}
     assert str(unknown.value) == "no such member"
     assert str(null.value) == "no such member"
-
-
-# --- the one-use read address (MCP-36) ---
-
-
-def plain(uri: str) -> str:
-    return f"Resource not found: '{uri}'"
-
-
-async def mail_to(client: Client, to: str, *texts: str) -> None:
-    for text in texts:
-        await call(client, "send_message", to=to, message=text, wait_seconds=0)
-
-
-async def missed(client: Client, uri: str) -> str:
-    """The text a read of ``uri`` misses with."""
-    with pytest.raises(MCPError) as raised:
-        await client.read_resource(uri)
-    return raised.value.error.message
-
-
-async def test_the_chain_reads_the_chats_own_mail(engine) -> None:
-    """Review Focus 1: two chats behind one connection config each read only their
-    own box by following ``next``, and a null message still gives the next."""
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        b = await join(client, namespace="cluster", member_id="claude:b", name="b")
-        await mail_to(client, "cluster/a", "for a")
-        await mail_to(client, "cluster/b", "for b")
-        first = await read(client, a["next"])
-        then = await read(client, first["next"])
-        theirs = await read(client, b["next"])
-    assert first["message"]["text"] == "for a"
-    assert (first["uri"], first["remaining"]) == (
-        f"a2a://inbox/{first['message']['id']}",
-        0,
-    )
-    assert first["inbox"] == "a2a://inbox/_index.md"
-    assert ADDRESS.fullmatch(first["next"]) and first["next"] != a["next"]
-    assert then["message"] is None and ADDRESS.fullmatch(then["next"])
-    assert theirs["message"]["text"] == "for b"
-
-
-async def test_the_chain_carries_the_prefix(engine) -> None:
-    """Behind a gateway, ``next`` is written in the request's prefix as ``uri`` is
-    (GW-11), and the prefixed address reads."""
-    prefixed = {"Hotline-Resource-Prefix": "hl+"}
-    async with (
-        serving(build(engine), OpenAIMock()) as served,
-        served.mcp(prefixed) as client,
-    ):
-        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "hi")
-        first = await read(client, got["next"])
-    assert got["next"].startswith("hl+a2a://inbox/nxt_")
-    assert ADDRESS.fullmatch(got["next"].removeprefix("hl+"))
-    assert first["message"]["text"] == "hi"
-    assert first["uri"].startswith("hl+a2a://inbox/")
-    assert ADDRESS.fullmatch(first["next"].removeprefix("hl+"))
-
-
-async def test_a_read_address_is_spent_by_its_read(engine) -> None:
-    """Review Focus 2: a retry of a read address (or a copy from a trace) is the
-    plain miss, and the next good read acknowledges what the first gave."""
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "one", "two")
-        once = await read(client, a["next"])
-        again = await missed(client, a["next"])
-        then = await read(client, once["next"])
-        left = [
-            m["text"]
-            for m in await (await app.resolve(Mail)).peek(
-                DEFAULT_TENANT, a["member_key"]
-            )
-        ]
-    assert once["message"]["text"] == "one"
-    assert again == plain(a["next"])
-    assert then["message"]["text"] == "two"
-    assert left == ["two"]
-
-
-async def test_two_reads_of_one_address_at_once_one_wins(engine) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "one", "two")
-        async with asyncio.timeout(ENDS):
-            got = await asyncio.gather(
-                client.read_resource(a["next"]),
-                client.read_resource(a["next"]),
-                return_exceptions=True,
-            )
-    won = [json.loads(g[0].text) for g in got if not isinstance(g, BaseException)]
-    lost = [g for g in got if isinstance(g, BaseException)]
-    assert len(won) == 1 and won[0]["message"]["text"] == "one"
-    assert [type(e) for e in lost] == [MCPError]
-    assert lost[0].error.message == plain(a["next"])
-
-
-async def test_a_join_ends_the_older_addresses(engine) -> None:
-    """Review Focus 3: a join while an older address is unread."""
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        old = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        new = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "hi")
-        stale = await missed(client, old["next"])
-        got = await read(client, new["next"])
-    assert stale == plain(old["next"])
-    assert got["message"]["text"] == "hi"
-
-
-async def test_no_proof_is_never_another_chats_inbox(engine) -> None:
-    """No proof, a malformed, unknown, spent, left member's or another tenant's
-    address: each is the plain miss, and none takes the chat's mail."""
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        a = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "for a")
-        gone = await join(client, namespace="cluster", member_id="claude:c", name="c")
-        await mail_to(client, "cluster/c", "for c")
-        await call(client, "leave", member_id="claude:c")
-        async with served.mcp({"Hotline-Tenant": "other"}) as elsewhere:
-            theirs = await join(
-                elsewhere, namespace="cluster", member_id="claude:a", name="a"
-            )
-            await mail_to(elsewhere, "cluster/a", "other tenant")
-        spent = await read(
-            client,
-            (await join(client, namespace="cluster", member_id="claude:d", name="d"))[
-                "next"
-            ],
-        )
-        uris = [
-            "a2a://inbox/_next",
-            "a2a://inbox/nxt_" + "0" * 32,
-            "a2a://inbox/nxt_bogus",
-            a["next"].upper().replace("A2A://INBOX/", "a2a://inbox/"),
-            gone["next"],
-            theirs["next"],
-        ]
-        misses = {uri: await missed(client, uri) for uri in uris}
-        # The chat's own address still reads its mail: no miss took it.
-        own = await read(client, a["next"])
-    assert spent["message"] is None
-    assert misses == {uri: plain(uri) for uri in uris}
-    assert own["message"]["text"] == "for a"
-
-
-async def test_a_grant_is_stored_only_as_its_hash(
-    engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The store holds ``t:<tenant>:grant:<sha256>`` → ``{member_key, token_hash}``,
-    for ``join_ttl``, and no key or value holds the grant itself. A client joins again
-    long before that, so an unread grant is gone in an hour, not a week."""
-    import hashlib
-
-    from kubed.hotline.hub.member_records import grant_key
-
-    ttls: dict[str, Any] = {}
-    update = Store.update
-
-    async def spy(self: Store, key: str, *args: Any, **kwargs: Any) -> Any:
-        if ":grant:" in key:
-            ttls[key] = kwargs.get("ttl")
-        return await update(self, key, *args, **kwargs)
-
-    monkeypatch.setattr(Store, "update", spy)
-    app = build(engine, {"record_ttl": 7777, "join_ttl": 3333})
-    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        store = await app.resolve(Store)
-        records = await app.resolve(MemberRecords)
-        record = await records.get(DEFAULT_TENANT, got["member_key"])
-        grant = got["next"].removeprefix("a2a://inbox/")
-        key = grant_key(DEFAULT_TENANT, grant)
-        held = await store.get(key)
-        keys = [k async for k in store.keys("")]
-        values = await store.get_many(keys)
-    digest = hashlib.sha256(grant.encode()).hexdigest()
-    assert key == f"t:{DEFAULT_TENANT}:grant:{digest}"
-    assert record is not None
-    assert held == {"member_key": got["member_key"], "token_hash": record.token_hash}
-    assert ttls == {key: 3333}
-    assert grant not in json.dumps([keys, values])
-
-
-async def test_a_read_renews_the_presence(engine) -> None:
-    # A session's presence lives ttl; its read address lives join_ttl, past the lapse.
-    app = build(engine, {"ttl": 1, "join_ttl": 30, "record_ttl": 60})
-    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        async with asyncio.timeout(ENDS):
-            while await present(app, "cluster/a"):
-                await asyncio.sleep(0.1)
-        await read(client, got["next"])
-        revived = await present(app, "cluster/a")
-    assert revived
-
-
-async def test_every_logger_that_quotes_a_read_masks_its_grant(
-    engine, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The masked loggers are the ones that write: kubed-mcp's library reads log on
-    its module's logger, and Hotline's ``answered`` on its own. A grant written to
-    either in a served app reaches no handler."""
-    from kubed.mcp import _libraries
-
-    from kubed.hotline.mcp import library
-
-    grant = "nxt_" + "ab" * 16
-    names = (_libraries.log.name, library.log.name)
-    async with serving(build(engine), OpenAIMock()):
-        with caplog.at_level(logging.DEBUG):
-            for name in names:
-                logging.getLogger(name).warning(
-                    "a read of a2a://inbox/%s failed", grant
-                )
-    lines = [r.getMessage() for r in caplog.records if r.name in names]
-    assert lines == ["a read of a2a://inbox/nxt_*** failed"] * 2
-
-
-async def test_a_live_grant_reaches_no_log(
-    engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A read whose store fails before it takes the grant leaves the grant live:
-    FastMCP's ``Error reading resource '<uri>'`` and its DEBUG lines are masked, so
-    no server log line holds it. The grant still reads afterwards."""
-    take = MemberRecords.take_grant
-
-    async def fails(self: Any, *args: Any, **kwargs: Any) -> Any:
-        raise StoreUnavailable(SECRET_URL)
-
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        got = await join(client, namespace="cluster", member_id="claude:a", name="a")
-        await mail_to(client, "cluster/a", "hi")
-        grant = GRANT.search(got["next"]).group()
-        monkeypatch.setattr(MemberRecords, "take_grant", fails)
-        with caplog.at_level(logging.DEBUG):
-            for name in (ARGUMENTS_LOGGER, "fastmcp", "kubed", "mcp"):
-                logging.getLogger(name).setLevel(logging.DEBUG)
-            try:
-                down = await missed(client, got["next"])
-            finally:
-                for name in (ARGUMENTS_LOGGER, "fastmcp", "kubed", "mcp"):
-                    logging.getLogger(name).setLevel(logging.NOTSET)
-        monkeypatch.setattr(MemberRecords, "take_grant", take)
-        after = await read(client, got["next"])
-    served_lines = [
-        logging.Formatter().format(r)
-        for r in caplog.records
-        if not r.name.startswith(CLIENT_LOGGERS)
-    ]
-    assert down == f"{plain(got['next'])}: Hotline's store can't be reached; try again."
-    assert served_lines
-    assert not [line for line in served_lines if grant in line]
-    # The miss was logged, its address masked.
-    assert [line for line in served_lines if "inbox/nxt_***" in line]
-    assert "user:pass" not in caplog.text
-    assert after["message"]["text"] == "hi"
 
 
 @pytest.mark.parametrize("name", ["join", "leave"])

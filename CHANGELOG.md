@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
+- `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
 
 ### Changed
 
@@ -50,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
 - A member's notices: a finished task no longer reaches its sender's inbox as mail.
 - The Mail extension on member cards.
+- `a2a://inbox/_next` and one-use read addresses.
 
 ### Fixed
 

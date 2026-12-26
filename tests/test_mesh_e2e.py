@@ -45,11 +45,6 @@ def build(engine: dict[str, Any]) -> QuickMCP:
     return create_app({**config(engine), "members": {}})
 
 
-def held(member: dict[str, str]) -> dict[str, str]:
-    """``member`` (its headers) as the joined dict ``member_setup`` takes."""
-    return {"member_key": member[KEY], "member_token": member[TOKEN]}
-
-
 async def join(
     served: Served,
     tenant: str,
@@ -68,9 +63,18 @@ async def join(
     return {KEY: joined["member_key"], TOKEN: joined["member_token"], TENANT: tenant}
 
 
-async def take(served: Served, member: dict[str, str]) -> list[Any]:
-    """The member's mail, once it has some."""
-    return await member_setup.take(served.app, held(member), tenant=member[TENANT])
+async def take(
+    served: Served, member: dict[str, str], address: str = "repo/peer"
+) -> list[Any]:
+    """Every message waiting in the inbox of ``address``, the member's, in its
+    tenant: ``a2a://inbox/next`` read until it gives none."""
+    mail = await served.app.resolve(Mail)
+    taken = []
+    while True:
+        message, _ = await mail.next(member[TENANT], address)
+        if message is None:
+            return taken
+        taken.append(message.model_dump(mode="json", by_alias=True))
 
 
 async def a2a_post(
@@ -162,11 +166,7 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
                 assert over_a2a.status_code == 200, over_a2a.text
             mail = {t: await take(served, peers[t]) for t in TENANTS}
             # The takes emptied both boxes: nothing more arrives from the other.
-            mail_box = await app.resolve(Mail)
-            again = {
-                t: await mail_box.take(t, peers[t][KEY], peers[t][TOKEN])
-                for t in TENANTS
-            }
+            again = {t: await take(served, peers[t]) for t in TENANTS}
     for tenant in TENANTS:
         assert sorted((m["from"], m["text"]) for m in mail[tenant]) == [
             ("a2a", f"a2a {tenant}"),

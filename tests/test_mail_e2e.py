@@ -99,7 +99,6 @@ async def test_an_a2a_sender_gets_the_members_answer(engine) -> None:
                     served, joined, A2A_ANONYMOUS, "pong"
                 )
                 assert answered["state"] == "completed"
-                await member_setup.ack(app, joined, [message["id"]])
                 task = await sending
             finally:
                 sending.cancel()
@@ -122,7 +121,6 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
                 [message] = await member_setup.take(app, joined)
                 answered = await member_setup.answer(served, joined, CALLER, "pong")
                 assert answered["state"] == "completed"
-                await member_setup.ack(app, joined, [message["id"]])
                 sent = (await sending).structured_content
             finally:
                 sending.cancel()

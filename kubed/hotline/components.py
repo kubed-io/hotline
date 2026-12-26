@@ -181,14 +181,11 @@ class McpComponent(Component):
         from .mcp import membership, tools
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
-        from .mcp.library import GRANT_LOGGERS, A2ALibrary, mask_grants
+        from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
 
         # One per call, so every tool and resource in a call sees one caller.
         mcp.transient(Caller, caller_of)
-        # A read address's grant is a credential until its read takes it (MCP-36).
-        for name in GRANT_LOGGERS:
-            mcp.logs.filter(name, mask_grants)
         tools.register(mcp)
         membership.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared

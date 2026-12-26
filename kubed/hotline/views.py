@@ -126,6 +126,43 @@ class TaskView(BaseModel):
         )
 
 
+def sent_text(record: TaskRecord) -> str:
+    """The text a mail task was sent with: its user messages' text parts, a line
+    each."""
+    return "\n".join(
+        part.text
+        for message in record.messages
+        if message.role == "user"
+        for part in message.parts
+        if isinstance(part, TextPart)
+    )
+
+
+class MessageView(BaseModel):
+    """One message of an inbox as its reader sees it (MCP-39): its id is its task's.
+    Dumped by alias, so ``from_`` is ``from``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(description="The message's id, its task's id.")
+    from_: str = Field(alias="from", description="The sender, to answer to.")
+    task_id: str
+    context_id: str
+    text: str
+
+    @classmethod
+    def of(cls, record: TaskRecord) -> MessageView:
+        """The mail task ``record``'s message, from its sender as ``display`` writes
+        it."""
+        return cls(
+            id=record.task_id,
+            from_=display(*address(record.caller)),
+            task_id=record.task_id,
+            context_id=record.context_id,
+            text=sent_text(record),
+        )
+
+
 def _takes(pending: PendingInput) -> str:
     """What a pending input takes, as MCP-11's prompt writes it: ``true|false`` for
     an approval, ``'x'|'y'`` for a choice and ``'<text>'`` for an open question. Read

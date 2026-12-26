@@ -73,18 +73,13 @@ the task, `a2a://tasks/<task_id>`, while it works.
 
 ## Mail
 
-A member reads `a2a://inbox/_index.md` to see its mail, and `a2a://inbox/_next` to
-take it in order: each read of `_next` acknowledges the message it gave before (use
-`read_resource` when resources are tools). Read it until its message is null: that
-read acknowledges the last one, which otherwise stays in your box. A message is
-`{id, from, task_id, context_id, text}`. There is no reply: answer a message by
-sending to its `from` with `send_message(to=<from>, task_id=<its task_id>,
+`a2a://inbox/_index.md` lists your mail; `a2a://inbox/next?wait=30` takes the next one.
+A message is `{id, from, task_id, context_id, text}`. There is no reply: answer a
+message by sending to its `from` with `send_message(to=<from>, task_id=<its task_id>,
 message=...)`. Every message is a task of its own and nothing replaces another. A
 send without `task_id` answers only when exactly one message from that sender
 waits, so pass it. Anonymous callers share one identity; their messages are
 answered by `task_id` like any other, and a connection with no name can't send (over stdio, set `HOTLINE_AGENT` to name it).
-When you are a member with mail waiting, a `send_message` result ends with a link to
-`a2a://inbox/_next` and how many messages wait.
 
 ## When it fails
 

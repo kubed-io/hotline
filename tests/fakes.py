@@ -44,6 +44,19 @@ def naming(
     return {name: value for name, value in merged.items() if value is not None}
 
 
+def failing_once(real: Any, failure: Exception) -> Any:
+    """``real``, raising ``failure`` on its first call only."""
+    calls: list[int] = []
+
+    async def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise failure
+        return await real(*args, **kwargs)
+
+    return once
+
+
 async def seconds_left(app: Any, key: str) -> int:
     """The remaining seconds of the store key ``key``: -1 for none, -2 missing."""
     from kubed.mcp.store import Store

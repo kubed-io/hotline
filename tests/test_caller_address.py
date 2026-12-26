@@ -239,10 +239,9 @@ async def test_a_self_asserted_address_answers_as_its_member(app) -> None:
         await client.call_tool(
             "send_message", {"to": "ops/bob", "message": "a", "wait_seconds": 0}
         )
-        # ... but is not the member for its mail: its inbox is not found.
-        with pytest.raises(MCPError) as missing:
-            await client.read_resource("a2a://inbox/_next")
-    assert missing.value.error.message == "Resource not found: 'a2a://inbox/_next'"
+        # ... and reads its name's inbox (MCP-39), where nothing waits: answered.
+        got = await client.read_resource("a2a://inbox/next")
+    assert json.loads(got[0].text) == {"message": None, "uri": None, "waiting": 0}
     assert (await read(app, creds(bob), task_id))["state"] == "completed"
     # No message to bob: the answer completed its task.
     assert await take(app, bob) == []
