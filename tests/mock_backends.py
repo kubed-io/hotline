@@ -157,7 +157,8 @@ class _Mock:
 
 
 class N8nMock(_Mock):
-    """An n8n standalone Agent's webhook channel."""
+    """An n8n standalone Agent's webhook channel. ``delay`` holds every
+    ``POST /responses`` that long."""
 
     PUBLIC = "https://n8n-public.example.com/agent-webhook/assistant/approvals"
 
@@ -174,6 +175,8 @@ class N8nMock(_Mock):
         self.arguments: dict[str, Any] = {"to": "ana@example.com"}
         self.answered_items: list[dict[str, Any]] = []
         self.adds = ""
+        # How long every ``POST /responses`` is held before it is answered.
+        self.delay = 0.0
         base = "/agent-webhook/assistant"
         self.app = Starlette(
             routes=[
@@ -196,6 +199,8 @@ class N8nMock(_Mock):
 
     async def _responses(self, request: Request) -> Response:
         body = await self._seen(request)
+        if self.delay:
+            await anyio.sleep(self.delay)
         if refused := self._refused(request):
             return refused
         if body.get("stream") is True:

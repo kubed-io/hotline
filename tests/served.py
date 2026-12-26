@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx2
+import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from kubed.mcp import QuickMCP
@@ -222,6 +223,14 @@ def posts(mock: OpenAIMock) -> list[Seen]:
     return [
         r for r in mock.requests if r.method == "POST" and r.path == "/v1/responses"
     ]
+
+
+@pytest.fixture
+def fast_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending job is checked every 0.2 s, not after 2, 4, 8 … 60 s (BCK-33)."""
+    from kubed.hotline.hub import jobs
+
+    monkeypatch.setattr(jobs, "PAUSES", (0.2,))
 
 
 async def stored(

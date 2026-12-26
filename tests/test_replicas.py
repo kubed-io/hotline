@@ -479,6 +479,53 @@ async def test_a_stopped_replica_fails_its_turn_and_the_other_reads_it(
     assert len(ran_on) == 1
 
 
+async def test_a_job_started_on_a_stopped_replica_is_finished_by_the_other(
+    shared, ran_on, fast_checks
+) -> None:
+    """STA-14, STA-19: the replica that sent a background turn stops while its job
+    runs. Its stop leaves the pending task alone, and the other replica's checks,
+    from the timers on the shared Docket, bring the result: nothing is sent again."""
+    mock = OpenAIMock()
+    async with replicas(shared, mock) as pair:
+        async with asyncio.timeout(ENDS):
+            async with pair[0].mcp(mode="legacy") as on_a:
+                sent = await on_a.call_tool(
+                    "send_message",
+                    {"to": "worker", "message": "work", "wait_seconds": 0},
+                )
+            task_id = sent.structured_content["task_id"]
+
+            async def pending() -> bool:
+                return (await stored(pair[0].app, task_id, CALLER)).job is not None
+
+            await until(lambda: ran_on, timeout=ENDS)
+            await until(pending, timeout=ENDS)
+            runs, other = split(pair, ran_on[0])
+            await runs.stop()
+            left = await stored(other.app, task_id, CALLER)
+            checked = sum(r.method == "GET" for r in mock.requests)
+            mock.finish("resp_1")
+
+            async def completed() -> bool:
+                record = await stored(other.app, task_id, CALLER)
+                return record.state == TaskState.COMPLETED
+
+            await until(completed, timeout=ENDS)
+            async with other.mcp(mode="legacy") as there:
+                got = await there.read_resource(f"a2a://tasks/{task_id}")
+        seen = list(mock.requests)
+    read = json.loads(got[0].text)
+    assert (left.state, left.job, left.runner_key) == (
+        TaskState.WORKING,
+        "resp_1",
+        None,
+    )
+    assert (read["state"], read["message"]) == ("completed", "done")
+    assert [r.path for r in seen if r.method == "POST"] == ["/v1/responses"]
+    assert sum(r.method == "GET" for r in seen) > checked, "the other one checked"
+    assert len(ran_on) == 1
+
+
 async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
     """Review Focus 2: the answer turn runs once, from whichever worker takes it."""
     mock = OpenAIMock()
