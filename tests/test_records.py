@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
 import time
 from datetime import datetime
@@ -892,15 +893,20 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
         await members.set_presence(tenant, m.member_key, "h", 60)
         await members.index(tenant, m.member_key)
         await records.index_job("main", f"resp_{tenant}", tenant, "t1")
+    await records.first_delivery("main", "msg_1")
     keys = await keys_of(store)
     assert len(keys) > 10
     assert "t:work:open:default/alice:default/assistant" in keys
-    # A backend's event keys alone carry no tenant: they hold it as a value (STA-1).
+    # A backend's event keys alone carry no tenant (STA-1, TNT-4): the response index
+    # and the delivery note, and nothing else.
     tenantless = [
         k for k in keys if not k.startswith(("t:work:", "t:personal:", "inbox:t:"))
     ]
-    assert tenantless == ["b:main:resp:resp_personal", "b:main:resp:resp_work"]
-    assert all(re.match(r"^b:[a-z0-9-]+:(resp|evt):", k) for k in tenantless), keys
+    assert sorted(tenantless) == [
+        "b:main:evt:" + hashlib.sha256(b"msg_1").hexdigest(),
+        "b:main:resp:resp_personal",
+        "b:main:resp:resp_work",
+    ]
 
 
 async def test_the_response_index_round_trips(records, store) -> None:

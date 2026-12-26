@@ -156,6 +156,7 @@ async def test_timeout_bounds_each_request() -> None:
         mock.finish("resp_1")
         third = await backend.check(agent, task)
     assert (sent.job, first.job, second.job) == ("resp_1", "resp_1", "resp_1")
+    assert first.backend_state["response_id"] == "resp_1"
     assert (third.state, text(third), third.job) == (TaskState.COMPLETED, "done", None)
 
 
@@ -171,19 +172,6 @@ async def test_check_maps_a_finished_response() -> None:
     (seen,) = mock.requests
     assert (seen.method, seen.path) == ("GET", "/v1/responses/resp_1")
     assert seen.headers["authorization"] == "Bearer sk-test"
-
-
-async def test_check_stays_pending_while_unfinished() -> None:
-    mock = OpenAIMock()
-    async with client_for(mock.app) as client:
-        backend = OpenAIResponsesBackend(client)
-        sent = await backend.send(worker(), FakeTask(), "Hi")
-        result = await backend.check(
-            worker(), FakeTask(backend_state=sent.backend_state)
-        )
-    assert result.state is TaskState.WORKING
-    assert (result.job, result.backend_state["response_id"]) == ("resp_1", "resp_1")
-    assert paths(mock) == [("POST", "/v1/responses"), ("GET", "/v1/responses/resp_1")]
 
 
 async def test_a_429_is_pending_with_its_retry_after() -> None:

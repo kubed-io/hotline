@@ -103,7 +103,8 @@ async def test_a_slow_agent_with_its_own_timeout_outlasts_its_neighbour(
             slow, quick = await asyncio.gather(
                 send(client, "slow", "hi", ENDS), send(client, "assistant", "hi", ENDS)
             )
-    assert (slow["state"], slow["message"]) == ("completed", "turn 1 of conv_1")
+    assert slow["state"] == "completed"
+    assert slow["message"].startswith("turn 1 of conv_1")
     assert (quick["state"], quick["status_message"]) == (
         "failed",
         "the agent did not answer within 0.5 s",

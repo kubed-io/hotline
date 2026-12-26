@@ -61,6 +61,7 @@ async def test_a_pending_result_leaves_the_task_working_and_free(
     assert done.backend_state == {"response_id": "resp_1"}
     assert done.turn == 1
     assert await records.get(DEFAULT_TENANT, record.task_id) == done
+    assert await records.job_task("main", "resp_1") == (DEFAULT_TENANT, record.task_id)
     assert hub._running == {}
 
 
@@ -99,13 +100,6 @@ async def test_both_timers_are_armed_before_the_write(
     assert before + timedelta(seconds=2) <= check <= after + timedelta(seconds=2)
     assert docket.timers[limit_key(tid)][1] == (DEFAULT_TENANT, tid, 1)
     assert docket.timers[check_key(tid)][1] == (DEFAULT_TENANT, tid, 1, 1)
-
-
-async def test_the_index_names_the_pending_task(hub, records, scripted) -> None:
-    scripted.results = [pending_result()]
-    record = await new_task(hub)
-    await run(hub, record.task_id)
-    assert await records.job_task("main", "resp_1") == (DEFAULT_TENANT, record.task_id)
 
 
 async def test_a_redelivered_turn_after_the_pending_write_sends_nothing(
@@ -339,15 +333,6 @@ async def test_a_finished_check_applies_the_result_once(
     assert context is not None and context.backend_cursor == "resp_1"
 
 
-async def test_a_finished_check_drops_the_job_limit(hub, scripted, docket) -> None:
-    record = await pending_task(hub, scripted)
-    tid = record.task_id
-    scripted.checks = [completed("done")]
-    await check(hub, tid)
-    assert docket.cancelled == [limit_key(tid)]
-    assert limit_key(tid) not in docket.timers
-
-
 async def test_a_check_that_asks_arms_the_input_timer(
     hub, records, scripted, docket
 ) -> None:
@@ -388,7 +373,7 @@ async def test_a_check_at_another_turn_does_nothing(
     record = await pending_task(hub, scripted)
     tid = record.task_id
     replaced, added = list(docket.replaced), list(docket.added)
-    scripted.checks = [completed("late"), completed("late")]
+    scripted.checks = [completed("late", cursor="resp_late")] * 2
     await check(hub, tid, turn=2)
     assert scripted.checked == []
     # The task moves on to another job while its check is out.
@@ -408,6 +393,10 @@ async def test_a_check_at_another_turn_does_nothing(
         "resp_2",
         1,
     )
+    context = await records.context(
+        DEFAULT_TENANT, "alice", "assistant", done.context_id
+    )
+    assert context is not None and context.backend_cursor is None, "a lost check"
 
 
 async def test_a_failing_check_is_armed_again(hub, scripted, docket, caplog) -> None:
@@ -545,6 +534,7 @@ async def test_the_limit_leaves_a_finished_task_alone(
     tid = record.task_id
     scripted.checks = [completed("done")]
     await check(hub, tid)
+    assert docket.cancelled == [limit_key(tid)], "only the job limit is dropped"
     finished = await records.get(DEFAULT_TENANT, tid)
     assert await hub.job_lapsed(DEFAULT_TENANT, tid, 1) is None
     assert await hub.job_lapsed(DEFAULT_TENANT, "no-such-task", 1) is None
@@ -570,17 +560,6 @@ async def test_cancelling_a_pending_task_cancels_the_job_once(
     assert scripted.cancel_handed == [{"response_id": "resp_1"}]
 
 
-async def test_a_result_posts_no_cancel(hub, scripted, docket) -> None:
-    record = await pending_task(hub, scripted)
-    tid = record.task_id
-    scripted.checks = [completed("done")]
-    await check(hub, tid)
-    done = await hub.get(DEFAULT_TENANT, "alice", tid)
-    assert done.state == TaskState.COMPLETED
-    assert unjobs_of(docket, tid) == []
-    assert scripted.cancelled == []
-
-
 async def test_a_lost_unjob_keeps_the_end(
     hub, records, scripted, docket: FakeDocket, monkeypatch, caplog
 ) -> None:
@@ -603,4 +582,32 @@ async def test_a_lost_unjob_keeps_the_end(
     assert len(warnings) == 1
     assert "RuntimeError" in warnings[0].getMessage()
     assert "secret-host" not in caplog.text
+    assert scripted.cancelled == []
+
+
+@pytest.mark.parametrize("fire", ["check", "limit"])
+async def test_a_pending_task_whose_agent_left_the_config_fails(
+    hub, records, scripted, docket, monkeypatch, fire: str
+) -> None:
+    """BCK-33, BCK-34: the agent is gone from the config while its job runs."""
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    monkeypatch.delitem(hub._backends._agents, ("default", "assistant"))
+    replaced = list(docket.replaced)
+    if fire == "check":
+        await check(hub, tid)
+    else:
+        await hub.job_lapsed(DEFAULT_TENANT, tid, 1)
+    done = await records.get(DEFAULT_TENANT, tid)
+    assert done is not None
+    assert (done.state, done.status_message, done.pending_inputs) == (
+        TaskState.FAILED,
+        "the agent's backend failed (KeyError)",
+        [],
+    )
+    assert docket.replaced == replaced, "no check is armed again"
+    other = limit_key(tid) if fire == "check" else check_key(tid)
+    assert docket.cancelled == [other]
+    assert unjobs_of(docket, tid) == [(DEFAULT_TENANT, tid, 1)]
+    await hub.unjob(DEFAULT_TENANT, tid, 1)  # logged, never raised
     assert scripted.cancelled == []

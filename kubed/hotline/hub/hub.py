@@ -46,7 +46,6 @@ from ..backends import (
     UnknownInputError,
     webhooks,
 )
-from ..backends.base import SLUG
 from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
@@ -79,6 +78,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
+from ..domain.members import SLUG
 from . import cleanup, jobs
 from .directory import Directory
 from .inputs import InputTimers
@@ -117,6 +117,8 @@ NO_INPUT_ANSWER = "no answer to its input in time; send again"
 BACKGROUND = "the agent is working in the background"
 # A pending task's job outlived the agent's ``job_timeout`` (BCK-34).
 JOB_LATE = "the agent did not finish within {seconds} s"
+# A pending task whose agent left the config: a turn's text for the same KeyError.
+AGENT_GONE = "the agent's backend failed (KeyError)"
 
 # The refusal of an event to a backend that takes none (BCK-35): it names nothing.
 EVENTS_OFF = "no such backend takes events"
@@ -1367,10 +1369,18 @@ class Hub:
         ``guard`` says whether the result may still apply: held by this runner, for a
         turn; ``working`` at that turn with that ``job``, for a check. ``record`` is
         the task as its writer read it; when it names a runner, a result the guard
-        refuses releases that runner's key from a task a cancel ended. Returns the
-        task as stored."""
+        refuses releases that runner's key from a task a cancel ended; when it names
+        none (a check or an event), a task the guard refuses is returned as read,
+        with no context written. Returns the task as stored."""
         task_id = record.task_id
         runner = record.runner_key
+
+        if runner is None:
+            # A check or an event holds no claim on the conversation: one that lost
+            # to another write moves no cursor (BCK-33).
+            current = await self._records.get(record.tenant, task_id)
+            if current is None or not guard(current):
+                return self._found(task_id, current)
 
         # The context first: until the result is applied the task is working, so a
         # turn claimed once it has ended takes the new cursor (BCK-19).
@@ -1584,8 +1594,9 @@ class Hub:
         never this ``check:``: cancelling it would cut this run (BCK-32). An
         unfinished job, or a check that failed, arms check ``attempt + 1`` under the
         same key. A task still under its runner, its pending write not landed yet, is
-        armed again without a call while ``attempt < EARLY_CHECKS``. Anything else
-        ends the chain."""
+        armed again without a call while ``attempt < EARLY_CHECKS``. A task whose
+        agent left the config is failed with ``AGENT_GONE`` and its job limit
+        dropped. Anything else ends the chain."""
         after: float | None = None
         try:
             record = await self._records.get(tenant, task_id)
@@ -1599,7 +1610,11 @@ class Hub:
                 if record.runner_key is None or attempt >= jobs.EARLY_CHECKS:
                     return
             else:
-                line = await self._line(record.agent)
+                try:
+                    line = await self._line(record.agent)
+                except KeyError:
+                    await self._fail_job(record, AGENT_GONE, limit=True)
+                    return
                 result = await line.check(record)
                 if result.job is None:
                     await self._store_checked(record, result, line)
@@ -1645,18 +1660,31 @@ class Hub:
     ) -> TaskRecord | None:
         """``job:<task_id>:<turn>`` fired: a pending job outlived the agent's
         ``job_timeout`` (BCK-34). A task still ``working`` at ``turn`` on the job it
-        was read with is failed with ``JOB_LATE`` and no pending inputs, by
-        compare-and-set; its ``job`` stays, so the write queues the backend's cancel
-        (``unjob:``, BCK-16). Then its ``check:`` timer is dropped, never this
-        ``job:``: cancelling it would cut this run (BCK-32). A task that moved on, or
-        is missing, is left as it is. Returns the task as written, or None when
-        nothing was."""
+        was read with is failed (``_fail_job``) with ``JOB_LATE``, or ``AGENT_GONE``
+        when its agent left the config. Then its ``check:`` timer is dropped, never
+        this ``job:``: cancelling it would cut this run (BCK-32). A task that moved
+        on, or is missing, is left as it is. Returns the task as written, or None
+        when nothing was."""
         record = await self._records.get(tenant, task_id)
         if record is None or not _waits_on(record, turn, record.job):
             return None
-        job = record.job
-        line = await self._line(record.agent)
-        late = JOB_LATE.format(seconds=f"{line.agent.job_timeout:g}")
+        try:
+            line = await self._line(record.agent)
+        except KeyError:
+            late = AGENT_GONE
+        else:
+            late = JOB_LATE.format(seconds=f"{line.agent.job_timeout:g}")
+        return await self._fail_job(record, late, check=True)
+
+    async def _fail_job(
+        self, record: TaskRecord, text: str, *, check: bool = False, limit: bool = False
+    ) -> TaskRecord | None:
+        """Fails ``record``'s pending task with ``text`` and no pending inputs, by
+        compare-and-set while it still waits on the job it was read with; its
+        ``job`` stays, so the write queues the backend's cancel (``unjob:``, BCK-16).
+        Then drops the timers named, never the caller's own (BCK-32). Returns the
+        task as written, or None when nothing was."""
+        turn, job = record.turn, record.job
         wrote = False
 
         def fail(old: TaskRecord) -> TaskRecord | None:
@@ -1667,15 +1695,17 @@ class Hub:
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
-                    "status_message": late,
+                    "status_message": text,
                     "pending_inputs": [],
                 }
             )
 
-        stored = await self._records.update(tenant, task_id, fail)
+        stored = await self._records.update(record.tenant, record.task_id, fail)
         if not (wrote and stored is not None):
             return None
-        await self._jobs.drop(tenant, task_id, turn, check=True)
+        await self._jobs.drop(
+            record.tenant, record.task_id, turn, check=check, limit=limit
+        )
         return stored
 
     async def unjob(self, tenant: str, task_id: str, turn: int) -> None:
@@ -2145,11 +2175,11 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait cancelled (MCP-17): on mail (MAIL-3), or on a task behind its
-        queue's head (MCP-12). The task is cancelled as ``cancel`` does, unless the
-        hub is stopping (a stop ends the wait, not the task); mail's message stays in
-        its box. Never raises: a task already ended or missing is left, and any other
-        failure is one warning naming its type."""
+        """A path A wait cancelled (MCP-17): on mail (MAIL-3), on a task behind its
+        queue's head (MCP-12), or on a pending task (BCK-32). The task is cancelled
+        as ``cancel`` does, unless the hub is stopping (a stop ends the wait, not the
+        task); mail's message stays in its box. Never raises: a task already ended or
+        missing is left, and any other failure is one warning naming its type."""
         if self._stopping:
             return
         try:
