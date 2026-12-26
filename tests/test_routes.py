@@ -14,8 +14,8 @@ from starlette.requests import Request
 from kubed.hotline.a2a.routes import base_url
 from kubed.hotline.a2a.wire import JsonRpcRequest
 from kubed.hotline.config import A2ASettings
-from kubed.hotline.domain.members import AckRequest, MemberSend, Registration
-from kubed.hotline.domain.wakes import WakeClaim
+from kubed.hotline.domain.commands import RefuseRequest
+from kubed.hotline.http.events import EventBody
 from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
@@ -124,24 +124,6 @@ async def test_every_hotline_operation_documents_a_4xx(http) -> None:
     assert missing_4xx(ours) == []
 
 
-async def test_a_body_a_route_reads_empty_is_optional_in_the_document(http) -> None:
-    """A heartbeat and a take read an empty body as the defaults, and say so; every
-    other body is required."""
-    paths = (await http.get("/openapi.json")).json()["paths"]
-    optional = {
-        f"{method.upper()} {path}"
-        for path, item in paths.items()
-        for method, op in item.items()
-        if method in HTTP_METHODS
-        and "requestBody" in op
-        and not op["requestBody"].get("required", False)
-    }
-    assert optional == {
-        "POST /members/{member_key}/heartbeat",
-        "POST /members/{member_key}/inbox/take",
-    }
-
-
 async def test_a_body_with_a_required_field_has_an_example_that_loads(http) -> None:
     """The Endpoints page's curl line sends it; without one the line has no body."""
     doc = (await http.get("/openapi.json")).json()
@@ -152,7 +134,11 @@ async def test_a_body_with_a_required_field_has_an_example_that_loads(http) -> N
         if method in HTTP_METHODS and "requestBody" in op
     }
     schemas = doc["components"]["schemas"]
-    models = (JsonRpcRequest, Registration, AckRequest, MemberSend, WakeClaim)
+    models = (
+        JsonRpcRequest,
+        RefuseRequest,
+        EventBody,
+    )
     needed = {name for name in bodies if schemas[name].get("required")}
     assert needed == {m.__name__ for m in models}
     for model in models:
@@ -232,18 +218,17 @@ async def test_agents_refuses_an_unknown_status(http) -> None:
     }
 
 
-async def test_the_tenant_is_a_parameter_of_the_agents_and_member_routes(http) -> None:
-    """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on each."""
+async def test_the_tenant_is_a_parameter_of_the_agents_route(http) -> None:
+    """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on ``/agents``, and no
+    member route is served."""
     paths = (await http.get("/openapi.json")).json()["paths"]
-    members = [p for p in paths if p.startswith("/members/")]
-    assert len(members) == 8
-    for path in ["/agents", *members]:
-        for method, op in paths[path].items():
-            if method not in HTTP_METHODS:
-                continue
-            given = {(p["name"], p["in"]) for p in op["parameters"]}
-            assert ("Hotline-Tenant", "header") in given, (method, path)
-            assert ("tenant", "query") in given, (method, path)
+    assert not any(path.startswith("/members") for path in paths)
+    for method, op in paths["/agents"].items():
+        if method not in HTTP_METHODS:
+            continue
+        given = {(p["name"], p["in"]) for p in op["parameters"]}
+        assert ("Hotline-Tenant", "header") in given, method
+        assert ("tenant", "query") in given, method
 
 
 async def test_the_tenant_is_a_parameter_of_every_a2a_route(http) -> None:

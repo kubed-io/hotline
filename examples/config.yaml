@@ -24,8 +24,6 @@ members:
   answer_timeout: 3600   # seconds a mail task waits for an answer (< hub.task_ttl)
   record_ttl: 604800     # seconds a member's record lives after its last write
   message_ttl: 43200     # seconds a message waits in the inbox, whatever its task did
-  namespaces:
-  - name: ops
 
 # store: {engine: memory}   # or redis, with a redis: section
 
@@ -75,6 +73,7 @@ agents:
   tenants: [work]             # only in the work tenant; unset, an agent is in every tenant
   params:
     agent_id: def456
+  timeout: 900                # seconds per HTTP request: this workflow answers slowly
 - name: researcher
   description: Research agent that answers with sources.
   backend: openai
@@ -84,3 +83,17 @@ agents:
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.
     tools: []
+
+# Notifiers. While mail waits in an inbox nobody reads, each entry that covers its
+# name is told: who waits, and from whom, never the message. Its kind names an
+# installed notifier, as a backend's does. A name an entry covers takes mail before
+# anyone has used it.
+# notifiers:
+# - kind: webhook
+#   addresses: web/*          # names and globs; no alias, no label:, no configured agent
+#   url: https://ci.example.com/hooks/agent-mail
+#   auth:
+#     type: bearer
+#     token:
+#       env: NOTIFY_TOKEN
+#   timeout: 10               # seconds the POST may take

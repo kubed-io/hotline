@@ -1,7 +1,7 @@
 """The plain HTTP routes, for callers that speak neither MCP nor A2A (HTTP-2).
 
-``/health`` is kubed-mcp's, from what the components report. Epic 2's ``/peers/*``
-and ``/hooks/*`` join this package.
+``/health`` is kubed-mcp's, from what the components report. A backend's signed
+events are ``events``' (HTTP-7).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from ..caller import selection_of, tenant_of
 from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
+from . import events
 from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
@@ -23,17 +24,12 @@ if TYPE_CHECKING:
 
 
 NAMESPACE = Param("namespace", in_="query", description="Only this namespace's agents.")
-LABEL = Param(
-    "label",
-    in_="query",
-    description="KEY=VALUE, repeatable; every pair must match, a key once (else 400).",
-)
 AGENTS = Param(
     "Hotline-Agents",
     in_="header",
     description=(
-        "A selection in MCP-23's grammar: [alias=]address, globs and label:KEY[=VALUE] "
-        "items, ';' for AND, ',' or a repeat for OR."
+        "A selection in MCP-23's grammar: [alias=]address and glob items, ';' for "
+        "AND, ',' or a repeat for OR."
     ),
 )
 AGENTS_QUERY = Param(
@@ -47,18 +43,11 @@ STATUS = Param(
     schema=Literal["online", "busy", "offline", "all"],
     description="Only agents with this status. Every agent by default.",
 )
-WAKE = Param(
-    "wake",
-    in_="query",
-    schema=Literal["pending", "claimed", "stuck"],
-    description=(
-        "Only the boxes in this wake state. Open names nobody holds are listed only "
-        "with it."
-    ),
-)
 
 
 def register(mcp: QuickMCP) -> None:
+    events.register(mcp)
+
     @mcp.route(
         "GET",
         "/agents",
@@ -68,8 +57,6 @@ def register(mcp: QuickMCP) -> None:
             AGENTS_QUERY,
             NAMESPACE,
             STATUS,
-            WAKE,
-            LABEL,
             TENANT,
             TENANT_QUERY,
         ],
@@ -83,18 +70,12 @@ def register(mcp: QuickMCP) -> None:
         public=True,
     )
     async def agents(request: Request) -> Response:
-        """Every agent's card, filtered by selection, namespace, status and label.
+        """Every agent's card, filtered by selection, namespace and status.
 
         Whatever its status, unless `status` says otherwise: the rows of `a2a://agents`.
-        Members follow the configured agents; `label` keeps the members with every pair.
-        A selection (`Hotline-Agents`, else `agents`) lists the agents it names, members
-        included; `label`, `namespace` and `status` filter them further. Each member
-        carries its `wake` state, or null. `wake` keeps only the boxes in that state,
-        and then also lists the open names nobody holds that have one (offline, no
-        labels): their `wake.member_key` is what a waker claims and redrives with. The
-        query is decoded once, so in a URL a literal comma in a label value is `%252C`
-        and a literal space `%2520` (`%20` and `+` decode to a raw space, which is
-        refused); in the header they are `%2C` and `%20`.
+        Members follow the configured agents. A selection (`Hotline-Agents`, else
+        `agents`) lists the agents it names, members included; `namespace` and
+        `status` filter them further.
         """
         try:
             tenant = tenant_of(request)
@@ -112,24 +93,6 @@ def register(mcp: QuickMCP) -> None:
                 },
                 status_code=400,
             )
-        wake = request.query_params.get("wake")
-        if wake is not None and wake not in get_args(WAKE.schema):
-            return JSONResponse(
-                {
-                    "error": "invalid_request",
-                    "detail": "wake must be pending, claimed or stuck.",
-                },
-                status_code=400,
-            )
-        labels: dict[str, str] = {}
-        for pair in request.query_params.getlist("label"):
-            key, equals, value = pair.partition("=")
-            if not equals or not key or key in labels:
-                return JSONResponse(
-                    {"error": "invalid_request", "detail": "label must be KEY=VALUE."},
-                    status_code=400,
-                )
-            labels[key] = value
         hub = await mcp.resolve(Hub)
         if scope.items is not None:
             # The tool names the selection would give are checked as MCP-23 does.
@@ -145,8 +108,6 @@ def register(mcp: QuickMCP) -> None:
             status=status,
             scope=scope,
             namespace=request.query_params.get("namespace"),
-            labels=labels,
-            wake=wake,
         )
         body = AgentList(agents=[AgentView.of(card) for card in cards])
         return JSONResponse(body.model_dump(mode="json"))

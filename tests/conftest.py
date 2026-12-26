@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -15,7 +16,7 @@ from kubed.mcp.store import Store
 from kubed.hotline.hub import Hub, MemberRecords, TaskRecords
 from kubed.hotline.main import create_app
 from tests.fakes import FakeDocket, Scripted
-from tests.served import fast_polls  # noqa: F401 - a fixture every module takes by name
+from tests.served import fast_checks, slow_checks  # noqa: F401 - a fixture every module takes by name
 
 BACKENDS: list[dict[str, Any]] = [
     {
@@ -117,16 +118,38 @@ def engine(request) -> Iterator[dict[str, Any]]:
             sweep(prefix)
 
 
+def covering(*namespaces: str) -> list[dict[str, Any]]:
+    """A ``notifiers`` config whose one webhook covers every name of ``namespaces``
+    (MAIL-41): such a name takes mail before anyone uses it."""
+    return [
+        {
+            "kind": "webhook",
+            "addresses": ",".join(f"{ns}/*" for ns in namespaces),
+            "url": "https://hooks.example.com/x",
+        }
+    ]
+
+
+# For a test whose short task_ttl must stay over every job_timeout (CFG-15).
+SHORT_JOBS: list[dict[str, Any]] = [{**BACKENDS[0], "job_timeout": 1}]
+
+
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
-    def build(members: dict[str, Any] | None = None, **hub: Any):
+    def build(
+        members: dict[str, Any] | None = None,
+        notifiers: list[dict[str, Any]] | None = None,
+        backends: list[dict[str, Any]] | None = None,
+        **hub: Any,
+    ):
         return create_app(
             {
                 **engine,
                 "hub": hub,
                 "members": members or {},
-                "backends": BACKENDS,
+                "backends": BACKENDS if backends is None else backends,
                 "agents": AGENTS,
+                "notifiers": notifiers or [],
             }
         )
 
@@ -235,3 +258,32 @@ async def hub(app, scripted: Scripted, docket: FakeDocket) -> Hub:
     app.override(OpenAIResponsesBackend, scripted)
     app.override(Docket, docket)
     return await app.resolve(Hub)
+
+
+@pytest.fixture
+def debug_logging() -> Iterator[Callable[..., None]]:
+    """Sets the process's logging up at DEBUG, as ``hotline --log-level debug`` does,
+    and puts it back after. kubed-mcp applies a component's holds only at this setup,
+    which a test that never serves doesn't reach otherwise."""
+    from kubed.mcp.logs import LOGS, LoggingSettings
+
+    saved = {
+        key: value.copy() if isinstance(value, (dict, list, set)) else value
+        for key, value in vars(LOGS).items()
+    }
+    root = logging.getLogger()
+    level, handlers = root.level, list(root.handlers)
+
+    def setup(**levels: str) -> None:
+        settings = LoggingSettings(level="DEBUG", levels=levels)
+        LOGS._setup(settings, replace_root=False)
+
+    yield setup
+    for name in LOGS._touched:
+        logging.getLogger(name).setLevel(logging.NOTSET)
+    vars(LOGS).clear()
+    vars(LOGS).update(saved)
+    LOGS._apply()
+    root.setLevel(level)
+    for handler in set(root.handlers) - set(handlers):
+        root.removeHandler(handler)

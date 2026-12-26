@@ -23,10 +23,12 @@ it the part of a task it needs and stores what comes back.
 
 from __future__ import annotations
 
+import binascii
 import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import (
     Annotated,
     Any,
@@ -100,6 +102,16 @@ AgentUrl = Annotated[str, AfterValidator(_http_url)]
 filled when an agent resolves (CFG-3)."""
 
 
+def _no_placeholder(value: str) -> str:
+    """No ``{placeholder}``: no agent fills one."""
+    if PLACEHOLDER.search(value):
+        raise ValueError("must not hold a placeholder")
+    return value
+
+
+NOT_A_SECRET = "events_secret is not a Standard Webhooks secret"
+
+
 class BackendConfig(BaseModel):
     """A connection: one entry of the config's ``backends``, what every kind has
     (CFG-15).
@@ -117,6 +129,23 @@ class BackendConfig(BaseModel):
 
     name: str = Field(pattern=SLUG, description="Unique across the backends.")
     kind: str = Field(description="The installed backend this connection is for.")
+    queue: bool = Field(
+        True,
+        description="Whether a second message in a conversation waits for the tasks "
+        "before it (BCK-31); false sends it at once.",
+    )
+    job_timeout: float = Field(
+        3600,
+        gt=0,
+        description="Seconds a whole job may take, from its turn's send to its "
+        "result (BCK-34); it matters only for a turn the agent goes on with in the "
+        "background.",
+    )
+    events_secret: SecretStr | EnvRef | None = Field(
+        None,
+        description="Set, the entry takes signed events (BCK-35): a Standard "
+        "Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+    )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
         None, description="Set when an agent resolves it."
@@ -130,6 +159,26 @@ class BackendConfig(BaseModel):
 
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
+
+    @field_validator("events_secret")
+    @classmethod
+    def _resolve_events_secret(
+        cls, secret: SecretStr | EnvRef | None
+    ) -> SecretStr | None:
+        """CFG-2 and CFG-15: an ``EnvRef`` becomes the variable's value, which, after
+        an optional ``whsec_``, must be base64. The text quotes nothing."""
+        if isinstance(secret, EnvRef):
+            secret = read_env(secret)
+        if secret is not None:
+            value = secret.get_secret_value().strip()
+            value = value.removeprefix("whsec_")
+            try:
+                binascii.a2b_base64(value, strict_mode=True)
+            except (binascii.Error, ValueError):
+                value = ""
+            if not value:
+                raise ValueError(NOT_A_SECRET)
+        return secret
 
     @model_validator(mode="before")
     @classmethod
@@ -212,7 +261,7 @@ class HttpBackendConfig(BackendConfig):
 
     url: AgentUrl = Field(description="The agent's endpoint.")
     auth: AgentAuth = Field(default_factory=AgentAuth)
-    timeout: float = Field(300, gt=0, description="Seconds per outbound exchange.")
+    timeout: float = Field(300, gt=0, description="Seconds per HTTP request.")
 
     url_fields: ClassVar[tuple[str, ...]] = ("url",)
 
@@ -266,7 +315,7 @@ class AgentEntry(BaseModel):
     accepts: str | None = Field(
         None,
         description="Who may send to the agent (TNT-12): a selection in "
-        "Hotline-Agents' grammar, matched against the caller's address and labels. "
+        "Hotline-Agents' grammar, matched against the caller's address. "
         "Every caller in its tenant when unset; an answer always passes.",
     )
     params: dict[str, str | SecretStr | EnvRef] = Field(
@@ -346,6 +395,9 @@ class BackendTask(Protocol):
     """The part of ``domain.TaskRecord`` a backend reads."""
 
     task_id: str
+    context_id: str
+    caller: str
+    tenant: str
     backend_state: Mapping[str, Any]
     pending_inputs: Sequence[PendingInput]
 
@@ -357,6 +409,11 @@ class TurnResult(BaseModel):
     backend's own but for ``cursor``, which the hub copies to the context record and
     hands back on that context's next task. ``forget_context`` tells the hub the
     backend no longer has the conversation.
+
+    A result with ``job`` set is pending, whatever its ``state``: the agent goes on
+    with the turn in the background, and ``check`` reads where it stands (BCK-1,
+    BCK-32). ``check_after`` is the seconds the agent asked to wait before the next
+    check, or None.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -369,6 +426,24 @@ class TurnResult(BaseModel):
     backend_state: dict[str, Any] = Field(default_factory=dict)
     cursor: str | None = None
     forget_context: bool = False
+    job: str | None = None
+    check_after: float | None = None
+
+
+@dataclass(frozen=True)
+class JobEvent:
+    """What an event's body said of a background job (BCK-1, BCK-35): its ``job``,
+    the task's ``tenant`` and ``task_id`` when the body carries them, and the body's
+    whole response as ``payload`` when it holds one."""
+
+    job: str
+    tenant: str | None = None
+    task_id: str | None = None
+    payload: dict[str, Any] | None = None
+
+
+# The status of a check on a backend with no background jobs (BCK-1).
+NO_JOBS = "the agent's backend has no background jobs"
 
 
 # Called with the agent's text so far, by a backend that streams.
@@ -443,3 +518,27 @@ class Backend(ABC, Generic[A]):
     async def cancel(self, agent: A, task: BackendTask) -> None:
         """Best effort: stops what the backend can stop, and never raises (BCK-16).
         The hub has already marked the task cancelled."""
+
+    async def check(
+        self,
+        agent: A,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """Where the job of ``task``'s pending turn stands (BCK-1, BCK-33): pending
+        again (``job`` set), or the turn's result. Given ``payload``, an event's
+        whole response, it maps that without a request (BCK-35). A failure is a
+        result, never an exception. The default fails the turn: no job of this
+        kind ever runs."""
+        state = dict(task.backend_state)
+        return TurnResult(
+            state=TaskState.FAILED,
+            status_message=NO_JOBS,
+            backend_state=state,
+            cursor=state.get("cursor"),
+        )
+
+    def event(self, entry: A, body: Mapping[str, Any]) -> JobEvent | None:
+        """What an event's body, signed for the backends entry ``entry``, says of a
+        job (BCK-35), or None for a body it reads nothing from: the default."""
+        return None

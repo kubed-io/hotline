@@ -163,7 +163,7 @@
             }
           ],
           "default": null,
-          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address. Every caller in its tenant when unset; an answer always passes.",
           "title": "Accepts"
         },
         "params": {
@@ -216,6 +216,20 @@
           "description": "Merged into every request body (BCK-3).",
           "title": "Body",
           "type": "object"
+        },
+        "timeout": {
+          "default": 300,
+          "description": "Seconds per HTTP request.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
         }
       },
       "required": [
@@ -503,7 +517,7 @@
         "ttl": {
           "arg": "--members-ttl",
           "default": 300,
-          "description": "Seconds a member's presence lasts after its last heartbeat.",
+          "description": "Seconds a member's presence lasts after a join or a proven MCP call.",
           "env": "MEMBERS_TTL",
           "exclusiveMinimum": 0,
           "title": "Ttl",
@@ -512,7 +526,7 @@
         "join_ttl": {
           "arg": "--members-join-ttl",
           "default": 3600,
-          "description": "Seconds a joined member stays present after it joins, before a heartbeat.",
+          "description": "Seconds a joined member stays present after joining, until a proven call.",
           "env": "MEMBERS_JOIN_TTL",
           "exclusiveMinimum": 0,
           "title": "Join Ttl",
@@ -551,50 +565,9 @@
           "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
           "env": "MEMBERS_MESSAGE_TTL",
           "title": "Message Ttl"
-        },
-        "namespaces": {
-          "arg": "--members-namespaces",
-          "description": "The listed namespaces, as a YAML list or a JSON array.",
-          "env": "MEMBERS_NAMESPACES",
-          "items": {
-            "$ref": "#/$defs/NamespaceEntry"
-          },
-          "title": "Namespaces",
-          "type": "array"
         }
       },
       "title": "MembersSettings",
-      "type": "object"
-    },
-    "NamespaceEntry": {
-      "additionalProperties": false,
-      "description": "One listed namespace of ``members.namespaces``.",
-      "properties": {
-        "name": {
-          "description": "The namespace's name, a slug.",
-          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
-          "title": "Name",
-          "type": "string"
-        },
-        "mailbox": {
-          "default": "registered",
-          "description": "Whose name has a mailbox: a registered member's only, or any well-formed name's (open).",
-          "enum": [
-            "registered",
-            "open"
-          ],
-          "title": "Mailbox",
-          "type": "string"
-        },
-        "wake": {
-          "$ref": "#/$defs/WakeSettings",
-          "description": "How mail to an absent member wakes it."
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "title": "NamespaceEntry",
       "type": "object"
     },
     "OpenAIResponsesConfig": {
@@ -612,6 +585,37 @@
           "title": "Kind",
           "type": "string"
         },
+        "queue": {
+          "default": true,
+          "description": "Whether a second message in a conversation waits for the tasks before it (BCK-31); false sends it at once.",
+          "title": "Queue",
+          "type": "boolean"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
+        },
+        "events_secret": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+          "sensitive": true,
+          "title": "Events Secret"
+        },
         "url": {
           "description": "The agent's endpoint.",
           "title": "Url",
@@ -622,7 +626,7 @@
         },
         "timeout": {
           "default": 300,
-          "description": "Seconds per outbound exchange.",
+          "description": "Seconds per HTTP request.",
           "exclusiveMinimum": 0,
           "title": "Timeout",
           "type": "number"
@@ -686,6 +690,12 @@
           "default": false,
           "description": "Consume the endpoint's SSE (BCK-5).",
           "title": "Stream",
+          "type": "boolean"
+        },
+        "metadata": {
+          "default": true,
+          "description": "Send Hotline's context id, task id, sender and tenant in each request's metadata (BCK-3).",
+          "title": "Metadata",
           "type": "boolean"
         }
       },
@@ -905,45 +915,22 @@
       "title": "TelemetrySettings",
       "type": "object"
     },
-    "WakeSettings": {
+    "WebhookConfig": {
       "additionalProperties": false,
-      "description": "How a namespace wakes an absent member (CFG-13).",
+      "description": "A ``webhook`` entry of ``notifiers`` (CFG-19).",
       "properties": {
-        "stuck_after": {
-          "default": 900,
-          "description": "Seconds a wake may go unclaimed before the box is stuck.",
-          "exclusiveMinimum": 0,
-          "title": "Stuck After",
-          "type": "integer"
+        "kind": {
+          "const": "webhook",
+          "title": "Kind",
+          "type": "string"
         },
-        "max_attempts": {
-          "default": 5,
-          "description": "Wakes sent for one box before mail stops redriving it.",
-          "exclusiveMinimum": 0,
-          "title": "Max Attempts",
-          "type": "integer"
+        "addresses": {
+          "description": "The names it covers (MAIL-41): a selection in Hotline-Agents' grammar, names and globs, with no alias and no label: item. An exact name of a configured agent fails the load; a glob passes over one.",
+          "title": "Addresses",
+          "type": "string"
         },
-        "webhook": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WakeWebhook"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "A URL to POST each wake to; none means the bus alone."
-        }
-      },
-      "title": "WakeSettings",
-      "type": "object"
-    },
-    "WakeWebhook": {
-      "additionalProperties": false,
-      "description": "Where Hotline POSTs a wake (CFG-13, MAIL-10).",
-      "properties": {
         "url": {
-          "description": "The endpoint a wake is POSTed to: an http or https URL.",
+          "description": "Where the notification is POSTed: http or https, no userinfo and no {placeholder} (CFG-3). A credential goes in auth.",
           "title": "Url",
           "type": "string"
         },
@@ -959,9 +946,11 @@
         }
       },
       "required": [
+        "kind",
+        "addresses",
         "url"
       ],
-      "title": "WakeWebhook",
+      "title": "WebhookConfig",
       "type": "object"
     }
   },
@@ -1003,6 +992,16 @@
         "$ref": "#/$defs/AgentEntry"
       },
       "title": "Agents",
+      "type": "array"
+    },
+    "notifiers": {
+      "arg": "--notifiers",
+      "description": "Who is told that mail waits in an inbox nobody reads, as a YAML list or a JSON array. An entry's kind names an installed notifier, which adds its own fields; its addresses are the names it covers.",
+      "env": "HOTLINE_NOTIFIERS",
+      "items": {
+        "$ref": "#/$defs/WebhookConfig"
+      },
+      "title": "Notifiers",
       "type": "array"
     },
     "server": {

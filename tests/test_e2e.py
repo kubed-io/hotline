@@ -121,8 +121,8 @@ async def test_mcp_path_a_end_to_end(app, queued) -> None:
     assert len(seen) == 1
 
 
-async def test_path_a_cancel_tells_the_backend(app, queued, fast_polls) -> None:
-    mock = OpenAIMock(stuck=True)
+async def test_path_a_cancel_tells_the_backend(app, queued) -> None:
+    mock = OpenAIMock()
     async with serving(app, mock) as served, served.mcp() as client:
         async with asyncio.timeout(ENDS):
             task = await call_tool_task(
@@ -257,8 +257,8 @@ async def test_a2a_json_rpc_end_to_end(app) -> None:
     assert post.json["input"] == "hi"
 
 
-async def test_a2a_cancel_end_to_end(app, fast_polls) -> None:
-    mock = OpenAIMock(stuck=True)
+async def test_a2a_cancel_end_to_end(app) -> None:
+    mock = OpenAIMock()
     async with serving(app, mock) as served:
         async with asyncio.timeout(ENDS):
             # ``polling`` sends ``returnImmediately``: the send answers at once.

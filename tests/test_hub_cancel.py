@@ -32,11 +32,12 @@ from kubed.hotline.hub import (
     Directory,
     Hub,
     InputTimers,
+    Jobs,
     Mail,
     Members,
+    Notifications,
     TaskRecords,
     Turns,
-    Wakes,
     cleanup,
     turn_key,
 )
@@ -86,8 +87,9 @@ async def hub2(app, hub: Hub) -> Hub:
         turns=await app.resolve(Turns),
         bus=await app.resolve(Bus),
         mail=await app.resolve(Mail),
-        wakes=await app.resolve(Wakes),
         inputs=await app.resolve(InputTimers),
+        notifications=await app.resolve(Notifications),
+        jobs=await app.resolve(Jobs),
     )
     assert other is not hub
     return other
@@ -1124,7 +1126,7 @@ async def asking_task(hub: Hub, scripted: Any) -> TaskRecord:
 
 
 async def assert_free(hub: Hub, context_id: str, task_id: str) -> None:
-    """A new message on the conversation is accepted at once, never ContextBusy."""
+    """A new message on the conversation is accepted, as its own task."""
     follow = await hub.accept(
         DEFAULT_TENANT,
         "default/alice",
@@ -1401,9 +1403,9 @@ async def on(hub: Hub, context_id: str) -> list[TaskRecord]:
 async def test_a_send_cancelled_after_its_claim_frees_its_conversation(
     hub, records, scripted, docket, monkeypatch, racy, path: str
 ) -> None:
-    """The claim names a task that was never created: the conversation would be
-    busy for ``CLAIM_GRACE``. The task is created ended, as a cancel a moment later
-    leaves it, and the next message is accepted at once."""
+    """The claim names a task that was never created. The task is created ended, as
+    a cancel a moment later leaves it, so the conversation's latest task is one that
+    exists (STA-13), and the next message is accepted."""
     first = await conversation(hub, records)
     c = first.context_id
     reached = hung_on_claim(monkeypatch, records)
@@ -1480,7 +1482,7 @@ async def test_a_failing_claim_cleanup_never_replaces_the_cancellation(
     hub, records, scripted, monkeypatch, caplog, racy
 ) -> None:
     """The cleanup is best effort: its failure is logged, redacted, and the send
-    still ends by its cancellation. The claim then lapses after ``CLAIM_GRACE``."""
+    still ends by its cancellation. The claim is left naming a task nobody creates."""
     first = await conversation(hub, records)
     c = first.context_id
     reached = hung_on_claim(monkeypatch, records)
@@ -1583,7 +1585,7 @@ UNARMED = "an unused expiry wasn't cleaned up (timed out)"
 UNCLEANED = "a cancelled turn's cleanup failed (timed out)"
 UNNOTED = "what its call returned wasn't noted (timed out)"
 UNABANDONED = "a cancelled call's task wasn't abandoned (timed out)"
-UNWITHDRAWN = "a cancelled wait's mail wasn't cancelled (timed out)"
+UNWITHDRAWN = "a cancelled wait's task wasn't cancelled (timed out)"
 
 
 class Unreachable:

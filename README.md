@@ -55,35 +55,6 @@ a new kind of backend without touching Hotline.
 
 ---
 
-## 📬 Sessions and jobs that get mail
-
-Run `hotline member join` in a terminal or a CI job, and it becomes an agent in the directory with
-an inbox. Anyone allowed to reach it can send it a message, and the mail waits until it's taken. To
-try it with the package installed, point `HOTLINE_URL` at your Hotline:
-
-```sh
-export HOTLINE_URL=https://hotline.example.com
-hotline member join --name reviewer --env-file member.env
-set -a; . ./member.env; set +a
-hotline member take
-```
-
-The address is `<namespace>/reviewer`. The namespace is `HOTLINE_NAMESPACE` if you set it, else the
-name of the git repository you're in, else the current folder's name; `--namespace` picks one.
-`take` prints each waiting message as one JSON line, with who sent it:
-
-```json
-{"id": "1797550742512-0", "from": "a2a", "task_id": "tsk_66e4…", "context_id": "ctx_a722…", "text": "Can you review PR 12?"}
-```
-
-`hotline member send a2a "Looks good, approved."` answers it, and the asker's task completes with
-your text. `--accepts` limits who may write to you; anyone else is told you don't exist. A
-[Claude Code][] session can join and read its mail on its own, through `hotline hook claude`.
-
-📖 [Members and mail][wiki-members] · [Clients][wiki-clients]
-
----
-
 ## ⏳ Long turns hand back a task, then the answer
 
 An agent that takes ten minutes doesn't time your client out. `send_message` waits 30 seconds by
@@ -124,7 +95,7 @@ tenant has its own directory, mail and tasks, and nothing crosses between them. 
 selection narrows what one caller sees, and an accept list says who may reach an agent:
 
 ```text
-Hotline-Agents: */cluster-*;label:team=docs
+Hotline-Agents: */cluster-*
 ```
 
 A deployment that never names a tenant works in one called `default`.
@@ -219,7 +190,7 @@ Until `url` points at a real agent, the task ends `TASK_STATE_FAILED` with `coul
 agent`. To get an answer, put in your n8n Agent's webhook Responses URL and its id as `agent_id`,
 or the URL of any OpenAI-style Responses endpoint, and set `ASSISTANT_TOKEN` to its token.
 
-📖 [Getting started][wiki-getting-started] goes on from here to members and mail.
+📖 [Getting started][wiki-getting-started] goes on from here.
 
 ---
 
@@ -298,7 +269,6 @@ MIT. See [LICENSE][license].
 [wiki-fronting-agents-approvals]: https://github.com/kubed-io/hotline/wiki/Fronting-Agents#approvals
 [wiki-getting-started]: https://github.com/kubed-io/hotline/wiki/Getting-Started
 [wiki-installing]: https://github.com/kubed-io/hotline/wiki/Installing
-[wiki-members]: https://github.com/kubed-io/hotline/wiki/Members-and-Mail
 [wiki-resources]: https://github.com/kubed-io/hotline/wiki/Resources
 [wiki-specification]: https://github.com/kubed-io/hotline/wiki/Specification
 [wiki-tenants]: https://github.com/kubed-io/hotline/wiki/Tenants-and-Selections

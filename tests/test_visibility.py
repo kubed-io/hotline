@@ -35,7 +35,7 @@ from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
-from tests.fakes import Scripted, completed
+from tests.fakes import Scripted, completed, docketed
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
@@ -359,8 +359,18 @@ async def test_instructions_per_mode(mcp) -> None:
         directory = client.instructions
     async with over_http(mcp, {"Hotline-Tools": "off"}) as client:
         off = client.instructions
-    assert directory is not None
+    async with over_http(
+        mcp, {"Hotline-Agent": "alice", KEY_HEADER: "mbr_" + "0" * 32}
+    ) as client:
+        member = client.instructions
+    assert directory is not None and member is not None
     assert len(directory) < 800
+    assert (
+        "send_message(to=<its from>, task_id=<its task_id>, message=...)" in directory
+    )
+    assert "send_message(to=<its from>, task_id=<its task_id>, message=...)" in member
+    assert "a2a://inbox/_next" in member
+    assert "no task_id" not in directory and "no task_id" not in member
     for named in (
         "Who you can reach: a2a://agents/_index.md.",
         "send_message",
@@ -479,6 +489,7 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
 
 
 async def test_a_task_read_hides_backend_state(app, records: TaskRecords) -> None:
+    docketed(app)
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "default/anonymous", SendRequest(to="assistant", message="hi")
@@ -513,6 +524,7 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 
 
 async def test_a_task_read_is_the_plain_miss_for_another_caller(app) -> None:
+    docketed(app)
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")
@@ -660,7 +672,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
 async def test_a_member_is_told_to_read_next_until_its_message_is_null(mcp) -> None:
     """MCP-32: ``_next`` acknowledges a message only on the read after it, so every
     text that sends a member there says to read until ``message`` is null: that
-    read acknowledges the last message and empties the box (MAIL-8)."""
+    read acknowledges the last message and empties the box."""
     import pathlib
 
     from kubed.hotline.mcp import tools

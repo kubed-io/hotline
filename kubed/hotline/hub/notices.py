@@ -26,15 +26,13 @@ from ..domain import (
     TaskState,
 )
 from .member_records import BOX_MAX, MemberRecords, box_name
-from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
-# The reasons of a cancel the sender made itself: its cancel, its hang-up, its newer
-# message. It knows: no mail.
+# The reasons of a cancel the sender made itself: its cancel, its hang-up. It knows:
+# no mail.
 CANCELLED_BY_CALLER = "cancelled by the caller"
-SUPERSEDED = "superseded by a newer message"
-_OWN = frozenset({CANCELLED_BY_CALLER, SUPERSEDED})
+_OWN = frozenset({CANCELLED_BY_CALLER})
 
 # The states a sender must see.
 NOTICE_STATES = TERMINAL_STATES | INTERRUPTED_STATES
@@ -91,26 +89,24 @@ def body(record: TaskRecord) -> dict[str, Any]:
 
 class Notices:
     """Posts a member's task to its inbox (MAIL-22): mail as any other (MAIL-5),
-    living ``members.mail_ttl`` in the box, and waking the box as mail does (MAIL-7)."""
+    living ``members.mail_ttl`` in the box."""
 
     def __init__(
         self,
         inbox: Inbox,
         members: MemberRecords,
         settings: MembersSettings,
-        wakes: Wakes,
     ) -> None:
         self._inbox = inbox
         self._members = members
         self._settings = settings
-        self._wakes = wakes
 
     async def post(self, record: TaskRecord) -> None:
         """Puts ``record``'s notice in its sender's box, the member key proven on
-        the send, and wakes it under the member's address now: a rename moves the
-        wake with the member, never to whoever took the old name. A sender with no
-        record any more (it expired) gets nothing. Never raises, cancellation aside:
-        the task is written already, and a failure is one warning naming its type."""
+        the send: a rename keeps the box with the member, never with whoever took the
+        old name. A sender with no record any more (it expired) gets nothing. Never
+        raises, cancellation aside: the task is written already, and a failure is one
+        warning naming its type."""
         key = record.notice
         if key is None:
             return
@@ -134,12 +130,3 @@ class Notices:
                 record.task_id,
                 type(exc).__name__,
             )
-            return
-        # The wake names the task; the message is no task's own message.
-        await self._wakes.arrived(
-            record.tenant,
-            key,
-            f"{member.namespace}/{member.name}",
-            record.task_id,
-            None,
-        )

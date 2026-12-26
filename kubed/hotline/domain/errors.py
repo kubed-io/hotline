@@ -45,7 +45,7 @@ MCP_WORDS = Words(
 
 class WatchStopped(Exception):
     """The bus closed under a wait on a task, as the server stops, and no change will
-    wake it again. Not a ``HotlineError``: it refuses nothing, and each caller of a
+    end it now. Not a ``HotlineError``: it refuses nothing, and each caller of a
     wait decides what it means. Only ``TaskRecords.wait`` raises it."""
 
 
@@ -118,10 +118,6 @@ class ContextNotFound(HotlineError):
     """No such conversation for this caller and agent."""
 
 
-class ContextBusy(HotlineError):
-    """The conversation's latest task is still working or waiting on an input."""
-
-
 class TaskNotAcceptingInput(HotlineError):
     """The task is terminal or working, so it takes no message and no inputs."""
 
@@ -152,10 +148,15 @@ class NoScheduler(HotlineError):
     written."""
 
 
-class NoWake(HotlineError):
-    """The box has no wake, or no such box."""
+class EventsOff(HotlineError):
+    """The backend takes no events: no backends entry of that name, one without an
+    ``events_secret``, or a kind that reads no event (BCK-35)."""
 
 
-class WakeConflict(HotlineError):
-    """The wake can't take that: it is stuck, it has moved on, or the box is present
-    or empty."""
+class BodyTooLarge(HotlineError):
+    """An event's body is over the route's limit, 1 MiB (HTTP-7): refused before
+    its signature is checked or anything is stored."""
+
+
+class BadSignature(HotlineError):
+    """An event's Standard Webhooks signature is missing, wrong or stale (BCK-35)."""

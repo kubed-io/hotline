@@ -11,7 +11,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import httpx2
 import pytest
 from fastmcp import Client
 from kubed.mcp import QuickMCP, ToolError
@@ -364,11 +363,18 @@ async def test_next_is_never_listed(mcp) -> None:
     member = await joined_member(mcp)
     async with mailed(mcp, "hi"), over_http(mcp, headers_of(member)) as client:
         resources = [str(r.uri) for r in await client.list_resources()]
-        templates = [t.uri_template for t in await client.list_resource_templates()]
+        found = await client.list_resource_templates()
+        templates = [t.uri_template for t in found]
         index = await read_text(client, INDEX_MD)
         rows = await read_text(client, INDEX_JSON)
     assert not any("_next" in uri for uri in (*resources, *templates))
     assert "_next" not in index and "_next" not in rows
+    # The message item says how to answer it: by its task_id, naming no address.
+    said = " ".join(
+        t.description or "" for t in found if "{message_id}" in t.uri_template
+    )
+    assert "send_message(to=<its from>, task_id=<its task_id>, message=...)" in said
+    assert "no task_id" not in said
 
 
 async def test_next_takes_no_wait(mcp) -> None:
@@ -428,29 +434,6 @@ async def test_a_lost_answer_is_acknowledged_by_the_next_read(mcp) -> None:
     assert retried["message"]["id"] == kept
     assert f"a2a://inbox/{lost}" not in index
     assert await ids_of(mcp, member) == [kept]
-
-
-async def test_a_hook_retakes_what_next_gave_once_idle(
-    mcp, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """MCP-32: what ``_next`` gave and nobody acknowledged is a hook's to retake
-    (``POST /members/{key}/inbox/take``) once it has been idle ``RETAKE_IDLE``, and
-    never before."""
-    member = await joined_member(mcp)
-    take = f"/members/{member.member_key}/inbox/take"
-    auth = {TOKEN_HEADER: member.member_token}
-    web = httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=mcp.server.http_app()),
-        base_url="http://test",
-    )
-    async with web, mailed(mcp, "hi"):
-        async with over_http(mcp, headers_of(member)) as client:
-            given = await read_next(client)
-        early = await web.post(take, json={}, headers=auth)
-        monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
-        late = await web.post(take, json={}, headers=auth)
-    assert early.status_code == 204
-    assert [m["id"] for m in late.json()["messages"]] == [given["message"]["id"]]
 
 
 @pytest.mark.parametrize(

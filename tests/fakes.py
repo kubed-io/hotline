@@ -5,10 +5,16 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
-from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
+from kubed.hotline.backends import (
+    Backend,
+    BackendTask,
+    JobEvent,
+    Progress,
+    TurnResult,
+)
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     PendingInput,
@@ -17,8 +23,7 @@ from kubed.hotline.domain import (
     TaskState,
     agent_message,
 )
-from kubed.hotline.hub import Hub, MemberRecords
-from kubed.hotline.hub.wakes import stuck_key
+from kubed.hotline.hub import Hub
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 
 
@@ -38,21 +43,6 @@ def completed(text: str = "hi", **fields: Any) -> TurnResult:
 def pending(*ids: str) -> list[PendingInput]:
     """An approval pending under each of ``ids``."""
     return [PendingInput(input_id=i, kind="approval", prompt="May I?") for i in ids]
-
-
-async def fire_stuck(
-    app: Any, docket: Any, key: str, attempt: int = 1, tenant: str = DEFAULT_TENANT
-) -> None:
-    """The ``stuck:`` timer of a wake attempt comes due: the wake's ``since`` is moved
-    back past any ``stuck_after``, as time passing would, and the timer fires."""
-    records = await app.resolve(MemberRecords)
-    ago = (datetime.now(UTC) - timedelta(days=1)).isoformat().replace("+00:00", "Z")
-
-    def older(stored: Any) -> Any:
-        return None if stored is None else stored.model_copy(update={"since": ago})
-
-    await records.update_wake(tenant, key, older)
-    await docket.fire(stuck_key(tenant, key, attempt))
 
 
 async def until(condition: Callable[[], Any], *, timeout: float = 2.0) -> None:
@@ -157,6 +147,17 @@ class FakeDocket:
             task.cancel()
 
 
+def docketed(app: Any) -> FakeDocket:
+    """Gives ``app`` a ``FakeDocket``, so a test seeds a task through ``Hub.accept``
+    outside serving: a task that joins a queue arms its fallback on Docket before it
+    is created (STA-18)."""
+    from kubed.mcp.tasks import Docket
+
+    docket = FakeDocket()
+    app.override(Docket, docket)
+    return docket
+
+
 def wire(docket: FakeDocket, hub: Hub, mail: Any = None) -> None:
     """``docket`` runs each queued turn on ``hub``, as a worker does, and a fired timer
     gets the ``hub`` and the ``mail`` its function takes by those names."""
@@ -173,8 +174,16 @@ class Scripted(Backend):
 
     Each call is recorded first: ``sent`` holds the texts, ``answered`` the
     ``(input_id, value, reason)`` of each input an answer answers, ``cancelled`` the
-    task ids. Then the call waits on ``gate`` when given, and raises ``raises`` when
-    given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
+    task ids, ``handed`` the ``backend_state`` each ``send`` was handed, and
+    ``cancel_handed`` the one each ``cancel`` was. Then the call
+    waits on ``gate`` when given, and raises ``raises`` when given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
+
+    ``check`` plays ``checks`` in order, one per call, raising an item that is an
+    exception; ``checked`` holds the ``backend_state`` each was handed, and
+    ``payloads`` the ``payload``. It waits on ``gate`` too, and never raises
+    ``raises``.
+
+    ``event`` plays ``events`` in order, one per call: what the body said.
     """
 
     kind = "scripted"
@@ -191,6 +200,12 @@ class Scripted(Backend):
         self.sent: list[str] = []
         self.answered: list[tuple[str, bool, str | None]] = []
         self.cancelled: list[str] = []
+        self.handed: list[dict[str, Any]] = []
+        self.cancel_handed: list[dict[str, Any]] = []
+        self.checks: list[TurnResult | Exception] = []
+        self.checked: list[dict[str, Any]] = []
+        self.payloads: list[dict[str, Any] | None] = []
+        self.events: list[JobEvent | None] = []
 
     async def _next(self) -> TurnResult:
         if self.gate is not None:
@@ -208,6 +223,7 @@ class Scripted(Backend):
         progress: Progress | None = None,
     ) -> TurnResult:
         self.sent.append(text)
+        self.handed.append(dict(task.backend_state))
         return await self._next()
 
     async def answer(
@@ -224,6 +240,25 @@ class Scripted(Backend):
 
     async def cancel(self, agent: Any, task: BackendTask) -> None:
         self.cancelled.append(task.task_id)
+        self.cancel_handed.append(dict(task.backend_state))
+
+    async def check(
+        self,
+        agent: Any,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        self.checked.append(dict(task.backend_state))
+        self.payloads.append(None if payload is None else dict(payload))
+        if self.gate is not None:
+            await self.gate.wait()
+        checked = self.checks.pop(0)
+        if isinstance(checked, Exception):
+            raise checked
+        return checked
+
+    def event(self, entry: Any, body: Mapping[str, Any]) -> JobEvent | None:
+        return self.events.pop(0)
 
 
 def agent_tools(tools: list[Any]) -> list[Any]:

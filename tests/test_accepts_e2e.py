@@ -1,36 +1,27 @@
 """Accept lists on every door, end to end (A2A-7, MBR-5, MCP-30): the real composition,
 its lifespan and Docket worker. A caller an agent's ``accepts`` refuse reads exactly
-what it reads for an agent that isn't there, on the MCP tools, the members route and
-A2A; an answer always lands; and only a member bound by its key and token lends its
-labels. The module takes ``engine``, so it runs on the memory engine and, with a Redis
-at hand, on Redis too."""
+what it reads for an agent that isn't there, on the MCP tools and A2A; and an answer
+always lands. The module takes ``engine``, so it runs on the memory engine and, with a
+Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
-import httpx2
 import pytest
 from kubed.mcp import QuickMCP, ToolError
 
-from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import create_app
-from kubed.hotline.member_cli import run
-from tests.member_seams import Bridge, OnLoop
+from tests import member_setup
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
 pytestmark = pytest.mark.unit
 
-KEY = "Hotline-Member-Key"
-TOKEN = "Hotline-Member-Token"
 CLUSTER = "*/cluster-*"
-GHOST_TEXT = {"error": "unknown_agent", "detail": "no such agent"}
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
-PARTY = {"team": "party"}
 
 
 def build(engine: dict[str, Any]) -> QuickMCP:
@@ -42,19 +33,10 @@ async def join(
     address: str,
     *,
     accepts: str | None = None,
-    labels: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Joins ``address`` over HTTP; its key and token, as headers too."""
+    """Joins ``address`` through the hub: its key, token and address."""
     namespace, name = address.split("/")
-    body: dict[str, Any] = {"namespace": namespace, "name": name}
-    if accepts is not None:
-        body["accepts"] = accepts
-    if labels:
-        body["labels"] = labels
-    reply = await served.http.post("/members/register", json=body)
-    assert reply.status_code == 200, reply.text
-    joined = reply.json()
-    return {KEY: joined["member_key"], TOKEN: joined["member_token"]}
+    return await member_setup.join(served.app, namespace, name, accepts=accepts)
 
 
 def sent(to: str, text: str = "hi") -> dict[str, Any]:
@@ -138,25 +120,6 @@ async def test_the_agents_mode_tool_reads_as_a_ghost(engine) -> None:
     assert refused.replace("'ops/x'", "'ghost'") == ghost
 
 
-async def test_the_members_route_reads_as_a_ghost(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            sender = await join(served, "ops/y")
-            replies = []
-            for to in ("ops/x", "ops/ghost"):
-                replies.append(
-                    await served.http.post(
-                        f"/members/{sender[KEY]}/send",
-                        json={"to": to, "text": "hi"},
-                        headers={TOKEN: sender[TOKEN]},
-                    )
-                )
-    assert [r.status_code for r in replies] == [404, 404]
-    assert [r.json() for r in replies] == [GHOST_TEXT, GHOST_TEXT]
-
-
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 async def test_a2a_send_reads_as_a_ghost(engine, method: str) -> None:
     app = build(engine)
@@ -195,42 +158,31 @@ async def test_a2a_default_endpoint_refusal_is_no_default(engine) -> None:
     assert accepted.json()["result"]["task"]["id"]
 
 
-@pytest.mark.parametrize("door", ["mcp", "a2a", "members"])
+@pytest.mark.parametrize("door", ["mcp", "a2a"])
 async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             asker = await join(served, "ops/x", accepts=CLUSTER)
             answerer = await join(served, "ops/y")
-            asked = await served.http.post(
-                f"/members/{asker[KEY]}/send",
-                json={"to": "ops/y", "text": "question"},
-                headers={TOKEN: asker[TOKEN]},
-            )
-            assert asked.status_code == 200, asked.text
-            task_id = asked.json()["task_id"]
+            asked = await member_setup.answer(served, asker, "ops/y", "question")
+            task_id = asked["task_id"]
             if door == "mcp":
-                async with served.mcp(answerer, mode="legacy") as client:
+                async with served.mcp(
+                    member_setup.member_headers(answerer), mode="legacy"
+                ) as client:
                     done = (
                         await client.call_tool("send_message", sent("ops/x", "answer"))
                     ).structured_content
                 state = done["state"]
                 landed = done["task_id"]
-            elif door == "a2a":
+            else:
                 reply = await a2a(
                     served, "/agents/ops/x/a2a", "SendMessage", "ops/y", text="answer"
                 )
                 assert reply.status_code == 200, reply.text
                 task = reply.json()["result"]["task"]
                 state, landed = task["status"]["state"], task["id"]
-            else:
-                reply = await served.http.post(
-                    f"/members/{answerer[KEY]}/send",
-                    json={"to": "ops/x", "text": "answer"},
-                    headers={TOKEN: answerer[TOKEN]},
-                )
-                assert reply.status_code == 200, reply.text
-                state, landed = reply.json()["state"], reply.json()["task_id"]
     assert landed == task_id
     assert state in ("completed", "TASK_STATE_COMPLETED")
 
@@ -254,129 +206,3 @@ async def test_an_accepted_caller_still_sends_through_every_door(engine) -> None
     assert over_a2a.json()["result"]["task"]["status"]["state"] == (
         "TASK_STATE_SUBMITTED"
     )
-
-
-async def test_only_a_bound_member_lends_its_labels(engine) -> None:
-    """R2 end to end: the labels of ``ops/p`` count over its key and token, on the
-    members route and MCP, and not for a bare ``Hotline-Agent`` address."""
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts="label:team=party")
-            party = await join(served, "ops/p", labels=PARTY)
-            routed = await served.http.post(
-                f"/members/{party[KEY]}/send",
-                json={"to": "ops/x", "text": "hi"},
-                headers={TOKEN: party[TOKEN]},
-            )
-            async with served.mcp(party, mode="legacy") as client:
-                bound = (
-                    await client.call_tool("send_message", sent("ops/x"))
-                ).structured_content
-            asserted = await refused_mcp(
-                served, {"Hotline-Agent": "ops/p"}, "send_message", sent("ops/x")
-            )
-            over_a2a = await a2a(served, "/agents/ops/x/a2a", "SendMessage", "ops/p")
-    assert routed.status_code == 200, routed.text
-    assert bound["state"] == "submitted"
-    assert "Unknown agent 'ops/x'" in asserted
-    assert (over_a2a.status_code, over_a2a.json()) == (404, NO_AGENT)
-
-
-async def member_send(
-    served: Served,
-    mode: str,
-    held: dict[str, str],
-    to: str,
-    text: str,
-    capfd: Any,
-) -> tuple[int, str, str]:
-    """``hotline member send`` as the member holding ``held``: its exit code, stdout
-    and stderr, run on a thread so the served app keeps its loop."""
-    loop = asyncio.get_running_loop()
-    environ = {"HOTLINE_MEMBER_KEY": held[KEY], "HOTLINE_MEMBER_TOKEN": held[TOKEN]}
-    argv = ["send", to, text]
-    if mode == "http":
-        code = await asyncio.to_thread(
-            run,
-            argv,
-            {**environ, "HOTLINE_URL": "http://test"},
-            None,
-            client_factory=lambda **kw: httpx2.Client(
-                transport=Bridge(served, loop), **kw
-            ),
-        )
-    else:
-        app = served.app
-        members = OnLoop(await app.resolve(Members), loop)
-        mail = OnLoop(await app.resolve(Mail), loop)
-        hub = OnLoop(await app.resolve(Hub), loop)
-        code = await asyncio.to_thread(
-            run,
-            argv,
-            environ,
-            None,
-            members_of=lambda: _ready(members),
-            mail_of=lambda: _ready(mail),
-            hub_of=lambda: _ready(hub),
-        )
-    out, err = capfd.readouterr()
-    return code, out, err
-
-
-async def _ready(service: Any) -> Any:
-    return service
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_reads_as_a_ghost_and_an_answer_lands(
-    engine, mode: str, capfd
-) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            asker = await join(served, "ops/x", accepts=CLUSTER)
-            answerer = await join(served, "ops/y")
-            asked = await served.http.post(
-                f"/members/{asker[KEY]}/send",
-                json={"to": "ops/y", "text": "question"},
-                headers={TOKEN: asker[TOKEN]},
-            )
-            answered = await member_send(served, mode, answerer, "ops/x", "hi", capfd)
-    # ops/x asked first, so ops/y's send is the answer, though ops/x refuses ops/y.
-    assert asked.status_code == 200, asked.text
-    code, out, err = answered
-    assert (code, err) == (0, "")
-    done = json.loads(out)
-    assert done == {"task_id": asked.json()["task_id"], "state": "completed"}
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_to_a_refusing_agent_reads_as_a_ghost(
-    engine, mode: str, capfd
-) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            sender = await join(served, "ops/y")
-            refused = await member_send(served, mode, sender, "ops/x", "hi", capfd)
-            ghost = await member_send(served, mode, sender, "ops/ghost", "hi", capfd)
-    assert refused[0] == ghost[0] == 1
-    assert refused[1:] == ghost[1:]
-    assert "no such agent" in refused[2]
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_is_admitted_by_its_label(engine, mode: str, capfd) -> None:
-    """R2 on the CLI: a member that proves itself by key and token lends its labels,
-    whether it goes through the route or the store."""
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts="label:team=party")
-            sender = await join(served, "ops/p", labels=PARTY)
-            sent_ = await member_send(served, mode, sender, "ops/x", "hi", capfd)
-    code, out, err = sent_
-    assert (code, err) == (0, "")
-    assert json.loads(out)["state"] == "submitted"

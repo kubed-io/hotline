@@ -36,7 +36,7 @@ from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import Scripted, closed, completed, pending, until, wire
+from tests.fakes import Scripted, closed, completed, docketed, pending, until, wire
 
 pytestmark = pytest.mark.unit
 
@@ -210,7 +210,7 @@ async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
         "Read a2a://agents/_index.md to inspect."
     )
     unknown = await hub.directory.unknown(
-        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS, bound=False
+        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS
     )
     assert unknown.text_for(WORDS) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
@@ -616,6 +616,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
     """A redelivered call whose task another runner holds waits for it, with no
     foreground cap, and never sends."""
     app, enqueued = served
+    docketed(app)
     hub = await app.resolve(Hub)
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
@@ -677,6 +678,7 @@ async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
     """The bus closed under path A's wait on another runner's turn (the server
     stopping): the call returns the task to poll, never spinning on the wait."""
     app, enqueued = served
+    docketed(app)
     hub = await app.resolve(Hub)
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
@@ -788,6 +790,7 @@ async def test_cancel_task_cancels_in_the_agents_mode(served_tools, scripted) ->
     from tests.test_visibility import over_http
 
     app, hub = served_tools
+    docketed(app)
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
@@ -805,6 +808,7 @@ async def test_a_tasks_client_cancels_by_name(served_tools, scripted) -> None:
     from tests.test_visibility import over_http
 
     app, hub = served_tools
+    docketed(app)
     accepted = await hub.accept(
         DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
     )
@@ -987,7 +991,10 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "task_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
-            "description": "The task waiting on input that this answers.",
+            "description": (
+                "The task this answers: one of yours waiting on input, or a "
+                "message in your inbox, by its task_id."
+            ),
         },
         "inputs": {
             "anyOf": [

@@ -86,6 +86,8 @@ POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task
 # MCP-13: a send that took longer than the wait. A template: ``_answer`` writes it in
 # the request's prefix (GW-11), as kubed-mcp writes no path A result.
 STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+# The states MCP-13 returns with ``STILL_WORKING``.
+RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -221,7 +223,10 @@ async def _deliver(
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
     the bus closes under the wait (the server stopping); it never queues one. Mail to
-    a member runs no turn: it waits up to ``wait_seconds``, as path B does. Called
+    a member runs no turn, a task behind its queue's head runs on Docket, and a turn
+    gone to the background (BCK-32) runs nowhere: each is waited on up to
+    ``wait_seconds``, as path B does, and a cancel of that wait cancels the task
+    (``_settled``, MCP-12). Called
     plainly (path B) it is ``Hub.send``. Either way a turn still working after the
     wait comes back with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
@@ -287,7 +292,7 @@ async def _deliver(
                             member_key=caller.member_key,
                         )
                         accepted(a.record)
-                        if not a.mail:
+                        if not (a.mail or a.waits):
                             record = await hub.run_turn(
                                 a.record.tenant,
                                 a.record.task_id,
@@ -306,23 +311,23 @@ async def _deliver(
                             message_id_for(request_id),
                         )
                         raise
-                    if a.mail:
-                        # Mail runs no turn, and a worker is never held for an
-                        # unanswered one: the wait is bounded, as path B's is. A
-                        # cancel of the wait (``tasks/cancel``) cancels the mail
-                        # task, shielded; its message stays in its box (MAIL-3).
-                        try:
-                            settled = await hub.settle(a.record, wait_seconds)
-                        except anyio.get_cancelled_exc_class():
-                            what = "a cancelled wait's mail wasn't cancelled"
-                            with shielded(what, a.record.task_id):
-                                await hub.withdraw(
-                                    a.record.tenant, caller.agent, a.record.task_id
-                                )
-                            raise
+                    if a.mail or a.waits:
+                        # Mail runs no turn, and a task behind its queue's head
+                        # runs on Docket once it is the head (STA-18): mail's
+                        # message stays in its box (MAIL-3).
+                        settled = await _settled(hub, caller, a.record, wait_seconds)
                         returned.record = settled
-                        return _answer(settled, via)
+                        if a.mail or settled.state in RUNNING:
+                            return _answer(settled, via)
+                        record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
+                if not stopped and _pending(record):
+                    # A turn gone to the background (BCK-32): its checks carry it,
+                    # on any replica, so it is waited on as one behind its queue's
+                    # head is, a resumed leg's too. Still working, it is returned
+                    # as MCP-13 returns it.
+                    record = await _settled(hub, caller, record, wait_seconds)
+                    stopped = record.state in RUNNING
                 returned.record = record
                 if stopped:
                     return _answer(record, via)
@@ -408,14 +413,37 @@ async def _run_answer(
         raise
 
 
+async def _settled(
+    hub: Hub, caller: Caller, record: TaskRecord, wait_seconds: float | None
+) -> TaskRecord:
+    """``Hub.settle``: a path A wait on a task no worker of this call runs (mail, one
+    behind its queue's head, or one pending on its job), so it is bounded by
+    ``wait_seconds``, as path B's is (MCP-12, STA-19). A cancel of the wait
+    (``tasks/cancel``) cancels the task, shielded (``Hub.withdraw``)."""
+    try:
+        return await hub.settle(record, wait_seconds)
+    except anyio.get_cancelled_exc_class():
+        what = "a cancelled wait's task wasn't cancelled"
+        with shielded(what, record.task_id):
+            await hub.withdraw(record.tenant, caller.agent, record.task_id)
+        raise
+
+
+def _pending(record: TaskRecord) -> bool:
+    """Whether ``record`` is working on a background job (BCK-32): no runner holds
+    it."""
+    return record.state == TaskState.WORKING and record.job is not None
+
+
 async def _waited(
     hub: Hub, caller: Caller, record: TaskRecord
 ) -> tuple[TaskRecord, bool]:
     """``record`` once no runner works it: another runner holds the turn (a
     redelivery), so its end is waited for, never abandoned when cancelled: the turn
-    is that runner's. True with the task as it is when the bus closed under the
-    wait (the server stopping)."""
-    while record.state == TaskState.WORKING:
+    is that runner's. A turn that goes to the background (``_pending``) is no
+    runner's, and is returned to be waited on as such. True with the task as it is
+    when the bus closed under the wait (the server stopping)."""
+    while record.state == TaskState.WORKING and not _pending(record):
         try:
             record = await hub.wait(
                 caller.tenant,
@@ -437,7 +465,7 @@ async def _waited(
 def _answer(record: TaskRecord, via: str) -> TaskView:
     """The view of a send's task, which names how to poll one still running."""
     view = TaskView.of(record, via=via)
-    if record.state in (TaskState.SUBMITTED, TaskState.WORKING):
+    if record.state in RUNNING:
         text = STILL_WORKING.format(task_id=record.task_id)
         return view.model_copy(update={"status_message": hints.written(text)})
     return view
@@ -503,7 +531,10 @@ async def send_message(
     ] = None,
     task_id: Annotated[
         str | None,
-        Field(description="The task waiting on input that this answers."),
+        Field(
+            description="The task this answers: one of yours waiting on input, or a "
+            "message in your inbox, by its task_id."
+        ),
     ] = None,
     inputs: Annotated[
         dict[str, StrictBool | StrictStr] | None,

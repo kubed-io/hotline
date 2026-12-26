@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
+import re
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime
@@ -17,23 +19,27 @@ from typing import Any
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
-from ..backends.base import TurnResult
+from ..backends.base import SLUG, TurnResult
 from ..config import PARK_MARGIN, HubSettings, MembersSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
     ContextRecord,
     InvalidRequest,
+    NotificationSeries,
     TaskPage,
     TaskQuery,
     TaskRecord,
     TaskState,
     WatchStopped,
+    new_id,
     tenant_key,
     topic,
     utc_now,
 )
+from .jobs import Jobs
 from .notices import Notices, due, mark, owed
+from .turns import Turns
 
 log = logging.getLogger(__name__)
 
@@ -44,9 +50,13 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds a pair key outlives ``members.answer_timeout``, so a crash can't leave it
-# for good while the timer, which ends the task and clears it, has room to fire.
-PAIR_MARGIN = 60
+# Seconds the open list and a notification series outlive ``members.answer_timeout``,
+# so a crash can't leave them for good while the timer, which ends the task and drops
+# it, has room to fire.
+OPEN_MARGIN = 60
+OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
+# Seconds a delivered event's note lives, so its repeat is ignored (BCK-35, STA-1).
+DELIVERY_TTL = 24 * 60 * 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -68,10 +78,29 @@ def finished(old: TaskRecord, result: TurnResult, status: str | None) -> TaskRec
             k: v for k, v in result.backend_state.items() if k != "sent_turn"
         },
         "runner_key": None,
+        "job": None,
     }
     if result.message is not None:
         update["messages"] = [*old.messages, result.message]
     return old.model_copy(update=update)
+
+
+def pending_at(old: TaskRecord, result: TurnResult, status: str) -> TaskRecord:
+    """``old`` with the pending ``result`` applied (BCK-32): still ``working`` at its
+    turn, waiting on ``result.job`` with no runner, ``status`` its status, and the
+    backend's state less the hub's ``sent_turn`` mark. Its messages, artifacts and
+    pending inputs stay as they are until the job's result."""
+    return old.model_copy(
+        update={
+            "state": TaskState.WORKING,
+            "job": result.job,
+            "runner_key": None,
+            "status_message": status,
+            "backend_state": {
+                k: v for k, v in result.backend_state.items() if k != "sent_turn"
+            },
+        }
+    )
 
 
 def is_key_safe(part: str) -> bool:
@@ -92,9 +121,28 @@ def context_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
     return tenant_key(tenant, f"ctx:{caller}:{agent}:{context_id}")
 
 
-def pair_key(tenant: str, caller: str, agent: str) -> str:
-    """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
-    return tenant_key(tenant, f"pair:{canonical(caller)}:{canonical(agent)}")
+def open_key(tenant: str, caller: str, agent: str) -> str:
+    """The key of the list of open mail tasks ``caller`` sent ``agent``, both
+    addresses (STA-1)."""
+    return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
+
+
+def series_key(tenant: str, member_key: str) -> str:
+    """The key of the notification series of ``member_key``'s box (STA-1)."""
+    return tenant_key(tenant, f"notify:{member_key}")
+
+
+def repeat_key(tenant: str, member_key: str, notification_id: str, n: int) -> str:
+    """The Docket key of the series ``notification_id``'s repeat ``n`` (STA-1)."""
+    return tenant_key(tenant, f"notify:{member_key}:{notification_id}:{n}")
+
+
+def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
+    """The key of a conversation's queue, ``[[task_id, turn], …]`` oldest first
+    (STA-1, STA-17)."""
+    return tenant_key(
+        tenant, f"queue:{canonical(caller)}:{canonical(agent)}:{context_id}"
+    )
 
 
 def answer_key(tenant: str, message_id: str) -> str:
@@ -106,6 +154,34 @@ def mcp_task_key(tenant: str, mcp_task_id: str) -> str:
     """The park index of an MCP task parked at an input (MCP-15, STA-13): the
     Hotline task it waits on, and whose."""
     return tenant_key(tenant, f"mcp:{mcp_task_id}")
+
+
+def backend_key(backend: str, rest: str) -> str:
+    """``b:<backend>:<rest>``: a key of a backend's events, the one kind with no
+    tenant segment (STA-1, TNT-4). An event names a backend and its job, never a
+    tenant, so the value names the tenant instead. ``rest`` holds a backend's id, so
+    one no key can hold is refused here.
+
+    Raises:
+        ValueError: ``backend`` is no slug, or ``rest`` no key can hold.
+    """
+    if not re.fullmatch(SLUG, backend):
+        raise ValueError("a backend's name is a slug")
+    if not is_key_safe(rest):
+        raise ValueError("no key can hold that id")
+    return ":".join(("b", backend, rest))
+
+
+def response_key(backend: str, job: str) -> str:
+    """The response index of ``backend``'s job ``job`` (STA-1)."""
+    return backend_key(backend, f"resp:{job}")
+
+
+def delivery_key(backend: str, webhook_id: str) -> str:
+    """The note of ``backend``'s delivery ``webhook_id`` (STA-1): its SHA-256, so any
+    id fits a key."""
+    digest = hashlib.sha256(webhook_id.encode()).hexdigest()
+    return backend_key(backend, "evt:" + digest)
 
 
 def caller_index_key(tenant: str, caller: str) -> str:
@@ -152,6 +228,15 @@ def _woken(record: TaskRecord, after: int) -> bool:
     return record.version > after or record.state in SETTLED
 
 
+def _behind(entries: list[list[Any]], dead: set[str], task_id: str) -> bool:
+    """Whether a live entry stands before ``task_id``'s in a queue; False when it
+    has no entry, which makes it its head (STA-17)."""
+    ids = [e[0] for e in entries]
+    if task_id not in ids:
+        return False
+    return any(i not in dead for i in ids[: ids.index(task_id)])
+
+
 def _ours(tenant: str, value: Any) -> TaskRecord | None:
     """The record ``value`` holds when it is ``tenant``'s, else None: a key built
     for one tenant never holds another's, so a mismatch is a key bug, and reads as
@@ -161,6 +246,17 @@ def _ours(tenant: str, value: Any) -> TaskRecord | None:
         log.warning("a task record's tenant differs from its key's; read as missing")
         return None
     return record
+
+
+def _series_of(tenant: str, value: Any) -> NotificationSeries | None:
+    """The series ``value`` holds when it is ``tenant``'s, else None, as ``_ours``."""
+    if value is None:
+        return None
+    series = NotificationSeries.model_validate(value)
+    if series.tenant != tenant:
+        log.warning("a series' tenant differs from its key's; read as missing")
+        return None
+    return series
 
 
 class TaskRecords:
@@ -175,12 +271,16 @@ class TaskRecords:
         settings: HubSettings,
         members: MembersSettings,
         notices: Notices,
+        turns: Turns,
+        jobs: Jobs,
     ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
         self._members = members
         self._notices = notices
+        self._turns = turns
+        self._jobs = jobs
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -220,7 +320,282 @@ class TaskRecords:
             cap=CONTEXT_INDEX_MAX,
             ttl=self._settings.context_ttl,
         )
+        if stored.box is not None and stored.state not in TERMINAL_STATES:
+            try:
+                await self._add_open(stored)
+            except Exception as exc:  # noqa: BLE001 - the task is stored; its list is a hint
+                log.warning(
+                    "task %s: it wasn't put on its open list (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
+        # A redelivered create joins only when its first join failed (STA-17).
+        if stored.queue and stored.state == TaskState.SUBMITTED and stored.turn == 0:
+            try:
+                await self._join_queue(stored)
+            except Exception as exc:  # noqa: BLE001 - with no entry the task is its head
+                log.warning(
+                    "task %s: it wasn't put in its conversation's queue (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
         return stored
+
+    async def _add_open(self, record: TaskRecord) -> None:
+        """Appends ``record`` to its open list, once, without the ids whose task has
+        ended or gone."""
+        tenant = record.tenant
+        key = open_key(tenant, record.caller, record.agent)
+        current = await self._store.get(key) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in current)
+        drop: set[str] = set()
+        for i, value in zip(current, found, strict=True):
+            old = None if value is None else _ours(tenant, value)
+            if old is None or old.state in TERMINAL_STATES:
+                drop.add(i)
+
+        def write(ids: Any) -> list[str]:
+            kept = [i for i in ids or [] if i not in drop and i != record.task_id]
+            return [*kept, record.task_id][-OPEN_MAX:]
+
+        await self._store.update(
+            key, write, create=True, ttl=self._members.answer_timeout + OPEN_MARGIN
+        )
+
+    async def _drop_open(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its open list; an emptied list is deleted."""
+
+        def write(ids: Any) -> Any:
+            kept = [i for i in ids or [] if i != record.task_id]
+            if len(kept) == len(ids or []):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        await self._store.update(
+            open_key(record.tenant, record.caller, record.agent),
+            write,
+            ttl=self._members.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
+        """The queue at ``key`` as stored, and the ids in it whose task has ended or
+        gone, which a reader skips and a write drops (STA-17)."""
+        entries = [
+            e
+            for e in await self._store.get(key) or []
+            if isinstance(e, list) and len(e) == 2
+        ]
+        found = await self._store.get_many(task_key(tenant, e[0]) for e in entries)
+        dead: set[str] = set()
+        for entry, value in zip(entries, found, strict=True):
+            record = None if value is None else _ours(tenant, value)
+            if record is None or record.state in TERMINAL_STATES:
+                dead.add(entry[0])
+        return entries, dead
+
+    async def _join_queue(self, record: TaskRecord) -> None:
+        """Appends ``[task_id, 1]`` to the task's conversation queue, once, without
+        the entries whose task has ended or gone (STA-17)."""
+        tenant = record.tenant
+        key = queue_key(tenant, record.caller, record.agent, record.context_id)
+        _, dead = await self._entries(tenant, key)
+
+        def write(entries: Any) -> Any:
+            entries = entries or []
+            if any(e[0] == record.task_id for e in entries):
+                return Store.KEEP
+            return [*(e for e in entries if e[0] not in dead), [record.task_id, 1]]
+
+        await self._store.update(
+            key, write, create=True, ttl=self._settings.context_ttl
+        )
+
+    async def _leave_queue(self, record: TaskRecord) -> tuple[str, int] | None:
+        """Takes the just-ended ``record`` out of its conversation's queue, with the
+        entries whose task has ended or gone; an emptied queue is deleted. Returns the
+        head now when ``record`` was not behind a live task and the head's turn has
+        not run yet: the turn this ending must start (STA-18). An entry a join already
+        pruned can't say where it stood, so it starts the head too: a second ``add``
+        of a turn is idempotent. Read after the ending write, so of tasks that end
+        together the last to read sees them all ended."""
+        tenant = record.tenant
+        key = queue_key(tenant, record.caller, record.agent, record.context_id)
+        entries, dead = await self._entries(tenant, key)
+        drop = dead | {record.task_id}
+
+        def write(stored: Any) -> Any:
+            stored = stored or []
+            kept = [e for e in stored if e[0] not in drop]
+            if len(kept) == len(stored):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        await self._store.update(key, write, ttl=self._settings.context_ttl)
+        if _behind(entries, dead, record.task_id):
+            return None
+        live = [e for e in entries if e[0] not in drop]
+        if not live:
+            return None
+        task_id, turn = live[0]
+        head = await self.get(tenant, task_id)
+        if head is None or head.state != TaskState.SUBMITTED or head.turn >= turn:
+            return None  # it has run that turn, or is running it
+        return task_id, turn
+
+    async def head(
+        self, tenant: str, caller: str, agent: str, context_id: str
+    ) -> tuple[str, int] | None:
+        """The ``(task_id, turn)`` of the conversation queue's first entry whose task
+        is neither ended nor gone (STA-17); None for an empty queue."""
+        entries, dead = await self._entries(
+            tenant, queue_key(tenant, caller, agent, context_id)
+        )
+        live = [e for e in entries if e[0] not in dead]
+        return (live[0][0], live[0][1]) if live else None
+
+    async def is_head(self, record: TaskRecord) -> bool:
+        """Whether ``record`` is its queue's head: every entry before its own has
+        ended or gone. A task with no entry is its head (STA-17)."""
+        tenant = record.tenant
+        entries, dead = await self._entries(
+            tenant, queue_key(tenant, record.caller, record.agent, record.context_id)
+        )
+        return not _behind(entries, dead, record.task_id)
+
+    async def open_tasks(
+        self, tenant: str, caller: str, agent: str
+    ) -> list[TaskRecord]:
+        """The mail tasks ``caller`` sent ``agent`` that are still submitted or
+        working, oldest first."""
+        ids = await self._store.get(open_key(tenant, caller, agent)) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box is not None
+            and r.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        ]
+
+    def _series_ttl(self) -> int:
+        return self._members.answer_timeout + OPEN_MARGIN
+
+    async def join_series(
+        self, record: TaskRecord
+    ) -> tuple[NotificationSeries | None, bool]:
+        """Lists the mail task ``record``, whose message just landed, on its box's
+        notification series, once, without the ids whose task is no longer
+        ``submitted`` or gone (MAIL-36). With none of those left it starts a new
+        series: a fresh ``notification_id`` at repeat 0. The bool says whether this
+        join started it; of joins that race, the compare-and-set lets one.
+
+        A take can land between the post and the join: the task is read again with
+        the listed ones, and one no longer ``submitted`` writes nothing and gives
+        ``(None, False)``."""
+        tenant, key = record.tenant, record.box
+        if key is None:
+            raise ValueError("only a mail task joins a notification series")
+        stored = _series_of(tenant, await self._store.get(series_key(tenant, key)))
+        listed = [] if stored is None else stored.waiting
+        own, *found = await self._store.get_many(
+            task_key(tenant, i) for i in [record.task_id, *listed]
+        )
+        mine = None if own is None else _ours(tenant, own)
+        if mine is None or mine.state != TaskState.SUBMITTED:
+            return None, False
+        drop: set[str] = set()
+        for i, value in zip(listed, found, strict=True):
+            old = None if value is None else _ours(tenant, value)
+            if old is None or old.state != TaskState.SUBMITTED:
+                drop.add(i)
+        drop.discard(record.task_id)
+        out: list[tuple[NotificationSeries, bool]] = []
+
+        def write(value: Any) -> Any:
+            out.clear()
+            old = _series_of(tenant, value)
+            kept = [] if old is None else [i for i in old.waiting if i not in drop]
+            if old is not None and record.task_id in kept:
+                out.append((old, False))
+                return Store.KEEP
+            if old is None or not kept:
+                series = NotificationSeries(
+                    tenant=tenant,
+                    member_key=key,
+                    address=canonical(record.agent),
+                    notification_id=new_id("ntf"),
+                    repeat=0,
+                    waiting=[record.task_id],
+                )
+                out.append((series, True))
+            else:
+                # Capped after the join is decided, so a drop never starts a series.
+                waiting = [*kept, record.task_id][-OPEN_MAX:]
+                series = old.model_copy(update={"waiting": waiting})
+                out.append((series, False))
+            return series.model_dump(mode="json")
+
+        await self._store.update(
+            series_key(tenant, key), write, create=True, ttl=self._series_ttl()
+        )
+        return out[0]
+
+    async def _leave_series(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its box's series; an emptied series is deleted."""
+        if record.box is None:
+            return
+
+        def write(value: Any) -> Any:
+            old = _series_of(record.tenant, value)
+            if old is None or record.task_id not in old.waiting:
+                return Store.KEEP
+            kept = [i for i in old.waiting if i != record.task_id]
+            if not kept:
+                return Store.DELETE
+            return old.model_copy(update={"waiting": kept}).model_dump(mode="json")
+
+        await self._store.update(
+            series_key(record.tenant, record.box), write, ttl=self._series_ttl()
+        )
+
+    async def series(self, tenant: str, key: str) -> NotificationSeries | None:
+        """The notification series of the member ``key``'s box, if any."""
+        return _series_of(tenant, await self._store.get(series_key(tenant, key)))
+
+    async def waiting(self, series: NotificationSeries) -> list[TaskRecord]:
+        """The tasks ``series`` lists that are still ``submitted``, oldest first."""
+        tenant = series.tenant
+        found = await self._store.get_many(task_key(tenant, i) for i in series.waiting)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box == series.member_key
+            and r.state == TaskState.SUBMITTED
+        ]
+
+    async def advance(
+        self, tenant: str, key: str, notification_id: str, n: int
+    ) -> NotificationSeries | None:
+        """Moves the series ``notification_id`` of the member ``key``'s box to repeat
+        ``n + 1``, by compare-and-set, while its ``repeat`` is at most ``n``. The
+        series written, else None: there is none, it is another series, or repeat
+        ``n`` went out already."""
+        out: list[NotificationSeries] = []
+
+        def write(value: Any) -> Any:
+            out.clear()
+            old = _series_of(tenant, value)
+            if old is None or old.notification_id != notification_id or old.repeat > n:
+                return Store.KEEP
+            series = old.model_copy(update={"repeat": n + 1})
+            out.append(series)
+            return series.model_dump(mode="json")
+
+        await self._store.update(series_key(tenant, key), write, ttl=self._series_ttl())
+        return out[0] if out else None
 
     async def _prepend(
         self, tenant: str, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
@@ -258,20 +633,37 @@ class TaskRecords:
 
         A write that settles a member's task in a state its sender has not been told,
         once its call has returned, marks it told and mails it (MAIL-22): the one
-        write that wins posts it."""
+        write that wins posts it. A write that moves a mail task out of ``submitted``
+        takes it off its box's notification series. A write that ends a task still
+        waiting on a job queues the job's one cancel (``_end_job``, BCK-16)."""
         seen: list[TaskRecord] = []
+        before: list[TaskRecord] = []
         mailed: list[bool] = []
+        left: list[bool] = []
+        ended: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
+            before.clear()
             mailed.clear()
+            left.clear()
+            ended.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
+            before.append(old)
             new = change(old)
             if new is None:
                 seen.append(old)
                 return Store.KEEP
+            if (
+                new.box is not None
+                and old.state == TaskState.SUBMITTED
+                and new.state != TaskState.SUBMITTED
+            ):
+                left.append(True)
+            if old.state not in TERMINAL_STATES and new.state in TERMINAL_STATES:
+                ended.append(True)
             update: dict[str, Any] = {
                 "version": old.version + 1,
                 "updated_at": utc_now(),
@@ -292,14 +684,58 @@ class TaskRecords:
         if result is None or not seen:
             return None
         new = seen[0]
-        # A mail task that ends frees its pair, whoever ended it: an answer, a
-        # supersede, the timer, a cancel. Idempotent, and a pair held by another
-        # task is left alone.
+        # A mail task that ends leaves its open list, whoever ended it: an answer,
+        # the timer, a cancel. Idempotent.
         if new.box is not None and new.state in TERMINAL_STATES:
-            await self.release_pair(tenant, new.caller, new.agent, new.task_id)
+            try:
+                await self._drop_open(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an ended id
+                log.warning(
+                    "task %s: it wasn't taken off its open list (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
+        # It stopped waiting: taken, answered, refused, cancelled or expired.
+        if left:
+            try:
+                await self._leave_series(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an id not submitted
+                log.warning(
+                    "task %s: it wasn't taken off its notification series (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
+        if new.queue and ended:
+            await self._next_in_queue(new)
+        if ended:
+            await self._end_job(before[0], new)
         if mailed:
             await self._notices.post(new)
         return new
+
+    async def _end_job(self, old: TaskRecord, new: TaskRecord) -> None:
+        """The write that ended ``old`` as ``new`` while it waited on a job (BCK-32),
+        other than with its result (which clears ``job``), queues that job's one
+        cancel (``unjob:``, BCK-16). Best effort: ``Jobs.unjob`` logs a failure by
+        type, and the ending write stands."""
+        if old.job is None or new.job is None:
+            return
+        await self._jobs.unjob(new.tenant, new.task_id, new.turn)
+
+    async def _next_in_queue(self, record: TaskRecord) -> None:
+        """The write that ended ``record`` takes it out of its queue and starts the
+        new head's turn (STA-18). Best effort: a failure is logged by type, and the
+        head's ``queued:`` fallback runs it."""
+        try:
+            head = await self._leave_queue(record)
+            if head is not None:
+                await self._turns.enqueue(record.tenant, *head)
+        except Exception as exc:  # noqa: BLE001 - the ending write stands
+            log.warning(
+                "task %s: its conversation's next task wasn't started (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
 
     async def returned(
         self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
@@ -333,12 +769,6 @@ class TaskRecords:
             return
         if new is not None and due_now:
             await self._notices.post(new)
-
-    async def pair(self, tenant: str, caller: str, agent: str) -> str | None:
-        """The id of the open mail task from ``caller`` to ``agent``, if one is
-        named. The task may have ended: the caller checks its state."""
-        value = await self._store.get(pair_key(tenant, caller, agent))
-        return value if isinstance(value, str) else None
 
     async def remember_answer(self, tenant: str, message_id: str, task_id: str) -> None:
         """Notes that the answering message ``message_id`` completed ``task_id``, for
@@ -386,37 +816,58 @@ class TaskRecords:
             return task_id, caller
         return None
 
-    async def claim_pair(
-        self, tenant: str, caller: str, agent: str, task_id: str
-    ) -> str | None:
-        """Makes ``task_id`` the open mail task from ``caller`` to ``agent``, by
-        compare-and-set. Returns the other task it displaced, which the caller
-        ends, or None."""
-        displaced: list[str] = []
+    async def index_job(
+        self, backend: str, job: str, tenant: str, task_id: str
+    ) -> None:
+        """Notes that ``tenant``'s task ``task_id`` waits on ``backend``'s job
+        ``job``, for ``hub.task_ttl``: the response index an event finds its task by
+        (STA-1, BCK-32).
 
-        def write(old: Any) -> Any:
-            displaced.clear()
-            if isinstance(old, str) and old != task_id:
-                displaced.append(old)
-            return task_id
+        Raises:
+            ValueError: no key can hold ``job``.
+        """
+        indexed = {"tenant": tenant, "task_id": task_id}
+        await self._store.update(
+            response_key(backend, job),
+            lambda _old: indexed,
+            create=True,
+            ttl=self._settings.task_ttl,
+        )
+
+    async def job_task(self, backend: str, job: str) -> tuple[str, str] | None:
+        """The ``(tenant, task_id)`` waiting on ``backend``'s job ``job``, if noted;
+        None for a job or a backend no key can hold, which names nothing stored. The
+        one lookup that starts outside a tenant (TNT-4): its caller acts only in the
+        tenant it names."""
+        if not (is_key_safe(job) and re.fullmatch(SLUG, backend)):
+            return None
+        value = await self._store.get(response_key(backend, job))
+        if not isinstance(value, dict):
+            return None
+        tenant, task_id = value.get("tenant"), value.get("task_id")
+        if isinstance(tenant, str) and isinstance(task_id, str):
+            return tenant, task_id
+        return None
+
+    async def first_delivery(self, backend: str, webhook_id: str) -> bool:
+        """Notes ``backend``'s delivery ``webhook_id`` for ``DELIVERY_TTL``, if it is
+        not noted yet: True for its first delivery, False for a repeat (BCK-35)."""
+        first = False
+
+        def note(old: Any) -> Any:
+            nonlocal first
+            first = old is None
+            return True if first else Store.KEEP
 
         await self._store.update(
-            pair_key(tenant, caller, agent),
-            write,
-            create=True,
-            ttl=self._members.answer_timeout + PAIR_MARGIN,
+            delivery_key(backend, webhook_id), note, create=True, ttl=DELIVERY_TTL
         )
-        return displaced[0] if displaced else None
+        return first
 
-    async def release_pair(
-        self, tenant: str, caller: str, agent: str, task_id: str
-    ) -> None:
-        """Clears the pair, only while it still names ``task_id``."""
-
-        def clear(old: Any) -> Any:
-            return Store.DELETE if old == task_id else Store.KEEP
-
-        await self._store.update(pair_key(tenant, caller, agent), clear)
+    async def forget_delivery(self, backend: str, webhook_id: str) -> None:
+        """Drops the note of ``backend``'s delivery ``webhook_id``, so its retry is
+        read (BCK-35)."""
+        await self._store.delete(delivery_key(backend, webhook_id))
 
     async def wait(
         self, tenant: str, task_id: str, *, after: int, timeout: float

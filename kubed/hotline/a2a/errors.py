@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from ..backends.sanitize import redact
 from ..domain import (
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     HotlineError,
     InvalidRequest,
@@ -51,7 +50,7 @@ POLL_DOWN = "Hotline's store can't be reached; poll GetTask with id '{task_id}'.
 POLL_FAILED = (
     "Hotline couldn't finish the call ({type}); poll GetTask with id '{task_id}'."
 )
-# A stream whose wake-ups stopped: the bus closed as the server stops (A2A-10).
+# A stream whose updates stopped: the bus closed as the server stops (A2A-10).
 POLL_STOPPED = "Hotline stopped watching the task; poll GetTask with id '{task_id}'."
 
 # A2A's names for what a hub refusal mentions (``HotlineError.worded``).
@@ -72,7 +71,6 @@ CODES: tuple[tuple[type[HotlineError], int], ...] = (
     (UnknownAgent, INVALID_PARAMS),
     (AgentOffline, INVALID_PARAMS),
     (ContextNotFound, INVALID_PARAMS),
-    (ContextBusy, INVALID_PARAMS),
     (TaskTerminal, UNSUPPORTED_OPERATION),
     (TaskNotAcceptingInput, INVALID_PARAMS),
     (InvalidRequest, INVALID_PARAMS),

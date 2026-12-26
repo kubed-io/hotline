@@ -28,9 +28,15 @@ class TaskRecord(BaseModel):
     runner_key: str | None = Field(
         None, description="The Docket key running the current turn (STA-9)."
     )
+    job: str | None = Field(
+        None,
+        description="The backend job a pending turn waits on, such as a response id "
+        "(BCK-32): set by the pending result, cleared by the job's result. Never "
+        "returned to a caller.",
+    )
     box: str | None = Field(
         None,
-        description="The member key whose mailbox holds its mail; None for a turn.",
+        description="The member key whose box holds its mail; None for a turn.",
     )
     notice: str | None = Field(
         None,
@@ -41,6 +47,11 @@ class TaskRecord(BaseModel):
         None,
         description="The last notice the sender was given, `<state>:<turn>`, inline "
         "or by mail; None while its call waits on the task (MAIL-22).",
+    )
+    queue: bool = Field(
+        False,
+        description="Whether it waits its turn in its conversation's queue "
+        "(STA-17); false for mail. Never returned to a caller.",
     )
     status_message: str | None = None
     messages: list[Message] = Field(default_factory=list)

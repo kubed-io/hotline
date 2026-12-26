@@ -3,7 +3,8 @@
 A keyed section belongs to the component that takes it (``Component.section``), which
 is how it joins the config: nothing lists the sections in one place but ``main``.
 The root section holds ``backends``, each entry typed by the installed backend its
-``kind`` names (``backends.discover``), and ``agents``, each naming one of them.
+``kind`` names (``backends.discover``), ``agents``, each naming one of them, and
+``notifiers``, each typed by the installed notifier its ``kind`` names.
 Loading, precedence (flag > env > file > default), the schema and the boot line are
 ``kubed.mcp.load_config``'s.
 The composed config also holds kubed-mcp's own ``server``, ``transport``,
@@ -14,14 +15,14 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Any
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import BaseModel, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
-from .backends.base import PLACEHOLDER, SLUG, AgentAuth, AgentUrl
+from .notifiers import NOTIFIERS, discover_notifiers
 
 
 def address(value: str) -> tuple[str, str]:
@@ -142,60 +143,6 @@ class A2ASettings(BaseModel):
     )
 
 
-def _no_placeholder(value: str) -> str:
-    """No ``{placeholder}``: a wake has no agent to fill one."""
-    if PLACEHOLDER.search(value):
-        raise ValueError("must not hold a placeholder")
-    return value
-
-
-class WakeWebhook(BaseModel):
-    """Where Hotline POSTs a wake (CFG-13, MAIL-10)."""
-
-    model_config = STRICT
-
-    url: Annotated[AgentUrl, AfterValidator(_no_placeholder)] = Field(
-        description="The endpoint a wake is POSTed to: an http or https URL."
-    )
-    auth: AgentAuth = Field(default_factory=AgentAuth)
-    timeout: float = Field(10, gt=0, description="Seconds the POST may take.")
-
-
-class WakeSettings(BaseModel):
-    """How a namespace wakes an absent member (CFG-13)."""
-
-    model_config = STRICT
-
-    stuck_after: int = Field(
-        900,
-        gt=0,
-        description="Seconds a wake may go unclaimed before the box is stuck.",
-    )
-    max_attempts: int = Field(
-        5, gt=0, description="Wakes sent for one box before mail stops redriving it."
-    )
-    webhook: WakeWebhook | None = Field(
-        None, description="A URL to POST each wake to; none means the bus alone."
-    )
-
-
-class NamespaceEntry(BaseModel):
-    """One listed namespace of ``members.namespaces``."""
-
-    model_config = STRICT
-
-    name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
-    mailbox: Literal["registered", "open"] = Field(
-        "registered",
-        description="Whose name has a mailbox: a registered member's only, or any "
-        "well-formed name's (open).",
-    )
-    wake: WakeSettings = Field(
-        default_factory=WakeSettings,
-        description="How mail to an absent member wakes it.",
-    )
-
-
 @config("members")
 class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
@@ -207,14 +154,14 @@ class MembersSettings(BaseModel):
     ttl: int = Item(
         300,
         gt=0,
-        doc="Seconds a member's presence lasts after its last heartbeat.",
+        doc="Seconds a member's presence lasts after a join or a proven MCP call.",
         env="MEMBERS_TTL",
         arg="--members-ttl",
     )
     join_ttl: int = Item(
         3600,
         gt=0,
-        doc="Seconds a joined member stays present after it joins, before a heartbeat.",
+        doc="Seconds a joined member stays present after joining, until a proven call.",
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )
@@ -242,12 +189,6 @@ class MembersSettings(BaseModel):
         env="MEMBERS_MESSAGE_TTL",
         arg="--members-message-ttl",
     )
-    namespaces: list[NamespaceEntry] = Item(
-        default_factory=list,
-        doc="The listed namespaces, as a YAML list or a JSON array.",
-        env="MEMBERS_NAMESPACES",
-        arg="--members-namespaces",
-    )
 
     @model_validator(mode="after")
     def _a_record_outlives_its_presence(self) -> MembersSettings:
@@ -261,27 +202,11 @@ class MembersSettings(BaseModel):
             raise ValueError("message_ttl must be at most record_ttl")
         return self
 
-    @model_validator(mode="after")
-    def _namespace_names_are_unique(self) -> MembersSettings:
-        seen: set[str] = set()
-        for entry in self.namespaces:
-            if entry.name in seen:
-                raise ValueError(f"two namespaces are named {entry.name}")
-            seen.add(entry.name)
-        return self
-
     @property
     def mail_ttl(self) -> int:
-        """Seconds a box, its wake and an open name's claim live: ``message_ttl``,
+        """Seconds a box and a covered name's claim live: ``message_ttl``,
         else ``record_ttl``."""
         return self.record_ttl if self.message_ttl is None else self.message_ttl
-
-    def wake_for(self, namespace: str) -> WakeSettings:
-        """The listed entry's wake settings, else the defaults."""
-        for entry in self.namespaces:
-            if entry.name == namespace:
-                return entry.wake
-        return WakeSettings()
 
 
 def _backend_entry() -> Any:
@@ -295,9 +220,20 @@ def _backend_entry() -> Any:
 BackendEntry = _backend_entry()
 
 
+def _notifier_entry() -> Any:
+    """What one entry of ``notifiers`` is: the ``config`` of whichever installed
+    notifier its ``kind`` names (CFG-19), as for ``backends``."""
+    discover_notifiers()
+    return NOTIFIERS.union("config", discriminator="kind")
+
+
+NotifierEntry = _notifier_entry()
+
+
 @config()
 class HotlineConfig(BaseModel):
-    """The root section: the connections and the agents this hub fronts."""
+    """The root section: the connections, the agents this hub fronts, and the
+    notifiers."""
 
     model_config = STRICT
 
@@ -314,6 +250,14 @@ class HotlineConfig(BaseModel):
         "backend, and its params fill that backend's {key} placeholders.",
         env="HOTLINE_AGENTS",
         arg="--agents",
+    )
+    notifiers: list[NotifierEntry] = Item(
+        default_factory=list,
+        doc="Who is told that mail waits in an inbox nobody reads, as a YAML list or a "
+        "JSON array. An entry's kind names an installed notifier, which adds its own "
+        "fields; its addresses are the names it covers.",
+        env="HOTLINE_NOTIFIERS",
+        arg="--notifiers",
     )
 
     @model_validator(mode="after")
@@ -344,6 +288,21 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _notifiers_cover_no_configured_agent(self) -> HotlineConfig:
+        """MAIL-41: an exact item of a notifier's ``addresses`` never names a
+        configured agent, enabled or not and whatever its ``tenants``; a glob passes
+        over one. Names the entry and the item by position, never the text."""
+        agents = {f"{agent.namespace}/{agent.name}" for agent in self.agents}
+        for index, notifier in enumerate(self.notifiers):
+            for item in notifier.selection.items or ():
+                if item.exact in agents:
+                    raise ValueError(
+                        f"notifiers[{index}].addresses item {item.position} names a "
+                        "configured agent"
+                    )
+        return self
+
+    @model_validator(mode="after")
     def _default_agent_is_configured(self) -> HotlineConfig:
         """CFG-7: an ``a2a.default_agent`` must be an agent this config has. ``a2a``
         is a field only on the composed config, so a bare root has nothing to check."""
@@ -366,4 +325,18 @@ class HotlineConfig(BaseModel):
             and hub.task_ttl <= members.answer_timeout
         ):
             raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
+        return self
+
+    @model_validator(mode="after")
+    def _job_timeout_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-15: ``hub`` is a field only on the composed config. A task must outlive
+        every agent's job, its own limit or its backend's; the text names the settings,
+        never a value."""
+        hub = getattr(self, "hub", None)
+        if hub is None:
+            return self
+        backends = {backend.name: backend for backend in self.backends}
+        for agent in self.agents:
+            if hub.task_ttl <= resolve(agent, backends[agent.backend]).job_timeout:
+                raise ValueError("hub.task_ttl must be greater than every job_timeout")
         return self

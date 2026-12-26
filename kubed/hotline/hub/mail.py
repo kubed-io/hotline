@@ -33,12 +33,11 @@ from .member_records import BOX_MAX, box_name, next_reader
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
-from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
 # Seconds a taken message waits for its ack before a later take hands it over again
-# (MBR-4): a hook that died before acking gets its mail back.
+# (MCP-32): a reader that died before acking gets its mail back.
 RETAKE_IDLE = 30
 
 # The most one take or one ack carries.
@@ -120,8 +119,8 @@ class MailTimers:
 
     async def cancel(self, tenant: str, task_id: str) -> None:
         """Cancels the timer, best effort: one already fired finds nothing to do.
-        Outside a serving app (``hotline member`` on the store) there is no Docket
-        and so no timer: nothing is cancelled, and nothing is said."""
+        Outside a serving app there is no Docket and so no timer:
+        nothing is cancelled, and nothing is said."""
         try:
             docket = await resolved(self._docket)
         except NoScheduler:
@@ -139,7 +138,6 @@ class Mail:
         settings: MembersSettings,
         hub: HubSettings,
         timers: MailTimers,
-        wakes: Wakes,
     ) -> None:
         self._inbox = inbox
         self._records = records
@@ -147,7 +145,6 @@ class Mail:
         self._settings = settings
         self._hub = hub
         self._timers = timers
-        self._wakes = wakes
 
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
@@ -160,16 +157,16 @@ class Mail:
 
     async def waiting(self, tenant: str, namespace: str, name: str) -> int:
         """The mail in the box at the address now: ``Inbox.size``, taken or not and
-        not yet acknowledged (A2A-19). Reads only: an open name nobody holds gets no
+        not yet acknowledged (A2A-19). Reads only: a covered name nobody holds gets no
         key here, and counts 0."""
         key = await self._members.key_of(tenant, namespace, name)
         return 0 if key is None else await self._inbox.size(box_name(tenant, key))
 
     async def unread(self, tenant: str, namespace: str, name: str) -> int:
         """The mail at the address that ``_next`` has not given yet (MCP-33): the
-        box's size less what ``next_reader`` holds, so a hook's take still counts,
-        as ``next``'s ``remaining`` counts it. A ``_next`` read now gives at most
-        this many. Reads only: an address with no key counts 0."""
+        box's size less what ``next_reader`` holds, so another reader's take still
+        counts, as ``next``'s ``remaining`` counts it. A ``_next`` read now gives at
+        most this many. Reads only: an address with no key counts 0."""
         key = await self._members.key_of(tenant, namespace, name)
         if key is None:
             return 0
@@ -246,7 +243,7 @@ class Mail:
                 TaskState.WORKING,
             ):
                 return None
-            # ``TaskRecords.update`` clears the pair key once this write wins.
+            # ``TaskRecords.update`` takes it off its open list once this write wins.
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
@@ -257,7 +254,7 @@ class Mail:
 
         await self._records.update(tenant, task_id, fail)
 
-    # -- the member's side (MAIL-3, MBR-4, MBR-5) ----------------------------
+    # -- the member's side (MAIL-3, MBR-5) ----------------------------
 
     async def take(
         self,
@@ -273,7 +270,7 @@ class Mail:
         ``hub.max_wait``) when there is none.
 
         Mail a taker held for ``RETAKE_IDLE`` seconds without acknowledging comes
-        first (MBR-4). Every message is delivered, whatever became of its task; one
+        first (MCP-32). Every message is delivered, whatever became of its task; one
         whose task is ``submitted`` starts it (``working``). Taking isn't answering,
         so the ``expire:`` timer runs on. The member's record is read first, so a key
         whose record is gone takes nothing and recreates no box.
@@ -291,7 +288,7 @@ class Mail:
         await self._active(tenant, key, token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(wait, self._hub.max_wait)
-        # Retake before take, so a dead hook's mail isn't left behind a queue.
+        # Retake before take, so a dead reader's mail isn't left behind a queue.
         box = box_name(tenant, key)
         given = await self._inbox.retake(box, reader=key, idle=RETAKE_IDLE, count=count)
         if len(given) < count:
@@ -335,14 +332,26 @@ class Mail:
         await self._active(tenant, key, token)
         return await self._ack(tenant, key, ids)
 
+    async def withdraw(self, record: TaskRecord) -> int:
+        """Removes the mail task ``record``'s message from its box, taken or not
+        (MAIL-35); how many went. Nothing else in the box is touched."""
+        assert record.box is not None  # a caller withdraws mail tasks only
+        found = await self._inbox.peek(box_name(record.tenant, record.box), BOX_MAX)
+        ids = [
+            message_id
+            for message_id, body in found
+            if isinstance(body, dict) and body.get("task_id") == record.task_id
+        ]
+        if not ids:
+            return 0
+        return await self._ack(record.tenant, record.box, ids)
+
     async def _ack(self, tenant: str, key: str, ids: list[str]) -> int:
-        """``ack`` for a key already proved: removes ``ids`` and clears an emptied
-        box's wake."""
+        """``ack`` for a key already proved: removes ``ids``."""
         try:
             removed = await self._inbox.ack(box_name(tenant, key), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
-        await self._wakes.emptied(tenant, key)
         return removed
 
     # -- the inbox as resources (MCP-19, MCP-32, MCP-34) ------------------------
@@ -397,9 +406,9 @@ class Mail:
 
     async def next(self, tenant: str, key: str) -> tuple[dict[str, Any] | None, int]:
         """The ``a2a://inbox/_next`` cursor (MCP-32): acks what the last ``_next``
-        gave (its own reader, ``next_reader``, never a hook's take), then gives the
-        next message, an idle one first, and starts its task as a take does. Returns
-        the message, or None, and how many the box holds besides it.
+        gave (its own reader, ``next_reader``, never another reader's take), then
+        gives the next message, an idle one first, and starts its task as a take
+        does. Returns the message, or None, and how many the box holds besides it.
 
         Nothing after the take fails the read: a read that failed would leave the
         message under ``next_reader`` for the retry to acknowledge, unseen. So the

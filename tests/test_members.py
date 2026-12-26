@@ -1,5 +1,5 @@
 """The Members service: register, join, heartbeat, bind, leave, find (MBR-1, MBR-2,
-MBR-15 to MBR-17, MBR-20 to MBR-22, MAIL-15)."""
+MBR-21, MBR-22, MAIL-15)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Directory, MemberRecords, Members
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
+from tests.conftest import covering
 
 pytestmark = pytest.mark.unit
 
@@ -69,11 +70,6 @@ BAD: list[dict[str, Any]] = [
     {"namespace": "ops", "member_id": "claude:" + "x" * 201, "harness": "claude"},
     {"namespace": "ops", "member_id": "claude:s"},
     {"namespace": "ops", "name": "a", "harness": "Claude" + SECRET},
-    {"namespace": "ops", "name": "a", "labels": {f"k{i}": SECRET for i in range(33)}},
-    {"namespace": "ops", "name": "a", "labels": {"-x" + SECRET: "v"}},
-    {"namespace": "ops", "name": "a", "labels": {"k": SECRET * 100}},
-    {"namespace": "ops", "name": "a", "labels": {"k" + SECRET: 5}},
-    {"namespace": "ops", "name": "a", "labels": {"k": "a\n" + SECRET}},
     {"namespace": "ops", "name": "a", "status": "offline"},
     {"namespace": "ops", "name": "a", SECRET: 1},
     {"namespace": "ops", "name": "a", "title": "a\x07" + SECRET},
@@ -102,10 +98,8 @@ def test_slug_of() -> None:
 
 
 async def test_join_holds_a_name_and_returns_credentials(service: Members) -> None:
-    labels = {"role": "code", "number": "245"}
     got = await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="selenium-flow", name="code-245", labels=labels),
+        DEFAULT_TENANT, Registration(namespace="selenium-flow", name="code-245")
     )
     assert isinstance(got, Joined)
     assert got.address == "selenium-flow/code-245"
@@ -115,7 +109,6 @@ async def test_join_holds_a_name_and_returns_credentials(service: Members) -> No
     assert found is not None
     assert found.online
     assert found.record.status == "online"
-    assert found.record.labels == labels
     assert found.record.joined is True
     assert got.member_token not in found.record.model_dump_json()
 
@@ -139,10 +132,10 @@ async def test_a_join_keeps_its_accepts_and_a_rejoin_replaces_them(
 
 
 async def test_a_registration_keeps_its_accepts(service: Members) -> None:
-    got = await service.register(DEFAULT_TENANT, session(accepts="label:team=party"))
+    got = await service.register(DEFAULT_TENANT, session(accepts="ops/a"))
     ns, name = got.address.split("/")
     found = await service.find(DEFAULT_TENANT, ns, name)
-    assert found is not None and found.record.accepts == "label:team=party"
+    assert found is not None and found.record.accepts == "ops/a"
     again = await service.register(DEFAULT_TENANT, session())
     found = await service.find(DEFAULT_TENANT, *again.address.split("/"))
     assert found is not None and found.record.accepts is None
@@ -180,9 +173,7 @@ async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:
 
 
 async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
-    first = await service.register(
-        DEFAULT_TENANT, join(labels={"a": "1"}, member_id=None)
-    )
+    first = await service.register(DEFAULT_TENANT, join(title="first"))
     await service.heartbeat(
         DEFAULT_TENANT, first.member_key, first.member_token, Heartbeat()
     )
@@ -193,12 +184,12 @@ async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
         first.member_token,
         Heartbeat(member_id="claude:s1"),
     )
-    second = await service.register(DEFAULT_TENANT, join(labels={"b": "2"}))
+    second = await service.register(DEFAULT_TENANT, join(title="second"))
     assert second.member_key == first.member_key
     assert second.member_token != first.member_token
     found = await service.find(DEFAULT_TENANT, "ops", "code-1")
     assert found is not None
-    assert found.record.labels == {"b": "2"}
+    assert found.record.title == "second"
     assert found.record.member_id is None
     assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") is None
     with pytest.raises(MemberForbidden):
@@ -1240,7 +1231,7 @@ async def test_a_register_inside_its_sessions_bind_registers_beside_it(
     """The BOUND ruling: an id is bound once the joined record carries it, so a
     register that lands between a bind's claim and its write is not refused. It
     makes the session a member of its own, and the joined member keeps its name and
-    token; a session's hooks bind or register, never both (MBR-16)."""
+    token (MBR-1)."""
     job = await service.register(DEFAULT_TENANT, join())
     seen: dict[str, Joined] = {}
 
@@ -1288,7 +1279,7 @@ async def test_a_malformed_key_is_not_found(service: Members, key: str) -> None:
 
 # -- boxes (MAIL-4, MAIL-6, MAIL-15) -------------------------------------------
 
-OPEN = {"namespaces": [{"name": "ops", "mailbox": "open"}], "message_ttl": 60}
+COVERED = {"message_ttl": 60}
 
 
 async def test_registered_box_is_a_members_key_online_or_not(service: Members) -> None:
@@ -1309,8 +1300,8 @@ async def test_registered_box_is_none_without_a_member(service: Members) -> None
     assert await service.box_for(DEFAULT_TENANT, "ops", "Not Valid") is None
 
 
-async def test_open_box_gives_one_key_until_it_expires(state) -> None:
-    app = state(members={**OPEN, "message_ttl": 1})
+async def test_a_covered_box_gives_one_key_until_it_expires(state) -> None:
+    app = state(notifiers=covering("ops"), members={**COVERED, "message_ttl": 1})
     service = await app.resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
     assert key is not None and key.startswith("mbr_")
@@ -1322,8 +1313,8 @@ async def test_open_box_gives_one_key_until_it_expires(state) -> None:
     assert await service.box_for(DEFAULT_TENANT, "ops", "future") != key
 
 
-async def test_open_box_is_refreshed_by_each_call(state, store: Store) -> None:
-    app = state(members={**OPEN, "message_ttl": 2})
+async def test_a_covered_box_is_refreshed_by_each_call(state, store: Store) -> None:
+    app = state(notifiers=covering("ops"), members={**COVERED, "message_ttl": 2})
     service = await app.resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
     await asyncio.sleep(1.2)
@@ -1332,14 +1323,12 @@ async def test_open_box_is_refreshed_by_each_call(state, store: Store) -> None:
     assert await service.box_for(DEFAULT_TENANT, "ops", "future") == key
 
 
-async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+async def test_a_covered_box_is_none_for_bad_names_and_configured_agents(state) -> None:
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     assert await service.box_for(DEFAULT_TENANT, "ops", "Not Valid") is None
     assert await service.box_for(DEFAULT_TENANT, "ops", "a" * 65) is None
-    assert await service.box_for(DEFAULT_TENANT, "other", "future") is None  # unlisted
-    default = await state(
-        members={"namespaces": [{"name": "default", "mailbox": "open"}]}
-    ).resolve(Members)
+    assert await service.box_for(DEFAULT_TENANT, "other", "future") is None  # uncovered
+    default = await state(notifiers=covering("default")).resolve(Members)
     assert (
         await default.box_for(DEFAULT_TENANT, "default", "assistant") is None
     )  # configured
@@ -1350,15 +1339,15 @@ async def test_open_box_is_none_for_bad_names_and_configured_agents(state) -> No
 
 
 @pytest.mark.parametrize("name", ["join", "leave"])
-async def test_open_box_is_none_for_a_member_tools_name(state, name: str) -> None:
+async def test_a_covered_box_is_none_for_a_member_tools_name(state, name: str) -> None:
     """Nobody can join as ``join`` or ``leave`` (MAIL-15), so no box waits for it."""
-    service = await state(members=OPEN).resolve(Members)
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     assert await service.box_for(DEFAULT_TENANT, "ops", name) is None
     assert not await service.would_box(DEFAULT_TENANT, "ops", name)
 
 
-async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+async def test_a_join_adopts_a_covered_names_key_with_a_new_token(state) -> None:
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
     got = await service.register(DEFAULT_TENANT, join("future"))
     assert got.member_key == key
@@ -1371,8 +1360,8 @@ async def test_a_join_adopts_an_open_boxs_key_with_a_new_token(state) -> None:
     assert (await service.box_for(DEFAULT_TENANT, "ops", "future")) == key
 
 
-async def test_a_registration_adopts_an_open_boxs_key(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+async def test_a_registration_adopts_a_covered_names_key(state) -> None:
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
     got = await service.register(DEFAULT_TENANT, session("claude:o1", alias="future"))
     assert got.member_key == key
@@ -1384,7 +1373,9 @@ async def test_a_registration_adopts_an_open_boxs_key(state) -> None:
 
 
 async def test_box_for_never_shortens_a_members_claim(state, store: Store) -> None:
-    app = state(members={**OPEN, "ttl": 5, "join_ttl": 50})
+    app = state(
+        notifiers=covering("ops"), members={**COVERED, "ttl": 5, "join_ttl": 50}
+    )
     service = await app.resolve(Members)
     got = await service.register(DEFAULT_TENANT, join("code-1"))
     seen: list[tuple[str, Any]] = []
@@ -1400,8 +1391,8 @@ async def test_box_for_never_shortens_a_members_claim(state, store: Store) -> No
 
 
 @pytest.mark.usefixtures("racy")
-async def test_two_box_for_calls_of_one_open_name_agree(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+async def test_two_box_for_calls_of_one_covered_name_agree(state) -> None:
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     async with asyncio.timeout(ENDS):
         got = await asyncio.gather(
             *(service.box_for(DEFAULT_TENANT, "ops", "future") for _ in range(8))
@@ -1411,7 +1402,7 @@ async def test_two_box_for_calls_of_one_open_name_agree(state) -> None:
 
 @pytest.mark.usefixtures("racy")
 async def test_a_join_racing_box_for_ends_with_one_key(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     async with asyncio.timeout(ENDS):
         keys, joined = await asyncio.gather(
             asyncio.gather(
@@ -1428,7 +1419,7 @@ async def test_a_join_racing_box_for_ends_with_one_key(state) -> None:
 
 @pytest.mark.usefixtures("racy")
 async def test_two_joins_adopting_one_open_key_leave_one_member(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
     async with asyncio.timeout(ENDS):
         got = await asyncio.gather(
@@ -1457,10 +1448,10 @@ def _name_ttls(store: Store) -> list[Any]:
     return seen
 
 
-async def test_a_join_failing_after_adopting_keeps_the_open_box(
+async def test_a_join_failing_after_adopting_keeps_the_covered_box(
     state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = state(members={**OPEN, "message_ttl": 60})
+    app = state(notifiers=covering("ops"), members={**COVERED, "message_ttl": 60})
     store = await app.resolve(Store)
     service = await app.resolve(Members)
     records = await app.resolve(MemberRecords)
@@ -1482,10 +1473,10 @@ async def test_a_join_failing_after_adopting_keeps_the_open_box(
     assert (await service.register(DEFAULT_TENANT, join("future"))).member_key == key
 
 
-async def test_a_registration_failing_after_adopting_keeps_the_open_box(
+async def test_a_registration_failing_after_adopting_keeps_the_covered_box(
     state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = state(members={**OPEN, "message_ttl": 60})
+    app = state(notifiers=covering("ops"), members={**COVERED, "message_ttl": 60})
     store = await app.resolve(Store)
     service = await app.resolve(Members)
     key = await service.box_for(DEFAULT_TENANT, "ops", "future")
@@ -1517,15 +1508,15 @@ async def test_a_crashed_claim_only_join_does_not_block_the_name(
     assert (await service.register(DEFAULT_TENANT, join("x"))).member_key == ghost
 
 
-async def test_renaming_a_member_onto_an_open_box_is_name_taken(state) -> None:
-    service = await state(members=OPEN).resolve(Members)
+async def test_renaming_a_member_onto_a_covered_box_is_name_taken(state) -> None:
+    service = await state(members=COVERED, notifiers=covering("ops")).resolve(Members)
     await service.register(DEFAULT_TENANT, session("claude:r1", alias="before"))
     assert await service.box_for(DEFAULT_TENANT, "ops", "future") is not None
     with pytest.raises(NameTaken):
         await service.register(DEFAULT_TENANT, session("claude:r1", alias="future"))
 
 
-# --- Tenants (TNT-4, TNT-7, MBR-15, MBR-20) ---
+# --- Tenants (TNT-4, TNT-7) ---
 
 
 async def test_the_same_name_in_two_tenants_is_two_members(service) -> None:
@@ -1589,8 +1580,8 @@ async def test_a_configured_agent_holds_its_name_only_in_its_tenants(service) ->
             await service.register(tenant, join("assistant", namespace="default"))
 
 
-async def test_an_open_name_in_two_tenants_is_two_boxes(state) -> None:
-    app = state(members={"namespaces": [{"name": "open", "mailbox": "open"}]})
+async def test_a_covered_name_in_two_tenants_is_two_boxes(state) -> None:
+    app = state(notifiers=covering("open"))
     service = await app.resolve(Members)
     work = await service.box_for("work", "open", "anyone")
     personal = await service.box_for("personal", "open", "anyone")

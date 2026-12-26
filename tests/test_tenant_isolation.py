@@ -2,7 +2,7 @@
 
 Two tenants, ``work`` and ``personal``, hold the same names: the configured agent
 ``assistant``, a member ``repo/peer`` and a caller ``alice``. Each test goes in by
-the doors a client has (MCP, ``/agents`` and the member routes, A2A, the CLI) and
+the doors a client has (MCP, ``/agents``, A2A, the CLI) and
 asks what the other tenant can see, take or change: nothing, and the text it is
 refused with is the one an unknown id or name gets. The module takes ``engine``, so
 it runs on the memory engine and on Redis.
@@ -37,7 +37,6 @@ from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import BACKENDS
 from tests.fakes import completed, until, wire
-from tests.test_member_cli import Loop, Setup, lines
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -216,7 +215,7 @@ async def test_an_unknown_agent_names_only_its_tenants_agents(
         assert listed is not None, text
         shown = {n.split("/")[-1].strip() for n in listed.group(1).split(",")}
         assert shown <= NAMES[tenant] and other not in text and shown
-        # The A2A and member refusals have fixed texts and list nothing.
+        # The A2A refusal has a fixed text and lists nothing.
         sent = await rpc(
             web,
             "SendMessage",
@@ -225,13 +224,6 @@ async def test_an_unknown_agent_names_only_its_tenants_agents(
             headers={TENANT: tenant},
         )
         assert sent.status_code == 404 and other not in sent.text
-        mine = world[tenant]["peer"]
-        reply = await web.post(
-            f"/members/{mine.member_key}/send",
-            json={"to": "repo/ghost", "text": "x"},
-            headers={TOKEN: mine.member_token, TENANT: tenant},
-        )
-        assert reply.json() == {"error": "unknown_agent", "detail": "no such agent"}
     # The other tenant's own member is as unknown as a ghost.
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError, match="Available agents"):
@@ -254,27 +246,18 @@ async def send_work(
                 "send_message", {"to": to, "message": "hi", "wait_seconds": 0}
             )
         return sent.structured_content["task_id"]
-    if door == "a2a":
-        answer = await rpc(
-            web,
-            "SendMessage",
-            a2a_message(configuration=STILL),
-            path=f"/agents/{to}/a2a",
-            headers=headers(tenant),
-        )
-        return answer.json()["result"]["task"]["id"]
-    sender = world[tenant]["workonly" if tenant == WORK else "homeonly"]
-    reply = await web.post(
-        f"/members/{sender.member_key}/send",
-        json={"to": to, "text": "hi"},
-        headers={TOKEN: sender.member_token, TENANT: tenant},
+    answer = await rpc(
+        web,
+        "SendMessage",
+        a2a_message(configuration=STILL),
+        path=f"/agents/{to}/a2a",
+        headers=headers(tenant),
     )
-    assert reply.status_code == 200, reply.text
-    return reply.json()["task_id"]
+    return answer.json()["result"]["task"]["id"]
 
 
 @pytest.mark.parametrize("sender", TENANTS)
-@pytest.mark.parametrize("door", ["mcp", "a2a", "member"])
+@pytest.mark.parametrize("door", ["mcp", "a2a"])
 async def test_a_send_in_one_tenant_never_reaches_the_other(
     app, world, web, store, records, door, sender
 ) -> None:
@@ -302,22 +285,15 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     assert await inbox.size(box_name(sender, peer.member_key)) == 1
 
 
-# Take and ack (MBR-3, TNT-7).
+# A member's key and token in another tenant (TNT-7).
 
 
-async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
-    task_id = await send_work(app, web, world, "mcp", WORK)
+async def test_a_take_is_in_its_tenant(app, world, web) -> None:
+    await send_work(app, web, world, "mcp", WORK)
     inbox = await app.resolve(Inbox)
-    peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
+    peer = world[WORK]["peer"]
     box = box_name(WORK, peer.member_key)
-    refused = {"error": "not_found", "detail": "no such member"}
     # The work member's key and token in personal: no such member; the mail stays.
-    take = f"/members/{peer.member_key}/inbox/take"
-    for tenant in (PERSONAL, None):
-        miss = await web.post(
-            take, json={}, headers={TOKEN: peer.member_token, **headers(tenant)}
-        )
-        assert (miss.status_code, miss.json()) == (404, refused)
     async with mcp_in(
         app,
         PERSONAL,
@@ -327,34 +303,6 @@ async def test_a_take_is_in_its_tenant(app, world, web, hub, store) -> None:
             await client.read_resource(NEXT)
     assert missing.value.error.message == f"Resource not found: '{NEXT}'"
     assert await inbox.size(box) == 1
-    # Personal's own member of the same name takes nothing.
-    own = await web.post(
-        f"/members/{there.member_key}/inbox/take",
-        json={},
-        headers={TOKEN: there.member_token, TENANT: PERSONAL},
-    )
-    assert own.status_code == 204
-    # In work the route and the ack take and remove it.
-    got = await web.post(
-        take, json={}, headers={TOKEN: peer.member_token, TENANT: WORK}
-    )
-    assert got.status_code == 200
-    taken = got.json()["messages"]
-    assert [m["task_id"] for m in taken] == [task_id]
-    wrong = await web.post(
-        f"/members/{peer.member_key}/inbox/ack",
-        json={"ids": [m["id"] for m in taken]},
-        headers={TOKEN: peer.member_token, TENANT: PERSONAL},
-    )
-    assert (wrong.status_code, wrong.json()) == (404, refused)
-    assert await inbox.size(box) == 1
-    ok = await web.post(
-        f"/members/{peer.member_key}/inbox/ack",
-        json={"ids": [m["id"] for m in taken]},
-        headers={TOKEN: peer.member_token, TENANT: WORK},
-    )
-    assert ok.json() == {"acked": 1}
-    assert await inbox.size(box) == 0
 
 
 async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
@@ -366,51 +314,6 @@ async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
     assert await inbox.size(box_name(PERSONAL, there.member_key)) == 0
-
-
-def cli_env(setup: Setup, joined: dict[str, str], tenant: str | None) -> dict[str, str]:
-    return setup.env(
-        HOTLINE_MEMBER_KEY=joined["HOTLINE_MEMBER_KEY"],
-        HOTLINE_MEMBER_TOKEN=joined["HOTLINE_MEMBER_TOKEN"],
-        **({"HOTLINE_TENANT": tenant} if tenant else {}),
-    )
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-def test_the_cli_is_unreachable_with_another_tenant(
-    app, hub, docket, capsys, mode: str
-) -> None:
-    del hub, docket  # the fakes: no test serves
-    loop = Loop()
-    try:
-        setup = Setup(app, mode, loop)
-        joined = {}
-        for tenant in TENANTS:
-            argv = ["join", "--namespace", "repo", "--name", "peer", "--tenant", tenant]
-            assert setup.cli(argv, setup.env()) == 0
-            joined[tenant] = lines(capsys.readouterr().out)
-        sender = setup.env(
-            HOTLINE_MEMBER_KEY=joined[WORK]["HOTLINE_MEMBER_KEY"],
-            HOTLINE_MEMBER_TOKEN=joined[WORK]["HOTLINE_MEMBER_TOKEN"],
-            HOTLINE_TENANT=WORK,
-        )
-        # A send in work: only work's peer has mail.
-        assert setup.cli(["send", "repo/peer", "hi"], sender) == 0
-        capsys.readouterr()
-        for verb in (["take"], ["ack", "x"], ["heartbeat"], ["leave"]):
-            for tenant in (PERSONAL, None):
-                wrong = cli_env(setup, joined[WORK], tenant)
-                assert setup.cli(verb, wrong) == 1, (verb, tenant)
-                assert "no such member" in capsys.readouterr().err
-        # Personal's own peer takes nothing; work's takes its one message.
-        assert setup.cli(["take"], cli_env(setup, joined[PERSONAL], PERSONAL)) == 0
-        assert capsys.readouterr().out.strip() == ""
-        assert setup.cli(["take"], cli_env(setup, joined[WORK], WORK)) == 0
-        assert "hi" in capsys.readouterr().out
-        # Leaving in the wrong tenant changed nothing: work's peer is still there.
-        assert setup.cli(["heartbeat"], cli_env(setup, joined[WORK], WORK)) == 0
-    finally:
-        loop.close()
 
 
 # Get, list, cancel and subscribe (MCP-29, A2A-3, A2A-4).
@@ -461,8 +364,8 @@ async def test_a_context_id_is_not_portable_across_tenants(
     done = await hub.send(WORK, "alice", SendRequest(to="assistant", message="a"))
     assert done.state == TaskState.COMPLETED
     context = done.context_id
-    # The id in personal is no context there: the unknown-context text, over MCP,
-    # A2A and the member route.
+    # The id in personal is no context there: the unknown-context text, over MCP
+    # and A2A.
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError) as refused:
             await client.call_tool(
@@ -483,13 +386,6 @@ async def test_a_context_id_is_not_portable_across_tenants(
         "message": f"Context '{context}' not found for agent 'assistant'; "
         "omit message.contextId to start a new conversation.",
     }
-    sender = world[PERSONAL]["homeonly"]
-    reply = await web.post(
-        f"/members/{sender.member_key}/send",
-        json={"to": "assistant", "text": "x", "context_id": context},
-        headers={TOKEN: sender.member_token, TENANT: PERSONAL},
-    )
-    assert (reply.status_code, reply.json()["error"]) == (404, "context_not_found")
     assert scripted.sent == ["a"]
     # In work it continues.
     again = await hub.send(
@@ -500,10 +396,14 @@ async def test_a_context_id_is_not_portable_across_tenants(
     assert page.tasks == []
 
 
-# Pair, supersede and answer (MAIL-3, MAIL-4, MAIL-5).
+# Open lists and answers (MAIL-3, MAIL-4, MAIL-5, MAIL-33).
 
 
-async def test_pair_supersede_and_answer_never_cross(
+async def open_ids(records, tenant: str, caller: str = "repo/asker") -> list[str]:
+    return [r.task_id for r in await records.open_tasks(tenant, caller, "repo/peer")]
+
+
+async def test_open_lists_and_answers_never_cross(
     app, hub, docket, records, world
 ) -> None:
     docket.provided["mail"] = await app.resolve(Mail)
@@ -515,9 +415,7 @@ async def test_pair_supersede_and_answer_never_cross(
     assert opened[WORK] != opened[PERSONAL]
     # A->B in each tenant is its own open task, and its own timer.
     for tenant in TENANTS:
-        assert (
-            await records.pair(tenant, "repo/asker", "repo/peer") == (opened[tenant][0])
-        )
+        assert await open_ids(records, tenant) == opened[tenant]
         assert f"t:{tenant}:expire:{opened[tenant][0]}" in docket.timers
     assert len([k for k in docket.timers if ":expire:" in k]) == 2
     # B's send to A in personal completes personal's task only.
@@ -528,17 +426,21 @@ async def test_pair_supersede_and_answer_never_cross(
     assert answered.state == TaskState.COMPLETED
     work_task = await records.get(WORK, opened[WORK][0])
     assert work_task is not None and work_task.state == TaskState.SUBMITTED
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == opened[WORK][0]
-    # A supersede in work leaves personal alone.
+    assert await open_ids(records, WORK) == opened[WORK]
+    assert await open_ids(records, PERSONAL) == []
+    # A second send in work keeps the first open, and leaves personal alone.
     again = await hub.send(WORK, "repo/asker", ask, wait=0)
     old = await records.get(WORK, opened[WORK][0])
-    assert old is not None and old.state == TaskState.CANCELLED
+    assert old is not None and old.state == TaskState.SUBMITTED
     assert again.state == TaskState.SUBMITTED
+    assert await open_ids(records, WORK) == [opened[WORK][0], again.task_id]
+    assert await open_ids(records, PERSONAL) == []
     # Two timers, one a tenant: firing personal's fails its task and work's stays.
     fresh = await hub.send(PERSONAL, "repo/asker", ask, wait=0)
     key = f"t:{PERSONAL}:expire:{fresh.task_id}"
     expiring = sorted(k for k in docket.timers if ":expire:" in k)
-    assert expiring == sorted([key, f"t:{WORK}:expire:{again.task_id}"])
+    work_keys = [f"t:{WORK}:expire:{i}" for i in (opened[WORK][0], again.task_id)]
+    assert expiring == sorted([key, *work_keys])
     await docket.fire(key)
     ended = await records.get(PERSONAL, fresh.task_id)
     assert ended is not None and ended.state == TaskState.FAILED
@@ -549,27 +451,9 @@ async def test_pair_supersede_and_answer_never_cross(
 # Members and cards (TNT-6, TNT-7).
 
 
-async def test_a_member_is_unreachable_with_another_tenant(app, world, web) -> None:
+async def test_a_member_is_unreachable_with_another_tenant(app, world) -> None:
     peer = world[WORK]["peer"]
-    refused = {"error": "not_found", "detail": "no such member"}
-    base = f"/members/{peer.member_key}"
-    calls = (
-        ("POST", f"{base}/heartbeat", {}),
-        ("POST", f"{base}/inbox/take", {}),
-        ("POST", f"{base}/inbox/ack", {"ids": ["x"]}),
-        ("POST", f"{base}/send", {"to": "assistant", "text": "x"}),
-        ("DELETE", base, None),
-    )
     members = await app.resolve(MemberRecords)
-    for tenant in (PERSONAL, None):
-        for method, path, body in calls:
-            miss = await web.request(
-                method,
-                path,
-                json=body,
-                headers={TOKEN: peer.member_token, **headers(tenant)},
-            )
-            assert (miss.status_code, miss.json()) == (404, refused), (method, path)
     async with mcp_in(
         app,
         PERSONAL,
@@ -582,10 +466,6 @@ async def test_a_member_is_unreachable_with_another_tenant(app, world, web) -> N
     still = await members.get(WORK, peer.member_key)
     assert still is not None and still.tenant == WORK
     assert await members.get(PERSONAL, peer.member_key) is None
-    ok = await web.post(
-        f"{base}/heartbeat", json={}, headers={TOKEN: peer.member_token, TENANT: WORK}
-    )
-    assert ok.status_code == 204
 
 
 async def test_a_card_declares_exactly_its_own_tenant(web, world) -> None:
@@ -659,54 +539,33 @@ async def test_a_queued_turn_and_an_expire_timer_run_in_their_tenant(
         assert await records.get(held, mine.task_id) is None
 
 
-# A stale pair is released in its tenant (MAIL-4).
+# A task off the open list is answered in no tenant (MAIL-4).
 
 
-async def test_a_stale_pair_is_released_in_its_own_tenant(
-    hub, records, world, monkeypatch
+async def test_a_task_no_longer_open_is_answered_in_no_tenant(
+    hub, records, world
 ) -> None:
     asked = SendRequest(to="repo/peer", message="q")
 
-    async def stale(tenant: str, caller: str = "repo/asker") -> str:
-        """A pair that names a task that is no longer an unanswered mail task. It is
-        not over, so nothing but the hub's own release clears the pair."""
-        made = await hub.send(tenant, caller, asked, wait=0)
-        moved = await records.update(
+    async def moved(tenant: str) -> str:
+        """A mail task that is no longer submitted or working, but not over."""
+        made = await hub.send(tenant, "repo/asker", asked, wait=0)
+        await records.update(
             tenant,
             made.task_id,
             lambda old: old.model_copy(update={"state": TaskState.INPUT_REQUIRED}),
         )
-        assert moved is not None
-        assert await records.pair(tenant, caller, "repo/peer") == made.task_id
+        assert await open_ids(records, tenant) == []
         return made.task_id
 
-    held = {tenant: await stale(tenant) for tenant in (PERSONAL, WORK)}
-    released: list[str] = []
-    real = TaskRecords.release_pair
-
-    async def spy(self: TaskRecords, tenant: str, *args: Any) -> None:
-        released.append(tenant)
-        await real(self, tenant, *args)
-
-    monkeypatch.setattr(TaskRecords, "release_pair", spy)
-    # An answer finds the pair stale and releases it, in personal only.
+    held = {tenant: await moved(tenant) for tenant in (PERSONAL, WORK)}
     answer = SendRequest(to="repo/asker", message="a")
-    await hub.send(PERSONAL, "repo/peer", answer, wait=0)
-    assert await records.pair(PERSONAL, "repo/asker", "repo/peer") is None
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == held[WORK]
-    assert released and set(released) == {PERSONAL}
-    # A new send over a stale pair ends it as superseded, and releases it, in its own
-    # tenant too: work's is as it was.
-    released.clear()
-    again = await stale(PERSONAL, "alice")
-    released.clear()
-    await hub.send(PERSONAL, "alice", asked, wait=0)
-    assert released and set(released) == {PERSONAL}
-    superseded = await records.get(PERSONAL, again)
-    assert superseded is not None and superseded.state == TaskState.INPUT_REQUIRED
-    assert await records.pair(WORK, "repo/asker", "repo/peer") == held[WORK]
-    work_task = await records.get(WORK, held[WORK])
-    assert work_task is not None and work_task.state == TaskState.INPUT_REQUIRED
+    reply = await hub.send(PERSONAL, "repo/peer", answer, wait=0)
+    assert reply.task_id not in held.values()
+    assert (reply.tenant, reply.state) == (PERSONAL, TaskState.SUBMITTED)
+    for tenant, task_id in held.items():
+        kept = await records.get(tenant, task_id)
+        assert kept is not None and kept.state == TaskState.INPUT_REQUIRED
 
 
 # The agent that lists its tenants (TNT-5, CFG-8).
@@ -739,13 +598,6 @@ async def test_an_agent_in_one_tenant_is_unknown_at_every_door_in_the_other(
         "/agents/wk/.well-known/agent-card.json", headers={TENANT: PERSONAL}
     )
     assert card.status_code == 404
-    sender = world[PERSONAL]["homeonly"]
-    reply = await web.post(
-        f"/members/{sender.member_key}/send",
-        json={"to": "wk", "text": "x"},
-        headers={TOKEN: sender.member_token, TENANT: PERSONAL},
-    )
-    assert reply.json() == {"error": "unknown_agent", "detail": "no such agent"}
     assert docket.added == []
     # In work it is listed and sendable.
     async with mcp_in(app, WORK) as client:
@@ -765,7 +617,7 @@ async def test_an_agent_in_one_tenant_is_unknown_at_every_door_in_the_other(
 async def test_every_key_is_in_a_tenant_after_a_full_flow(
     app, world, web, store, records, hub
 ) -> None:
-    for door in ("mcp", "a2a", "member"):
+    for door in ("mcp", "a2a"):
         for tenant in TENANTS:
             await send_work(app, web, world, door, tenant)
     await send_work(app, web, world, "mcp", WORK, to="assistant")
@@ -812,8 +664,8 @@ async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
     )
     for tenant in TENANTS:
         page = await tasks_of(records, tenant)
-        open_ones = [t for t in page if t.state == TaskState.SUBMITTED]
-        assert len(open_ones) == 1, tenant
+        assert [t.state for t in page] == [TaskState.SUBMITTED] * 3, tenant
         mine = {s.task_id for s in sent if s.tenant == tenant}
         assert {t.task_id for t in page} == mine
-        assert await records.pair(tenant, "alice", "repo/same") == open_ones[0].task_id
+        listed = await records.open_tasks(tenant, "alice", "repo/same")
+        assert {r.task_id for r in listed} == mine

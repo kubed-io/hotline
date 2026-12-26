@@ -20,6 +20,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, Registration
 from kubed.hotline.hub import Directory, Members
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
+from tests.fakes import docketed
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -92,22 +93,20 @@ async def test_the_folder_lists_every_agent_with_its_status(app) -> None:
     assert reviewer["_meta"] == {
         "io.kubed.hotline/status": "offline",
         "io.kubed.hotline/kind": "openai_responses",
-        "io.kubed.hotline/labels": {},
         "io.kubed.hotline/title": "reviewer",
-        "io.kubed.hotline/wake": None,
     }
 
 
 async def test_a_rows_name_is_the_address_to_send_to() -> None:
     """A row outside ``default`` is named ``namespace/name``, as ``to`` takes it; a
-    member's labels are in its ``_meta``, and a description's whitespace is made
+    member's kind is in its ``_meta``, and a description's whitespace is made
     single spaces."""
     wordy = {**OPS_A, "description": "Line one.\n\n  Line two."}
     app = app_of([*AGENTS, wordy])
     members = await app.resolve(Members)
     await members.register(
         DEFAULT_TENANT,
-        Registration(namespace="repo", name="peer", labels={"team": "party"}),
+        Registration(namespace="repo", name="peer"),
     )
     async with Client(app.server) as client:
         listed = json.loads(await read_text(client, INDEX_JSON))
@@ -125,9 +124,7 @@ async def test_a_rows_name_is_the_address_to_send_to() -> None:
     assert peer["_meta"] == {
         "io.kubed.hotline/status": "online",
         "io.kubed.hotline/kind": "member",
-        "io.kubed.hotline/labels": {"team": "party"},
         "io.kubed.hotline/title": "",
-        "io.kubed.hotline/wake": None,
     }
 
 
@@ -391,6 +388,7 @@ async def accepted(app: QuickMCP, caller: str = ANONYMOUS) -> str:
     from kubed.hotline.domain import SendRequest
     from kubed.hotline.hub import Hub
 
+    docketed(app)
     hub = await app.resolve(Hub)
     done = await hub.accept(
         DEFAULT_TENANT, caller, SendRequest(to="assistant", message="hi")

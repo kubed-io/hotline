@@ -44,6 +44,8 @@ class BackendsComponent(Component):
     Takes the root section. Registers the backends' entry-point group, so the
     container builds each backend through ``Implementations[Backend]``, one HTTP
     client for all of them, and the ``BackendRegistry`` the hub reads agents through.
+    The notifiers' group and the ``NotifierRegistry`` are the root section's too, and
+    share the client.
     """
 
     section = HotlineConfig
@@ -84,6 +86,17 @@ class BackendsComponent(Component):
             BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
         )
 
+        # The notifiers are the root section's too (MAIL-38), and share the client.
+        from .notifiers import NOTIFIERS, Notifier, NotifierRegistry
+
+        notifiers = tuple(getattr(section, "notifiers", ()))
+        mcp.add_group(NOTIFIERS)
+
+        async def notifier(kind: str) -> Notifier:
+            return await (await mcp.resolve(Implementations[Notifier])).load(kind)
+
+        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
+
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
         keyed by its address: the bare name in ``default``, ``namespace/name``
@@ -117,22 +130,26 @@ class HubComponent(Component):
             Directory,
             Hub,
             InputTimers,
+            Jobs,
             Mail,
             MailTimers,
             Notices,
+            Notifications,
+            NotificationTimers,
             TaskRecords,
             Turns,
-            Wakes,
-            WakeTimers,
         )
 
         mcp.singleton(Notices)
         mcp.singleton(TaskRecords)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
-        mcp.singleton(WakeTimers, lambda: WakeTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(
+            NotificationTimers, lambda: NotificationTimers(lambda: mcp.resolve(Docket))
+        )
         mcp.singleton(InputTimers, lambda: InputTimers(lambda: mcp.resolve(Docket)))
-        mcp.singleton(Wakes)
+        mcp.singleton(Jobs, lambda: Jobs(lambda: mcp.resolve(Docket)))
+        mcp.singleton(Notifications)
         mcp.singleton(Mail)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
@@ -188,17 +205,17 @@ class McpComponent(Component):
 
 
 class MembersComponent(Component):
-    """The members' directory (CFG-13): its config section and its control plane."""
+    """The members' directory (CFG-13): its config section."""
 
     section = MembersSettings
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .http import members
+        from .http import inbox
         from .hub import MemberRecords, Members
 
         mcp.singleton(MemberRecords)
         mcp.singleton(Members)
-        members.register(mcp)
+        inbox.register(mcp)
 
 
 class TasksComponent(Component):

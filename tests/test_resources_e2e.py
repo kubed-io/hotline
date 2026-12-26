@@ -2,7 +2,7 @@
 MCP-34): the real composition, its lifespan and Docket worker. A caller and a member
 use nothing but ``send_message`` and the ``a2a://`` resources, and each follows only
 the addresses it was handed, behind ``hl+``, on both paths. Nothing inside Hotline is
-faked, and the member joins through ``POST /members/register``. Takes ``engine``."""
+faked, and the member joins through the hub. Takes ``engine``."""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ from kubed.mcp.protocol import MCPError
 
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.hints import INBOX_HINT, NEXT
+from tests import member_setup
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
 from tests.test_hints import links_of
-from tests.test_mail_e2e import join
 from tests.test_prefix import PLAIN, blocks_of
 
 pytestmark = pytest.mark.unit
@@ -87,7 +87,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
     if path == "B":
         tools = ["send_message", "cancel_task", "join", "leave"]
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        joined = await join(served, "ops", "helper")
+        joined = await member_setup.join(app, "ops", "helper")
         # The caller finds the member in the directory its instructions name, reads
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
@@ -110,8 +110,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         assert asked.structured_content["state"] == "submitted"
         [link] = links_of(asked)
         assert str(link.uri) == f"{PREFIX}a2a://tasks/{task_id}"
-        # Two more senders: one sender's second send would supersede its first
-        # (MAIL-5).
+        # Two more messages, from two more senders (MAIL-5).
         for sender, text in (("dev/bob", "two"), ("dev/carol", "three")):
             async with served.mcp({**gateway, AGENT: sender}) as other:
                 await seen.send(

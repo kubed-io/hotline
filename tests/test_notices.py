@@ -1,6 +1,6 @@
 """MAIL-22 at the hub, where the timing of a call and a turn is held by the test: a
 state that changes while the inline wait returns, a hang-up during the wait, a second
-input round, and the notice's wake and lifetime. The backend is ``Scripted`` and
+input round, and the notice's address and lifetime. The backend is ``Scripted`` and
 Docket is ``FakeDocket``, so a turn runs only when the test runs it. Takes
 ``engine``."""
 
@@ -24,7 +24,7 @@ from kubed.hotline.domain import (
     TextPart,
     utc_now,
 )
-from kubed.hotline.hub import Hub, MemberRecords, Members
+from kubed.hotline.hub import Hub, Members
 from kubed.hotline.hub.member_records import box_name, member_key_of
 from tests.fakes import until
 
@@ -137,7 +137,7 @@ async def test_each_input_round_is_a_notice_of_its_own(
     ]
 
 
-async def test_a_notice_wakes_an_absent_member_and_lives_as_mail(
+async def test_a_notice_to_an_absent_member_lives_as_mail(
     app, hub: Hub, scripted, monkeypatch
 ) -> None:
     alice = await joined(app)
@@ -157,11 +157,8 @@ async def test_a_notice_wakes_an_absent_member_and_lives_as_mail(
     )
     await members.leave(T, alice.member_key, alice.member_token)
     await hub.run_turn(T, sent.task_id, 1, runner="r")
-    wake = await members.wake_of(T, "cluster", "alice")
     ttl = (await app.resolve(MembersSettings)).mail_ttl
     assert [(s["ttl"], s["max_age"]) for s in sends] == [(ttl, ttl)]
-    assert wake is not None
-    assert (wake.state, wake.attempt) == ("pending", 1)
 
 
 async def session(app, member_id: str, title: str) -> Any:
@@ -174,7 +171,7 @@ async def session(app, member_id: str, title: str) -> Any:
     )
 
 
-async def test_a_notice_wakes_its_sender_under_its_new_name(
+async def test_a_notice_reaches_its_sender_under_its_new_name(
     app, hub: Hub, scripted
 ) -> None:
     members = await app.resolve(Members)
@@ -192,12 +189,8 @@ async def test_a_notice_wakes_its_sender_under_its_new_name(
     taker = await session(app, "claude:c", "Fix the docs")
     await members.leave(T, renamed.member_key, renamed.member_token)
     await hub.run_turn(T, sent.task_id, 1, runner="r")
-    wake = await app.resolve(MemberRecords)
-    woken = await wake.wake(T, renamed.member_key)
     assert renamed.member_key == first.member_key
     assert taker.address == first.address != renamed.address
-    assert woken is not None and woken.agent == renamed.address
-    assert await wake.wake(T, taker.member_key) is None
     assert await mail(app, taker.member_key) == []
     assert [m["state"] for m in await mail(app, renamed.member_key)] == ["completed"]
 
@@ -212,6 +205,4 @@ async def test_a_sender_whose_record_expired_gets_no_notice(
     )
     await store.delete(member_key_of(T, alice.member_key))  # its record_ttl ran out
     await hub.run_turn(T, sent.task_id, 1, runner="r")
-    records = await app.resolve(MemberRecords)
     assert await mail(app, alice.member_key) == []
-    assert await records.wake(T, alice.member_key) is None
