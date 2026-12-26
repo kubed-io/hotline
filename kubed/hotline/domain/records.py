@@ -42,6 +42,11 @@ class TaskRecord(BaseModel):
         description="The last notice the sender was given, `<state>:<turn>`, inline "
         "or by mail; None while its call waits on the task (MAIL-22).",
     )
+    queue: bool = Field(
+        False,
+        description="Whether it waits its turn in its conversation's queue "
+        "(STA-17); false for mail. Never returned to a caller.",
+    )
     status_message: str | None = None
     messages: list[Message] = Field(default_factory=list)
     artifacts: list[Artifact] = Field(default_factory=list)

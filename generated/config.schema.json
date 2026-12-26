@@ -612,6 +612,12 @@
           "title": "Kind",
           "type": "string"
         },
+        "queue": {
+          "default": true,
+          "description": "Whether a second message in a conversation waits for the tasks before it (BCK-31); false sends it at once.",
+          "title": "Queue",
+          "type": "boolean"
+        },
         "url": {
           "description": "The agent's endpoint.",
           "title": "Url",

@@ -150,6 +150,22 @@ def test_a_backend_refuses_an_agents_fields(change: dict) -> None:
         agents(AGENT, backends=[{**BACKEND, **change}])
 
 
+@pytest.mark.parametrize("continuity", [{}, {"continuity": "previous_response_id"}])
+def test_queue_false_needs_conversation_continuity(continuity: dict) -> None:
+    """Two open responses would split a ``previous_response_id`` chain (BCK-31)."""
+    backend = {**BACKEND, "queue": False, **continuity}
+    with pytest.raises(
+        ValueError,
+        match="backend main: queue: false needs continuity: conversation",
+    ):
+        agents(AGENT, backends=[backend])
+
+
+def test_queue_false_loads_with_conversation_continuity() -> None:
+    config = agents(n8n("support", "a1"), backends=[{**N8N, "queue": False}])
+    assert config.backends[0].queue is False
+
+
 def test_an_agent_takes_the_spec_defaults() -> None:
     agent = agents(AGENT).agents[0]
     assert (agent.title, agent.enabled, agent.skills) == ("assistant", True, [])

@@ -117,6 +117,11 @@ class BackendConfig(BaseModel):
 
     name: str = Field(pattern=SLUG, description="Unique across the backends.")
     kind: str = Field(description="The installed backend this connection is for.")
+    queue: bool = Field(
+        True,
+        description="Whether a second message in a conversation waits for the tasks "
+        "before it (BCK-31); false sends it at once.",
+    )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
         None, description="Set when an agent resolves it."

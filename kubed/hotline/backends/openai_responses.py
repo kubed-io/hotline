@@ -20,7 +20,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import anyio
 import httpx2
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, ValidationInfo, model_validator
 
 from ..domain import PendingInput, TaskState
 from .base import (
@@ -154,6 +154,19 @@ class OpenAIResponsesConfig(HttpBackendConfig):
         "approvals_url",
         "conversations_url",
     )
+
+    @model_validator(mode="after")
+    def _queue_false_needs_conversation(self, info: ValidationInfo) -> Any:
+        """BCK-31: two open responses would split a ``previous_response_id`` chain.
+        An entry is checked once, by its own name; ``queue`` is no agent's, so a
+        resolved agent has nothing new to check."""
+        if (info.context or {}).get("resolving"):
+            return self
+        if not self.queue and self.continuity != "conversation":
+            raise ValueError(
+                f"backend {self.name}: queue: false needs continuity: conversation"
+            )
+        return self
 
 
 def _token(agent: OpenAIResponsesConfig) -> str | None:

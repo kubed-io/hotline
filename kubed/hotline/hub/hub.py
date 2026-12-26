@@ -799,6 +799,7 @@ class Hub:
             ],
             box=box,
             notice=notice,
+            queue=box is None and self._queues(agent),
             created_at=now,
             updated_at=now,
         )
@@ -975,6 +976,12 @@ class Hub:
         finally:
             if self._running.get(running) == runner:
                 del self._running[running]
+
+    def _queues(self, agent: str) -> bool:
+        """Whether a task to the configured agent ``agent`` joins its conversation's
+        queue: its backend entry's ``queue`` (BCK-31). Mail never does (MAIL-32)."""
+        namespace, name = address(agent)
+        return self._backends.resolved(name, namespace).queue
 
     async def _cursor(self, tenant: str, task_id: str) -> str | None:
         """The ``backend_cursor`` of the conversation the task is on, which its first

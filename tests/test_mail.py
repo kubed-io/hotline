@@ -854,6 +854,13 @@ async def mailed(hub: Hub, text: str = "hi", to: str = "ops/x"):
     )
 
 
+async def test_mail_is_never_queued(hub: Hub, records, service) -> None:
+    await join(service)
+    sent = await mailed(hub)
+    stored = await records.get(DEFAULT_TENANT, sent.task_id)
+    assert stored is not None and not stored.queue
+
+
 async def test_a_take_gives_the_message_and_starts_the_task(
     hub: Hub, docket, mail, records, service
 ) -> None:
