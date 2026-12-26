@@ -132,7 +132,7 @@ def token_matches(record: MemberRecord, token: str | None) -> bool:
 
 
 class Registration(BaseModel):
-    """A join or a session's registration (MBR-3, MBR-20). Without ``member_id`` it is
+    """A join or a session's registration (MBR-3). Without ``member_id`` it is
     a join: ``name`` is required and ``alias`` refused. With one it is a session
     registering itself: ``harness`` is required, ``alias`` optional, ``name`` refused.
     Every refusal's text is fixed: it quotes nothing the client sent."""

@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
 - `members.namespaces`; a config that still has it fails to load. A name a `notifiers` entry covers now takes mail before anyone has used it.
 - `hotline hook claude` and the example Claude Code settings in `examples/claude-code/`.
+- `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
 
 ### Fixed
 

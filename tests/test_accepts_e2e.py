@@ -8,18 +8,13 @@ at hand, on Redis too."""
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
-import httpx2
 import pytest
 from kubed.mcp import QuickMCP, ToolError
 
-from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import create_app
-from kubed.hotline.member_cli import run
 from tests import member_setup
-from tests.member_seams import Bridge, OnLoop
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
@@ -274,100 +269,3 @@ async def test_only_a_bound_member_lends_its_labels(engine) -> None:
     assert bound["state"] == "submitted"
     assert "Unknown agent 'ops/x'" in asserted
     assert (over_a2a.status_code, over_a2a.json()) == (404, NO_AGENT)
-
-
-async def member_send(
-    served: Served,
-    mode: str,
-    held: dict[str, str],
-    to: str,
-    text: str,
-    capfd: Any,
-) -> tuple[int, str, str]:
-    """``hotline member send`` as the member holding ``held``: its exit code, stdout
-    and stderr, run on a thread so the served app keeps its loop."""
-    loop = asyncio.get_running_loop()
-    environ = {
-        "HOTLINE_MEMBER_KEY": held["member_key"],
-        "HOTLINE_MEMBER_TOKEN": held["member_token"],
-    }
-    argv = ["send", to, text]
-    if mode == "http":
-        code = await asyncio.to_thread(
-            run,
-            argv,
-            {**environ, "HOTLINE_URL": "http://test"},
-            None,
-            client_factory=lambda **kw: httpx2.Client(
-                transport=Bridge(served, loop), **kw
-            ),
-        )
-    else:
-        app = served.app
-        members = OnLoop(await app.resolve(Members), loop)
-        mail = OnLoop(await app.resolve(Mail), loop)
-        hub = OnLoop(await app.resolve(Hub), loop)
-        code = await asyncio.to_thread(
-            run,
-            argv,
-            environ,
-            None,
-            members_of=lambda: _ready(members),
-            mail_of=lambda: _ready(mail),
-            hub_of=lambda: _ready(hub),
-        )
-    out, err = capfd.readouterr()
-    return code, out, err
-
-
-async def _ready(service: Any) -> Any:
-    return service
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_reads_as_a_ghost_and_an_answer_lands(
-    engine, mode: str, capfd
-) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            asker = await join(served, "ops/x", accepts=CLUSTER)
-            answerer = await join(served, "ops/y")
-            asked = await member_setup.answer(served, asker, "ops/y", "question")
-            answered = await member_send(served, mode, answerer, "ops/x", "hi", capfd)
-    # ops/x asked first, so ops/y's send is the answer, though ops/x refuses ops/y.
-    code, out, err = answered
-    assert (code, err) == (0, "")
-    done = json.loads(out)
-    assert done == {"task_id": asked["task_id"], "state": "completed"}
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_to_a_refusing_agent_reads_as_a_ghost(
-    engine, mode: str, capfd
-) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            sender = await join(served, "ops/y")
-            refused = await member_send(served, mode, sender, "ops/x", "hi", capfd)
-            ghost = await member_send(served, mode, sender, "ops/ghost", "hi", capfd)
-    assert refused[0] == ghost[0] == 1
-    assert refused[1:] == ghost[1:]
-    assert "no such agent" in refused[2]
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-async def test_member_send_is_admitted_by_its_label(engine, mode: str, capfd) -> None:
-    """R2 on the CLI: a member that proves itself by key and token lends its labels,
-    whether it goes through the route or the store."""
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts="label:team=party")
-            sender = await join(served, "ops/p", labels=PARTY)
-            sent_ = await member_send(served, mode, sender, "ops/x", "hi", capfd)
-    code, out, err = sent_
-    assert (code, err) == (0, "")
-    assert json.loads(out)["state"] == "submitted"

@@ -414,7 +414,7 @@ class Hub:
 
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
-        is written, where there is no Docket (``hotline member`` on the store). Mail
+        is written, where there is no Docket (outside a serving app). Mail
         needs Docket for its expiry whoever calls, and is refused the same way at its
         arm. An answer needs none.
 

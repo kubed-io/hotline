@@ -37,7 +37,6 @@ from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import BACKENDS
 from tests.fakes import completed, until, wire
-from tests.test_member_cli import Loop, Setup, lines
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -366,51 +365,6 @@ async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
     assert await inbox.size(box_name(PERSONAL, there.member_key)) == 0
-
-
-def cli_env(setup: Setup, joined: dict[str, str], tenant: str | None) -> dict[str, str]:
-    return setup.env(
-        HOTLINE_MEMBER_KEY=joined["HOTLINE_MEMBER_KEY"],
-        HOTLINE_MEMBER_TOKEN=joined["HOTLINE_MEMBER_TOKEN"],
-        **({"HOTLINE_TENANT": tenant} if tenant else {}),
-    )
-
-
-@pytest.mark.parametrize("mode", ["http", "store"])
-def test_the_cli_is_unreachable_with_another_tenant(
-    app, hub, docket, capsys, mode: str
-) -> None:
-    del hub, docket  # the fakes: no test serves
-    loop = Loop()
-    try:
-        setup = Setup(app, mode, loop)
-        joined = {}
-        for tenant in TENANTS:
-            argv = ["join", "--namespace", "repo", "--name", "peer", "--tenant", tenant]
-            assert setup.cli(argv, setup.env()) == 0
-            joined[tenant] = lines(capsys.readouterr().out)
-        sender = setup.env(
-            HOTLINE_MEMBER_KEY=joined[WORK]["HOTLINE_MEMBER_KEY"],
-            HOTLINE_MEMBER_TOKEN=joined[WORK]["HOTLINE_MEMBER_TOKEN"],
-            HOTLINE_TENANT=WORK,
-        )
-        # A send in work: only work's peer has mail.
-        assert setup.cli(["send", "repo/peer", "hi"], sender) == 0
-        capsys.readouterr()
-        for verb in (["take"], ["ack", "x"], ["heartbeat"], ["leave"]):
-            for tenant in (PERSONAL, None):
-                wrong = cli_env(setup, joined[WORK], tenant)
-                assert setup.cli(verb, wrong) == 1, (verb, tenant)
-                assert "no such member" in capsys.readouterr().err
-        # Personal's own peer takes nothing; work's takes its one message.
-        assert setup.cli(["take"], cli_env(setup, joined[PERSONAL], PERSONAL)) == 0
-        assert capsys.readouterr().out.strip() == ""
-        assert setup.cli(["take"], cli_env(setup, joined[WORK], WORK)) == 0
-        assert "hi" in capsys.readouterr().out
-        # Leaving in the wrong tenant changed nothing: work's peer is still there.
-        assert setup.cli(["heartbeat"], cli_env(setup, joined[WORK], WORK)) == 0
-    finally:
-        loop.close()
 
 
 # Get, list, cancel and subscribe (MCP-29, A2A-3, A2A-4).

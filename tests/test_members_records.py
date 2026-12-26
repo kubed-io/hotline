@@ -410,7 +410,7 @@ async def test_two_open_claims_agree_on_one_key(members) -> None:
     assert got[0] in keys
 
 
-# --- Tenants (TNT-4, MBR-15, STA-1) ---
+# --- Tenants (TNT-4, STA-1) ---
 
 
 def test_member_name_presence_and_id_keys_carry_the_tenant() -> None:

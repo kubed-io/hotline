@@ -1,5 +1,5 @@
 """The members' directory: who is here, under which name, and for how long (MBR-1,
-MBR-2, MBR-15 to MBR-17, MBR-20 to MBR-22, MAIL-15).
+MBR-2, MBR-16, MBR-21, MBR-22, MAIL-15).
 
 Two rules keep a name to one key under a race, whatever the store:
 

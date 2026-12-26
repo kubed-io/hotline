@@ -1,4 +1,4 @@
-"""The members' HTTP control plane: register, heartbeat and DELETE (MBR-3, MBR-20,
+"""The members' HTTP control plane: register, heartbeat and DELETE (MBR-3,
 MBR-21, MBR-22), through the ASGI app."""
 
 from __future__ import annotations
@@ -381,7 +381,7 @@ async def test_the_token_answer_is_no_store(web) -> None:
     assert reply.headers["cache-control"] == "no-store"
 
 
-# --- Tenants (TNT-7, MBR-20, HTTP-2) ---
+# --- Tenants (TNT-7, HTTP-2) ---
 
 TENANT = "Hotline-Tenant"
 BAD_TENANT = "Work" + SECRET

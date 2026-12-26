@@ -1,5 +1,5 @@
 """The Members service: register, join, heartbeat, bind, leave, find (MBR-1, MBR-2,
-MBR-15 to MBR-17, MBR-20 to MBR-22, MAIL-15)."""
+MBR-16, MBR-21, MBR-22, MAIL-15)."""
 
 from __future__ import annotations
 
@@ -1526,7 +1526,7 @@ async def test_renaming_a_member_onto_a_covered_box_is_name_taken(state) -> None
         await service.register(DEFAULT_TENANT, session("claude:r1", alias="future"))
 
 
-# --- Tenants (TNT-4, TNT-7, MBR-15, MBR-20) ---
+# --- Tenants (TNT-4, TNT-7) ---
 
 
 async def test_the_same_name_in_two_tenants_is_two_members(service) -> None:

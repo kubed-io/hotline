@@ -3,8 +3,7 @@
 This file is the whole composition. ``components()`` is what the server is made of,
 ``build`` makes the server from a loaded config, and ``cli`` is the console script.
 The command word, ``--help``, loading the config, the exit codes and ``run()`` are
-kubed-mcp's, and so are the probes: its health built-in serves them. ``member`` is
-a kubed-mcp command with arguments of its own.
+kubed-mcp's, and so are the probes: its health built-in serves them.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from kubed.mcp import Cli, Command, Component, LoadedConfig, load_config
+from kubed.mcp import Cli, Component, LoadedConfig, load_config
 
 from .components import (
     A2AComponent,
@@ -26,10 +25,7 @@ from .components import (
 from .names import DISTRIBUTION, HEADER_PREFIX, SERVER_NAME, package_version
 
 if TYPE_CHECKING:
-    import argparse
-
     from kubed.mcp import QuickMCP
-    from kubed.mcp.cli import Invocation
 
 
 def components() -> tuple[Component, ...]:
@@ -67,31 +63,5 @@ def create_app(config: Mapping[str, Any] | None = None) -> QuickMCP:
     return build(load_config(components=components(), config=config or {}))
 
 
-def _member_arguments(parser: argparse.ArgumentParser) -> None:
-    from .member_cli import arguments
-
-    arguments(parser)
-
-
-def _member(invocation: Invocation) -> int:
-    from .member_cli import execute
-
-    assert invocation.args is not None
-    return execute(invocation.args, invocation.environ)
-
-
-# The console script. ``member`` parses its own arguments, and imports
-# its module only when it runs (or ``--help`` lists it): it loads no FastMCP.
-cli = Cli(
-    SERVER_NAME,
-    build=build,
-    components=components(),
-    commands={
-        "member": Command(
-            _member,
-            "compose",
-            "join, heartbeat and leave as a member",
-            arguments=_member_arguments,
-        ),
-    },
-)
+# The console script: kubed-mcp's own commands (CLI-2), and none of Hotline's.
+cli = Cli(SERVER_NAME, build=build, components=components())

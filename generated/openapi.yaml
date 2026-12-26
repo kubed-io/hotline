@@ -1717,7 +1717,7 @@ components:
       type: object
     Registration:
       additionalProperties: false
-      description: 'A join or a session''s registration (MBR-3, MBR-20). Without ``member_id`` it is
+      description: 'A join or a session''s registration (MBR-3). Without ``member_id`` it is
 
         a join: ``name`` is required and ``alias`` refused. With one it is a session
 

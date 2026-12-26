@@ -119,8 +119,8 @@ class MailTimers:
 
     async def cancel(self, tenant: str, task_id: str) -> None:
         """Cancels the timer, best effort: one already fired finds nothing to do.
-        Outside a serving app (``hotline member`` on the store) there is no Docket
-        and so no timer: nothing is cancelled, and nothing is said."""
+        Outside a serving app there is no Docket and so no timer:
+        nothing is cancelled, and nothing is said."""
         try:
             docket = await resolved(self._docket)
         except NoScheduler:

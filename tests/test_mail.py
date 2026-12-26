@@ -2168,7 +2168,7 @@ async def test_an_answer_is_remembered_past_dockets_redelivery_timeout(
 @pytest.fixture
 async def bare(app):
     """The app's hub with no Docket: it resolves only while a server serves, so
-    ``hotline member`` on the store has none."""
+    an app outside serving has none."""
     return await app.resolve(Hub)
 
 

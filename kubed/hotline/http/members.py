@@ -1,5 +1,5 @@
 """The members' control plane over HTTP: register or join, heartbeat, leave (MBR-3,
-MBR-20 to MBR-22).
+MBR-21, MBR-22).
 
 The member token travels in ``Hotline-Member-Token``, never ``Authorization``, which
 is the gateway's. A refusal's body is ``{"error", "detail"}`` with a text that quotes

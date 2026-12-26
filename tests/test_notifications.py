@@ -836,14 +836,12 @@ async def test_an_uncovered_name_and_a_notice_start_no_series(
     assert hook.requests == []
 
 
-def test_no_docket_means_no_notification_and_no_error(
+async def test_no_docket_means_no_notification_and_no_error(
     app, docket, caplog, capsys
 ) -> None:
-    """``hotline member`` on the store has no Docket. A member present when mail
-    landed leaves: the resume has no timer to queue, and says so at DEBUG only."""
+    """Outside a serving app there is no Docket. A member present when mail landed
+    leaves: the resume has no timer to queue, and says so at DEBUG only."""
     from kubed.mcp.tasks import Docket
-
-    from tests.member_seams import Loop, Setup
 
     requests: list[httpx2.Request] = []
 
@@ -851,34 +849,22 @@ def test_no_docket_means_no_notification_and_no_error(
         requests.append(request)
         return httpx2.Response(204)
 
-    async def prepare() -> Any:
-        app.override(Docket, docket)
-        transport = httpx2.MockTransport(answer)
-        app.override(httpx2.AsyncClient, httpx2.AsyncClient(transport=transport))
-        joined = await join(await app.resolve(Members), "x", namespace="web")
-        await mail_from(await app.resolve(Hub), "alice")
+    app.override(Docket, docket)
+    transport = httpx2.MockTransport(answer)
+    app.override(httpx2.AsyncClient, httpx2.AsyncClient(transport=transport))
+    joined = await join(await app.resolve(Members), "x", namespace="web")
+    await mail_from(await app.resolve(Hub), "alice")
 
-        async def gone() -> Any:
-            raise LookupError("Docket")
+    async def gone() -> Any:
+        raise LookupError("Docket")
 
-        (await app.resolve(NotificationTimers))._docket = gone
-        return joined
-
-    loop = Loop()
-    try:
-        joined = loop.call(prepare())
-        env = {
-            "HOTLINE_MEMBER_KEY": joined.member_key,
-            "HOTLINE_MEMBER_TOKEN": joined.member_token,
-        }
-        capsys.readouterr()
-        caplog.set_level(logging.DEBUG)
-        assert Setup(app, "store", loop).cli(["leave"], env) == 0
-        assert capsys.readouterr().err == ""
-        assert warnings(caplog) == []
-        series = loop.call(series_of(app, joined))
-        assert series is not None and len(series.waiting) == 1
-        assert repeats(docket, joined) == [] and queued(docket, joined) == []
-        assert requests == []
-    finally:
-        loop.close()
+    (await app.resolve(NotificationTimers))._docket = gone
+    capsys.readouterr()
+    caplog.set_level(logging.DEBUG)
+    await member_setup.leave(app, joined.model_dump())
+    assert capsys.readouterr().err == ""
+    assert warnings(caplog) == []
+    series = await series_of(app, joined)
+    assert series is not None and len(series.waiting) == 1
+    assert repeats(docket, joined) == [] and queued(docket, joined) == []
+    assert requests == []

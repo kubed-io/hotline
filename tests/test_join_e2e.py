@@ -159,7 +159,7 @@ async def test_a_member_tools_name_is_refused(engine, name: str) -> None:
                 "alias": name,
             },
         )
-        # A runner's join: a name and no member_id (MBR-15).
+        # A runner's join: a name and no member_id.
         runner = await served.http.post(
             "/members/register", json={"namespace": "cluster", "name": name}
         )
