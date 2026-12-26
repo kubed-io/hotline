@@ -16,6 +16,7 @@ from ..backends.base import SLUG
 from ..config import address, display
 from ..domain import (
     EVERY,
+    NO_NAMES,
     AgentCapabilities,
     AgentCard,
     AgentOffline,
@@ -79,14 +80,16 @@ class Directory:
 
     async def _reaches(self, tenant: str, namespace: str, name: str) -> bool:
         """Whether a name an exact item or a lookup gives has an inbox: one that
-        exists, or one a notifier covers (MAIL-41). A configured agent's name and
-        anything not a slug has none, and asks no store."""
+        exists, or one a notifier covers (MAIL-41). A configured agent's name, the
+        two no names (``NO_NAMES``, MCP-41) and anything not a slug have none, and
+        ask no store."""
         if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
             return False
-        if f"{namespace}/{name}" in self._backends.addresses:
+        where = f"{namespace}/{name}"
+        if where in self._backends.addresses or where in NO_NAMES:
             return False
         return self._notifiers.covers(namespace, name) or await self._inboxes.exists(
-            tenant, f"{namespace}/{name}"
+            tenant, where
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:

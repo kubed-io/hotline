@@ -647,6 +647,25 @@ async def test_a_glob_over_a_configured_agent_leaves_it_to_its_backend(
     assert not [k for k in docket.timers if ":notify:" in k]
 
 
+async def test_a_no_name_takes_no_mail_under_a_covering_notifier(
+    state, docket: FakeDocket
+) -> None:
+    """``anonymous`` and ``a2a`` are no names and have no inbox (MCP-41), whatever a
+    notifier covers."""
+    from kubed.mcp.tasks import Docket
+
+    app = state(notifiers=covering("default"))
+    app.override(Docket, docket)
+    hub, inboxes = await app.resolve(Hub), await app.resolve(Inboxes)
+    for name in ("anonymous", "a2a"):
+        with pytest.raises(UnknownAgent):
+            await hub.send(
+                DEFAULT_TENANT, "alice", SendRequest(to=name, message="hi"), wait=0
+            )
+        assert not await inboxes.exists(DEFAULT_TENANT, f"default/{name}")
+    assert mail_ids(docket) == []
+
+
 # --- Reads write nothing ---
 
 

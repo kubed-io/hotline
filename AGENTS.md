@@ -34,7 +34,7 @@ is the overview.
 | `kubed/hotline/hub/cleanup.py` | `shielded`, the bound on every shielded cleanup, and `CLEANUP_TIMEOUT` |
 | `kubed/hotline/hub/jobs.py` | `Jobs`: a pending task's `check:`, `job:` and `unjob:` Docket timers (BCK-32), and their keys |
 | `kubed/hotline/hub/notifications.py` | `Notifications` (an inbox's `lapse:` timer, `seen` and `lapsed`, and the notification series: `landed`, `repeat`, and the resume at a liveness's lapse) and `NotificationTimers` (the `lapse:` and repeat timers), with the Docket key `lapse_key` (by inbox) and `PAUSES` |
-| `kubed/hotline/hub/inboxes.py` | `Inboxes` (MAIL-15, MAIL-23, MAIL-30): `touch` makes a name's inbox, `landed` and `read` keep it, throttled per replica (`TOUCH_EVERY`, `TOUCHED_MAX`), and `read` keeps it live for `LIVE_FOR` and moves its `lapse:` timer (`Notifications.seen`); a configured agent's name (`BackendRegistry.addresses`, any tenant) has none; over `records.InboxRecords` |
+| `kubed/hotline/hub/inboxes.py` | `Inboxes` (MAIL-15, MAIL-23, MAIL-30): `touch` makes a name's inbox, `landed` and `read` keep it, throttled per replica (`TOUCH_EVERY`, `TOUCHED_MAX`), and `read` keeps it live for `LIVE_FOR` and moves its `lapse:` timer (`Notifications.seen`); a configured agent's name (`BackendRegistry.addresses`, any tenant) has none, nor has a no name (`NO_NAMES`), and `Directory` reaches neither; over `records.InboxRecords` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |

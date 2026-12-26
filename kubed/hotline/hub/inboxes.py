@@ -3,8 +3,8 @@ landing mail keep it, and a read keeps it live for ``LIVE_FOR`` seconds (MAIL-30
 moves its ``lapse:`` timer to the end of that (``Notifications.seen``).
 
 A name a configured agent holds has no inbox, in any tenant, whatever its ``tenants``
-(MAIL-15). ``touch``, ``landed`` and ``read`` never fail what called them: a failure
-is one warning naming its type.
+(MAIL-15), and neither has a no name (``NO_NAMES``, MCP-41). ``touch``, ``landed``
+and ``read`` never fail what called them: a failure is one warning naming its type.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from time import monotonic
 
 from ..backends.registry import BackendRegistry
 from ..config import canonical
+from ..domain import NO_NAMES
 from . import records
 from .notifications import Notifications
 from .records import InboxRecords
@@ -40,7 +41,8 @@ class Inboxes:
         notifications: Notifications,
     ) -> None:
         self._records = records
-        self._configured = backends.addresses
+        # The names that have no inbox: the configured agents' and the no names.
+        self._configured = backends.addresses | NO_NAMES
         self._notifications = notifications
         self._touched: dict[tuple[str, str], float] = {}
 
