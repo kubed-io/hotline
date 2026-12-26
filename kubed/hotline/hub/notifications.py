@@ -1,5 +1,8 @@
 """What a member's presence starts and ends (MAIL-7, MAIL-21, MCP-32): the ``lapse:``
-timer, and the release of what ``a2a://inbox/_next`` gave when a presence ends.
+timer, and the release of what ``a2a://inbox/_next`` gave when a presence ends. And the
+notifications of mail that waits for an absent member (MAIL-36 to MAIL-38): a series
+starts when mail lands, repeats on keyed Docket timers, pauses while its member is
+present, and resumes at once when a presence ends.
 
 ``Notifications`` never fails what caused it: its own errors are logged by type.
 """
@@ -14,8 +17,18 @@ from datetime import UTC, datetime, timedelta
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..domain import NoScheduler, tenant_key
+from ..config import address, display
+from ..domain import (
+    NoScheduler,
+    Notification,
+    NotificationSeries,
+    Sender,
+    TaskRecord,
+    tenant_key,
+)
+from ..notifiers.registry import NotifierRegistry
 from .member_records import MemberRecords, box_name, next_reader
+from .records import TaskRecords, repeat_key
 from .turns import resolved
 
 log = logging.getLogger(__name__)
@@ -30,10 +43,13 @@ def lapse_key(tenant: str, member_key: str) -> str:
 # dropped the presence by then.
 LAPSE_MARGIN = 1
 
+# Seconds from repeat ``n`` to the next: ``PAUSES[min(n, 4)]`` (MAIL-36).
+PAUSES = (30, 60, 120, 240, 300)
+
 
 class NotificationTimers:
-    """The ``lapse:`` timer on Docket. ``docket`` is lazy: Docket resolves only while
-    the server serves (as ``MailTimers``'s does)."""
+    """The ``lapse:`` timer and a series' repeat timers on Docket. ``docket`` is lazy:
+    Docket resolves only while the server serves (as ``MailTimers``'s does)."""
 
     def __init__(self, docket: Callable[[], Awaitable[Docket]]) -> None:
         self._docket = docket
@@ -64,6 +80,38 @@ class NotificationTimers:
             return
         await docket.cancel(lapse_key(tenant, key))
 
+    async def queue_repeat(
+        self, tenant: str, key: str, notification_id: str, n: int, when: datetime
+    ) -> None:
+        """Queues ``work.notify`` for ``when`` under ``repeat_key``: the series
+        ``notification_id``'s repeat ``n``. A timer under the key already is kept.
+
+        Raises:
+            NoScheduler: where Docket does not resolve.
+        """
+        from . import work
+
+        await (await resolved(self._docket)).add(
+            work.notify, when=when, key=repeat_key(tenant, key, notification_id, n)
+        )(tenant, key, notification_id, n)
+
+    async def resume_repeat(
+        self, tenant: str, key: str, notification_id: str, n: int
+    ) -> None:
+        """Puts the series ``notification_id``'s repeat ``n`` at now, in place of
+        the timer under its key, whether or not that one ran.
+
+        Raises:
+            NoScheduler: where Docket does not resolve.
+        """
+        from . import work
+
+        await (await resolved(self._docket)).replace(
+            work.notify,
+            when=datetime.now(UTC),
+            key=repeat_key(tenant, key, notification_id, n),
+        )(tenant, key, notification_id, n)
+
 
 class Notifications:
     def __init__(
@@ -71,10 +119,14 @@ class Notifications:
         records: MemberRecords,
         inbox: Inbox,
         timers: NotificationTimers,
+        tasks: TaskRecords,
+        notifiers: NotifierRegistry,
     ) -> None:
         self._records = records
         self._inbox = inbox
         self._timers = timers
+        self._tasks = tasks
+        self._notifiers = notifiers
 
     # -- a presence that starts or ends (MAIL-7, MAIL-21) -------------------
 
@@ -126,6 +178,134 @@ class Notifications:
             raise
         except Exception as exc:  # noqa: BLE001 - what ended the presence went well
             log.warning("member %s: its end wasn't noted (%s)", key, type(exc).__name__)
+            return
+        await self._resume(tenant, key)
+
+    # -- notifications (MAIL-36 to MAIL-38) ----------------------------------
+
+    async def landed(self, record: TaskRecord) -> None:
+        """The mail task ``record``'s message is in its box: when a notifier covers
+        its name, it joins its box's series. While the member is absent, every join
+        queues the series' current repeat now: Docket keeps a timer it holds under
+        that key already, so this changes nothing but for a timer that was lost (a
+        join that started the series and failed or was cancelled before it queued),
+        which it rebuilds; repeat ``n`` run again is safe (``repeat``). While the
+        member is present nothing goes until the presence ends (``_resume``). Never
+        raises, cancellation aside."""
+        key = record.box
+        if key is None:
+            return
+        try:
+            if not self._notifiers.covers(*address(record.agent)):
+                return
+            series, _ = await self._tasks.join_series(record)
+            if series is None:
+                return
+            (present,) = await self._records.present(record.tenant, [key])
+            if present:
+                return
+            await self._timers.queue_repeat(
+                record.tenant,
+                key,
+                series.notification_id,
+                series.repeat,
+                datetime.now(UTC),
+            )
+        except asyncio.CancelledError:
+            raise
+        except NoScheduler:
+            log.debug("task %s: no Docket here, so no notification", record.task_id)
+        except Exception as exc:  # noqa: BLE001 - the send went well
+            log.warning(
+                "task %s: its notification series wasn't joined (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
+
+    async def repeat(self, tenant: str, key: str, notification_id: str, n: int) -> None:
+        """Repeat ``n`` of the series ``notification_id`` of ``key``'s box (MAIL-36,
+        MAIL-38). It sends nothing and arms nothing when the series is gone or moved
+        on, nothing waits, or the member is present. Otherwise it arms repeat ``n +
+        1``, then advances the series by compare-and-set, so a crash between the two
+        loses one repeat, never the chain, and a redelivered timer loses the write.
+        Then each covering entry is called once. Never raises, cancellation aside."""
+        try:
+            series = await self._tasks.series(tenant, key)
+            if (
+                series is None
+                or series.notification_id != notification_id
+                or series.repeat > n
+            ):
+                return
+            waiting = await self._tasks.waiting(series)
+            if not waiting:
+                return
+            (present,) = await self._records.present(tenant, [key])
+            if present:
+                return
+            pause = timedelta(seconds=PAUSES[min(n, len(PAUSES) - 1)])
+            await self._timers.queue_repeat(
+                tenant, key, notification_id, n + 1, datetime.now(UTC) + pause
+            )
+            if await self._tasks.advance(tenant, key, notification_id, n) is None:
+                return
+            notification = _notification(series, waiting, n)
+        except asyncio.CancelledError:
+            raise
+        except NoScheduler:
+            log.debug("member %s: no Docket here, so no repeat", key)
+            return
+        except Exception as exc:  # noqa: BLE001 - the next repeat tries again
+            log.warning(
+                "member %s: notification %s wasn't repeated (%s)",
+                key,
+                notification_id,
+                type(exc).__name__,
+            )
+            return
+        await self._send(series, notification)
+
+    async def _send(
+        self, series: NotificationSeries, notification: Notification
+    ) -> None:
+        """``notification`` through each entry that covers the series' address,
+        once. A failure is one WARNING naming the entry's index, the address and the
+        failure's type, never a URL, a token or the failure's text, and the others
+        still go."""
+        for index, _ in self._notifiers.covering(*address(series.address)):
+            try:
+                await self._notifiers.send(index, notification)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the next repeat tries again
+                log.warning(
+                    "notifiers[%d]: %s wasn't notified (%s)",
+                    index,
+                    notification.address,
+                    type(exc).__name__,
+                )
+
+    async def _resume(self, tenant: str, key: str) -> None:
+        """A presence ended with mail waiting (MAIL-36): the series' current repeat
+        goes now, the same series, the next number. Never raises, cancellation
+        aside."""
+        try:
+            series = await self._tasks.series(tenant, key)
+            if series is None or not series.waiting:
+                return
+            await self._timers.resume_repeat(
+                tenant, key, series.notification_id, series.repeat
+            )
+        except asyncio.CancelledError:
+            raise
+        except NoScheduler:
+            log.debug("member %s: no Docket here, so no notification", key)
+        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
+            log.warning(
+                "member %s: its notifications weren't resumed (%s)",
+                key,
+                type(exc).__name__,
+            )
 
     async def _release_next(self, tenant: str, key: str) -> None:
         """A presence ended (MCP-32): what ``a2a://inbox/_next`` gave and the member
@@ -145,3 +325,21 @@ class Notifications:
                 "gave (%s)",
                 type(exc).__name__,
             )
+
+
+def _notification(
+    series: NotificationSeries, waiting: list[TaskRecord], n: int
+) -> Notification:
+    """MAIL-37's payload of repeat ``n``: the oldest waiting task and its sender,
+    each address as ``display`` writes it (MAIL-2). No caller is signed in, so the
+    sender's ``subject`` and ``username`` are null."""
+    oldest = waiting[0]
+    return Notification(
+        tenant=series.tenant,
+        address=display(*address(series.address)),
+        waiting=len(waiting),
+        task_id=oldest.task_id,
+        from_=Sender(name=display(*address(oldest.caller))),
+        notification_id=series.notification_id,
+        repeat=n,
+    )

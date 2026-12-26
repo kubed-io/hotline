@@ -109,6 +109,22 @@ async def test_a_join_twice_lists_the_task_once(records) -> None:
     assert again.waiting == [a.task_id]
 
 
+async def test_a_join_for_a_task_taken_since_it_landed_lists_nothing(records) -> None:
+    """A take can land between the post and the join: the join reads the task
+    again, and lists nothing for one no longer ``submitted``."""
+    a = await landed(records)
+    await records.update(
+        T, a.task_id, lambda old: old.model_copy(update={"state": TaskState.WORKING})
+    )
+    assert await records.join_series(a) == (None, False)
+    assert await records.series(T, BOX) is None
+    b = await landed(records)
+    series, started = await records.join_series(b)
+    assert started is True
+    assert await records.join_series(a) == (None, False)
+    assert await records.series(T, BOX) == series
+
+
 async def register(app) -> tuple[str, str]:
     members = await app.resolve(Members)
     joined = await members.register(T, Registration(namespace="ops", name="x"))

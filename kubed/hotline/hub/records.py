@@ -312,18 +312,29 @@ class TaskRecords:
     def _series_ttl(self) -> int:
         return self._members.answer_timeout + OPEN_MARGIN
 
-    async def join_series(self, record: TaskRecord) -> tuple[NotificationSeries, bool]:
+    async def join_series(
+        self, record: TaskRecord
+    ) -> tuple[NotificationSeries | None, bool]:
         """Lists the mail task ``record``, whose message just landed, on its box's
         notification series, once, without the ids whose task is no longer
         ``submitted`` or gone (MAIL-36). With none of those left it starts a new
         series: a fresh ``notification_id`` at repeat 0. The bool says whether this
-        join started it; of joins that race, the compare-and-set lets one."""
+        join started it; of joins that race, the compare-and-set lets one.
+
+        A take can land between the post and the join: the task is read again with
+        the listed ones, and one no longer ``submitted`` writes nothing and gives
+        ``(None, False)``."""
         tenant, key = record.tenant, record.box
         if key is None:
             raise ValueError("only a mail task joins a notification series")
         stored = _series_of(tenant, await self._store.get(series_key(tenant, key)))
         listed = [] if stored is None else stored.waiting
-        found = await self._store.get_many(task_key(tenant, i) for i in listed)
+        own, *found = await self._store.get_many(
+            task_key(tenant, i) for i in [record.task_id, *listed]
+        )
+        mine = None if own is None else _ours(tenant, own)
+        if mine is None or mine.state != TaskState.SUBMITTED:
+            return None, False
         drop: set[str] = set()
         for i, value in zip(listed, found, strict=True):
             old = None if value is None else _ours(tenant, value)

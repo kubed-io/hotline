@@ -75,6 +75,7 @@ from .directory import Directory
 from .inputs import InputTimers
 from .mail import Mail
 from .notices import CANCELLED_BY_CALLER
+from .notifications import Notifications
 from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
 from .turns import Turns
 
@@ -378,6 +379,7 @@ class Hub:
         bus: Bus,
         mail: Mail,
         inputs: InputTimers,
+        notifications: Notifications,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -387,6 +389,7 @@ class Hub:
         self._bus = bus
         self._mail = mail
         self._inputs = inputs
+        self._notifications = notifications
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -572,7 +575,9 @@ class Hub:
     async def _post(self, record: TaskRecord, message_id: str) -> None:
         """Puts a new mail task's message in its box (``Mail.post``). A failure
         fails the task, as ``_unqueued`` does for a turn, and is raised: nothing
-        else would end a task that holds its conversation."""
+        else would end a task that holds its conversation. Once it is there, its
+        box's notification series hears of it (``Notifications.landed``), which never
+        raises."""
         try:
             await self._mail.post(record)
         except Exception:
@@ -584,6 +589,7 @@ class Hub:
                 "it wasn't failed unposted",
             )
             raise
+        await self._notifications.landed(record)
 
     async def _answer_mail(
         self, tenant: str, caller: str, request: SendRequest, message_id: str
