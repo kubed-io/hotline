@@ -1,5 +1,5 @@
 """A pending result leaves its task working and lets go of its worker (BCK-32, STA-1,
-STA-11, STA-19, DOM-8)."""
+STA-11, STA-19, DOM-8), and its checks bring the result (BCK-33)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,16 @@ from typing import Any
 import pytest
 
 from kubed.hotline.backends import TurnResult
-from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord, TaskState
+from kubed.hotline.domain import (
+    DEFAULT_TENANT,
+    TaskRecord,
+    TaskState,
+    TextPart,
+    agent_message,
+)
 from kubed.hotline.hub import Hub, turn_key
-from tests.fakes import FakeDocket, new_task, until
+from tests.conftest import BACKENDS
+from tests.fakes import FakeDocket, Scripted, completed, new_task, pending, until
 
 pytestmark = pytest.mark.unit
 
@@ -143,6 +150,275 @@ async def test_a_failed_arm_still_writes_the_result(
     with caplog.at_level(logging.WARNING):
         done = await run(hub, record.task_id)
     assert (done.state, done.job) == (TaskState.WORKING, "resp_1")
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert "secret-host" not in caplog.text
+
+
+# --- BCK-33: checking back ---
+
+
+def checks_of(docket: FakeDocket, task_id: str) -> list[tuple]:
+    """The args of each ``check:`` the task's checks armed, in order."""
+    return [args for key, args in docket.replaced if key == check_key(task_id)]
+
+
+def pause_of(docket: FakeDocket, task_id: str, since: datetime) -> float:
+    """The seconds from ``since`` to the task's armed check."""
+    return (docket.whens[check_key(task_id)] - since).total_seconds()
+
+
+async def pending_task(hub: Hub, scripted: Scripted) -> TaskRecord:
+    """A task whose turn came back pending on ``resp_1``, its first check armed."""
+    scripted.results = [pending_result()]
+    record = await new_task(hub)
+    return await run(hub, record.task_id)
+
+
+async def check(hub: Hub, task_id: str, attempt: int = 1, turn: int = 1) -> None:
+    await hub.check_job(DEFAULT_TENANT, task_id, turn, attempt)
+
+
+def unfinished(after: float | None = None) -> TurnResult:
+    return pending_result().model_copy(update={"check_after": after})
+
+
+async def test_checks_slow_down_to_a_minute(hub, scripted, docket) -> None:
+    scripted.results = [pending_result()]
+    record = await new_task(hub)
+    tid = record.task_id
+    scripted.checks = [unfinished() for _ in range(6)]
+    pauses: list[float] = []
+    before = datetime.now(UTC)
+    await run(hub, tid)
+    pauses.append(pause_of(docket, tid, before))
+    for attempt in range(1, 7):
+        before = datetime.now(UTC)
+        await check(hub, tid, attempt)
+        pauses.append(pause_of(docket, tid, before))
+    assert [round(p) for p in pauses] == [2, 4, 8, 16, 32, 60, 60]
+    assert checks_of(docket, tid)[1:] == [
+        (DEFAULT_TENANT, tid, 1, n) for n in range(2, 8)
+    ]
+    assert scripted.checked == [{"response_id": "resp_1"}] * 6
+
+
+async def test_retry_after_is_honoured_between_two_seconds_and_a_minute(
+    hub, scripted, docket
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [unfinished(7), unfinished(86400), unfinished(0)]
+    scripted.checks.append(unfinished(float("inf")))  # a date years out
+    pauses: list[float] = []
+    for attempt in range(1, 5):
+        before = datetime.now(UTC)
+        await check(hub, tid, attempt)
+        pauses.append(pause_of(docket, tid, before))
+    assert [round(p) for p in pauses] == [7, 60, 2, 60]
+
+
+async def test_a_check_before_the_pending_write_waits_for_it(
+    hub, records, scripted, docket
+) -> None:
+    scripted.gate = asyncio.Event()
+    scripted.results = [pending_result()]
+    record = await new_task(hub)
+    tid = record.task_id
+    turn = asyncio.ensure_future(run(hub, tid))
+    await until(lambda: scripted.sent)
+    try:
+        sent = await records.get(DEFAULT_TENANT, tid)
+        assert sent is not None and sent.runner_key is not None and sent.job is None
+        before = datetime.now(UTC)
+        await check(hub, tid, 1)
+        assert round(pause_of(docket, tid, before)) == 4
+        await check(hub, tid, 2)
+        await check(hub, tid, 3)
+        assert checks_of(docket, tid) == [
+            (DEFAULT_TENANT, tid, 1, 2),
+            (DEFAULT_TENANT, tid, 1, 3),
+        ]
+        assert scripted.checked == []
+    finally:
+        scripted.gate.set()
+        await turn
+
+
+async def test_a_failed_check_cancels_the_job(hub, scripted) -> None:
+    record = await pending_task(hub, scripted)
+    scripted.checks = [
+        TurnResult(
+            state=TaskState.FAILED,
+            status_message="the agent failed",
+            backend_state={"response_id": "resp_1"},
+        )
+    ]
+    await check(hub, record.task_id)
+    done = await hub.get(DEFAULT_TENANT, "alice", record.task_id)
+    assert (done.state, done.job) == (TaskState.FAILED, None)
+    assert scripted.cancelled == [record.task_id]
+    assert scripted.cancel_handed == [{"response_id": "resp_1"}]
+
+
+async def test_a_failed_check_that_finds_the_task_ended_cancels_nothing_more(
+    hub, scripted
+) -> None:
+    record = await pending_task(hub, scripted)
+    scripted.gate = asyncio.Event()
+    scripted.checks = [
+        TurnResult(
+            state=TaskState.FAILED,
+            status_message="the agent failed",
+            backend_state={"response_id": "resp_1"},
+        )
+    ]
+    checking = asyncio.ensure_future(check(hub, record.task_id))
+    await until(lambda: scripted.checked)
+    await hub.cancel(DEFAULT_TENANT, "alice", record.task_id)
+    told = list(scripted.cancelled)
+    scripted.gate.set()
+    await checking
+    done = await hub.get(DEFAULT_TENANT, "alice", record.task_id)
+    assert done.state == TaskState.CANCELLED
+    assert scripted.cancelled == told
+
+
+@pytest.fixture
+async def tokened(state, scripted: Scripted, docket: FakeDocket) -> Hub:
+    """A hub whose agent's backend holds a bearer token."""
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app = state(
+        backends=[
+            {**BACKENDS[0], "auth": {"type": "bearer", "token": "sk-secret-token"}}
+        ]
+    )
+    app.override(OpenAIResponsesBackend, scripted)
+    app.override(Docket, docket)
+    return await app.resolve(Hub)
+
+
+async def test_a_finished_check_applies_the_result_once(
+    tokened, scripted, monkeypatch
+) -> None:
+    hub = tokened
+    records = hub._records
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [completed("done with sk-secret-token", cursor="resp_1")]
+    seen: list[tuple[TaskState, str | None]] = []
+    real = records.set_cursor
+
+    async def watched(*args: Any, **kwargs: Any) -> None:
+        stored = await records.get(DEFAULT_TENANT, tid)
+        assert stored is not None
+        seen.append((stored.state, stored.job))
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(records, "set_cursor", watched)
+    await check(hub, tid)
+    await check(hub, tid)  # a late second check
+    done = await records.get(DEFAULT_TENANT, tid)
+    assert done is not None
+    assert seen == [(TaskState.WORKING, "resp_1")]
+    assert (done.state, done.job, done.runner_key) == (
+        TaskState.COMPLETED,
+        None,
+        None,
+    )
+    assert done.messages[-1].parts == [TextPart(text="done with ***")]
+    assert [m.role for m in done.messages] == ["user", "agent"]
+    assert len(scripted.checked) == 1
+    context = await records.context(
+        DEFAULT_TENANT, "alice", "assistant", done.context_id
+    )
+    assert context is not None and context.backend_cursor == "resp_1"
+
+
+async def test_a_finished_check_drops_the_job_limit(hub, scripted, docket) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [completed("done")]
+    await check(hub, tid)
+    assert docket.cancelled == [limit_key(tid)]
+    assert limit_key(tid) not in docket.timers
+
+
+async def test_a_check_that_asks_arms_the_input_timer(
+    hub, records, scripted, docket
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [
+        TurnResult(
+            state=TaskState.INPUT_REQUIRED,
+            message=agent_message("May I?"),
+            pending_inputs=pending("call_1"),
+        )
+    ]
+    await check(hub, tid)
+    done = await records.get(DEFAULT_TENANT, tid)
+    assert done is not None
+    assert (done.state, done.job) == (TaskState.INPUT_REQUIRED, None)
+    assert [p.input_id for p in done.pending_inputs] == ["call_1"]
+    assert docket.timers[f"t:default:input:{tid}:1"][1] == (DEFAULT_TENANT, tid, 1)
+
+
+async def test_a_check_of_an_ended_task_does_nothing(hub, scripted, docket) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    await hub.cancel(DEFAULT_TENANT, "alice", tid)
+    replaced, added = list(docket.replaced), list(docket.added)
+    scripted.checks = [completed("late")]
+    await check(hub, tid)
+    await check(hub, "no-such-task")
+    assert scripted.checked == []
+    assert (docket.replaced, docket.added) == (replaced, added)
+    done = await hub.get(DEFAULT_TENANT, "alice", tid)
+    assert done.state == TaskState.CANCELLED
+
+
+async def test_a_check_at_another_turn_does_nothing(
+    hub, records, scripted, docket
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    replaced, added = list(docket.replaced), list(docket.added)
+    scripted.checks = [completed("late"), completed("late")]
+    await check(hub, tid, turn=2)
+    assert scripted.checked == []
+    # The task moves on to another job while its check is out.
+    scripted.gate = asyncio.Event()
+    checking = asyncio.ensure_future(check(hub, tid))
+    await until(lambda: scripted.checked)
+    await records.update(
+        DEFAULT_TENANT, tid, lambda old: old.model_copy(update={"job": "resp_2"})
+    )
+    scripted.gate.set()
+    await checking
+    assert (docket.replaced, docket.added, docket.cancelled) == (replaced, added, [])
+    done = await records.get(DEFAULT_TENANT, tid)
+    assert done is not None
+    assert (done.state, done.job, len(done.messages)) == (
+        TaskState.WORKING,
+        "resp_2",
+        1,
+    )
+
+
+async def test_a_failing_check_is_armed_again(hub, scripted, docket, caplog) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [RuntimeError("down at secret-host")]
+    with caplog.at_level(logging.WARNING):
+        before = datetime.now(UTC)
+        await check(hub, tid)
+    assert round(pause_of(docket, tid, before)) == 4
+    assert checks_of(docket, tid)[-1] == (DEFAULT_TENANT, tid, 1, 2)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "RuntimeError" in warnings[0].getMessage()

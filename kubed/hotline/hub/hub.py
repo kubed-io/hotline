@@ -70,7 +70,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
-from . import cleanup
+from . import cleanup, jobs
 from .directory import Directory
 from .inputs import InputTimers
 from .jobs import Jobs
@@ -1327,9 +1327,10 @@ class Hub:
         then the #32 cancel of a failed result that left a background response.
 
         ``guard`` says whether the result may still apply: held by this runner, for a
-        turn. ``record`` is the task as its writer read it; when it names a runner, a
-        result the guard refuses releases that runner's key from a task a cancel
-        ended. Returns the task as stored."""
+        turn; ``working`` at that turn with that ``job``, for a check. ``record`` is
+        the task as its writer read it; when it names a runner, a result the guard
+        refuses releases that runner's key from a task a cancel ended. Returns the
+        task as stored."""
         task_id = record.task_id
         runner = record.runner_key
 
@@ -1363,8 +1364,12 @@ class Hub:
             # Armed before the write, so a crash after it still ends the wait (STA-16).
             await self._arm_input(record.tenant, task_id, record.turn)
 
+        wrote = False
+
         def apply(old: TaskRecord) -> TaskRecord | None:
-            if not guard(old):
+            nonlocal wrote
+            wrote = guard(old)
+            if not wrote:
                 # A cancel won, or the task moved on.
                 return None if runner is None else _released(old, runner)
             return finished(old, result, status)
@@ -1378,9 +1383,12 @@ class Hub:
             ),
         )
 
-        # #32: a failed turn may have left a background response running.
+        # #32: a failed turn may have left a background response running. A check
+        # that lost tells nothing: whoever ended the task tells the backend (BCK-16),
+        # and a task that moved on may wait on another job.
         if (
             line is not None
+            and (wrote or runner is not None)
             and result.state == TaskState.FAILED
             and "response_id" in result.backend_state
         ):
@@ -1503,8 +1511,65 @@ class Hub:
     async def check_job(
         self, tenant: str, task_id: str, turn: int, attempt: int
     ) -> None:
-        """``check:<task_id>:<turn>`` fired: check ``attempt`` of a pending job."""
-        raise NotImplementedError("BCK-33: kubed-io/hotline#147")
+        """``check:<task_id>:<turn>`` fired: check ``attempt`` of a pending job
+        (BCK-33). Only a task ``working`` at ``turn`` with its ``job`` is checked. A
+        result is stored as a turn's is (``_store_result``), only while the task is
+        still at that turn with that job, and then the ``job:`` timer is dropped,
+        never this ``check:``: cancelling it would cut this run (BCK-32). An
+        unfinished job, or a check that failed, arms check ``attempt + 1`` under the
+        same key. A task still under its runner, its pending write not landed yet, is
+        armed again without a call while ``attempt < EARLY_CHECKS``. Anything else
+        ends the chain."""
+        after: float | None = None
+        try:
+            record = await self._records.get(tenant, task_id)
+            if (
+                record is None
+                or record.state != TaskState.WORKING
+                or record.turn != turn
+            ):
+                return  # ended, missing or moved on: the chain ends
+            if record.job is None:
+                if record.runner_key is None or attempt >= jobs.EARLY_CHECKS:
+                    return
+            else:
+                line = await self._line(record.agent)
+                result = await line.check(record)
+                if result.job is None:
+                    await self._store_checked(record, result, line)
+                    return
+                after = result.check_after
+        except Exception as exc:  # noqa: BLE001 - checked again; the job limit bounds it (BCK-34)
+            log.warning(
+                "task %s: its job's check failed (%s)", task_id, type(exc).__name__
+            )
+        await self._jobs.recheck(
+            tenant, task_id, turn, attempt + 1, jobs.pause(attempt, after)
+        )
+
+    async def _store_checked(
+        self, record: TaskRecord, result: TurnResult, line: Line
+    ) -> None:
+        """Stores a check's result on ``record``'s pending task, while it is still
+        ``working`` at that turn with that ``job``; when it applied, the job limit
+        goes (BCK-33)."""
+        job = record.job
+        won = False
+
+        def pending(old: TaskRecord) -> bool:
+            nonlocal won
+            won = (
+                old.state == TaskState.WORKING
+                and old.turn == record.turn
+                and old.job == job
+            )
+            return won
+
+        await self._store_result(record, result, line, _secrets_of(line), pending)
+        if won:
+            await self._jobs.drop(
+                record.tenant, record.task_id, record.turn, limit=True
+            )
 
     async def job_lapsed(
         self, tenant: str, task_id: str, turn: int

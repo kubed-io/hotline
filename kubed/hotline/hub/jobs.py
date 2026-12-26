@@ -10,6 +10,7 @@ tenant and the turn, so a later turn's job gets timers of its own.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
@@ -23,6 +24,19 @@ log = logging.getLogger(__name__)
 # The pauses before each check of a pending job, in seconds (BCK-33): the first comes
 # ``PAUSES[0]`` after the pending result, and the last repeats.
 PAUSES = (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
+# The longest pause an agent's ``check_after`` gets (BCK-33).
+MAX_PAUSE = 60.0
+# How many checks a task gets while its pending write hasn't landed (BCK-33).
+EARLY_CHECKS = 3
+
+
+def pause(attempt: int, after: float | None = None) -> float:
+    """The seconds before the check after an unfinished ``attempt`` (BCK-33): the
+    agent's ``after`` when it asked for one, within ``[PAUSES[0], MAX_PAUSE]`` (a
+    ``Retry-After`` years out is inf), else ``PAUSES[min(attempt, 5)]``."""
+    if after is None or math.isnan(after):
+        return PAUSES[min(attempt, len(PAUSES) - 1)]
+    return min(max(after, PAUSES[0]), MAX_PAUSE)
 
 
 def _key(tenant: str, kind: str, task_id: str, turn: int) -> str:
