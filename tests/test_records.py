@@ -31,6 +31,7 @@ from kubed.hotline.hub.records import (
     is_key_safe,
     task_key,
 )
+from kubed.hotline.hub.turns import turn_key
 from tests.fakes import closed
 
 pytestmark = pytest.mark.unit
@@ -695,7 +696,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.store import Engine
 
     from kubed.hotline.config import HubSettings, MembersSettings
-    from kubed.hotline.hub import Notices, TaskRecords
+    from kubed.hotline.hub import Notices, TaskRecords, Turns
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
@@ -707,6 +708,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         await app.resolve(HubSettings),
         await app.resolve(MembersSettings),
         await app.resolve(Notices),
+        await app.resolve(Turns),
     )
     t = task()
     await records.create(t)
@@ -1081,3 +1083,188 @@ async def test_a_failed_join_does_not_fail_the_create(
     assert len(warned) == 1
     assert "RuntimeError" in warned[0].getMessage()
     assert "redis.example.com" not in caplog.text
+
+
+# A conversation's queue (STA-17, STA-18).
+
+
+@pytest.fixture
+def queued(app, records, docket):
+    """``records``, whose head's leave queues its turns on ``docket``."""
+    from kubed.mcp.tasks import Docket
+
+    app.override(Docket, docket)
+    return records
+
+
+def in_queue(**overrides: Any) -> TaskRecord:
+    return task(context_id="ctx_q", queue=True, **overrides)
+
+
+def queue_key_of() -> str:
+    return records_module.queue_key(DEFAULT_TENANT, "alice", "assistant", "ctx_q")
+
+
+async def made(records, count: int) -> list[str]:
+    ids = []
+    for _ in range(count):
+        ids.append((await records.create(in_queue())).task_id)
+    return ids
+
+
+async def end_as(records, task_id: str, state: TaskState = TaskState.COMPLETED):
+    return await records.update(
+        DEFAULT_TENANT, task_id, lambda old: old.model_copy(update={"state": state})
+    )
+
+
+def turn_of(task_id: str) -> tuple[str, tuple]:
+    return (turn_key(DEFAULT_TENANT, task_id, 1), (DEFAULT_TENANT, task_id, 1))
+
+
+async def test_a_queued_task_joins_its_conversations_queue_at_create(
+    queued, store
+) -> None:
+    a, b = await made(queued, 2)
+    assert await store.get(queue_key_of()) == [[a, 1], [b, 1]]
+
+
+async def test_a_redelivered_create_joins_once(queued, store) -> None:
+    a = in_queue()
+    await queued.create(a)
+    await queued.create(a)
+    assert await store.get(queue_key_of()) == [[a.task_id, 1]]
+
+
+@pytest.mark.parametrize(
+    "record", [in_queue(state=TaskState.CANCELLED), task(context_id="ctx_q")]
+)
+async def test_a_task_created_ended_or_unqueued_joins_no_queue(
+    queued, store, record: TaskRecord
+) -> None:
+    await queued.create(record)
+    assert await store.get(queue_key_of()) is None
+
+
+@pytest.mark.parametrize(
+    "ending", [TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED]
+)
+async def test_an_ending_write_leaves_the_queue_however_it_ends(
+    queued, store, ending: TaskState
+) -> None:
+    a, b = await made(queued, 2)
+    await end_as(queued, a, ending)
+    assert await store.get(queue_key_of()) == [[b, 1]]
+    await end_as(queued, b, ending)
+    assert await store.get(queue_key_of()) is None
+
+
+async def test_a_task_at_an_input_stays_the_head(queued, docket) -> None:
+    a, b = await made(queued, 2)
+    await end_as(queued, a, TaskState.INPUT_REQUIRED)
+    assert await queued.head(DEFAULT_TENANT, "alice", "assistant", "ctx_q") == (a, 1)
+    second = await queued.get(DEFAULT_TENANT, b)
+    assert second is not None and not await queued.is_head(second)
+    assert docket.added == []
+
+
+async def test_a_reader_skips_a_head_whose_record_is_gone(queued, store) -> None:
+    a, b = await made(queued, 2)
+    await store.delete(task_key(DEFAULT_TENANT, a))
+    assert await queued.head(DEFAULT_TENANT, "alice", "assistant", "ctx_q") == (b, 1)
+    second = await queued.get(DEFAULT_TENANT, b)
+    assert second is not None and await queued.is_head(second)
+    c = (await queued.create(in_queue())).task_id
+    assert await store.get(queue_key_of()) == [[b, 1], [c, 1]], "the join prunes"
+
+
+async def test_a_task_with_no_entry_is_the_head(queued) -> None:
+    await made(queued, 1)
+    assert await queued.is_head(in_queue())
+
+
+async def test_a_redelivered_create_joins_when_its_first_join_failed(
+    queued, store, monkeypatch, caplog
+) -> None:
+    real = store.update
+    failed: list[str] = []
+
+    async def update(key, *args, **kwargs):
+        if ":queue:" in key and not failed:
+            failed.append(key)
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    a = in_queue()
+    with caplog.at_level("WARNING"):
+        await queued.create(a)
+    assert await store.get(queue_key_of()) is None
+    assert "RuntimeError" in caplog.text and "redis.example.com" not in caplog.text
+    await queued.create(a)
+    assert await store.get(queue_key_of()) == [[a.task_id, 1]]
+
+
+async def test_the_heads_leave_queues_the_next_turn_once(queued, docket) -> None:
+    a, b, _c = await made(queued, 3)
+    await end_as(queued, a)
+    assert docket.added == [turn_of(b)]
+
+
+async def test_a_leave_behind_the_head_queues_nothing(queued, docket, store) -> None:
+    a, b = await made(queued, 2)
+    await end_as(queued, b, TaskState.CANCELLED)
+    assert docket.added == []
+    assert await store.get(queue_key_of()) == [[a, 1]]
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_head_and_its_successor_ending_together_start_the_third(
+    queued, docket
+) -> None:
+    a, b, c = await made(queued, 3)
+    await asyncio.gather(end_as(queued, a), end_as(queued, b, TaskState.CANCELLED))
+    assert turn_of(c) in docket.added
+    assert {key for key, _ in docket.added} <= {turn_of(b)[0], turn_of(c)[0]}
+
+
+async def test_a_second_write_to_an_ended_task_queues_nothing(queued, docket) -> None:
+    a, b = await made(queued, 2)
+    await end_as(queued, a)
+    await queued.update(
+        DEFAULT_TENANT, a, lambda old: old.model_copy(update={"status_message": "x"})
+    )
+    assert docket.added == [turn_of(b)]
+
+
+async def test_a_failed_enqueue_never_fails_the_write(records, caplog) -> None:
+    """No Docket resolves outside a serving server: the enqueue is ``NoScheduler``."""
+    a, _b = await made(records, 2)
+    with caplog.at_level("WARNING"):
+        ended = await end_as(records, a)
+    assert ended is not None and ended.state == TaskState.COMPLETED
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "NoScheduler" in warned[0].getMessage()
+
+
+@pytest.mark.usefixtures("racy")
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_creates_racing_both_join(queued, store, round_: int) -> None:
+    a, b = in_queue(), in_queue()
+    await asyncio.gather(queued.create(a), queued.create(b))
+    entries = await store.get(queue_key_of())
+    assert sorted(entries) == sorted([[a.task_id, 1], [b.task_id, 1]])
+
+
+async def test_a_queue_lives_context_ttl(app, queued) -> None:
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.config import HubSettings
+
+    await made(queued, 1)
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    ttl = await conn.ttl(store._full(queue_key_of()))
+    limit = (await app.resolve(HubSettings)).context_ttl
+    assert limit - 30 < ttl <= limit

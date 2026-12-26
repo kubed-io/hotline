@@ -29,7 +29,6 @@ from pydantic import ValidationError
 from .domain import (
     DEFAULT_TENANT,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     Heartbeat,
     HotlineError,
@@ -76,7 +75,6 @@ REFUSED_CODE: dict[str, str] = {
     "unknown_agent": "no such agent",
     "context_not_found": "no such conversation with that agent",
     "agent_offline": "the agent is offline",
-    "context_busy": "the conversation is busy with an earlier task",
 }
 NO_SERVER = (
     "this send needs Hotline's server, to time the mail or run the agent: set "
@@ -372,7 +370,6 @@ _DIRECT_TEXT: tuple[tuple[type[Exception], str], ...] = (
     (UnknownAgent, REFUSED_CODE["unknown_agent"]),
     (ContextNotFound, REFUSED_CODE["context_not_found"]),
     (AgentOffline, REFUSED_CODE["agent_offline"]),
-    (ContextBusy, REFUSED_CODE["context_busy"]),
     (NoScheduler, NO_SERVER),
 )
 

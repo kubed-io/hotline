@@ -28,6 +28,13 @@ from tests.mock_backends import (
 
 pytestmark = pytest.mark.unit
 
+# Hotline's metadata for ``FakeTask()`` (BCK-3).
+HOTLINE = {
+    "hotline_context_id": "ctx_1",
+    "hotline_task_id": "tsk_1",
+    "hotline_sender": "default/alice",
+}
+
 
 def test_auth_headers() -> None:
     header = AgentAuth(type="header", header="X-Api-Key", token=SecretStr("k-1"))
@@ -38,14 +45,37 @@ def test_auth_headers() -> None:
 
 def test_request_body_puts_hotlines_keys_over_the_agents_body() -> None:
     agent = openai_agent(model="gpt-5", body={"input": "x", "model": "y", "top_p": 1})
-    assert request_body(agent, "hello", None) == {
+    task = FakeTask()
+    assert request_body(agent, "hello", None, task) == {
         "input": "hello",
         "model": "gpt-5",
         "top_p": 1,
         "stream": False,
+        "metadata": HOTLINE,
     }
-    assert request_body(agent, "hello", "resp_1")["previous_response_id"] == "resp_1"
-    assert request_body(n8n_agent(), "hello", "conv_1")["conversation"] == "conv_1"
+    assert request_body(agent, "hello", "resp_1", task)["previous_response_id"] == (
+        "resp_1"
+    )
+    assert request_body(n8n_agent(), "hello", "conv_1", task)["conversation"] == (
+        "conv_1"
+    )
+
+
+def test_hotlines_metadata_wins_a_clash() -> None:
+    own = {"team": "ops", "hotline_task_id": "tsk_theirs"}
+    agent = openai_agent(body={"metadata": own})
+    assert request_body(agent, "hi", None, FakeTask())["metadata"] == {
+        "team": "ops",
+        **HOTLINE,
+    }
+
+
+def test_metadata_false_sends_only_the_agents_own() -> None:
+    own = openai_agent(metadata=False, body={"metadata": {"team": "ops"}})
+    assert request_body(own, "hi", None, FakeTask())["metadata"] == {"team": "ops"}
+    assert "metadata" not in request_body(
+        openai_agent(metadata=False), "hi", None, FakeTask()
+    )
 
 
 def test_request_body_leaves_the_resolved_config_as_it_was() -> None:
@@ -53,7 +83,7 @@ def test_request_body_leaves_the_resolved_config_as_it_was() -> None:
     tools = [{"type": "mcp", "server_label": "ops"}]
     agent = openai_agent(model="gpt-5", body={"tools": tools, "input": "x"})
     before = agent.model_dump()
-    body = request_body(agent, "hello", "resp_1")
+    body = request_body(agent, "hello", "resp_1", FakeTask())
     body["tools"][0]["server_label"] = "changed"
     assert body["tools"] is not agent.body["tools"]
     assert agent.model_dump() == before
@@ -72,6 +102,7 @@ async def test_the_first_turn_sends_body_then_hotlines_keys_and_no_cursor() -> N
         "input": "hello",
         "model": "gpt-5",
         "stream": False,
+        "metadata": HOTLINE,
     }
     assert sent.headers["authorization"] == "Bearer sk-test"
     assert sent.headers["content-type"] == "application/json"

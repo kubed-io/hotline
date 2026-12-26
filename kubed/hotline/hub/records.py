@@ -34,6 +34,7 @@ from ..domain import (
     utc_now,
 )
 from .notices import Notices, due, mark, owed
+from .turns import Turns
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +100,14 @@ def open_key(tenant: str, caller: str, agent: str) -> str:
     return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
 
 
+def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
+    """The key of a conversation's queue, ``[[task_id, turn], …]`` oldest first
+    (STA-1, STA-17)."""
+    return tenant_key(
+        tenant, f"queue:{canonical(caller)}:{canonical(agent)}:{context_id}"
+    )
+
+
 def answer_key(tenant: str, message_id: str) -> str:
     """The key remembering which task an answering message completed."""
     return tenant_key(tenant, f"ans:{message_id}")
@@ -154,6 +163,15 @@ def _woken(record: TaskRecord, after: int) -> bool:
     return record.version > after or record.state in SETTLED
 
 
+def _behind(entries: list[list[Any]], dead: set[str], task_id: str) -> bool:
+    """Whether a live entry stands before ``task_id``'s in a queue; False when it
+    has no entry, which makes it its head (STA-17)."""
+    ids = [e[0] for e in entries]
+    if task_id not in ids:
+        return False
+    return any(i not in dead for i in ids[: ids.index(task_id)])
+
+
 def _ours(tenant: str, value: Any) -> TaskRecord | None:
     """The record ``value`` holds when it is ``tenant``'s, else None: a key built
     for one tenant never holds another's, so a mismatch is a key bug, and reads as
@@ -177,12 +195,14 @@ class TaskRecords:
         settings: HubSettings,
         members: MembersSettings,
         notices: Notices,
+        turns: Turns,
     ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
         self._members = members
         self._notices = notices
+        self._turns = turns
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -231,6 +251,16 @@ class TaskRecords:
                     stored.task_id,
                     type(exc).__name__,
                 )
+        # A redelivered create joins only when its first join failed (STA-17).
+        if stored.queue and stored.state == TaskState.SUBMITTED and stored.turn == 0:
+            try:
+                await self._join_queue(stored)
+            except Exception as exc:  # noqa: BLE001 - with no entry the task is its head
+                log.warning(
+                    "task %s: it wasn't put in its conversation's queue (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
         return stored
 
     async def _add_open(self, record: TaskRecord) -> None:
@@ -268,6 +298,91 @@ class TaskRecords:
             write,
             ttl=self._members.answer_timeout + OPEN_MARGIN,
         )
+
+    async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
+        """The queue at ``key`` as stored, and the ids in it whose task has ended or
+        gone, which a reader skips and a write drops (STA-17)."""
+        entries = [
+            e
+            for e in await self._store.get(key) or []
+            if isinstance(e, list) and len(e) == 2
+        ]
+        found = await self._store.get_many(task_key(tenant, e[0]) for e in entries)
+        dead: set[str] = set()
+        for entry, value in zip(entries, found, strict=True):
+            record = None if value is None else _ours(tenant, value)
+            if record is None or record.state in TERMINAL_STATES:
+                dead.add(entry[0])
+        return entries, dead
+
+    async def _join_queue(self, record: TaskRecord) -> None:
+        """Appends ``[task_id, 1]`` to the task's conversation queue, once, without
+        the entries whose task has ended or gone (STA-17)."""
+        tenant = record.tenant
+        key = queue_key(tenant, record.caller, record.agent, record.context_id)
+        _, dead = await self._entries(tenant, key)
+
+        def write(entries: Any) -> Any:
+            entries = entries or []
+            if any(e[0] == record.task_id for e in entries):
+                return Store.KEEP
+            return [*(e for e in entries if e[0] not in dead), [record.task_id, 1]]
+
+        await self._store.update(
+            key, write, create=True, ttl=self._settings.context_ttl
+        )
+
+    async def _leave_queue(self, record: TaskRecord) -> tuple[str, int] | None:
+        """Takes the just-ended ``record`` out of its conversation's queue, with the
+        entries whose task has ended or gone; an emptied queue is deleted. Returns the
+        head now when ``record`` was not behind a live task and the head's turn has
+        not run yet: the turn this ending must start (STA-18). An entry a join already
+        pruned can't say where it stood, so it starts the head too: a second ``add``
+        of a turn is idempotent. Read after the ending write, so of tasks that end
+        together the last to read sees them all ended."""
+        tenant = record.tenant
+        key = queue_key(tenant, record.caller, record.agent, record.context_id)
+        entries, dead = await self._entries(tenant, key)
+        drop = dead | {record.task_id}
+
+        def write(stored: Any) -> Any:
+            stored = stored or []
+            kept = [e for e in stored if e[0] not in drop]
+            if len(kept) == len(stored):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        await self._store.update(key, write, ttl=self._settings.context_ttl)
+        if _behind(entries, dead, record.task_id):
+            return None
+        live = [e for e in entries if e[0] not in drop]
+        if not live:
+            return None
+        task_id, turn = live[0]
+        head = await self.get(tenant, task_id)
+        if head is None or head.state != TaskState.SUBMITTED or head.turn >= turn:
+            return None  # it has run that turn, or is running it
+        return task_id, turn
+
+    async def head(
+        self, tenant: str, caller: str, agent: str, context_id: str
+    ) -> tuple[str, int] | None:
+        """The ``(task_id, turn)`` of the conversation queue's first entry whose task
+        is neither ended nor gone (STA-17); None for an empty queue."""
+        entries, dead = await self._entries(
+            tenant, queue_key(tenant, caller, agent, context_id)
+        )
+        live = [e for e in entries if e[0] not in dead]
+        return (live[0][0], live[0][1]) if live else None
+
+    async def is_head(self, record: TaskRecord) -> bool:
+        """Whether ``record`` is its queue's head: every entry before its own has
+        ended or gone. A task with no entry is its head (STA-17)."""
+        tenant = record.tenant
+        entries, dead = await self._entries(
+            tenant, queue_key(tenant, record.caller, record.agent, record.context_id)
+        )
+        return not _behind(entries, dead, record.task_id)
 
     async def open_tasks(
         self, tenant: str, caller: str, agent: str
@@ -324,10 +439,12 @@ class TaskRecords:
         write that wins posts it."""
         seen: list[TaskRecord] = []
         mailed: list[bool] = []
+        ended: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
             mailed.clear()
+            ended.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
@@ -335,6 +452,8 @@ class TaskRecords:
             if new is None:
                 seen.append(old)
                 return Store.KEEP
+            if old.state not in TERMINAL_STATES and new.state in TERMINAL_STATES:
+                ended.append(True)
             update: dict[str, Any] = {
                 "version": old.version + 1,
                 "updated_at": utc_now(),
@@ -366,9 +485,26 @@ class TaskRecords:
                     new.task_id,
                     type(exc).__name__,
                 )
+        if new.queue and ended:
+            await self._next_in_queue(new)
         if mailed:
             await self._notices.post(new)
         return new
+
+    async def _next_in_queue(self, record: TaskRecord) -> None:
+        """The write that ended ``record`` takes it out of its queue and starts the
+        new head's turn (STA-18). Best effort: a failure is logged by type, and the
+        head's ``queued:`` fallback runs it."""
+        try:
+            head = await self._leave_queue(record)
+            if head is not None:
+                await self._turns.enqueue(record.tenant, *head)
+        except Exception as exc:  # noqa: BLE001 - the ending write stands
+            log.warning(
+                "task %s: its conversation's next task wasn't started (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
 
     async def returned(
         self, tenant: str, caller: str, task_id: str, given: TaskRecord | None

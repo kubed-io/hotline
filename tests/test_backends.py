@@ -62,6 +62,8 @@ class Unregistered:
 
 class Task:
     task_id = "tsk_1"
+    context_id = "ctx_1"
+    caller = "default/alice"
     backend_state: ClassVar[dict] = {}
     pending_inputs: ClassVar[list] = []
 
