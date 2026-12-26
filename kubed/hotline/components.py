@@ -130,6 +130,7 @@ class HubComponent(Component):
             Directory,
             Hub,
             InputTimers,
+            Jobs,
             Mail,
             MailTimers,
             Notices,
@@ -147,6 +148,7 @@ class HubComponent(Component):
             NotificationTimers, lambda: NotificationTimers(lambda: mcp.resolve(Docket))
         )
         mcp.singleton(InputTimers, lambda: InputTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(Jobs, lambda: Jobs(lambda: mcp.resolve(Docket)))
         mcp.singleton(Notifications)
         mcp.singleton(Mail)
         mcp.singleton(Directory)

@@ -168,7 +168,8 @@ class Scripted(Backend):
 
     Each call is recorded first: ``sent`` holds the texts, ``answered`` the
     ``(input_id, value, reason)`` of each input an answer answers, ``cancelled`` the
-    task ids, ``handed`` the ``backend_state`` each ``send`` was handed. Then the call
+    task ids, ``handed`` the ``backend_state`` each ``send`` was handed, and
+    ``cancel_handed`` the one each ``cancel`` was. Then the call
     waits on ``gate`` when given, and raises ``raises`` when given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
     """
 
@@ -187,6 +188,7 @@ class Scripted(Backend):
         self.answered: list[tuple[str, bool, str | None]] = []
         self.cancelled: list[str] = []
         self.handed: list[dict[str, Any]] = []
+        self.cancel_handed: list[dict[str, Any]] = []
 
     async def _next(self) -> TurnResult:
         if self.gate is not None:
@@ -221,6 +223,7 @@ class Scripted(Backend):
 
     async def cancel(self, agent: Any, task: BackendTask) -> None:
         self.cancelled.append(task.task_id)
+        self.cancel_handed.append(dict(task.backend_state))
 
 
 def agent_tools(tools: list[Any]) -> list[Any]:

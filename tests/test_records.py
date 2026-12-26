@@ -705,7 +705,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.store import Engine
 
     from kubed.hotline.config import HubSettings, MembersSettings
-    from kubed.hotline.hub import Notices, TaskRecords, Turns
+    from kubed.hotline.hub import Jobs, Notices, TaskRecords, Turns
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
@@ -718,6 +718,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         await app.resolve(MembersSettings),
         await app.resolve(Notices),
         await app.resolve(Turns),
+        await app.resolve(Jobs),
     )
     t = task()
     await records.create(t)
@@ -890,10 +891,31 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
         await members.claim_member_id(tenant, "id1", m.member_key)
         await members.set_presence(tenant, m.member_key, "h", 60)
         await members.index(tenant, m.member_key)
+        await records.index_job("main", f"resp_{tenant}", tenant, "t1")
     keys = await keys_of(store)
     assert len(keys) > 10
     assert "t:work:open:default/alice:default/assistant" in keys
-    assert all(k.startswith(("t:work:", "t:personal:", "inbox:t:")) for k in keys), keys
+    # A backend's event keys alone carry no tenant: they hold it as a value (STA-1).
+    tenantless = [
+        k for k in keys if not k.startswith(("t:work:", "t:personal:", "inbox:t:"))
+    ]
+    assert tenantless == ["b:main:resp:resp_personal", "b:main:resp:resp_work"]
+    assert all(re.match(r"^b:[a-z0-9-]+:(resp|evt):", k) for k in tenantless), keys
+
+
+async def test_the_response_index_round_trips(records, store) -> None:
+    await records.index_job("main", "resp_1", "work", "tsk_1")
+    assert await store.get("b:main:resp:resp_1") == {
+        "tenant": "work",
+        "task_id": "tsk_1",
+    }
+    assert await records.job_task("main", "resp_1") == ("work", "tsk_1")
+    assert await records.job_task("other", "resp_1") is None
+    assert await records.job_task("main", "resp_2") is None
+    assert await records.job_task("main", "resp 1") is None
+    for backend, rest in (("main", "resp:a b"), ("main", "resp:\x00"), ("Main", "x")):
+        with pytest.raises(ValueError):
+            records_module.backend_key(backend, rest)
 
 
 @pytest.mark.usefixtures("racy")
