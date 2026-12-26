@@ -174,7 +174,9 @@ async def test_a_refusal_racing_an_answer_ends_one_way(
     assert len(failed) == 1 and isinstance(failed[0], TaskTerminal)
     stored = await records.get(T, asked.task_id)
     assert stored is not None
-    assert stored.state in (TaskState.COMPLETED, TaskState.REJECTED)
+    assert stored.state == (
+        TaskState.COMPLETED if results[0] is failed[0] else TaskState.REJECTED
+    )
 
 
 async def test_cancelling_a_mail_task_disarms_its_expiry(app, hub: Hub, docket) -> None:
