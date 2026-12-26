@@ -35,7 +35,7 @@ NO_SCHEDULER = "there is no scheduler here: Docket resolves only while a server 
 
 async def resolved(docket: Callable[[], Awaitable[Docket]]) -> Docket:
     """The Docket, or ``NoScheduler`` where none resolves: only a serving server has
-    one, and ``hotline member`` on the store has none."""
+    one, and an app that isn't serving has none."""
     try:
         return await docket()
     except LookupError:

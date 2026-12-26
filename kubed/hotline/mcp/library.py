@@ -109,9 +109,9 @@ MESSAGE_DESCRIPTION = (
 NEXT_DESCRIPTION = (
     "Takes your next message: each read acknowledges the one it gave you before, then "
     "answers {message, uri, remaining, inbox}. Read it until its message is null, "
-    "which acknowledges the last one. remaining counts mail taken elsewhere too, such "
-    "as by a hook, so it can stay above 0 with no message. Never listed; it answers "
-    "at once and takes no ?wait=."
+    "which acknowledges the last one. remaining also counts mail another reader took "
+    "and has not acknowledged, so it can stay above 0 with no message. Never "
+    "listed; it answers at once and takes no ?wait=."
 )
 # The inbox's folder by the address that reads: ``a2a://inbox`` itself is a miss.
 INBOX = "a2a://inbox"
@@ -295,7 +295,7 @@ def inbox_entry(message: dict[str, Any]) -> Entry:
 
 def agent_entry(card: AgentCard) -> Entry:
     """One ``a2a://agents`` row (Decided 8): named by the address ``to`` takes, its
-    status, kind, labels and title (``""`` when none) in ``_meta``."""
+    status, kind and title (``""`` when none) in ``_meta``."""
     words = " ".join(card.description.split())
     return Entry(
         f"agents/{card.namespace}/{card.name}",
@@ -305,7 +305,6 @@ def agent_entry(card: AgentCard) -> Entry:
         meta={
             f"{META}/status": card.status,
             f"{META}/kind": card.kind,
-            f"{META}/labels": dict(card.labels),
             f"{META}/title": card.given_title,
         },
     )

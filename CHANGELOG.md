@@ -20,12 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
+- `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 
 ### Changed
 
+- `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
+- An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.16.
 - A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
@@ -35,11 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
 - `members.namespaces`; a config that still has it fails to load. A name a `notifiers` entry covers now takes mail before anyone has used it.
+- `hotline hook claude` and the example Claude Code settings in `examples/claude-code/`.
+- `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
+- The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
+- `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
+- Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
 
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
-- A member's send that answers a task another answer just ended is a 409, not a 500.
 
 ## [0.7.3] - 2026-12-19
 

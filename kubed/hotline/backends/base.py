@@ -315,7 +315,7 @@ class AgentEntry(BaseModel):
     accepts: str | None = Field(
         None,
         description="Who may send to the agent (TNT-12): a selection in "
-        "Hotline-Agents' grammar, matched against the caller's address and labels. "
+        "Hotline-Agents' grammar, matched against the caller's address. "
         "Every caller in its tenant when unset; an answer always passes.",
     )
     params: dict[str, str | SecretStr | EnvRef] = Field(

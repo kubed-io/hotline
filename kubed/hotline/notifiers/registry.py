@@ -36,7 +36,7 @@ class NotifierRegistry:
         return [
             (index, entry)
             for index, entry in enumerate(self._entries)
-            if entry.selection.matches(namespace, name, {})
+            if entry.selection.matches(namespace, name)
         ]
 
     def covers(self, namespace: str, name: str) -> bool:

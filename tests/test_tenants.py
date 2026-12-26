@@ -709,21 +709,6 @@ async def test_a_send_to_an_agent_outside_the_tenant_is_unknown_over_every_door(
         assert "wk" not in sent.text and WORK not in sent.text
         card = await web.get("/agents/wk/.well-known/agent-card.json", headers=outside)
         assert (card.status_code, card.json()["error"]) == (404, "not_found")
-        # POST /members/{key}/send
-        joined = (
-            await web.post(
-                "/members/register",
-                json={"namespace": "ops", "name": "a"},
-                headers=outside,
-            )
-        ).json()
-        reply = await web.post(
-            f"/members/{joined['member_key']}/send",
-            json={"to": "wk", "text": "hi"},
-            headers={"Hotline-Member-Token": joined["member_token"], **outside},
-        )
-        assert reply.status_code == 404
-        assert reply.json() == {"error": "unknown_agent", "detail": "no such agent"}
     # MCP send_message.
     async with over_http(tapp, outside) as client:
         with pytest.raises(ToolError) as refused:

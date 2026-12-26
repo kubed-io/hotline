@@ -154,14 +154,14 @@ class MembersSettings(BaseModel):
     ttl: int = Item(
         300,
         gt=0,
-        doc="Seconds a member's presence lasts after its last heartbeat.",
+        doc="Seconds a member's presence lasts after a join or a proven MCP call.",
         env="MEMBERS_TTL",
         arg="--members-ttl",
     )
     join_ttl: int = Item(
         3600,
         gt=0,
-        doc="Seconds a joined member stays present after it joins, before a heartbeat.",
+        doc="Seconds a joined member stays present after joining, until a proven call.",
         env="MEMBERS_JOIN_TTL",
         arg="--members-join-ttl",
     )

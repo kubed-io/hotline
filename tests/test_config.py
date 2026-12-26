@@ -799,7 +799,7 @@ def test_accepts_default_to_every_caller() -> None:
 
 
 def test_accepts_load_as_written() -> None:
-    text = "*/cluster-*, label:team=party"
+    text = "*/cluster-*, ops/a"
     assert agents({**AGENT, "accepts": text}).agents[0].accepts == text
     loaded = load(
         environ={
@@ -816,6 +816,13 @@ def test_a_bad_accepts_fails_the_load_naming_the_field(bad: str) -> None:
         agents({**AGENT, "accepts": bad})
     for value in ("Bad", "ops/a"):
         assert value not in str(refused.value)
+
+
+def test_a_label_item_in_accepts_fails_the_load() -> None:
+    expected = r"agents\[0\]\.accepts .*item 2 must be"
+    with pytest.raises(ValueError, match=expected) as refused:
+        agents({**AGENT, "accepts": "ops/*, label:team=x"})
+    assert "team" not in str(refused.value)
 
 
 def test_the_schema_lists_tenants_on_agents(capsys) -> None:

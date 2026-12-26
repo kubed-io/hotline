@@ -36,14 +36,13 @@ def card_of(
 ) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
-    wire. A member's card declares the Mail extension with its labels and presence
-    (A2A-19), and ``waiting``, the mail in its box now, when given; a configured
-    agent's declares none. Outside ``default`` every interface declares ``tenant``,
+    wire. A member's card declares the Mail extension with its presence (A2A-19),
+    and ``waiting``, the mail in its box now, when given; a configured agent's
+    declares none. Outside ``default`` every interface declares ``tenant``,
     so an A2A client sends it by itself (TNT-10)."""
     extensions = None
     if card.kind == "member":
         params: dict[str, object] = {
-            "labels": dict(card.labels),
             "presence": "offline" if card.status == "offline" else "online",
         }
         if waiting is not None:

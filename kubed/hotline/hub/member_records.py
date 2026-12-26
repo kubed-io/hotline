@@ -62,8 +62,8 @@ def box_name(tenant: str, member_key: str) -> str:
 
 
 def next_reader(key: str) -> str:
-    """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, the
-    hooks' and the member routes' reader, so a ``_next`` read acks only what it gave."""
+    """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, so a
+    ``_next`` read acks only what it gave."""
     return f"{key}:next"
 
 

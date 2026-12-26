@@ -20,12 +20,13 @@ from kubed.mcp.store import Store
 
 from kubed.hotline.caller import A2A_ANONYMOUS
 from kubed.hotline.domain import TaskNotFound, TaskState
-from kubed.hotline.hub import TaskRecords
+from kubed.hotline.hub import Mail, TaskRecords
 from kubed.hotline.main import create_app
+from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, Served, config, posts, serving, stored
+from tests.served import ENDS, config, posts, serving, stored
 
 pytestmark = pytest.mark.unit
 
@@ -187,35 +188,16 @@ async def test_a_cancel_reaches_its_tenants_turn(engine) -> None:
     assert polled.status.state == A2AState.TASK_STATE_COMPLETED
 
 
-async def join(served: Served, tenant: str, name: str) -> dict[str, str]:
-    reply = await served.http.post(
-        "/members/register",
-        json={"namespace": "default", "name": name},
-        headers=in_tenant(tenant),
-    )
-    assert reply.status_code == 200, reply.text
-    return {**reply.json(), "tenant": tenant}
-
-
-async def take(served: Served, joined: dict[str, str], wait: int) -> list[Any]:
-    reply = await served.http.post(
-        f"/members/{joined['member_key']}/inbox/take",
-        json={"wait": wait},
-        headers={TOKEN: joined["member_token"], TENANT: joined["tenant"]},
-    )
-    if reply.status_code == 204:  # nothing in the box
-        return []
-    assert reply.status_code == 200, reply.text
-    return list(reply.json()["messages"])
-
-
 async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
     engine,
 ) -> None:
     app = build(engine, {"answer_timeout": 1, "message_ttl": 30})
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            members = {t: await join(served, t, "helper") for t in (WORK, PERSONAL)}
+            members = {
+                t: await member_setup.join(app, "default", "helper", tenant=t)
+                for t in (WORK, PERSONAL)
+            }
             sender: dict[str, Any] = {}
             for tenant in (WORK, PERSONAL):
                 _, sender[tenant] = await a2a_client(
@@ -223,20 +205,20 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
                 )
             # Personal first: the member answers well before any timer.
             asked = await a2a_send(sender[PERSONAL], "ask")
-            taken = await take(served, members[PERSONAL], 1)
+            taken = await member_setup.take(app, members[PERSONAL], tenant=PERSONAL)
             message = taken[-1]
-            answered = await served.http.post(
-                f"/members/{members[PERSONAL]['member_key']}/send",
-                json={"to": A2A_ANONYMOUS, "text": "done"},
-                headers={
-                    TOKEN: members[PERSONAL]["member_token"],
-                    TENANT: PERSONAL,
-                },
+            answered = await member_setup.answer(
+                served, members[PERSONAL], A2A_ANONYMOUS, "done", tenant=PERSONAL
             )
-            assert answered.status_code == 200, answered.text
+            assert answered["state"] == "completed"
             mine = await a2a_send(sender[WORK], "ping")
-            [mail] = await take(served, members[WORK], 1)
-            nobody = await take(served, members[PERSONAL], 0)
+            [mail] = await member_setup.take(app, members[WORK], tenant=WORK)
+            nobody = await (await app.resolve(Mail)).take(
+                PERSONAL,
+                members[PERSONAL]["member_key"],
+                members[PERSONAL]["member_token"],
+                wait=0,
+            )
 
             async def failed() -> bool:
                 record = await stored(app, mine.id, "default/a2a", tenant=WORK)
@@ -272,9 +254,7 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
             got = await a2a.get_task(GetTaskRequest(id=task.id))
             record = await stored(app, sent["task_id"])
             theirs = await stored(app, task.id, "default/a2a")
-            joined = await served.http.post(
-                "/members/register", json={"namespace": "default", "name": "m"}
-            )
+            joined = await member_setup.join(app, "default", "m")
             listed = await served.http.get("/agents")
             raw = await served.http.get("/agents/assistant/.well-known/agent-card.json")
     assert (sent["state"], sent["message"]) == ("completed", "turn 1")
@@ -284,4 +264,4 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
     assert (record.tenant, theirs.tenant) == ("default", "default")
     assert [i.tenant for i in card.supported_interfaces] == [""]
     assert all("tenant" not in i for i in raw.json()["supportedInterfaces"])
-    assert joined.status_code == 200 and listed.status_code == 200
+    assert joined["address"] == "default/m" and listed.status_code == 200

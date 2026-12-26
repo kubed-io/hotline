@@ -108,3 +108,66 @@ async def test_a_slow_agent_with_its_own_timeout_outlasts_its_neighbour(
         "failed",
         "the agent did not answer within 0.5 s",
     )
+
+
+async def test_a2a_send_to_a_background_agent_completes_by_an_event(
+    engine, slow_checks
+) -> None:
+    """A2A's door end to end (BCK-35): the send answers ``working``, OpenAI's id-only
+    signed event arms a check at once, and ``GetTask`` reads ``completed``. The first
+    scheduled check is a minute out, so only the event can have brought it."""
+    from a2a.types import GetTaskRequest
+    from a2a.types import TaskState as A2AState
+
+    from tests.a2a_sdk import a2a_client, a2a_send
+    from tests.test_job_events import event, signed, signed_config
+
+    app, mock = create_app(signed_config(engine)), OpenAIMock()
+    async with serving(app, mock) as served:
+        async with asyncio.timeout(ENDS):
+            _, client = await a2a_client(served.http, "worker", polling=True)
+            task = await a2a_send(client, "work")
+
+            async def pending() -> bool:
+                return (await stored(app, task.id, "default/a2a")).job == "resp_1"
+
+            await until(pending, timeout=ENDS)
+            mock.finish("resp_1")
+            body = event()
+            reply = await served.http.post(
+                "/backends/openai/events", content=body, headers=signed(body)
+            )
+
+            async def done() -> bool:
+                record = await stored(app, task.id, "default/a2a")
+                return record.state == TaskState.COMPLETED
+
+            await until(done, timeout=ENDS)
+            read = await client.get_task(GetTaskRequest(id=task.id))
+        gets = [r for r in mock.requests if r.method == "GET"]
+    assert A2AState.Name(task.status.state) == "TASK_STATE_WORKING"
+    assert reply.status_code == 200
+    assert A2AState.Name(read.status.state) == "TASK_STATE_COMPLETED"
+    assert len(gets) == 1
+
+
+async def test_a_job_past_its_limit_fails_and_the_agent_is_told(engine) -> None:
+    """The job limit end to end (BCK-34, BCK-16): ``worker``'s own ``job_timeout`` of
+    0.5 s (the real-time contract here) runs out on the real Docket, the task fails
+    with BCK-34's text, and the agent's API hears one cancel."""
+    agents = [{**a, "job_timeout": 0.5} if a["name"] == "worker" else a for a in AGENTS]
+    app, mock = create_app(with_agents(engine, agents)), OpenAIMock()
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            task_id = (await send(client, "worker", "work", 0))["task_id"]
+
+            async def failed() -> bool:
+                return (await stored(app, task_id)).state == TaskState.FAILED
+
+            await until(failed, timeout=ENDS)
+            await until(lambda: mock.cancelled, timeout=ENDS)
+            record = await stored(app, task_id)
+        told = list(mock.cancelled)
+    assert record.status_message == "the agent did not finish within 0.5 s"
+    assert record.pending_inputs == []
+    assert told == ["resp_1"]

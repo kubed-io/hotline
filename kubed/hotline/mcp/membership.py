@@ -81,8 +81,8 @@ def _view(
 
 def _invalid(refused: ValidationError) -> InvalidRequest:
     """``Registration``'s refusal as its fixed texts: each error's field, as the
-    model names it, and message, never the input (as the ``/members`` routes give
-    it)."""
+    model names it, and message, never the input (as ``POST /inbox/refuse``'s errors
+    give it)."""
     fields = set(Registration.model_fields)
     parts = []
     for found in refused.errors(include_input=False, include_url=False):
@@ -106,10 +106,6 @@ async def join(
         ),
     ] = None,
     title: Annotated[str, Field(description="What the session is working on.")] = "",
-    labels: Annotated[
-        dict[str, str] | None,
-        Field(description="Labels shown in the directory; public."),
-    ] = None,
     accepts: Annotated[
         list[str] | None,
         Field(
@@ -130,7 +126,6 @@ async def join(
                 namespace=namespace,
                 alias=name,
                 title=title,
-                labels=labels or {},
                 accepts=None if accepts is None else ",".join(accepts),
             )
         except ValidationError as refused:

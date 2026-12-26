@@ -132,15 +132,6 @@ async def test_an_unsigned_event_is_401_and_quotes_nothing(engine) -> None:
                 assert sent not in reply.text
 
 
-@pytest.fixture
-def slow_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A pending job's first check comes a minute out, not 2 s (BCK-33): only an
-    event can bring its result within a test."""
-    from kubed.hotline.hub import jobs
-
-    monkeypatch.setattr(jobs, "PAUSES", (60.0,))
-
-
 async def background_task(client: Client, app: Any) -> str:
     """A task of ``worker`` sent on path B, once it waits on ``resp_1``."""
     arguments = {"to": "worker", "message": "work", "wait_seconds": 0}

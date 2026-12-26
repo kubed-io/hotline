@@ -976,11 +976,11 @@ async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
     task; its message stays in the box."""
     from kubed.hotline.domain import DEFAULT_TENANT
     from kubed.hotline.hub import Hub
-    from tests.test_mail_e2e import join, take
+    from tests import member_setup
 
     app = create_app({**config(engine), "members": {"answer_timeout": 30}})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        joined = await join(served, "default", "helper")
+        joined = await member_setup.join(app, "default", "helper")
         hub = await app.resolve(Hub)
         async with asyncio.timeout(ENDS):
             task = await call_tool_task(
@@ -996,7 +996,7 @@ async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
             [sent] = await _tasks(app, "helper")
             await task.cancel()
             record = await settles(app, sent.task_id, TaskState.CANCELLED)
-            [message] = await take(served, joined)
+            [message] = await member_setup.take(app, joined)
     assert record.status_message == "cancelled by the caller"
     assert (message["task_id"], message["text"]) == (sent.task_id, "ping")
 

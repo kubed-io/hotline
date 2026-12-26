@@ -233,6 +233,15 @@ def fast_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jobs, "PAUSES", (0.2,))
 
 
+@pytest.fixture
+def slow_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending job's first check comes a minute out, not 2 s (BCK-33): only an
+    event can bring its result within a test."""
+    from kubed.hotline.hub import jobs
+
+    monkeypatch.setattr(jobs, "PAUSES", (60.0,))
+
+
 async def stored(
     app: QuickMCP,
     task_id: str,

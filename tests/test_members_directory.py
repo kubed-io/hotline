@@ -1,5 +1,4 @@
-"""Members in the directory, ``a2a://agents`` and ``GET /agents`` (MBR-1, MBR-18,
-HTTP-2)."""
+"""Members in the directory, ``a2a://agents`` and ``GET /agents`` (MBR-1, HTTP-2)."""
 
 from __future__ import annotations
 
@@ -31,8 +30,6 @@ from tests.conftest import AGENTS, BACKENDS, covering
 
 pytestmark = pytest.mark.unit
 
-LABELS = {"role": "code", "a": "b=c"}
-
 
 @pytest.fixture
 async def directory(app) -> Directory:
@@ -49,7 +46,7 @@ async def join(
 ) -> Joined:
     return await service.register(
         DEFAULT_TENANT,
-        Registration(namespace=namespace, name=name, labels=LABELS, **kw),
+        Registration(namespace=namespace, name=name, **kw),
     )
 
 
@@ -57,20 +54,16 @@ def names(cards) -> list[str]:
     return [f"{c.namespace}/{c.name}" for c in cards]
 
 
-async def test_a_member_is_listed_with_its_labels_and_status(
-    directory, service
-) -> None:
+async def test_a_member_is_listed_with_its_status(directory, service) -> None:
     joined = await join(service)
     cards = await directory.cards(DEFAULT_TENANT, status="all")
     assert names(cards) == ["default/assistant", "default/reviewer", "ops/x"]
     member = cards[-1]
     assert member.kind == "member"
     assert member.status == "online"
-    assert member.labels == LABELS
     assert member.title == "x"
     assert [s.id for s in member.skills] == ["mail"]
     assert member.capabilities.streaming is False
-    assert cards[0].labels == {}
     await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     assert (await directory.cards(DEFAULT_TENANT, status="all"))[-1].status == "offline"
     assert names(await directory.cards(DEFAULT_TENANT)) == ["default/assistant"]
@@ -155,19 +148,6 @@ async def test_namespace_and_kind_filters(directory, service) -> None:
     )
 
 
-async def test_labels_in_the_directory_match_every_pair(directory, service) -> None:
-    await join(service)
-    assert names(await directory.cards(DEFAULT_TENANT, labels={"role": "code"})) == [
-        "ops/x"
-    ]
-    assert names(
-        await directory.cards(DEFAULT_TENANT, labels={"role": "code", "a": "b=c"})
-    ) == ["ops/x"]
-    assert (
-        await directory.cards(DEFAULT_TENANT, labels={"role": "code", "a": "z"}) == []
-    )
-
-
 @pytest.fixture
 async def client(app) -> httpx2.AsyncClient:
     transport = httpx2.ASGITransport(app=app.server.http_app())
@@ -175,46 +155,23 @@ async def client(app) -> httpx2.AsyncClient:
         yield c
 
 
-@pytest.mark.parametrize(
-    ("query", "found"),
-    [
-        ("label=role=code", True),
-        ("label=role=code&label=a=b=c", True),
-        ("label=role=review", False),
-    ],
-)
-async def test_label_filter_pairs(client, service, query, found) -> None:
-    await join(service)
-    body = (await client.get(f"/agents?{query}")).json()
-    assert [a["name"] for a in body["agents"]] == (["x"] if found else [])
-
-
-@pytest.mark.parametrize(
-    "query", ["label=x", "label==v", "label=", "label=a=1&label=a=2"]
-)
-async def test_a_malformed_label_filter_is_a_400_quoting_nothing(
-    client, service, query
-) -> None:
-    await join(service)
-    response = await client.get(f"/agents?{query}")
-    assert response.status_code == 400
-    body = response.json()
-    assert body == {"error": "invalid_request", "detail": "label must be KEY=VALUE."}
-
-
-async def test_a_label_filter_never_quotes_what_was_sent(client) -> None:
-    response = await client.get("/agents?label=sekret-key")
-    assert "sekret" not in response.text
-
-
-async def test_get_agents_shows_labels_and_kind(client, service) -> None:
+async def test_get_agents_shows_kind(client, service) -> None:
     await join(service)
     agents = (await client.get("/agents")).json()["agents"]
     by_name = {a["name"]: a for a in agents}
     assert by_name["x"]["kind"] == "member"
-    assert by_name["x"]["labels"] == LABELS
-    assert by_name["assistant"]["labels"] == {}
-    assert "metadata" not in by_name["x"]
+    fields = {
+        "namespace",
+        "name",
+        "title",
+        "description",
+        "kind",
+        "status",
+        "skills",
+        "capabilities",
+    }
+    assert set(by_name["x"]) == fields
+    assert set(by_name["assistant"]) == fields
 
 
 async def test_card_and_require_find_a_member_without_listing(
@@ -259,7 +216,7 @@ async def test_a_covered_name_nobody_holds_has_a_synthesized_card(state) -> None
     app = state(notifiers=covering("open"))
     directory = await app.resolve(Directory)
     card = await directory.require(DEFAULT_TENANT, "open/ghost")
-    assert (card.kind, card.status, card.labels) == ("member", "offline", {})
+    assert (card.kind, card.status) == ("member", "offline")
     assert (card.namespace, card.name) == ("open", "ghost")
     assert [s.id for s in card.skills] == ["mail"]
     # Nothing lists it: it is not a member.
@@ -298,28 +255,6 @@ async def test_a_glob_selects_members_after_the_configured_agents(
     assert [t.tool for t in mixed] == ["assistant", "cluster-16", "cluster-15"]
 
 
-async def test_a_label_item_selects_members(directory, service) -> None:
-    for name, namespace, team in (
-        ("cluster-15", "cluster", "party"),
-        ("x", "ops", "party"),
-        ("y", "ops", "ops"),
-    ):
-        await service.register(
-            DEFAULT_TENANT,
-            Registration(namespace=namespace, name=name, labels={"team": team}),
-        )
-
-    async def picked(text: str) -> list[str]:
-        scope = Selection.parse(text)
-        return sorted(t.tool for t in await directory.select(DEFAULT_TENANT, scope))
-
-    assert await picked("label:team=party") == ["cluster-15", "x"]
-    assert await picked("label:team") == ["cluster-15", "x", "y"]
-    assert await picked("*/cluster-*;label:team=party") == ["cluster-15"]
-    # A configured agent has no labels.
-    assert "assistant" not in await picked("label:team")
-
-
 async def test_a_member_is_selected_whatever_its_presence(directory, service) -> None:
     joined = await join(service)
     await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
@@ -345,7 +280,7 @@ async def test_an_exact_item_selects_a_covered_name(state) -> None:
         "member",
         "offline",
     )
-    for text in ("open/*", "label:team", "*/*"):
+    for text in ("open/*", "*/*"):
         wide = Selection.parse(text)
         assert "open/future" not in names(
             await directory.cards(DEFAULT_TENANT, status="all", scope=wide)
@@ -368,12 +303,13 @@ async def test_with_no_selection_no_member_is_a_tool(directory, service) -> None
 
 async def test_a_glob_clash_renames_the_member_not_refuses(directory, service) -> None:
     await join(service)
-    for text in ("x=assistant, ops/*", "x=assistant, label:role=code"):
-        chosen = await directory.select(DEFAULT_TENANT, Selection.parse(text))
-        assert tool_pairs(chosen) == [
-            ("x", "default/assistant"),
-            ("ops__x", "ops/x"),
-        ]
+    chosen = await directory.select(
+        DEFAULT_TENANT, Selection.parse("x=assistant, ops/*")
+    )
+    assert tool_pairs(chosen) == [
+        ("x", "default/assistant"),
+        ("ops__x", "ops/x"),
+    ]
 
 
 async def test_two_exact_items_that_clash_are_still_refused(directory, service) -> None:
@@ -453,8 +389,11 @@ async def test_a2a_agents_shows_a_member(app, service) -> None:
             (await client.read_resource("a2a://agents/_index.json"))[0].text
         )
     member = next(r for r in rows if r["uri"].endswith("/x"))
-    assert member["_meta"]["io.kubed.hotline/kind"] == "member"
-    assert member["_meta"]["io.kubed.hotline/labels"] == LABELS
+    assert member["_meta"] == {
+        "io.kubed.hotline/status": "online",
+        "io.kubed.hotline/kind": "member",
+        "io.kubed.hotline/title": "",
+    }
 
 
 # --- Tenants (TNT-4) ---
@@ -513,15 +452,21 @@ async def test_get_agents_takes_a_selection(client, service) -> None:
     await join(service, "cluster-a", "ops")
     await join(service, "cluster-b", "dev")
     await join(service, "other", "ops")
-    await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="ops", name="party", labels={"team": "party"}),
-    )
     assert sorted(await listed(client, "agents=*/cluster-*")) == [
         "dev/cluster-b",
         "ops/cluster-a",
     ]
-    assert await listed(client, "agents=label:team=party") == ["ops/party"]
+
+
+async def test_get_agents_ignores_a_label_parameter(client, service) -> None:
+    await join(service, "a", "ops")
+    await join(service, "b", "dev")
+    assert await listed(client, "label=team=x") == [
+        "default/assistant",
+        "default/reviewer",
+        "dev/b",
+        "ops/a",
+    ]
 
 
 async def test_get_agents_repeats_are_or(client, service) -> None:
@@ -540,42 +485,11 @@ async def test_get_agents_reads_the_header_first(client, service) -> None:
     assert found == ["ops/x"]
 
 
-async def test_get_agents_ands_label_with_the_selection(client, service) -> None:
-    await join(service, "a", "ops")
-    await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="ops", name="b", labels={"team": "party"}),
-    )
-    await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="dev", name="c", labels={"team": "party"}),
-    )
-    assert sorted(await listed(client, "agents=*/*&label=team=party")) == [
-        "dev/c",
-        "ops/b",
-    ]
-    assert await listed(client, "agents=*/*&label=team=party&namespace=dev") == [
-        "dev/c"
-    ]
-    assert await listed(client, "agents=*/*&label=team=party&status=offline") == []
-
-
-async def test_get_agents_decodes_a_label_value(client, service) -> None:
-    await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="ops", name="t", labels={"topic": "a,b"}),
-    )
-    assert await listed(client, "agents=label:topic=a%252Cb") == ["ops/t"]
-    found = await listed(client, headers={"Hotline-Agents": "label:topic=a%2Cb"})
-    assert found == ["ops/t"]
-
-
 @pytest.mark.parametrize(
     ("query", "detail"),
     [
         ("agents=Bad", "Hotline-Agents item 1 'Bad' " + SHAPE),
         ("agents=x=assistant,ops/x", None),
-        ("agents=label:k=%25zz", None),
     ],
 )
 async def test_a_bad_selection_is_a_400_with_mcp_23s_text(
