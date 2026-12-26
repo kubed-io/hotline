@@ -32,12 +32,12 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import expire_key, no_answer
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.conftest import covering
-from tests.fakes import FakeDocket, Scripted, wire
+from tests.fakes import FakeDocket, Scripted, seconds_left, wire
 from tests.mock_backends import OpenAIMock
 from tests.served import config, serving
 
@@ -2126,15 +2126,6 @@ async def test_a_failed_remember_does_not_fail_the_answer(
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and stored.state == TaskState.COMPLETED
     assert any("remember" in r.getMessage() for r in caplog.records)
-
-
-async def seconds_left(app, key: str) -> int:
-    """The remaining seconds of the store key ``key``: -1 for none, -2 missing."""
-    from kubed.mcp.store import Store
-
-    store = await app.resolve(Store)
-    conn = await store._conn()
-    return await conn.ttl(store._full(key))
 
 
 async def test_the_answer_key_expires(app, hub: Hub, service) -> None:

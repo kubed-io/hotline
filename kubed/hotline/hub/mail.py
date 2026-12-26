@@ -29,9 +29,9 @@ from ..domain import (
     TextPart,
     tenant_key,
 )
-from .member_records import BOX_MAX, box_name, next_reader
+from .member_records import BOX_MAX, next_reader
 from .members import Members
-from .records import TaskRecords, is_key_safe
+from .records import TaskRecords, box_name, is_key_safe
 from .turns import resolved
 
 log = logging.getLogger(__name__)

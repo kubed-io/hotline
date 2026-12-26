@@ -714,7 +714,7 @@ async def member_in(mcp: QuickMCP, tenant: str, name: str = "x") -> Any:
 async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> None:
     from kubed.mcp.queue import Inbox
 
-    from kubed.hotline.hub.member_records import box_name
+    from kubed.hotline.hub.records import box_name
 
     work = await member_in(mcp, "work", "w")
     await member_in(mcp, "personal", "p")

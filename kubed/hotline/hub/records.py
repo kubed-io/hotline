@@ -1,5 +1,5 @@
-"""Tasks and contexts in kubed-mcp's ``Store``, and waiting on its ``Bus`` (STA-1 to
-STA-5). The only module that knows a key or a TTL.
+"""Tasks, contexts and inboxes in kubed-mcp's ``Store``, and waiting on its ``Bus``
+(STA-1 to STA-5). The only module that knows a key or a TTL.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import json
 import logging
 import unicodedata
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
@@ -23,6 +23,7 @@ from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
     ContextRecord,
+    InboxRecord,
     InvalidRequest,
     NotificationSeries,
     TaskPage,
@@ -52,6 +53,8 @@ CONTEXT_INDEX_MAX = 100
 # it, has room to fire.
 OPEN_MARGIN = 60
 OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
+INBOX_INDEX_MAX = 1000  # most addresses a tenant's inbox index keeps, newest first
+INBOX_MAIL_MAX = 1000  # most ids an inbox's open mail list keeps, the oldest dropped
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -119,6 +122,37 @@ def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
     return tenant_key(
         tenant, f"queue:{canonical(caller)}:{canonical(agent)}:{context_id}"
     )
+
+
+def inbox_record_key(tenant: str, inbox: str) -> str:
+    """The key of the inbox record of ``inbox``, an address (STA-1)."""
+    return tenant_key(tenant, f"inbox:{inbox}")
+
+
+def inbox_index_key(tenant: str) -> str:
+    """The key of the tenant's inbox index, its addresses newest first (STA-1)."""
+    return tenant_key(tenant, "idx:inboxes")
+
+
+def inbox_mail_key(tenant: str, inbox: str) -> str:
+    """The key of the ids of ``inbox``'s open mail tasks, oldest first (STA-1)."""
+    return tenant_key(tenant, f"mail:{inbox}")
+
+
+def live_key(tenant: str, inbox: str) -> str:
+    """The key that is present while ``inbox`` is live; its value is its expiry
+    (STA-1, MAIL-30)."""
+    return tenant_key(tenant, f"live:{inbox}")
+
+
+def box_name(tenant: str, inbox: str) -> str:
+    """The Inbox box of ``inbox``: the store adds its own ``inbox:`` prefix."""
+    return tenant_key(tenant, inbox)
+
+
+def landed_topic(tenant: str, inbox: str) -> str:
+    """The bus topic a message that lands in ``inbox`` is published on."""
+    return topic(tenant, f"landed:{inbox}")
 
 
 def answer_key(tenant: str, message_id: str) -> str:
@@ -936,3 +970,151 @@ class TaskRecords:
         agent = canonical(agent)
         await self._store.delete(context_key(tenant, caller, agent, context_id))
         await self._store.delete(context_index_key(tenant, caller, agent, context_id))
+
+
+def clock() -> datetime:
+    """Now, as an aware UTC datetime: the one clock liveness is read and written by."""
+    return datetime.now(UTC)
+
+
+def _expiry(value: Any) -> datetime | None:
+    """The expiry a ``live:`` key holds; None for one that doesn't parse."""
+    try:
+        when = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
+
+
+class InboxRecords:
+    """Inbox records, the tenant's inbox index and liveness (STA-1, MAIL-23,
+    MAIL-30). Every write is a ``Store.update``. No method lists keys."""
+
+    def __init__(self, store: Store, settings: MailSettings) -> None:
+        self._store = store
+        self._settings = settings
+
+    def _record(self, tenant: str, address: str) -> dict[str, Any]:
+        return InboxRecord(
+            tenant=tenant, address=address, created_at=utc_now()
+        ).model_dump(mode="json")
+
+    async def touch(self, tenant: str, address: str) -> bool:
+        """Makes ``address``'s inbox record when it is absent, with ``mail.inbox_ttl``,
+        and leaves one that is there as it is. True when it made it; the address
+        then joins the index."""
+        made: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            made.clear()
+            if stored is not None:
+                return Store.KEEP
+            made.append(True)
+            return self._record(tenant, address)
+
+        await self._store.update(
+            inbox_record_key(tenant, address),
+            write,
+            create=True,
+            ttl=self._settings.inbox_ttl,
+        )
+        if made:
+            await self._join(tenant, address)
+        return bool(made)
+
+    async def refresh(self, tenant: str, address: str) -> None:
+        """Writes ``address``'s inbox record again, or makes it, which resets its
+        ``mail.inbox_ttl``, then puts the address first in the index: an index lives
+        as long as its inboxes are kept, and a join that failed is made again."""
+
+        def write(stored: Any) -> Any:
+            return self._record(tenant, address) if stored is None else stored
+
+        await self._store.update(
+            inbox_record_key(tenant, address),
+            write,
+            create=True,
+            ttl=self._settings.inbox_ttl,
+        )
+        await self._join(tenant, address)
+
+    async def _join(self, tenant: str, address: str) -> None:
+        """Puts ``address`` first in the tenant's index, once, cut to
+        ``INBOX_INDEX_MAX``."""
+
+        def write(index: Any) -> Any:
+            kept = [a for a in index or [] if a != address]
+            return [address, *kept][:INBOX_INDEX_MAX]
+
+        await self._store.update(
+            inbox_index_key(tenant), write, create=True, ttl=self._settings.inbox_ttl
+        )
+
+    async def exists(self, tenant: str, addresses: list[str]) -> list[bool]:
+        """Whether each of ``addresses`` has an inbox record."""
+        keyed = [a for a in addresses if is_key_safe(a)]
+        found = await self._store.get_many(inbox_record_key(tenant, a) for a in keyed)
+        there = {a for a, value in zip(keyed, found, strict=True) if value is not None}
+        return [a in there for a in addresses]
+
+    async def listing(self, tenant: str) -> list[str]:
+        """The tenant's inboxes, most recently made or kept first. The addresses whose
+        record is gone are left out and dropped from the stored index, by
+        compare-and-set, each checked again inside it: a join that races the drop
+        makes it read again, so an inbox made again meanwhile stays. A failed drop
+        is logged by type, and the next read drops them."""
+        index = await self._store.get(inbox_index_key(tenant))
+        addresses = [a for a in index or [] if isinstance(a, str)]
+        found = await self.exists(tenant, addresses)
+        gone = {a for a, there in zip(addresses, found, strict=True) if not there}
+        if gone:
+
+            async def write(stored: Any) -> Any:
+                stored = stored or []
+                listed = [a for a in stored if a in gone]
+                there = await self.exists(tenant, listed)
+                dead = {a for a, ok in zip(listed, there, strict=True) if not ok}
+                kept = [a for a in stored if a not in dead]
+                if len(kept) == len(stored):
+                    return Store.KEEP
+                return kept or Store.DELETE
+
+            try:
+                await self._store.update(
+                    inbox_index_key(tenant), write, ttl=self._settings.inbox_ttl
+                )
+            except Exception as exc:  # noqa: BLE001 - the listing is right without it
+                log.warning("the inbox index wasn't pruned (%s)", type(exc).__name__)
+        return [a for a in addresses if a not in gone]
+
+    async def set_live(self, tenant: str, address: str, until: datetime) -> datetime:
+        """Keeps ``address`` live until the later of its stored expiry and ``until``,
+        by compare-and-set, so liveness only ever extends (MAIL-30). The key's TTL
+        runs to the expiry it keeps, which it returns."""
+        kept: list[datetime] = []
+
+        def write(stored: Any) -> Any:
+            kept.clear()
+            old = None if stored is None else _expiry(stored)
+            if old is not None and old >= until:
+                kept.append(old)
+                return Store.KEEP
+            kept.append(until)
+            return until.isoformat()
+
+        ttl = max(1.0, (until - clock()).total_seconds())
+        await self._store.update(live_key(tenant, address), write, create=True, ttl=ttl)
+        return kept[0]
+
+    async def live(self, tenant: str, addresses: list[str]) -> list[bool]:
+        """Whether each of ``addresses`` is live: its ``live:`` key is there and its
+        expiry is still to come."""
+        keyed = [a for a in addresses if is_key_safe(a)]
+        found = await self._store.get_many(live_key(tenant, a) for a in keyed)
+        now = clock()
+        live = {
+            a
+            for a, value in zip(keyed, found, strict=True)
+            if (when := _expiry(value)) is not None and when > now
+        }
+        return [a in live for a in addresses]

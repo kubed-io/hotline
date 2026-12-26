@@ -28,7 +28,7 @@ from kubed.hotline.caller import BAD_AGENT
 from kubed.hotline.config import canonical
 from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
 from kubed.hotline.hub import Hub, Members, TaskRecords
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 from tests.a2a_client import rpc
 from tests.fakes import completed, wire
 from tests.test_agent_tools import over_http

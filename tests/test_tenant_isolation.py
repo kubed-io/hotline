@@ -32,7 +32,7 @@ from kubed.hotline.domain import (
     TaskState,
 )
 from kubed.hotline.hub import Hub, Mail, MemberRecords, Members, TaskRecords, work
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import BACKENDS

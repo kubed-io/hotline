@@ -44,9 +44,9 @@ from kubed.hotline.hub import (
     TaskRecords,
 )
 from kubed.hotline.hub.mail import Mail, expire_key
-from kubed.hotline.hub.member_records import box_name, next_reader
+from kubed.hotline.hub.member_records import next_reader
 from kubed.hotline.hub.notifications import lapse_key
-from kubed.hotline.hub.records import repeat_key
+from kubed.hotline.hub.records import box_name, repeat_key
 from tests import member_setup
 from tests.fakes import FakeDocket
 

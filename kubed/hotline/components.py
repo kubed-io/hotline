@@ -137,6 +137,8 @@ class HubComponent(Component):
         from .hub import (
             Directory,
             Hub,
+            Inboxes,
+            InboxRecords,
             InputTimers,
             Mail,
             MailTimers,
@@ -149,6 +151,8 @@ class HubComponent(Component):
 
         mcp.singleton(Notices)
         mcp.singleton(TaskRecords)
+        mcp.singleton(InboxRecords)
+        mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
         mcp.singleton(

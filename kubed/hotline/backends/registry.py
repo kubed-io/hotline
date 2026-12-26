@@ -168,6 +168,13 @@ class BackendRegistry:
         """Every agent's entry, in config order."""
         return tuple(entry for entry, _ in self._agents.values())
 
+    @property
+    def addresses(self) -> frozenset[str]:
+        """Every agent's address, ``<namespace>/<name>``, whatever its ``tenants``
+        and whether or not it is enabled: names no inbox takes, in any tenant
+        (MAIL-15)."""
+        return frozenset(f"{namespace}/{name}" for namespace, name in self._agents)
+
     def agents_in(self, tenant: str) -> tuple[AgentEntry, ...]:
         """The agents that live in ``tenant`` (TNT-5): those that list it, and those
         that list none, which are in every tenant."""

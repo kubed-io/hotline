@@ -25,7 +25,7 @@ from ..domain import (
     TaskRecord,
     TaskState,
 )
-from .member_records import BOX_MAX, MemberRecords, box_name
+from .member_records import BOX_MAX, MemberRecords
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +107,9 @@ class Notices:
         old name. A sender with no record any more (it expired) gets nothing. Never
         raises, cancellation aside: the task is written already, and a failure is one
         warning naming its type."""
+        # Here, not at the top: ``records`` imports this module.
+        from .records import box_name
+
         key = record.notice
         if key is None:
             return

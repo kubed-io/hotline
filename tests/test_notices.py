@@ -24,7 +24,8 @@ from kubed.hotline.domain import (
     utc_now,
 )
 from kubed.hotline.hub import Hub, Members
-from kubed.hotline.hub.member_records import box_name, member_key_of
+from kubed.hotline.hub.member_records import member_key_of
+from kubed.hotline.hub.records import box_name
 from tests.fakes import until
 
 pytestmark = pytest.mark.unit

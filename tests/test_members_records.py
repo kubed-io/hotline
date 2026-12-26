@@ -22,6 +22,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import MemberRecords
 from kubed.hotline.hub import member_records as module
 from kubed.hotline.hub.member_records import member_key_of
+from kubed.hotline.hub.records import box_name
 
 pytestmark = pytest.mark.unit
 
@@ -421,7 +422,7 @@ def test_member_name_presence_and_id_keys_carry_the_tenant() -> None:
 def test_the_roster_index_is_the_tenants_own() -> None:
     assert module.member_index_key("work") == "t:work:idx:members"
     assert module.member_index_key("default") == "t:default:idx:members"
-    assert module.box_name("work", "mbr_1") == "t:work:mbr_1"
+    assert box_name("work", "mbr_1") == "t:work:mbr_1"
     assert not hasattr(module, "INDEX")
 
 

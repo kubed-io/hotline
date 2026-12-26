@@ -54,7 +54,7 @@ from .members import (
     token_matches,
 )
 from .notifications import Notification, NotificationSeries, Sender
-from .records import ContextRecord, TaskPage, TaskRecord
+from .records import ContextRecord, InboxRecord, TaskPage, TaskRecord
 from .selection import (
     EVERY,
     AgentTool,
@@ -104,6 +104,7 @@ __all__ = [
     "Given",
     "Heartbeat",
     "HotlineError",
+    "InboxRecord",
     "InvalidRequest",
     "InvalidSelection",
     "Joined",

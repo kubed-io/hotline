@@ -56,11 +56,6 @@ def member_index_key(tenant: str) -> str:
 BOX_MAX = 10_000
 
 
-def box_name(tenant: str, member_key: str) -> str:
-    """The Inbox box of a member: the store adds its own ``inbox:`` prefix."""
-    return tenant_key(tenant, member_key)
-
-
 def next_reader(key: str) -> str:
     """The reader ``a2a://inbox/_next`` takes as (MCP-32): apart from ``key``, so a
     ``_next`` read acks only what it gave."""

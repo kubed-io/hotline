@@ -21,6 +21,15 @@ from kubed.hotline.hub import Hub
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 
 
+async def seconds_left(app: Any, key: str) -> int:
+    """The remaining seconds of the store key ``key``: -1 for none, -2 missing."""
+    from kubed.mcp.store import Store
+
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    return await conn.ttl(store._full(key))
+
+
 async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
     accepted = await hub.accept(

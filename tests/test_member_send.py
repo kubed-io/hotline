@@ -28,8 +28,8 @@ from kubed.hotline.domain import (
     TaskState,
 )
 from kubed.hotline.hub import Hub, Members
-from kubed.hotline.hub.member_records import box_name
 from kubed.hotline.hub.members import LEFT
+from kubed.hotline.hub.records import box_name
 from tests.test_caller import _request
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
 

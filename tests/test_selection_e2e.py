@@ -18,7 +18,7 @@ from kubed.mcp.queue import Inbox
 from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
 from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Members
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 from tests.fakes import agent_tools
 from tests.test_agent_tools import over_http
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER

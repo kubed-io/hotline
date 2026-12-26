@@ -1,4 +1,4 @@
-"""What the hub keeps: a task and a conversation's cursor (DOM-8, DOM-9)."""
+"""What the hub keeps: a task, a conversation's cursor and an inbox (DOM-8, DOM-9)."""
 
 from __future__ import annotations
 
@@ -64,6 +64,16 @@ class ContextRecord(BaseModel):
     latest_task_id: str
     backend_cursor: str | None = None
     updated_at: str
+
+
+class InboxRecord(BaseModel):
+    """An inbox (MAIL-23): a name that has been used, under its tenant (STA-1)."""
+
+    model_config = STRICT
+
+    tenant: str = Field(description="The tenant it lives in (TNT-4).")
+    address: str = Field(description="The inbox's address, `<namespace>/<name>`.")
+    created_at: str
 
 
 class TaskPage(BaseModel):

@@ -27,8 +27,8 @@ from ..domain import (
     tenant_key,
 )
 from ..notifiers.registry import NotifierRegistry
-from .member_records import MemberRecords, box_name, next_reader
-from .records import TaskRecords, repeat_key
+from .member_records import MemberRecords, next_reader
+from .records import TaskRecords, box_name, repeat_key
 from .turns import resolved
 
 log = logging.getLogger(__name__)

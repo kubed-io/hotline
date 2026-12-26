@@ -20,7 +20,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.hub import Mail, TaskRecords
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 from tests.test_library import ext_request, miss, read_text
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, joined_member, over_http
 

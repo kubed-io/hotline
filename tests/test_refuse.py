@@ -19,7 +19,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.domain.commands import RefuseRequest
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub.mail import expire_key
-from kubed.hotline.hub.member_records import box_name
+from kubed.hotline.hub.records import box_name
 
 pytestmark = pytest.mark.unit
 
