@@ -27,7 +27,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Directory, Hub, MemberRecords, Members, TaskRecords
 from kubed.hotline.main import create_app
-from tests.conftest import AGENTS, BACKENDS
+from tests.conftest import AGENTS, BACKENDS, covering
 
 pytestmark = pytest.mark.unit
 
@@ -230,12 +230,10 @@ async def test_card_and_require_find_a_member_without_listing(
         (call, (key[0] if isinstance(key, list) else key).split(":")[2])
         for call, key in asked
     ]
-    # The wake is read with the presence, in one call each, so the card shows it.
     assert prefixes == [
         ("get", "name"),
         ("get", "member"),
         ("get_many", "presence"),
-        ("get_many", "wake"),
     ]
 
 
@@ -257,8 +255,8 @@ async def test_require_a_disabled_configured_agent_is_still_offline(
         await directory.require(DEFAULT_TENANT, "reviewer")
 
 
-async def test_an_open_name_nobody_holds_has_a_synthesized_card(state) -> None:
-    app = state(members={"namespaces": [{"name": "open", "mailbox": "open"}]})
+async def test_a_covered_name_nobody_holds_has_a_synthesized_card(state) -> None:
+    app = state(notifiers=covering("open"))
     directory = await app.resolve(Directory)
     card = await directory.require(DEFAULT_TENANT, "open/ghost")
     assert (card.kind, card.status, card.labels) == ("member", "offline", {})
@@ -337,8 +335,8 @@ async def test_a_member_is_selected_whatever_its_presence(directory, service) ->
     )
 
 
-async def test_an_exact_item_selects_an_open_name(state) -> None:
-    app = state(members={"namespaces": [{"name": "open", "mailbox": "open"}]})
+async def test_an_exact_item_selects_a_covered_name(state) -> None:
+    app = state(notifiers=covering("open"))
     directory = await app.resolve(Directory)
     scope = Selection.parse("open/future")
     (chosen,) = await directory.select(DEFAULT_TENANT, scope)

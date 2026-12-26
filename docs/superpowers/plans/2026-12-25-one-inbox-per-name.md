@@ -108,7 +108,6 @@ None open.
 
 Settled in each sub-issue's spec, with the epic's agent:
 
-- #149: the exact pauses between repeats, and where the repeat timer lives.
 - #146: what a queued task shows while it waits, what the queue does when the task ahead asks or
   fails, how "send at once" works with `previous_response_id`, and whether `metadata` is a setting.
 - #147: how an event finds its task, a poll and an event that both bring the result, progress for
@@ -124,3 +123,4 @@ Settled in each sub-issue's spec, with the epic's agent:
   `redis`, take and ack and labels dropped, listening required, #101, #146 and #147 added, and the
   open questions settled by the plan's recommendations.
 - 2026-12-26: #148's questions settled: the pair's open tasks are a list, `open:<A>:<B>` (STA-1); the answer texts name `task_id` in #148; a send to a `to` that can take no new message, with several tasks open from it, is refused naming them (MAIL-33).
+- 2026-12-26: #149's questions settled: repeats pause 30, 60, 120 and 240 s, then 300 s each (MAIL-36); each repeat is a one-shot Docket timer keyed by its series' id and number, and the series is a record in `hub/records.py` (STA-1); refusing removes the message from its box first (MAIL-35); `rejected` joins DOM-4.

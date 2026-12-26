@@ -213,9 +213,8 @@ def test_only_completed_shows_the_agent_s_message(state: TaskState) -> None:
         assert status["parts"] == [{"text": "note"}]
 
 
-@pytest.mark.parametrize("name", ["TASK_STATE_REJECTED", "TASK_STATE_AUTH_REQUIRED"])
-def test_states_hotline_never_writes_map_to_none(name: wire.TaskStateName) -> None:
-    assert mapping.state_of(name) is None
+def test_a_state_hotline_never_writes_maps_to_none() -> None:
+    assert mapping.state_of("TASK_STATE_AUTH_REQUIRED") is None
 
 
 def directory_card(**fields: Any) -> AgentCard:

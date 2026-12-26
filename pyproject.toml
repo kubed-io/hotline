@@ -103,6 +103,11 @@ kubed-hotline = "kubed.hotline.main:cli"
 [project.entry-points."backends.hotline.kubed.io"]
 openai_responses = "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend"
 
+# The notifiers: one class per kind, each a kubed.hotline.notifiers Notifier (MAIL-38).
+# Another distribution adds a kind by naming its own class in this group (PKG-12).
+[project.entry-points."notifiers.hotline.kubed.io"]
+webhook = "kubed.hotline.notifiers.webhook:WebhookNotifier"
+
 [tool.setuptools_scm]
 
 [tool.setuptools]
@@ -118,6 +123,7 @@ packages = [
   "kubed.hotline.hooks",
   "kubed.hotline.hub",
   "kubed.hotline.mcp",
+  "kubed.hotline.notifiers",
   # The hotline skill's directory is data with no __init__.py; it is listed so
   # setuptools ships it without a warning.
   "kubed.hotline.plugin.skills.hotline",

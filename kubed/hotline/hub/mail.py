@@ -33,7 +33,6 @@ from .member_records import BOX_MAX, box_name, next_reader
 from .members import Members
 from .records import TaskRecords, is_key_safe
 from .turns import resolved
-from .wakes import Wakes
 
 log = logging.getLogger(__name__)
 
@@ -139,7 +138,6 @@ class Mail:
         settings: MembersSettings,
         hub: HubSettings,
         timers: MailTimers,
-        wakes: Wakes,
     ) -> None:
         self._inbox = inbox
         self._records = records
@@ -147,7 +145,6 @@ class Mail:
         self._settings = settings
         self._hub = hub
         self._timers = timers
-        self._wakes = wakes
 
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The box that takes mail for the address in ``tenant``, or None (MAIL-4)."""
@@ -160,7 +157,7 @@ class Mail:
 
     async def waiting(self, tenant: str, namespace: str, name: str) -> int:
         """The mail in the box at the address now: ``Inbox.size``, taken or not and
-        not yet acknowledged (A2A-19). Reads only: an open name nobody holds gets no
+        not yet acknowledged (A2A-19). Reads only: a covered name nobody holds gets no
         key here, and counts 0."""
         key = await self._members.key_of(tenant, namespace, name)
         return 0 if key is None else await self._inbox.size(box_name(tenant, key))
@@ -335,14 +332,26 @@ class Mail:
         await self._active(tenant, key, token)
         return await self._ack(tenant, key, ids)
 
+    async def withdraw(self, record: TaskRecord) -> int:
+        """Removes the mail task ``record``'s message from its box, taken or not
+        (MAIL-35); how many went. Nothing else in the box is touched."""
+        assert record.box is not None  # a caller withdraws mail tasks only
+        found = await self._inbox.peek(box_name(record.tenant, record.box), BOX_MAX)
+        ids = [
+            message_id
+            for message_id, body in found
+            if isinstance(body, dict) and body.get("task_id") == record.task_id
+        ]
+        if not ids:
+            return 0
+        return await self._ack(record.tenant, record.box, ids)
+
     async def _ack(self, tenant: str, key: str, ids: list[str]) -> int:
-        """``ack`` for a key already proved: removes ``ids`` and clears an emptied
-        box's wake."""
+        """``ack`` for a key already proved: removes ``ids``."""
         try:
             removed = await self._inbox.ack(box_name(tenant, key), ids)
         except (ValueError, TypeError):
             raise InvalidRequest(BAD_IDS) from None
-        await self._wakes.emptied(tenant, key)
         return removed
 
     # -- the inbox as resources (MCP-19, MCP-32, MCP-34) ------------------------

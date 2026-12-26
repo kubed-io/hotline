@@ -16,6 +16,7 @@ from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
+from tests.conftest import covering
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving, stored
@@ -26,8 +27,19 @@ KEY = "Hotline-Member-Key"
 TOKEN = "Hotline-Member-Token"
 
 
-def build(engine: dict[str, Any], members: dict[str, Any] | None = None, **hub: Any):
-    return create_app({**config(engine, **hub), "members": members or {}})
+def build(
+    engine: dict[str, Any],
+    members: dict[str, Any] | None = None,
+    notifiers: list[dict[str, Any]] | None = None,
+    **hub: Any,
+):
+    return create_app(
+        {
+            **config(engine, **hub),
+            "members": members or {},
+            "notifiers": notifiers or [],
+        }
+    )
 
 
 async def join(served: Served, namespace: str, name: str) -> dict[str, str]:
@@ -77,8 +89,8 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
     assert message["text"] == "hi"
 
 
-async def test_mail_to_an_open_name_is_taken_after_the_join(engine) -> None:
-    app = build(engine, {"namespaces": [{"name": "open", "mailbox": "open"}]})
+async def test_mail_to_a_covered_name_is_taken_after_the_join(engine) -> None:
+    app = build(engine, notifiers=covering("open"))
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         async with asyncio.timeout(ENDS):
             sent = await c.call_tool(

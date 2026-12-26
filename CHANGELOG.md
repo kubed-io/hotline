@@ -20,16 +20,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
+- `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 
-### Fixed
-
-- An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
 ### Changed
 
 - Requires `kubed-mcp` 0.16.
 - A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
+- A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`, and a member's notice with `state: rejected`.
+
+### Removed
+
+- Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
+- `members.namespaces`; a config that still has it fails to load. A name a `notifiers` entry covers now takes mail before anyone has used it.
+
+### Fixed
+
+- An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+- A member's send that answers a task another answer just ended is a 409, not a 500.
 
 ## [0.7.3] - 2026-12-19
 

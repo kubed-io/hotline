@@ -1,6 +1,6 @@
 """Two Hotline replicas on one Redis (STA use case 1, STA-13, STA-14): two real apps
 in this process and loop, on one Redis and one ``store.prefix``, so they share the
-store, the bus and Docket's queue. Each reads, wakes and cancels the other's tasks,
+store, the bus and Docket's queue. Each reads, hears and cancels the other's tasks,
 delivers each turn once, and carries approvals and conversations across.
 
 Nothing inside Hotline is faked: the only override is the backend's HTTP client,
@@ -46,8 +46,8 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import types
 
-from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
-from kubed.hotline.hub import Hub, MemberRecords
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
+from kubed.hotline.hub import Hub
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, status_of
@@ -63,9 +63,9 @@ CALLER = "default/alice"
 ALICE = {"Hotline-Agent": "alice"}
 COMPLETED = A2AState.TASK_STATE_COMPLETED
 STOPPED = "the server stopped; send again"
-# B's wait in the wake test: past ``ENDS / 2``, so a wake the bus never sends fails
-# the timing assertion, and short of ``ENDS``, so it does before the body's bound.
-WAKE_WAIT = ENDS * 3 / 4
+# B's wait in the hearing test: past ``ENDS / 2``, so a change the bus never sends
+# fails the timing assertion, and short of ``ENDS``, so it does before the body's bound.
+HEARD_WAIT = ENDS * 3 / 4
 
 
 @pytest.fixture
@@ -272,7 +272,7 @@ async def test_a_task_started_on_a_is_read_on_b(shared) -> None:
     assert sorted(p.json["input"] for p in seen) == ["hello", "hi"]
 
 
-async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
+async def test_b_hears_when_a_finishes(shared, listeners) -> None:
     mock = OpenAIMock()
     events: list[StreamResponse] = []
     async with (
@@ -297,7 +297,7 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
 
             async with background() as start:
                 # A fraction of a second is written in ms (RES-17).
-                wait = f"{int(WAKE_WAIT * 1000)}ms"
+                wait = f"{int(HEARD_WAIT * 1000)}ms"
                 waiting = start(
                     on_b.read_resource(f"a2a://tasks/{task_id}?wait={wait}")
                 )
@@ -314,7 +314,7 @@ async def test_b_wakes_when_a_finishes(shared, listeners) -> None:
                 got = await waiting
                 took = loop.time() - opened
                 # The plan's one timing assertion. Without the bus, B's read
-                # would return only once its own wait ran out, at ``WAKE_WAIT``:
+                # would return only once its own wait ran out, at ``HEARD_WAIT``:
                 # asserted here, before the subscription that would never end.
                 assert took < ENDS / 2, took
                 await subscribed
@@ -661,79 +661,3 @@ async def test_one_subscriber_per_running_path_a_turn(
     assert len(ids) == turns
     assert during_subscribers == [1] * turns
     assert [r["state"] for r in results] == ["completed"] * turns
-
-
-async def test_two_replicas_send_one_wake(shared) -> None:
-    """Mail to one absent member, sent on both replicas at once, sends one ``wake``
-    (MAIL-7): the compare-and-set that writes ``pending`` is the one that publishes, and
-    the other send counts its message. Heard through redis-py on the literal channel."""
-    import json
-
-    import redis.asyncio
-
-    mock = OpenAIMock()
-    channel = f"{shared['store']['prefix']}:bus:t:{DEFAULT_TENANT}:wake"
-    client = redis.asyncio.Redis(**shared["redis"])
-    pubsub = client.pubsub()
-    events: list[dict[str, Any]] = []
-    sentinel = {"sentinel": True}
-    try:
-        await pubsub.subscribe(channel)
-        async with asyncio.timeout(ENDS):
-            while True:
-                reply = await pubsub.get_message(
-                    ignore_subscribe_messages=False, timeout=0.1
-                )
-                if reply is not None and reply["type"] == "subscribe":
-                    break
-        async with background() as start, replicas(shared, mock) as (a, b):
-            async with asyncio.timeout(ENDS):
-                joined = (
-                    await a.http.post(
-                        "/members/register",
-                        json={"namespace": "default", "name": "sleeper"},
-                    )
-                ).json()
-                await a.http.delete(
-                    f"/members/{joined['member_key']}",
-                    headers={"Hotline-Member-Token": joined["member_token"]},
-                )
-
-                async def read() -> None:
-                    while True:
-                        reply = await pubsub.get_message(
-                            ignore_subscribe_messages=True, timeout=0.1
-                        )
-                        if reply is not None and reply["type"] == "message":
-                            events.append(json.loads(reply["data"]))
-
-                start(read())
-                await asyncio.gather(
-                    *(
-                        r.hub.send(
-                            DEFAULT_TENANT,
-                            "alice",
-                            SendRequest(to="sleeper", message=text),
-                            wait=0,
-                        )
-                        for r, text in ((a, "from a"), (b, "from b"))
-                    )
-                )
-                await until(lambda: events, timeout=ENDS)
-                # Both sends have returned, so every wake they published precedes this.
-                await client.publish(channel, json.dumps(sentinel))
-                await until(lambda: sentinel in events, timeout=ENDS)
-            records = await a.app.resolve(MemberRecords)
-            wake = await records.wake(DEFAULT_TENANT, joined["member_key"])
-    finally:
-        await pubsub.aclose()
-        await client.aclose()
-    heard = [e for e in events if e != sentinel]
-    [event] = heard
-    assert (event["member_key"], event["agent"]) == (
-        joined["member_key"],
-        "default/sleeper",
-    )
-    assert event["attempt"] == 1
-    assert wake is not None
-    assert (wake.state, wake.waiting) == ("pending", 2)

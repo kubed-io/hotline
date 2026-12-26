@@ -7,7 +7,7 @@ it is written on a wire is each surface's.
 from __future__ import annotations
 
 from .cards import AgentCapabilities, AgentCard, AgentSkill, AgentStatus
-from .commands import SendRequest, TaskQuery
+from .commands import RefuseRequest, SendRequest, TaskQuery
 from .content import (
     Artifact,
     DataPart,
@@ -30,13 +30,11 @@ from .errors import (
     NameTaken,
     NoScheduler,
     NotAccepted,
-    NoWake,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
     TaskTerminal,
     UnknownAgent,
-    WakeConflict,
     WatchStopped,
     Words,
 )
@@ -61,6 +59,7 @@ from .members import (
     slug_of,
     token_matches,
 )
+from .notifications import Notification, NotificationSeries, Sender
 from .records import ContextRecord, TaskPage, TaskRecord
 from .selection import (
     EVERY,
@@ -70,6 +69,7 @@ from .selection import (
     Selection,
     SelectionItem,
     accepts_of,
+    addresses_of,
 )
 from .states import (
     A2A_STATE,
@@ -85,13 +85,6 @@ from .tenant import (
     tenant_key,
     tenant_slug,
     topic,
-)
-from .wakes import (
-    WakeClaim,
-    WakeEvent,
-    WakeRecord,
-    WakeState,
-    WakeView,
 )
 
 __all__ = [
@@ -134,14 +127,17 @@ __all__ = [
     "NameCondition",
     "NameTaken",
     "NoScheduler",
-    "NoWake",
     "NotAccepted",
+    "Notification",
+    "NotificationSeries",
     "Part",
     "PendingInput",
+    "RefuseRequest",
     "Registration",
     "Selection",
     "SelectionItem",
     "SendRequest",
+    "Sender",
     "Sent",
     "TakeRequest",
     "Taken",
@@ -155,15 +151,10 @@ __all__ = [
     "TaskTerminal",
     "TextPart",
     "UnknownAgent",
-    "WakeClaim",
-    "WakeConflict",
-    "WakeEvent",
-    "WakeRecord",
-    "WakeState",
-    "WakeView",
     "WatchStopped",
     "Words",
     "accepts_of",
+    "addresses_of",
     "agent_message",
     "hash_token",
     "new_id",
