@@ -34,3 +34,19 @@ class Notification(BaseModel):
     from_: Sender = Field(alias="from")
     notification_id: str
     repeat: int = Field(ge=0, description="Counts from 0.")
+
+
+class NotificationSeries(BaseModel):
+    """A box's notification series (STA-1's ``notify:`` row, MAIL-36): the mail
+    tasks it holds that are still ``submitted``, and the repeat that goes out next."""
+
+    model_config = STRICT
+
+    tenant: str
+    member_key: str = Field(description="The member whose box it is (MAIL-6).")
+    address: str = Field(description="The box's address as the series began.")
+    notification_id: str
+    repeat: int = Field(ge=0, description="The number the next repeat goes out as.")
+    waiting: list[str] = Field(
+        description="The ids of the box's mail tasks still submitted, oldest first."
+    )

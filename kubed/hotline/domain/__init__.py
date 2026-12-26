@@ -60,7 +60,7 @@ from .members import (
     slug_of,
     token_matches,
 )
-from .notifications import Notification, Sender
+from .notifications import Notification, NotificationSeries, Sender
 from .records import ContextRecord, TaskPage, TaskRecord
 from .selection import (
     EVERY,
@@ -131,6 +131,7 @@ __all__ = [
     "NoScheduler",
     "NotAccepted",
     "Notification",
+    "NotificationSeries",
     "Part",
     "PendingInput",
     "RefuseRequest",

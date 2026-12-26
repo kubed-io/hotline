@@ -24,11 +24,13 @@ from ..domain import (
     TERMINAL_STATES,
     ContextRecord,
     InvalidRequest,
+    NotificationSeries,
     TaskPage,
     TaskQuery,
     TaskRecord,
     TaskState,
     WatchStopped,
+    new_id,
     tenant_key,
     topic,
     utc_now,
@@ -44,10 +46,11 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds the open list outlives ``members.answer_timeout``, so a crash can't leave
-# it for good while the timer, which ends the task and drops it, has room to fire.
+# Seconds the open list and a notification series outlive ``members.answer_timeout``,
+# so a crash can't leave them for good while the timer, which ends the task and drops
+# it, has room to fire.
 OPEN_MARGIN = 60
-OPEN_MAX = 100  # most ids on one open list; the oldest are dropped (STA-1)
+OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -97,6 +100,16 @@ def open_key(tenant: str, caller: str, agent: str) -> str:
     """The key of the list of open mail tasks ``caller`` sent ``agent``, both
     addresses (STA-1)."""
     return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
+
+
+def series_key(tenant: str, member_key: str) -> str:
+    """The key of the notification series of ``member_key``'s box (STA-1)."""
+    return tenant_key(tenant, f"notify:{member_key}")
+
+
+def repeat_key(tenant: str, member_key: str, notification_id: str, n: int) -> str:
+    """The Docket key of the series ``notification_id``'s repeat ``n`` (STA-1)."""
+    return tenant_key(tenant, f"notify:{member_key}:{notification_id}:{n}")
 
 
 def answer_key(tenant: str, message_id: str) -> str:
@@ -163,6 +176,17 @@ def _ours(tenant: str, value: Any) -> TaskRecord | None:
         log.warning("a task record's tenant differs from its key's; read as missing")
         return None
     return record
+
+
+def _series_of(tenant: str, value: Any) -> NotificationSeries | None:
+    """The series ``value`` holds when it is ``tenant``'s, else None, as ``_ours``."""
+    if value is None:
+        return None
+    series = NotificationSeries.model_validate(value)
+    if series.tenant != tenant:
+        log.warning("a series' tenant differs from its key's; read as missing")
+        return None
+    return series
 
 
 class TaskRecords:
@@ -285,6 +309,114 @@ class TaskRecords:
             and r.state in (TaskState.SUBMITTED, TaskState.WORKING)
         ]
 
+    def _series_ttl(self) -> int:
+        return self._members.answer_timeout + OPEN_MARGIN
+
+    async def join_series(self, record: TaskRecord) -> tuple[NotificationSeries, bool]:
+        """Lists the mail task ``record``, whose message just landed, on its box's
+        notification series, once, without the ids whose task is no longer
+        ``submitted`` or gone (MAIL-36). With none of those left it starts a new
+        series: a fresh ``notification_id`` at repeat 0. The bool says whether this
+        join started it; of joins that race, the compare-and-set lets one."""
+        tenant, key = record.tenant, record.box
+        if key is None:
+            raise ValueError("only a mail task joins a notification series")
+        stored = _series_of(tenant, await self._store.get(series_key(tenant, key)))
+        listed = [] if stored is None else stored.waiting
+        found = await self._store.get_many(task_key(tenant, i) for i in listed)
+        drop: set[str] = set()
+        for i, value in zip(listed, found, strict=True):
+            old = None if value is None else _ours(tenant, value)
+            if old is None or old.state != TaskState.SUBMITTED:
+                drop.add(i)
+        drop.discard(record.task_id)
+        out: list[tuple[NotificationSeries, bool]] = []
+
+        def write(value: Any) -> Any:
+            out.clear()
+            old = _series_of(tenant, value)
+            kept = [] if old is None else [i for i in old.waiting if i not in drop]
+            if old is not None and record.task_id in kept:
+                out.append((old, False))
+                return Store.KEEP
+            if old is None or not kept:
+                series = NotificationSeries(
+                    tenant=tenant,
+                    member_key=key,
+                    address=canonical(record.agent),
+                    notification_id=new_id("ntf"),
+                    repeat=0,
+                    waiting=[record.task_id],
+                )
+                out.append((series, True))
+            else:
+                # Capped after the join is decided, so a drop never starts a series.
+                waiting = [*kept, record.task_id][-OPEN_MAX:]
+                series = old.model_copy(update={"waiting": waiting})
+                out.append((series, False))
+            return series.model_dump(mode="json")
+
+        await self._store.update(
+            series_key(tenant, key), write, create=True, ttl=self._series_ttl()
+        )
+        return out[0]
+
+    async def _leave_series(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its box's series; an emptied series is deleted."""
+        if record.box is None:
+            return
+
+        def write(value: Any) -> Any:
+            old = _series_of(record.tenant, value)
+            if old is None or record.task_id not in old.waiting:
+                return Store.KEEP
+            kept = [i for i in old.waiting if i != record.task_id]
+            if not kept:
+                return Store.DELETE
+            return old.model_copy(update={"waiting": kept}).model_dump(mode="json")
+
+        await self._store.update(
+            series_key(record.tenant, record.box), write, ttl=self._series_ttl()
+        )
+
+    async def series(self, tenant: str, key: str) -> NotificationSeries | None:
+        """The notification series of the member ``key``'s box, if any."""
+        return _series_of(tenant, await self._store.get(series_key(tenant, key)))
+
+    async def waiting(self, series: NotificationSeries) -> list[TaskRecord]:
+        """The tasks ``series`` lists that are still ``submitted``, oldest first."""
+        tenant = series.tenant
+        found = await self._store.get_many(task_key(tenant, i) for i in series.waiting)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box == series.member_key
+            and r.state == TaskState.SUBMITTED
+        ]
+
+    async def advance(
+        self, tenant: str, key: str, notification_id: str, n: int
+    ) -> NotificationSeries | None:
+        """Moves the series ``notification_id`` of the member ``key``'s box to repeat
+        ``n + 1``, by compare-and-set, while its ``repeat`` is at most ``n``. The
+        series written, else None: there is none, it is another series, or repeat
+        ``n`` went out already."""
+        out: list[NotificationSeries] = []
+
+        def write(value: Any) -> Any:
+            out.clear()
+            old = _series_of(tenant, value)
+            if old is None or old.notification_id != notification_id or old.repeat > n:
+                return Store.KEEP
+            series = old.model_copy(update={"repeat": n + 1})
+            out.append(series)
+            return series.model_dump(mode="json")
+
+        await self._store.update(series_key(tenant, key), write, ttl=self._series_ttl())
+        return out[0] if out else None
+
     async def _prepend(
         self, tenant: str, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
     ) -> None:
@@ -321,13 +453,16 @@ class TaskRecords:
 
         A write that settles a member's task in a state its sender has not been told,
         once its call has returned, marks it told and mails it (MAIL-22): the one
-        write that wins posts it."""
+        write that wins posts it. A write that moves a mail task out of ``submitted``
+        takes it off its box's notification series."""
         seen: list[TaskRecord] = []
         mailed: list[bool] = []
+        left: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
             mailed.clear()
+            left.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
@@ -335,6 +470,12 @@ class TaskRecords:
             if new is None:
                 seen.append(old)
                 return Store.KEEP
+            if (
+                new.box is not None
+                and old.state == TaskState.SUBMITTED
+                and new.state != TaskState.SUBMITTED
+            ):
+                left.append(True)
             update: dict[str, Any] = {
                 "version": old.version + 1,
                 "updated_at": utc_now(),
@@ -363,6 +504,16 @@ class TaskRecords:
             except Exception as exc:  # noqa: BLE001 - readers skip an ended id
                 log.warning(
                     "task %s: it wasn't taken off its open list (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
+        # It stopped waiting: taken, answered, refused, cancelled or expired.
+        if left:
+            try:
+                await self._leave_series(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an id not submitted
+                log.warning(
+                    "task %s: it wasn't taken off its notification series (%s)",
                     new.task_id,
                     type(exc).__name__,
                 )
