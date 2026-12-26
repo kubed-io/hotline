@@ -289,7 +289,8 @@ class OpenAIMock(_Mock):
     A background create answers ``queued``, and ``GET /v1/responses/{id}`` answers
     ``in_progress`` until ``finish(id)``; a "deploy" asks its approval at once,
     background or not, so the answer's turn is the job. ``script`` makes the next GET answer a
-    status of its own, and ``delay`` holds every create and GET that long."""
+    status of its own, and ``delay`` holds every create and GET that long.
+    ``POST /notify`` stands for a notifier's webhook: it is seen and answers 204."""
 
     def __init__(self, require_auth: bool = True) -> None:
         super().__init__()
@@ -318,6 +319,7 @@ class OpenAIMock(_Mock):
                 Route("/v1/responses", self._responses, methods=["POST"]),
                 Route("/v1/responses/{id}", self._check, methods=["GET"]),
                 Route("/v1/responses/{id}/cancel", self._cancel, methods=["POST"]),
+                Route("/notify", self._notified, methods=["POST"]),
             ]
         )
 
@@ -516,6 +518,11 @@ class OpenAIMock(_Mock):
             return _error(404, "response_not_found")
         output = [_message("done")] if status == "completed" else []
         return JSONResponse(_response(response_id, output, status))
+
+    async def _notified(self, request: Request) -> Response:
+        """A notifier's webhook (MAIL-38), pointed at the mock: seen, and answered."""
+        await self._seen(request)
+        return Response(status_code=204)
 
     async def _cancel(self, request: Request) -> Response:
         await self._seen(request)

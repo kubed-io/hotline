@@ -1,8 +1,8 @@
-"""Resources first, end to end, behind a gateway prefix (MCP-19, MCP-20, MCP-32 to
-MCP-34): the real composition, its lifespan and Docket worker. A caller and a member
-use nothing but ``send_message`` and the ``a2a://`` resources, and each follows only
-the addresses it was handed, behind ``hl+``, on both paths. Nothing inside Hotline is
-faked, and the member joins through the hub. Takes ``engine``."""
+"""Resources first, end to end, behind a gateway prefix (MCP-19, MCP-20, MCP-39): the
+real composition, its lifespan and Docket worker. Two names use nothing but
+``send_message`` and the ``a2a://`` resources, and each follows only the addresses it
+was handed, behind ``hl+``, on both paths. Nothing inside Hotline is faked. Takes
+``engine``."""
 
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.protocol import MCPError
 
 from kubed.hotline.main import create_app
-from kubed.hotline.mcp.hints import INBOX_HINT, NEXT
-from tests import member_setup
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
 from tests.test_hints import links_of
@@ -28,16 +26,16 @@ pytestmark = pytest.mark.unit
 PREFIX = "hl+"
 GATEWAY = {"X-MCP-Resource-Prefix": PREFIX}
 OFF = {"Hotline-Tasks": "off"}
-AGENT, KEY, TOKEN = "Hotline-Agent", "Hotline-Member-Key", "Hotline-Member-Token"
+AGENT = "Hotline-Agent"
 DIRECTORY = f"{PREFIX}a2a://agents/_index.md"
 DIRECTORY_ROWS = f"{PREFIX}a2a://agents/_index.json"
 INBOX = f"{PREFIX}a2a://inbox/_index.md"
 INBOX_ROWS = f"{PREFIX}a2a://inbox/_index.json"
-CURSOR = f"{PREFIX}{NEXT}"
+NEXT = f"{PREFIX}a2a://inbox/next"
 
 
 def build(engine: dict[str, Any]):
-    return create_app({**config(engine), "members": {"answer_timeout": 30}})
+    return create_app({**config(engine), "mail": {"answer_timeout": 30}})
 
 
 class Seen:
@@ -75,24 +73,32 @@ class Seen:
         return said
 
 
+async def mail_rows(seen: Seen, client: Client) -> list[dict[str, Any]]:
+    """The inbox folder's rows but ``next``'s."""
+    return [r for r in await seen.json(client, INBOX_ROWS) if r["uri"] != NEXT]
+
+
 @pytest.mark.parametrize("path", ["A", "B"])
-async def test_a_caller_and_a_member_need_only_send_message_and_resources(
+async def test_two_names_need_only_send_message_and_resources(
     engine, path: str
 ) -> None:
     app = build(engine)
     seen = Seen()
     gateway = {**GATEWAY, **(OFF if path == "B" else {})}
     # With tasks off, cancel_task stands in for tasks/cancel (MCP-4).
-    tools = ["send_message", "join", "leave"]
+    tools = ["send_message"]
     if path == "B":
-        tools = ["send_message", "cancel_task", "join", "leave"]
+        tools = ["send_message", "cancel_task"]
+    helper_headers = {**gateway, AGENT: "ops/helper"}
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        joined = await member_setup.join(app, "ops", "helper")
-        # The caller finds the member in the directory its instructions name, reads
+        # The helper's first request makes its inbox (MAIL-23).
+        async with served.mcp(helper_headers) as helper:
+            assert DIRECTORY in seen.told(helper)
+            assert await mail_rows(seen, helper) == []
+        # The caller finds the helper in the directory its instructions name, reads
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
             assert DIRECTORY in seen.told(alice)
-            # ``join`` and ``leave`` are a client plugin's, which hides them.
             assert await seen.tools(alice) == tools
             directory = await seen.read(alice, DIRECTORY)
             [row] = [
@@ -110,7 +116,7 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
         assert asked.structured_content["state"] == "submitted"
         [link] = links_of(asked)
         assert str(link.uri) == f"{PREFIX}a2a://tasks/{task_id}"
-        # Two more messages, from two more senders (MAIL-5).
+        # Two more messages, from two more senders (MAIL-23).
         for sender, text in (("dev/bob", "two"), ("dev/carol", "three")):
             async with served.mcp({**gateway, AGENT: sender}) as other:
                 await seen.send(
@@ -119,45 +125,29 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
                     {"to": "ops/helper", "message": text, "wait_seconds": 0},
                 )
 
-        member = {**gateway, KEY: joined["member_key"], TOKEN: joined["member_token"]}
-        async with served.mcp(member) as helper:
-            assert CURSOR in seen.told(helper)
-            assert await seen.tools(helper) == tools
-            rows = await seen.json(helper, INBOX_ROWS)
+        async with served.mcp(helper_headers) as helper:
+            rows = await mail_rows(seen, helper)
             assert [r["name"] for r in rows] == ["dev/alice", "dev/bob", "dev/carol"]
             box = [r["uri"] for r in rows]
-            # The first _next answer is lost on the way: the test keeps it only to
-            # compare.
-            lost = await seen.json(helper, CURSOR)
-            assert lost["message"]["text"] == "ping"
-            assert lost["message"]["from"] == "dev/alice"
-            assert (lost["uri"], lost["remaining"], lost["inbox"]) == (box[0], 2, INBOX)
-            # It comes back: still a row, and its row's address reads it unchanged.
-            again = await seen.json(helper, INBOX_ROWS)
-            assert [r["uri"] for r in again] == box
-            assert await seen.json(helper, again[0]["uri"]) == lost["message"]
+            first = await seen.json(helper, NEXT)
+            assert (first["message"]["text"], first["message"]["from"]) == (
+                "ping",
+                "dev/alice",
+            )
+            assert (first["uri"], first["waiting"]) == (box[0], 2)
+            # Taken, it is still a row, and its row's address reads it unchanged.
+            assert [r["uri"] for r in await mail_rows(seen, helper)] == box
+            assert await seen.json(helper, box[0]) == first["message"]
             inbox = await seen.read(helper, INBOX)
             assert all(uri in inbox for uri in box)
             # The take started the caller's task.
             async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
                 assert (await seen.json(alice, str(link.uri)))["state"] == "working"
-            # The next _next read gives the next message and acks the lost one for
-            # good.
-            second = await seen.json(helper, CURSOR)
-            assert (second["message"]["text"], second["uri"], second["remaining"]) == (
-                "two",
-                box[1],
-                1,
-            )
-            with pytest.raises(MCPError) as missed:
-                await helper.read_resource(box[0])
-            assert missed.value.code == -32602
-            assert box[0] in missed.value.message
-            assert [r["uri"] for r in await seen.json(helper, INBOX_ROWS)] == box[1:]
-            # The member answers the caller; one message still waits, and the link
-            # says so.
+            # The helper answers the caller by its task (MAIL-33).
             answered = await seen.send(
-                helper, path, {"to": "dev/alice", "message": "pong"}
+                helper,
+                path,
+                {"to": "dev/alice", "task_id": task_id, "message": "pong"},
             )
             out = answered.structured_content
             assert (out["task_id"], out["state"], out["message"]) == (
@@ -165,27 +155,25 @@ async def test_a_caller_and_a_member_need_only_send_message_and_resources(
                 "completed",
                 "pong",
             )
-            [more] = links_of(answered)
-            assert str(more.uri) == CURSOR
-            assert (
-                answered.content[-1].text == f"{CURSOR}: {INBOX_HINT.format(count=1)}"
-            )
-            third = await seen.json(helper, str(more.uri))
-            assert (third["message"]["text"], third["uri"], third["remaining"]) == (
-                "three",
-                box[2],
-                0,
-            )
-            # Read until null: the box is walked once and is empty.
-            last = await seen.json(helper, CURSOR)
-            assert last == {
-                "message": None,
-                "uri": None,
-                "remaining": 0,
-                "inbox": INBOX,
-                "next": CURSOR,  # read by headers, the cursor's next is itself
-            }
-            assert await seen.json(helper, INBOX_ROWS) == []
+            assert links_of(answered) == []
+            # Answered, it is no longer in the inbox.
+            with pytest.raises(MCPError) as missed:
+                await helper.read_resource(box[0])
+            assert missed.value.code == -32602
+            assert box[0] in missed.value.message
+            second = await seen.json(helper, NEXT)
+            third = await seen.json(helper, NEXT)
+            assert [
+                (m["message"]["text"], m["uri"], m["waiting"])
+                for m in (
+                    second,
+                    third,
+                )
+            ] == [("two", box[1], 1), ("three", box[2], 0)]
+            # Read until null: nothing waits, and the taken two stay listed.
+            last = await seen.json(helper, NEXT)
+            assert last == {"message": None, "uri": None, "waiting": 0}
+            assert [r["uri"] for r in await mail_rows(seen, helper)] == box[1:]
 
         # The caller follows its link.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:

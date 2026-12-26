@@ -1,16 +1,18 @@
 """The directory: every agent a caller can reach, as cards (DOM-1 to DOM-3).
 
-The configured agents, then the members (MBR-1). Reading it is async, and nothing else
+The configured agents, then the inboxes (MAIL-23). Reading it is async, and nothing else
 builds a card.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
 from typing import Literal
 
 from ..backends import AgentEntry, BackendRegistry
+from ..backends.base import SLUG
 from ..config import address, display
 from ..domain import (
     EVERY,
@@ -27,70 +29,64 @@ from ..domain import (
     UnknownAgent,
     accepts_of,
 )
-from .members import Member, Members
+from ..notifiers.registry import NotifierRegistry
+from .inboxes import Inboxes
 
 logger = logging.getLogger(__name__)
 
 # The unknown-agent refusal, in Words' placeholders.
 UNKNOWN_AGENT = "Unknown agent '{agent}'. {where}: {listed}. {inspect} to inspect."
 
+# An inbox card's description (MAIL-23).
+INBOX = "An inbox; mail to it waits until it is read."
+
 # The longest name a tool may have.
 MAX_TOOL = 64
 
 
 class Directory:
-    def __init__(self, backends: BackendRegistry, members: Members) -> None:
+    def __init__(
+        self, backends: BackendRegistry, inboxes: Inboxes, notifiers: NotifierRegistry
+    ) -> None:
         self._backends = backends
-        self._members = members
+        self._inboxes = inboxes
+        self._notifiers = notifiers
 
-    def member_card(self, member: Member) -> AgentCard:
-        """A member's card (MBR-1): a ``mail`` skill, as mail is all a member
-        takes."""
-        record = member.record
-        if not member.online or record.left:
-            status: AgentStatus = "offline"
-        else:
-            status = record.status
-        title = record.title or record.name
-        description = (
-            f"A live {record.harness} session." if record.harness else "A live session."
-        )
-        return AgentCard(
-            namespace=record.namespace,
-            name=record.name,
-            title=title,
-            description=description,
-            kind="member",
-            status=status,
-            skills=[
-                AgentSkill(
-                    id="mail",
-                    name=title,
-                    description=description,
-                )
-            ],
-            capabilities=AgentCapabilities(
-                streaming=False, multi_turn=True, approvals=False
-            ),
-            accepts=record.accepts,
-            given_title=record.title,
-        )
-
-    def open_card(self, namespace: str, name: str) -> AgentCard:
-        """The card of a covered name nobody holds (MAIL-15): a member's, offline,
-        as mail to it waits for whoever joins."""
-        description = "Nobody has joined this name yet; mail to it waits."
+    @staticmethod
+    def inbox_card(inbox: str, live: bool) -> AgentCard:
+        """An inbox's card (MAIL-23, DOM-1): a ``mail`` skill, as mail is all an
+        inbox takes; ``online`` while it is live."""
+        namespace, name = address(inbox)
         return AgentCard(
             namespace=namespace,
             name=name,
             title=name,
-            description=description,
-            kind="member",
-            status="offline",
-            skills=[AgentSkill(id="mail", name=name, description=description)],
+            description=INBOX,
+            kind="inbox",
+            status="online" if live else "offline",
+            skills=[AgentSkill(id="mail", name=name, description=INBOX)],
             capabilities=AgentCapabilities(
-                streaming=False, multi_turn=True, approvals=False
+                streaming=True, multi_turn=True, approvals=False
             ),
+        )
+
+    async def _inbox_cards(self, tenant: str, inboxes: list[str]) -> list[AgentCard]:
+        """The cards of ``inboxes``, with their liveness, in their order."""
+        if not inboxes:
+            return []
+        live = await self._inboxes.live(tenant, inboxes)
+        return list(map(self.inbox_card, inboxes, live))
+
+    async def _reaches(self, tenant: str, namespace: str, name: str) -> bool:
+        """Whether a name an exact item or a lookup gives has an inbox: one that
+        exists, or one a notifier covers (MAIL-41). A configured agent's name and
+        anything not a slug has none, and asks no store."""
+        if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
+            return False
+        if f"{namespace}/{name}" in self._backends.addresses:
+            return False
+        return self._notifiers.covers(namespace, name) or await self._inboxes.exists(
+            tenant, f"{namespace}/{name}"
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
@@ -119,27 +115,22 @@ class Directory:
         )
 
     async def _chosen(
-        self, tenant: str, scope: Selection, *, members: bool = True
+        self, tenant: str, scope: Selection, *, inboxes: bool = True
     ) -> list[tuple[AgentCard, list[SelectionItem]]]:
         """The candidates ``scope`` selects, each with the items that select it, in
         item order (MCP-23, MCP-24). With no selection, only the configured agents,
         and no item. With items: the configured agents in config order, then the
-        members newest first, whatever their presence; then the card of each
-        exact item that is neither and takes mail (MAIL-4). A glob never selects a
-        covered name nobody holds."""
+        tenant's inboxes, most recently kept first, whatever their liveness; then the
+        inbox of each exact item that is neither and has one, or that a notifier
+        covers (MAIL-41). A glob reaches only the inboxes there are."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
             return [(card, []) for card in cards]
-        held = {(a.namespace, a.name) for a in configured}
-        roster: list[Member] = await self._members.roster(tenant) if members else []
-        # A configured agent holds its address: a member record under it (one
-        # from before the agent was configured) is hidden.
-        cards += [
-            self.member_card(m)
-            for m in roster
-            if (m.record.namespace, m.record.name) not in held
-        ]
+        if inboxes:
+            cards += await self._inbox_cards(
+                tenant, await self._inboxes.listing(tenant)
+            )
         chosen = []
         for card in cards:
             given = [
@@ -147,26 +138,30 @@ class Directory:
             ]
             if given:
                 chosen.append((card, given))
+        if not inboxes:
+            return chosen
         known = {(c.namespace, c.name) for c in cards}
-        known |= {(m.record.namespace, m.record.name) for m in roster}
-        opened: dict[tuple[str, str], list[SelectionItem]] = {}
+        reached: dict[tuple[str, str], list[SelectionItem]] = {}
         for item in scope.items:
             if item.exact is None:
                 continue
             where = address(item.exact)
-            if where not in known and await self._members.would_box(tenant, *where):
-                opened.setdefault(where, []).append(item)
-        chosen += [(self.open_card(*where), given) for where, given in opened.items()]
+            if where in reached:
+                reached[where].append(item)
+            elif where not in known and await self._reaches(tenant, *where):
+                reached[where] = [item]
+        extra = await self._inbox_cards(tenant, ["/".join(w) for w in reached])
+        chosen += list(zip(extra, reached.values(), strict=True))
         return chosen
 
     async def _candidates(
-        self, tenant: str, scope: Selection, *, members: bool = True
+        self, tenant: str, scope: Selection, *, inboxes: bool = True
     ) -> list[AgentCard]:
         """The cards ``scope`` selects (``_chosen``), without their items. Under a
         selection, an agent ``select`` leaves out of the listing (its renamed tool is
         over 64 characters) is out here too (MCP-25). A clash is not refused here:
         only ``select`` refuses one, and a door that must (MCP-23) calls it first."""
-        chosen = await self._chosen(tenant, scope, members=members)
+        chosen = await self._chosen(tenant, scope, inboxes=inboxes)
         if scope.items is None:
             return [card for card, _ in chosen]
         listed = {i for i, _, _ in self._named(chosen, strict=False)}
@@ -175,11 +170,11 @@ class Directory:
     async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
         """The agents ``scope`` selects, each as a tool, configured agents first
         (MCP-23 to MCP-25). Whatever their status counts. With no selection, the
-        configured agents only; any item reaches the members too.
+        configured agents only; any item reaches the inboxes too.
 
         A tool is its alias, else its name. A non-aliased tool another shares a name
         with, or that an alias takes, is ``<namespace>__<name>`` when a glob gives it,
-        so a member joining never breaks a selection.
+        so an inbox appearing never breaks a selection.
 
         Raises:
             InvalidSelection: two items name one agent's tool differently, or two
@@ -282,8 +277,8 @@ class Directory:
         agents it lists leave out those whose ``accepts`` refuse it (TNT-13), so a
         refusal and a ghost list the same agents."""
         shown = display(*address(agent))
-        # Under a selection, the selected members are agents too (MCP-24).
-        cards = await self.cards(tenant, scope=scope, members=scope.items is not None)
+        # Under a selection, the selected inboxes are agents too (MCP-24).
+        cards = await self.cards(tenant, scope=scope, inboxes=scope.items is not None)
         if caller is not None:
             cards = self._accepting(cards, caller)
         online = [display(card.namespace, card.name) for card in cards]
@@ -302,23 +297,17 @@ class Directory:
         kind: str | None = None,
         scope: Selection = EVERY,
         namespace: str | None = None,
-        members: bool = True,
+        inboxes: bool = True,
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
-        members newest first. A ``scope`` with items selects among them (a covered
-        name too, when an exact item names it); ``members=False`` leaves out the
-        roster's members. Only ``namespace``'s are kept when it is given."""
-        cards = await self._candidates(tenant, scope, members=members)
-        if members and scope.items is None and kind in (None, "member"):
-            # A configured agent holds its address: a member record under it (one
-            # from before the agent was configured) is hidden.
-            held = {(a.namespace, a.name) for a in self._backends.agents_in(tenant)}
-            roster = await self._members.roster(tenant)
-            cards += [
-                self.member_card(m)
-                for m in roster
-                if (m.record.namespace, m.record.name) not in held
-            ]
+        inboxes, most recently kept first. A ``scope`` with items selects among them
+        (a covered name too, when an exact item names it); ``inboxes=False`` leaves
+        every inbox out. Only ``namespace``'s are kept when it is given."""
+        cards = await self._candidates(tenant, scope, inboxes=inboxes)
+        if inboxes and scope.items is None and kind in (None, "inbox"):
+            cards += await self._inbox_cards(
+                tenant, await self._inboxes.listing(tenant)
+            )
         return [
             card
             for card in cards
@@ -336,8 +325,10 @@ class Directory:
         caller: str | None = None,
     ) -> AgentCard:
         """The card of the agent at the address ``agent``; a bare name is in
-        ``default``. ``caller`` only words the refusal (``unknown``): the card is
-        returned whoever asks, so discovery is not narrowed by ``accepts``.
+        ``default``. With no selection, a name's inbox is found whether or not the
+        index lists it, and so is a name a notifier covers. ``caller`` only words the
+        refusal (``unknown``): the card is returned whoever asks, so discovery is not
+        narrowed by ``accepts``.
 
         Raises:
             UnknownAgent: nothing in the directory, or in ``scope``, has that
@@ -347,15 +338,9 @@ class Directory:
         for card in await self._candidates(tenant, scope):
             if (card.namespace, card.name) == (namespace, name):
                 return card
-        if scope.items is None:
-            found = await self._members.find(tenant, namespace, name)
-            if found is not None and (found.record.namespace, found.record.name) == (
-                namespace,
-                name,
-            ):
-                return self.member_card(found)
-            if found is None and await self._members.would_box(tenant, namespace, name):
-                return self.open_card(namespace, name)
+        if scope.items is None and await self._reaches(tenant, namespace, name):
+            [card] = await self._inbox_cards(tenant, [f"{namespace}/{name}"])
+            return card
         raise await self.unknown(tenant, agent, scope, caller=caller)
 
     async def require(
@@ -366,8 +351,8 @@ class Directory:
         scope: Selection = EVERY,
         caller: str | None = None,
     ) -> AgentCard:
-        """``card(agent)``, for an agent that must take a message now (MCP-9). A
-        member takes mail whether or not it is online (MAIL-3), so only a configured
+        """``card(agent)``, for an agent that must take a message now (MCP-9). An
+        inbox takes mail whether or not it is live (MAIL-23), so only a configured
         agent can be offline here.
 
         With a ``caller``, an agent whose ``accepts`` leave it out is refused as
@@ -384,7 +369,7 @@ class Directory:
             raise await self.unknown(
                 tenant, agent, scope, caller=caller, error=NotAccepted
             )
-        if card.status == "offline" and card.kind != "member":
+        if card.status == "offline" and card.kind != "inbox":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )

@@ -9,8 +9,7 @@ import httpx2
 import pytest
 
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
-from kubed.hotline.hub import Hub
-from tests import member_setup
+from kubed.hotline.hub import Hub, Inboxes
 
 pytestmark = pytest.mark.unit
 
@@ -27,7 +26,7 @@ async def web(app, hub: Hub) -> AsyncIterator[httpx2.AsyncClient]:
 
 
 async def mailed(app, hub: Hub, tenant: str = DEFAULT_TENANT) -> str:
-    await member_setup.join(app, "ops", "x", tenant=tenant)
+    await (await app.resolve(Inboxes)).touch(tenant, "ops/x")
     record = await hub.send(
         tenant, "alice", SendRequest(to="ops/x", message="hi"), wait=0
     )

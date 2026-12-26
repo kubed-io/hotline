@@ -22,32 +22,16 @@ AWAITING = (
     "{inputs: {<inputId>: <value>}}; a reply without one accepts them all."
 )
 JSON = "application/json"
-MAIL_EXTENSION = "https://github.com/kubed-io/hotline/wiki/Mail"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
 
 
 def card_of(
-    card: AgentCard,
-    *,
-    base_url: str,
-    version: str,
-    tenant: str,
-    waiting: int | None = None,
+    card: AgentCard, *, base_url: str, version: str, tenant: str
 ) -> wire.AgentCard:
     """The A2A Agent Card of a directory card. Its interface is always the namespaced
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
-    wire. A member's card declares the Mail extension with its presence (A2A-19),
-    and ``waiting``, the mail in its box now, when given; a configured agent's
-    declares none. Outside ``default`` every interface declares ``tenant``,
-    so an A2A client sends it by itself (TNT-10)."""
-    extensions = None
-    if card.kind == "member":
-        params: dict[str, object] = {
-            "presence": "offline" if card.status == "offline" else "online",
-        }
-        if waiting is not None:
-            params["waiting"] = waiting
-        extensions = [wire.AgentExtension(uri=MAIL_EXTENSION, params=params)]
+    wire. No card declares an extension. Outside ``default`` every interface declares
+    ``tenant``, so an A2A client sends it by itself (TNT-10)."""
     return wire.AgentCard(
         name=card.title,
         description=card.description,
@@ -61,7 +45,6 @@ def card_of(
         capabilities=wire.AgentCapabilities(
             streaming=card.capabilities.streaming,
             push_notifications=card.capabilities.push_notifications,
-            extensions=extensions,
         ),
         skills=[
             wire.AgentSkill(

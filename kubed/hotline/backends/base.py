@@ -54,7 +54,6 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from ..domain import (
-    MEMBER_TOOLS,
     AgentCapabilities,
     AgentSkill,
     Artifact,
@@ -64,13 +63,12 @@ from ..domain import (
     TaskState,
     accepts_of,
 )
+from ..domain.tenant import SLUG
 
 # Every config model: an unknown key fails the load, and a rejected value is never
 # echoed into the error (CFG-1). A validator's own text must not quote the value
 # either: kubed-mcp keeps it as written.
 STRICT = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 
 # A ``{key}`` placeholder's key, and so a ``params`` key (CFG-16).
 PARAM_KEY = r"^\w+$"
@@ -346,17 +344,6 @@ class AgentEntry(BaseModel):
         if not isinstance(given, Mapping):
             return data  # the field's own check names it
         return {**kept, "settings": {**given, **settings}}
-
-    @field_validator("name")
-    @classmethod
-    def _no_member_tools_name(cls, name: str) -> str:
-        """``join`` and ``leave`` are listed beside the agent tools (MCP-4): an agent
-        of either name could never be called by its tool (CFG-9)."""
-        if name in MEMBER_TOOLS:
-            raise ValueError(
-                "an agent is never named join or leave: those are Hotline's tools"
-            )
-        return name
 
     @field_validator("accepts")
     @classmethod

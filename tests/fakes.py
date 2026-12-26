@@ -7,6 +7,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from kubed.hotline.backends import (
     Backend,
@@ -24,7 +25,44 @@ from kubed.hotline.domain import (
     agent_message,
 )
 from kubed.hotline.hub import Hub
-from kubed.hotline.mcp.membership import MEMBER_TOOLS
+
+# The name a test's MCP client sends unless it names its own: a send needs one
+# (MCP-41).
+CALLER = "tester"
+
+
+def naming(
+    headers: Mapping[str, str | None] | None = None, url: str = ""
+) -> dict[str, str]:
+    """``headers`` with ``Hotline-Agent: tester`` unless they, or ``url``'s
+    ``?agent=``, name a caller; a header given as None isn't sent, so
+    ``{"Hotline-Agent": None}`` is a client with no name."""
+    merged = dict(headers or {})
+    if "agent" not in parse_qs(urlsplit(url).query):
+        merged.setdefault("Hotline-Agent", CALLER)
+    return {name: value for name, value in merged.items() if value is not None}
+
+
+def failing_once(real: Any, failure: Exception) -> Any:
+    """``real``, raising ``failure`` on its first call only."""
+    calls: list[int] = []
+
+    async def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise failure
+        return await real(*args, **kwargs)
+
+    return once
+
+
+async def seconds_left(app: Any, key: str) -> int:
+    """The remaining seconds of the store key ``key``: -1 for none, -2 missing."""
+    from kubed.mcp.store import Store
+
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    return await conn.ttl(store._full(key))
 
 
 async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
@@ -259,10 +297,3 @@ class Scripted(Backend):
 
     def event(self, entry: Any, body: Mapping[str, Any]) -> JobEvent | None:
         return self.events.pop(0)
-
-
-def agent_tools(tools: list[Any]) -> list[Any]:
-    """A listing without a client plugin's ``join`` and ``leave``, which every
-    sending mode lists beside the agent tools (MCP-4): what a test of the agent tools
-    compares. ``tests/test_join_e2e.py`` holds that they are listed."""
-    return [tool for tool in tools if tool.name not in MEMBER_TOOLS]

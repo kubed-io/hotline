@@ -1,13 +1,11 @@
 """Two tenants and the mesh end to end (#62): the real composition, its lifespan and
 Docket worker, and the real ``openai_responses`` backend speaking to ``OpenAIMock``.
 
-``work`` and ``personal`` hold the same names (the configured agents, a member
+``work`` and ``personal`` hold the same names (the configured agents, an inbox
 ``repo/peer``) and never see each other's directory, mail or tasks on MCP, HTTP and
 A2A (TNT-4, MCP-29, A2A-7, A2A-8). An A2A client copies its card's ``tenant`` onto
-every request (TNT-10, A2A-5). Inside a tenant the mesh is a glob that follows a
-renamed member (MCP-23), and an accept list that refuses an outsider as it refuses a
-ghost but lets an answer through (TNT-13, TNT-14, MCP-30). The module takes
-``engine``, so it runs on the memory engine and, with a Redis at hand, on Redis too."""
+every request (TNT-10, A2A-5). The module takes ``engine``, so it runs on the memory
+engine and, with a Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
@@ -23,13 +21,11 @@ from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP, ToolError
 
-from kubed.hotline.domain import Registration, TaskNotFound, TaskState
-from kubed.hotline.hub import Mail, Members
+from kubed.hotline.domain import TaskNotFound, TaskState
+from kubed.hotline.hub import Inboxes, Mail
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.a2a_client import rpc
 from tests.a2a_sdk import a2a_client, a2a_send
-from tests.fakes import agent_tools
 from tests.mock_backends import OpenAIMock
 from tests.served import BASE, ENDS, Served, config, serving, stored
 
@@ -39,53 +35,29 @@ WORK, PERSONAL = "work", "personal"
 TENANTS = (WORK, PERSONAL)
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
-KEY = "Hotline-Member-Key"
-TOKEN = "Hotline-Member-Token"
-TOOLS = "Hotline-Tools"
-SELECT = "Hotline-Agents"
 CONFIGURED = {"assistant", "deployer", "worker", "streamer"}
-NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 
 
 def build(engine: dict[str, Any]) -> QuickMCP:
-    return create_app({**config(engine), "members": {}})
+    return create_app(config(engine))
 
 
-def held(member: dict[str, str]) -> dict[str, str]:
-    """``member`` (its headers) as the joined dict ``member_setup`` takes."""
-    return {"member_key": member[KEY], "member_token": member[TOKEN]}
+async def opened(served: Served, tenant: str, address: str = "repo/peer") -> str:
+    """``address``'s inbox in ``tenant``, made; the tenant."""
+    await (await served.app.resolve(Inboxes)).touch(tenant, address)
+    return tenant
 
 
-async def join(
-    served: Served,
-    tenant: str,
-    address: str,
-    *,
-    title: str = "",
-    accepts: str | None = None,
-) -> dict[str, str]:
-    """Joins ``address`` in ``tenant``: its key, token and tenant, as the headers a
-    member's MCP connection sends."""
-    namespace, name = address.split("/")
-    joined = await member_setup.join(
-        served.app, namespace, name, tenant=tenant, title=title, accepts=accepts
-    )
-    assert joined["address"] == address
-    return {KEY: joined["member_key"], TOKEN: joined["member_token"], TENANT: tenant}
-
-
-async def take(served: Served, member: dict[str, str]) -> list[Any]:
-    """The member's mail, once it has some."""
-    return await member_setup.take(served.app, held(member), tenant=member[TENANT])
-
-
-async def send_as(
-    served: Served, member: dict[str, str], to: str, text: str
-) -> dict[str, Any]:
-    """A send as ``member`` over MCP: the task it made or answered."""
-    return await member_setup.answer(
-        served, held(member), to, text, tenant=member[TENANT]
-    )
+async def take(served: Served, tenant: str, address: str = "repo/peer") -> list[Any]:
+    """Every message waiting in the inbox of ``address`` in ``tenant``:
+    ``a2a://inbox/next`` read until it gives none."""
+    mail = await served.app.resolve(Mail)
+    taken = []
+    while True:
+        message, _ = await mail.next(tenant, address)
+        if message is None:
+            return taken
+        taken.append(message.model_dump(mode="json", by_alias=True))
 
 
 async def a2a_post(
@@ -112,13 +84,6 @@ def sent(to: str, text: str) -> dict[str, Any]:
     return {"to": to, "message": text, "wait_seconds": 0}
 
 
-async def refusal(served: Served, headers: dict[str, str], tool: str, args: Any) -> str:
-    async with served.mcp(headers, mode="legacy") as client:
-        with pytest.raises(ToolError) as refused:
-            await client.call_tool(tool, args)
-    return str(refused.value)
-
-
 # The boundary (TNT-4, MCP-29, A2A-7).
 
 
@@ -128,10 +93,8 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peers = {
-                t: await join(served, t, "repo/peer", title=f"{t} peer")
-                for t in TENANTS
-            }
+            for tenant in TENANTS:
+                await opened(served, tenant)
             seen: dict[str, dict[str, Any]] = {}
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
@@ -151,28 +114,28 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                     "http": over_http.json()["agents"],
                     "card": card.json(),
                 }
-    assert peers[WORK][KEY] != peers[PERSONAL][KEY]
+    # Each tenant's inboxes: the peer's and the caller's (MAIL-23).
+    names = CONFIGURED | {"peer", "alice"}
     for tenant in TENANTS:
         rows = seen[tenant]["http"]
-        assert {r["name"] for r in rows} == CONFIGURED | {"peer"}
+        assert {r["name"] for r in rows} == names
         [peer] = [r for r in rows if r["name"] == "peer"]
-        assert (peer["namespace"], peer["title"]) == ("repo", f"{tenant} peer")
-        # a2a://agents' rows: named by the address, the title in _meta.
+        assert (peer["namespace"], peer["kind"]) == ("repo", "inbox")
+        # a2a://agents' rows: named by the address.
         rows = seen[tenant]["mcp"]
-        assert {r["uri"].rsplit("/", 1)[1] for r in rows} == CONFIGURED | {"peer"}
-        [peer] = [r for r in rows if r["name"] == "repo/peer"]
-        assert peer["_meta"]["io.kubed.hotline/title"] == f"{tenant} peer"
+        assert {r["uri"].rsplit("/", 1)[1] for r in rows} == names
         for door in ("card", "a2a://"):
             card = seen[tenant][door]
             assert [i["tenant"] for i in card["supportedInterfaces"]] == [tenant]
-            assert card["name"] == f"{tenant} peer", door
+            assert card["name"] == "peer", door
 
 
-async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None:
+async def test_mail_sent_in_a_tenant_reaches_only_its_own_inbox(engine) -> None:
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peers = {t: await join(served, t, "repo/peer") for t in TENANTS}
+            for tenant in TENANTS:
+                await opened(served, tenant)
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
@@ -182,13 +145,9 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
                 assert over_mcp.structured_content["state"] == "submitted"
                 over_a2a = await a2a_post(served, "repo/peer", tenant, f"a2a {tenant}")
                 assert over_a2a.status_code == 200, over_a2a.text
-            mail = {t: await take(served, peers[t]) for t in TENANTS}
+            mail = {t: await take(served, t) for t in TENANTS}
             # The takes emptied both boxes: nothing more arrives from the other.
-            mail_box = await app.resolve(Mail)
-            again = {
-                t: await mail_box.take(t, peers[t][KEY], peers[t][TOKEN])
-                for t in TENANTS
-            }
+            again = {t: await take(served, t) for t in TENANTS}
     for tenant in TENANTS:
         assert sorted((m["from"], m["text"]) for m in mail[tenant]) == [
             ("a2a", f"a2a {tenant}"),
@@ -274,7 +233,7 @@ async def test_an_a2a_client_echoes_its_cards_tenant(engine) -> None:
 
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peer = await join(served, WORK, "repo/peer")
+            peer = await opened(served, WORK)
             served.http.event_hooks["request"].append(record)
             tasks = {}
             cards = {}
@@ -283,7 +242,7 @@ async def test_an_a2a_client_echoes_its_cards_tenant(engine) -> None:
                     served.http, "assistant", tenant=tenant
                 )
                 tasks[tenant] = await a2a_send(client, f"hi {tenant}")
-            # A member's card, read in work, sends to it in work.
+            # An inbox's card, read in work, sends to it in work.
             card = await A2ACardResolver(
                 served.http, f"{BASE}/agents/repo/peer"
             ).get_agent_card(http_kwargs={"headers": {TENANT: WORK}})
@@ -314,144 +273,3 @@ async def test_an_a2a_client_echoes_its_cards_tenant(engine) -> None:
     assert (work.tenant, work.state) == (WORK, TaskState.COMPLETED)
     assert (default.tenant, default.state) == ("default", TaskState.COMPLETED)
     assert (mail["text"], mail["task_id"]) == ("to the peer", mailed.id)
-
-
-# The mesh (MCP-23, TNT-12 to TNT-14, MCP-30).
-
-
-async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-
-            async def session(alias: str) -> dict[str, str]:
-                joined = await (await app.resolve(Members)).register(
-                    WORK,
-                    Registration(
-                        namespace="cluster",
-                        member_id="claude:s-1",
-                        harness="claude",
-                        alias=alias,
-                    ),
-                )
-                return {
-                    KEY: joined.member_key,
-                    TOKEN: joined.member_token,
-                    TENANT: WORK,
-                }
-
-            glob = {TENANT: WORK, AGENT: "ops/watcher", SELECT: "*/cluster-*"}
-            tools = {**glob, TOOLS: "agents"}
-
-            async def view() -> tuple[list[str], list[str]]:
-                async with served.mcp(tools, mode="legacy") as client:
-                    named = [t.name for t in agent_tools(await client.list_tools())]
-                listed = await served.http.get(
-                    "/agents", params={"agents": "*/cluster-*"}, headers={TENANT: WORK}
-                )
-                return named, [a["name"] for a in listed.json()["agents"]]
-
-            before = await session("cluster-15")
-            seen_before = await view()
-            async with served.mcp(tools, mode="legacy") as client:
-                first = await client.call_tool(
-                    "cluster-15", {"message": "before", "wait_seconds": 0}
-                )
-            after = await session("cluster-16")
-            seen_after = await view()
-            # MCP's task path: the worker rebuilds the selection from the carry.
-            async with served.mcp(tools) as client:
-                running = await call_tool_task(
-                    client, "cluster-16", {"message": "after", "wait_seconds": 0}
-                )
-                second = (await running.result()).structured_content
-            stale = await refusal(served, tools, "cluster-15", {"message": "hi"})
-            mail = await take(served, after)
-            # The personal tenant's same glob selects nothing.
-            async with served.mcp({**tools, TENANT: PERSONAL}, mode="legacy") as client:
-                elsewhere = [t.name for t in agent_tools(await client.list_tools())]
-    assert before[KEY] == after[KEY]
-    # A client without tasks is listed cancel_task too (MCP-4).
-    assert seen_before == (["cluster-15", "cancel_task"], ["cluster-15"])
-    assert seen_after == (["cluster-16", "cancel_task"], ["cluster-16"])
-    assert first.structured_content["agent"] == "cluster/cluster-15"
-    assert second["agent"] == "cluster/cluster-16"
-    assert stale.startswith("Unknown agent 'cluster-15'")
-    assert "cluster/cluster-16" in stale
-    # Mail sent before the rename and after it is in the one box.
-    assert [(m["from"], m["text"]) for m in mail] == [
-        ("ops/watcher", "before"),
-        ("ops/watcher", "after"),
-    ]
-    assert elsewhere == ["cancel_task"]
-
-
-async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            # In work ops/x takes only the cluster; in personal it takes anyone.
-            x = {
-                WORK: await join(served, WORK, "ops/x", accepts="*/cluster-*"),
-                PERSONAL: await join(served, PERSONAL, "ops/x"),
-            }
-            y = {t: await join(served, t, "ops/y") for t in TENANTS}
-            # The outsider, through every door, reads what a ghost reads.
-            texts = []
-            for to in ("ops/x", "ops/ghost"):
-                over_mcp = await refusal(served, y[WORK], "send_message", sent(to, "x"))
-                over_a2a = await a2a_post(served, to, WORK, "x", caller="ops/y")
-                texts.append(
-                    (
-                        over_mcp.replace(f"'{to}'", "'<to>'"),
-                        (over_a2a.status_code, over_a2a.json()),
-                    )
-                )
-            # The same send in personal lands, and a cluster session lands in work.
-            landed = await send_as(served, y[PERSONAL], "ops/x", "hi")
-            insider = await a2a_post(
-                served, "ops/x", WORK, "hi", caller="cluster/cluster-15"
-            )
-            # ops/x asks ops/y twice; ops/y answers once by MCP, once by A2A.
-            answers = []
-            for door in ("mcp", "a2a"):
-                asked = await send_as(served, x[WORK], "ops/y", f"ask {door}")
-                [question] = await take(served, y[WORK])
-                if door == "mcp":
-                    async with served.mcp(y[WORK], mode="legacy") as client:
-                        done = await client.call_tool(
-                            "send_message", sent(question["from"], "answer")
-                        )
-                    answers.append(
-                        (asked["task_id"], done.structured_content["task_id"])
-                    )
-                else:
-                    reply = await a2a_post(
-                        served, question["from"], WORK, "answer", caller="ops/y"
-                    )
-                    assert reply.status_code == 200, reply.text
-                    answers.append(
-                        (asked["task_id"], reply.json()["result"]["task"]["id"])
-                    )
-                ended = await stored(app, asked["task_id"], "ops/x", tenant=WORK)
-                assert ended.state == TaskState.COMPLETED, door
-            x_mail = await take(served, x[WORK])
-    refused, ghost = texts
-    assert refused == ghost
-    assert refused[0].startswith("Unknown agent '<to>'")
-    assert refused[1] == (404, NO_AGENT)
-    assert landed["agent"] == "ops/x"
-    assert insider.status_code == 200, insider.text
-    assert insider.json()["result"]["task"]["status"]["state"] == (
-        "TASK_STATE_SUBMITTED"
-    )
-    assert [asked == landed for asked, landed in answers] == [True, True]
-    # Only the insider's message is in ops/x's box: the outsider's never arrived.
-    assert [(m["from"], m["text"]) for m in x_mail if "state" not in m] == [
-        ("cluster/cluster-15", "hi")
-    ]
-    # Beside it, the notices of ops/x's own answered tasks (MAIL-22).
-    assert [(m["from"], m["state"]) for m in x_mail if "state" in m] == [
-        ("ops/y", "completed"),
-        ("ops/y", "completed"),
-    ]

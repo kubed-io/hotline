@@ -12,17 +12,19 @@ internal error.
 ``directory`` and ``off`` list from ``LISTINGS``. The ``agents`` mode lists one tool per
 selected agent, a copy of ``send_message`` without ``to`` (``agent_tools``). Both
 sending modes list kubed-mcp's resource tools when it delivers them (DLV-6: a client
-with resources off), so ``a2a://`` can be read, a member's inbox included, and both
-list ``join`` and ``leave``, which a client plugin hides from its model (MCP-4), and
+with resources off), so ``a2a://`` can be read, the inbox included, and both list
 ``cancel_task`` to a client that isn't a tasks client: a tool that stands in for a
 client capability is listed only to a client without it, as DLV-6 and
-selenium-flow's ``HideApps`` list theirs. A
-call of a name the server doesn't register is looked up among the selected agents'
-tools, in every mode, and becomes ``send_message`` with ``to`` bound: a mode changes
-what is listed, never what can be called.
+selenium-flow's ``HideApps`` list theirs. A call of a name the server doesn't register
+is looked up among the selected agents' tools, in every mode, and becomes
+``send_message`` with ``to`` bound: a mode changes what is listed, never what can be
+called.
 
 Every middleware wraps the tasks extension, so on ``tools/call`` this runs before the
-extension reads the call's name and the client's per-request tasks setting.
+extension reads the call's name and the client's per-request tasks setting. That is
+where a send from a connection with no name is refused (MCP-41), so nothing is
+written on either path. Every request with a name makes that name's inbox
+(``on_request``, MAIL-23).
 """
 
 from __future__ import annotations
@@ -39,29 +41,16 @@ from kubed.mcp.protocol import (
     TasksExtension,
     types,
 )
+from starlette.requests import Request
 
-from ..caller import (
-    BOUND_KEY,
-    BOUND_MEMBER,
-    CARRIED_KEY,
-    CARRIED_MEMBER,
-    MEMBER_KEY,
-    MEMBER_TOKEN,
-    Caller,
-    bound_member,
-    caller_of,
-    member_of,
-    tenant_of,
-)
+from ..caller import Caller, caller_of, name_of, process_name, tenant_of
 from ..config import canonical
-from ..domain import AgentTool, InvalidSelection, Selection
-from . import membership
+from ..domain import AgentTool, InvalidRequest, InvalidSelection, Selection
 from .agent_tools import agent_tool
-from .membership import MEMBER_TOOLS
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
-    from ..hub import Directory, Members
+    from ..hub import Directory, Hub
 
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
@@ -72,7 +61,13 @@ RESOURCE_TOOLS = ("list_resources", "read_resource")
 # client that isn't a tasks client (MCP-4), and callable by name by any.
 TASK_TOOLS = ("cancel_task",)
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
-REGISTERED = frozenset(tool.__name__ for tool in TOOLS + membership.TOOLS)
+REGISTERED = frozenset(tool.__name__ for tool in TOOLS)
+# MCP-41's refusal of a send, or an agent tool's, from a connection with no name.
+NOT_JOINED = (
+    "This connection has not joined Hotline. Give its server entry a Hotline-Agent "
+    "header (HOTLINE_AGENT over stdio), or the hotline plugin its agent option, "
+    "with a name for this workspace, then reconnect."
+)
 
 
 def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
@@ -116,12 +111,6 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
 
 # The library's scheme, which reads the caller.
 A2A_SCHEME = "a2a"
-# What a task's address starts with after the scheme: a resource that resolves the
-# member, and refuses a bad key or token.
-TASK_PATH = "tasks/"
-# The inbox's folder, which with every address under it resolves the member without
-# refusing: its hooks make anything short of a proven member the plain miss.
-INBOX_PATH = "inbox"
 
 
 def _a2a_path(uri: str) -> str | None:
@@ -217,63 +206,6 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     )
 
 
-# What ``_member_id_of`` answers for a call that sends no ``member_id``. A null one
-# is sent, so it is a proof that fails, never this.
-NO_MEMBER_ID = object()
-
-
-def _member_id_of(context: Any) -> tuple[Any, Any]:
-    """The call without its ``member_id`` argument, and the argument
-    (``NO_MEMBER_ID`` when there is none). ``join`` and ``leave`` keep theirs: it is
-    what they act on. The arguments are copied, never edited."""
-    message = context.message
-    arguments = message.arguments
-    if message.name in MEMBER_TOOLS or not arguments or "member_id" not in arguments:
-        return context, NO_MEMBER_ID
-    kept = dict(arguments)
-    member_id = kept.pop("member_id")
-    return context.copy(message=message.model_copy(update={"arguments": kept})), (
-        member_id
-    )
-
-
-def _bind_member(
-    address: str | None, *, key: str | None = None, strip: bool = True
-) -> None:
-    """Writes the member a call is from into the live request's headers. Whatever
-    the client sent as the carried member is always removed first, so no client names
-    itself a member: this runs on every MCP call, member headers or not. With
-    ``strip`` the member's key and token go too: the call, and a path A worker's
-    snapshot of it, read the address and never the token. A request that isn't HTTP
-    has none.
-
-    The address and the ``key`` that proved it are bound on the server's own scope
-    together (``BOUND_MEMBER``, ``BOUND_KEY``), and removed together: the inbox reads
-    the key, never the token."""
-    from fastmcp.server.dependencies import get_http_request
-
-    try:
-        request = get_http_request()
-    except RuntimeError:
-        return
-    gone = {CARRIED_MEMBER.encode(), CARRIED_KEY.encode()}
-    if strip:
-        gone |= {MEMBER_KEY.encode(), MEMBER_TOKEN.encode()}
-    headers = request.scope["headers"]
-    headers[:] = [(k, v) for k, v in headers if k.lower() not in gone]
-    request.scope.pop(BOUND_MEMBER, None)
-    request.scope.pop(BOUND_KEY, None)
-    if address is not None:
-        headers.append((CARRIED_MEMBER.encode(), address.encode("latin-1")))
-        # What ``caller_of`` reads on this live call: the scope is the server's.
-        request.scope[BOUND_MEMBER] = address
-        if key is not None:
-            request.scope[BOUND_KEY] = key
-            headers.append((CARRIED_KEY.encode(), key.encode("latin-1")))
-    # Starlette's Request caches its Headers: rebuilt from the scope.
-    request.__dict__.pop("_headers", None)
-
-
 class HotlineVisibility(Middleware):
     """What a caller sees and calls. ``directory`` resolves the ``Directory`` on use:
     a middleware is added at registration, before the container builds anything."""
@@ -281,18 +213,45 @@ class HotlineVisibility(Middleware):
     def __init__(
         self,
         directory: Callable[[], Awaitable[Directory]],
-        members: Callable[[], Awaitable[Members]] | None = None,
+        hub: Callable[[], Awaitable[Hub]] | None = None,
     ) -> None:
         self._directory = directory
-        self._members = members
+        self._hub = hub
+
+    async def on_request(self, context: Any, call_next: Any) -> Any:
+        await self._touch()
+        return await call_next(context)
+
+    async def _touch(self) -> None:
+        """A live request with a name makes that name's inbox (MAIL-23), whatever
+        it asks. The name and the tenant are read as the caller's are; a bad one is
+        no touch, never a refusal here: the request's own handling refuses it. A
+        path A worker has no live request and touches nothing; stdio's is the
+        process's ``HOTLINE_AGENT``, when it names one."""
+        from kubed.mcp.request import get_http_request, request_values
+
+        if self._hub is None:
+            return
+        request: Request | None = None
+        try:
+            request = get_http_request()
+        except RuntimeError:  # no live HTTP request
+            if request_values() is not None:  # a worker's carry
+                return
+        try:
+            agent = name_of(request) if request is not None else process_name()
+            if agent is None:
+                return
+            tenant = tenant_of(request)
+        except InvalidRequest:
+            return
+        await (await self._hub()).touch(tenant, agent)
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
         if ctx is None or ctx.request_context is None:
             # No request, as the wiki generator lists: every tool.
             return await call_next(context)
-        # A listing never refuses a member: it only shapes what is shown.
-        await self._identify(strict=False, strip=False)
         caller = _caller(_mcp_refusals)
         directory = await self._directory()
         # The whole selection is validated before anything runs, in every mode, and
@@ -316,24 +275,10 @@ class HotlineVisibility(Middleware):
         listed += [tool for tool in tools if tool.name in RESOURCE_TOOLS]
         if not tasks_client:
             listed += [tool for tool in tools if tool.name in TASK_TOOLS]
-        # A client plugin's ``join`` and ``leave``, which it hides from its model.
-        listed += [tool for tool in tools if tool.name in MEMBER_TOOLS]
         return listed
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
-        path = _a2a_path(str(context.message.uri))
-        task = path is not None and path.startswith(TASK_PATH)
-        inbox = path is not None and (
-            path == INBOX_PATH or path.startswith(f"{INBOX_PATH}/")
-        )
-        # A task is the caller's, so a member there is proven, and a bad key or token
-        # refused. The inbox resolves the member without refusing: its hooks miss
-        # plainly. Any other resource only has the client's carried member removed.
-        try:
-            await self._identify(strict=task, strip=False, resolve=task or inbox)
-        except ToolError as refused:
-            raise MCPError(INVALID_REQUEST, str(refused)) from None
-        if path is not None:
+        if _a2a_path(str(context.message.uri)) is not None:
             # A bad header is refused with its own text, not as the caller's
             # dependency failing to resolve.
             caller = _caller(_mcp_refusals)
@@ -342,13 +287,6 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-        # A session's proof (MBR-26), out of the arguments before anything reads
-        # them, so no tool sees it: ``join`` and ``leave`` take it as their own.
-        context, member_id = _member_id_of(context)
-        # The member, once for the call, before any caller is read from it. Its key
-        # is bound beside its address, for a read the call nests (``read_resource``
-        # of the inbox), and the key and token headers are stripped.
-        await self._identify(strict=True, strip=True, resolve=True, member_id=member_id)
         caller = _caller(refusals)
         directory = await self._directory()
         if caller.agents.items is not None:
@@ -356,6 +294,11 @@ class HotlineVisibility(Middleware):
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
+        # MCP-41: a send needs a name, an agent tool's included now that it is a
+        # send_message call. The first refusal of a send once it is one, and before
+        # the tasks extension, so nothing is written on either path.
+        if context.message.name == SEND and not caller.named:
+            raise ToolError(NOT_JOINED)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None
@@ -363,46 +306,3 @@ class HotlineVisibility(Middleware):
                 # Before the tasks extension reads it: the call runs as path B.
                 _strip_tasks(request.meta)
         return await call_next(context)
-
-    async def _identify(
-        self,
-        *,
-        strict: bool,
-        strip: bool,
-        resolve: bool = True,
-        member_id: Any = NO_MEMBER_ID,
-    ) -> None:
-        """The member of this MCP call, from its key and token, resolved here on the
-        live request because a path A worker has no request to read them from and the
-        carry is not async. The address is ``Caller.agent`` on every tool
-        (``caller_of``). ``strict``: a bad key or token, or a member that left, is
-        refused here, before any task is made, and never falls back to
-        ``Hotline-Agent``; otherwise it is simply no member. No member headers: the
-        tool call's ``member_id`` argument proves it instead (MBR-26), and with
-        neither there is no member. The headers win over the argument. Every proof
-        renews the presence (``Members.prove``). The client's own carried member is
-        removed on every call.
-
-        A request that carries neither member header but already has a member bound
-        keeps it: a read nested in a tool call (``read_resource``), whose headers
-        that call stripped once it bound the member. Only this middleware binds one,
-        on the server's own scope, so a client cannot. The key it proved is bound
-        beside the address, for the inbox."""
-        key, token = member_of()
-        if key is None and token is None and bound_member() is not None:
-            return
-        address = None
-        headers = (key, token) != (None, None)
-        sent = member_id is not NO_MEMBER_ID
-        if resolve and self._members is not None and (headers or sent):
-            proof = (
-                {"key": key, "token": token} if headers else {"member_id": member_id}
-            )
-            try:
-                with refusals():
-                    record = await (await self._members()).prove(tenant_of(), **proof)
-                address, key = f"{record.namespace}/{record.name}", record.member_key
-            except ToolError:
-                if strict:
-                    raise
-        _bind_member(address, key=key, strip=strip)

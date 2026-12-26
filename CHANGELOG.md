@@ -20,34 +20,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
 - `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
-- A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
-- `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
+- A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody reads its inbox. A covered name takes mail before anyone has used it.
+- `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected` (A2A `TASK_STATE_REJECTED`, MCP tasks `failed`).
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
+- `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
 
 ### Changed
 
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.16.
-- A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
+- A connection's name is its inbox: any request with a `Hotline-Agent` name makes it, and mail to the name waits there. An MCP connection needs a name to send.
+- Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
-- A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`, and a member's notice with `state: rejected`.
-
-### Removed
-
-- Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
-- `members.namespaces`; a config that still has it fails to load. A name a `notifiers` entry covers now takes mail before anyone has used it.
-- `hotline hook claude` and the example Claude Code settings in `examples/claude-code/`.
-- `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
-- The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
-- `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
-- Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
+- `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
+- An inbox's card has `kind` `inbox`, where a member's had `member`.
+- `mail.inbox_ttl` must be at least `mail.answer_timeout`, or the config fails to load.
+- Upgrading from 0.7 with Redis: start on an empty store (or a new `store.prefix`); tasks, mail and member records written before don't load, and mail sent before isn't in the new inboxes.
 
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+
+### Removed
+
+- Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
+- `hotline hook claude` and the example Claude Code settings in `examples/claude-code/`.
+- `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
+- The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
+- Labels: the `labels` of cards, `a2a://agents` rows and A2A cards, `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
+- A member's notices: a finished task no longer reaches its sender's inbox as mail.
+- The Mail extension on member cards.
+- `a2a://inbox/_next` and one-use read addresses.
+- `join`, `leave`, `member_id` and the `members` config section, `members.namespaces` included; a `send_message` that still passes `member_id` is refused, a config file that still has `members` or a `--members-*` argument fails to load, and `MEMBERS_*` variables are ignored.
 
 ## [0.7.3] - 2026-12-19
 

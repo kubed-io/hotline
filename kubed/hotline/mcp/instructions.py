@@ -12,23 +12,17 @@ from typing import Any
 
 from kubed.mcp.protocol import TasksExtension
 
-from ..caller import caller_of, member_of
+from ..caller import caller_of
 from ..domain import InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
 
 # Who a session can reach (MCP-20). The instructions never name the caller: every chat
-# sharing a connection's headers would get one name, and a member's follows its title.
+# sharing a connection's headers would get one name.
 REACH = "Who you can reach: a2a://agents/_index.md."
 
-# The Mail line (MCP-20): a member reads its inbox's cursor; any other caller of the
-# directory mode only answers what it was sent.
-MEMBER_MAIL = (
-    "- Mail: read a2a://inbox/_next until its message is null; each read acknowledges "
-    "the one before. Answer each with send_message(to=<its from>, task_id=<its "
-    "task_id>, message=...).\n"
-)
-CALLER_MAIL = (
+# The directory mode's Mail line (MCP-20): how to answer what a caller was sent.
+MAIL = (
     "- Mail: answer a message with send_message(to=<its from>, task_id=<its "
     "task_id>, message=...).\n"
 )
@@ -53,39 +47,31 @@ def _working(tasks: bool) -> str:
     return WORKING.format(cancel=CLIENT_CANCEL if tasks else TOOL_CANCEL)
 
 
-def _mail(member: bool) -> str:
-    """The Mail line: the inbox's cursor for a connection with the member key header,
-    else the directory mode's answer line."""
-    return MEMBER_MAIL if member else CALLER_MAIL
-
-
-def _directory(member: bool = False, tasks: bool = False) -> str:
+def _directory(tasks: bool = False) -> str:
     return (
         "Hotline lets you message other agents.\n"
         f"{REACH} "
         "send_message(to=<namespace>/<name>, message=...) returns its reply.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
-        f"{_mail(member)}"
+        f"{MAIL}"
         f"{_working(tasks)}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _agents(member: bool = False, tasks: bool = False) -> str:
+def _agents(tasks: bool = False) -> str:
     return (
         "Hotline lets you message other agents.\n"
         f"{REACH} Each tool sends to one agent.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
-        # send_message is callable by name in this mode, so a member is told of it.
-        f"{_mail(True) if member else ''}"
         f"{_working(tasks)}"
         "Full guide: skill://hotline/hotline/SKILL.md"
     )
 
 
-def _off(member: bool = False, tasks: bool = False) -> str:
+def _off(tasks: bool = False) -> str:
     return OFF
 
 
@@ -112,8 +98,6 @@ def instructions(delivery: Any) -> str | None:
         caller = caller_of()
     except InvalidRequest:
         return None
-    # A connection with the member key header is told of its inbox.
-    key, _ = member_of()
     extensions = getattr(delivery, "extensions", None) or frozenset()
     tasks = caller.tasks == "auto" and TasksExtension.identifier in extensions
-    return INSTRUCTIONS[caller.tools](member=key is not None, tasks=tasks)
+    return INSTRUCTIONS[caller.tools](tasks=tasks)

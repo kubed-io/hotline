@@ -21,7 +21,6 @@ from kubed.hotline.caller import Caller
 from kubed.hotline.domain import DEFAULT_TENANT
 from kubed.hotline.hub import Directory, Hub, TaskRecords, Turns
 from kubed.hotline.main import create_app
-from kubed.hotline.mcp.membership import MembershipView
 from kubed.hotline.names import package_version
 from kubed.hotline.views import TaskView
 
@@ -34,8 +33,9 @@ async def _tools(mcp) -> dict:
     return {tool.name: tool for tool in await mcp.server.list_tools()}
 
 
-async def test_the_tools_are_served(mcp) -> None:
-    assert sorted(await _tools(mcp)) == ["cancel_task", "join", "leave", "send_message"]
+async def test_two_tools_are_registered(mcp) -> None:
+    """A list with no request, the wiki generator's: ``join`` and ``leave`` are gone."""
+    assert sorted(await _tools(mcp)) == ["cancel_task", "send_message"]
 
 
 @pytest.mark.parametrize(
@@ -54,12 +54,6 @@ async def test_the_tools_are_served(mcp) -> None:
             {"to"},
         ),
         ("cancel_task", {"task_id"}, {"task_id"}),
-        (
-            "join",
-            {"namespace", "member_id", "name", "title", "accepts"},
-            {"namespace", "member_id"},
-        ),
-        ("leave", {"member_id"}, {"member_id"}),
     ],
 )
 async def test_a_tools_inputs_are_exactly_the_specs(
@@ -73,7 +67,7 @@ async def test_a_tools_inputs_are_exactly_the_specs(
 
 
 async def test_no_tool_takes_the_caller_as_an_argument(mcp) -> None:
-    """The caller is the request's (MCP-2), never something a model can write."""
+    """The caller is the request's (MCP-37), never something a model can write."""
     for tool in (await _tools(mcp)).values():
         assert not {"agent", "caller", "from"} & set(tool.parameters["properties"])
 
@@ -91,8 +85,6 @@ async def test_the_tools_annotations_are_mcp_6s(mcp) -> None:
     assert hints == {
         "send_message": (False, False, False, True),
         "cancel_task": (False, True, True, True),
-        "join": (False, False, True, False),
-        "leave": (False, False, True, False),
     }
 
 
@@ -101,10 +93,6 @@ async def test_a_tools_output_schema_is_its_view(mcp) -> None:
     for name in ("send_message", "cancel_task"):
         assert set(tools[name].output_schema["properties"]) == set(
             TaskView.model_fields
-        )
-    for membership in ("join", "leave"):
-        assert set(tools[membership].output_schema["properties"]) == set(
-            MembershipView.model_fields
         )
 
 
@@ -118,6 +106,7 @@ async def test_the_resource_templates(mcp) -> None:
     """The card's template is declared with A2A off too: its read misses then."""
     templates = [
         "a2a://agents/{namespace}/{name}",
+        "a2a://inbox/next{?wait}",
         "a2a://inbox/{message_id}",
         "a2a://tasks/{task_id}{?wait}",
     ]
@@ -129,7 +118,12 @@ async def test_the_resource_templates(mcp) -> None:
 async def test_the_resources(mcp) -> None:
     """The folders are listed by their own address; their items by template."""
     listed = sorted(str(r.uri) for r in await mcp.server.list_resources())
-    assert listed == ["a2a://agents", "a2a://inbox", "skill://hotline/hotline/SKILL.md"]
+    assert listed == [
+        "a2a://agents",
+        "a2a://inbox",
+        "a2a://inbox/next",
+        "skill://hotline/hotline/SKILL.md",
+    ]
 
 
 def test_the_a2a_methods_are_1_0s_and_each_has_a_handler() -> None:

@@ -1,12 +1,10 @@
-"""What a presence starts and ends (MAIL-7, MAIL-21, MCP-32): a join and a heartbeat
-replace the ``lapse:`` timer, a leave cancels it, and a presence that ends, by a leave or
-a lapse, acknowledges what ``a2a://inbox/_next`` gave. And the notifications of mail
-that waits for an absent member (MAIL-36 to MAIL-38): repeats, pauses and resumes.
+"""The notifications of mail that waits in an inbox nobody reads (MAIL-36 to MAIL-38):
+repeats, pauses while the inbox is live, and resumes at the lapse of its liveness
+(MAIL-30), which every inbox read moves.
 
-A send goes in through ``Hub.send``, the one entry both the MCP tool and the member
-route call; ``FakeDocket`` holds the timers, and a webhook answers on
-``httpx2.MockTransport``. The module's app has one notifier, covering ``web/*``: the
-``ops/`` members of the presence tests are not covered.
+A send goes in through ``Hub.send``, the one entry both the MCP tool and A2A call; ``FakeDocket`` holds the timers, and a webhook answers on
+``httpx2.MockTransport``. The module's app has two webhooks: one covering ``web/*``
+and one ``jobs/*``.
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 import anyio
@@ -26,46 +25,42 @@ from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Heartbeat,
-    NoScheduler,
     NotificationSeries,
-    Registration,
     SendRequest,
     TaskRecord,
-    hash_token,
 )
 from kubed.hotline.domain.commands import RefuseRequest
 from kubed.hotline.hub import (
     Hub,
-    MemberRecords,
-    Members,
+    Inboxes,
     Notifications,
     NotificationTimers,
     TaskRecords,
 )
+from kubed.hotline.hub import inboxes as inboxes_module
+from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.mail import Mail, expire_key
-from kubed.hotline.hub.member_records import box_name, next_reader
-from kubed.hotline.hub.notifications import lapse_key
-from kubed.hotline.hub.records import repeat_key
-from tests import member_setup
-from tests.fakes import FakeDocket
+from kubed.hotline.hub.records import box_name, live_key, repeat_key
+from kubed.hotline.main import create_app
+from tests.conftest import AGENTS, BACKENDS
+from tests.fakes import FakeDocket, until
+from tests.mock_backends import OpenAIMock
+from tests.served import ENDS, config, serving
 
 pytestmark = pytest.mark.unit
-
-LAPSE_MARGIN = 1  # seconds after the presence expires
 
 
 HOOK_URL = "https://hooks.example.com/agent-mail?key=secret"
 WEB_HOOK: dict[str, Any] = {"kind": "webhook", "addresses": "web/*", "url": HOOK_URL}
+JOBS_URL = "https://hooks.example.com/jobs"
+JOBS_HOOK: dict[str, Any] = {"kind": "webhook", "addresses": "jobs/*", "url": JOBS_URL}
 
 
 @pytest.fixture
 def app(engine, request):
-    """The app, with the notifiers its test gives (``indirect``), else ``WEB_HOOK``."""
-    from kubed.hotline.main import create_app
-    from tests.conftest import AGENTS, BACKENDS
-
-    notifiers = getattr(request, "param", [WEB_HOOK])
+    """The app, with the notifiers its test gives (``indirect``), else ``WEB_HOOK`` and
+    ``JOBS_HOOK``."""
+    notifiers = getattr(request, "param", [WEB_HOOK, JOBS_HOOK])
     return create_app(
         {**engine, "backends": BACKENDS, "agents": AGENTS, "notifiers": notifiers}
     )
@@ -80,8 +75,8 @@ async def notifications(app, docket: FakeDocket) -> Notifications:
 
 
 @pytest.fixture
-async def service(app) -> Members:
-    return await app.resolve(Members)
+async def inboxes(app) -> Inboxes:
+    return await app.resolve(Inboxes)
 
 
 @pytest.fixture
@@ -89,269 +84,8 @@ async def inbox(app) -> Inbox:
     return await app.resolve(Inbox)
 
 
-@pytest.fixture
-async def mail(app) -> Mail:
-    return await app.resolve(Mail)
-
-
-async def join(
-    service: Members, name: str = "x", namespace: str = "ops", tenant: str = "default"
-) -> Any:
-    return await service.register(tenant, Registration(namespace=namespace, name=name))
-
-
-async def leave(service: Members, joined: Any, tenant: str = "default") -> None:
-    await service.leave(tenant, joined.member_key, joined.member_token)
-
-
-async def beat(service: Members, joined: Any, tenant: str = "default") -> None:
-    await service.heartbeat(tenant, joined.member_key, joined.member_token, Heartbeat())
-
-
 async def send(hub: Hub, to: str, tenant: str = DEFAULT_TENANT, text: str = "hi"):
     return await hub.send(tenant, "alice", SendRequest(to=to, message=text), wait=0)
-
-
-async def lapse(members: MemberRecords, joined: Any) -> None:
-    """The presence expires, as the store does it."""
-    await members.drop_presence(
-        DEFAULT_TENANT, joined.member_key, hash_token(joined.member_token)
-    )
-
-
-# --- The lapse: timer ---
-
-
-async def test_a_join_and_a_heartbeat_replace_the_lapse_timer(
-    hub, docket, notifications, service, app
-) -> None:
-    settings = (await app.resolve(MemberRecords))._settings
-    before = datetime.now(UTC)
-    joined = await join(service)
-    name = lapse_key(DEFAULT_TENANT, joined.member_key)
-    assert name == f"t:default:lapse:{joined.member_key}"
-    assert [k for k, _ in docket.replaced] == [name]
-    gap = timedelta(seconds=settings.join_ttl + LAPSE_MARGIN)
-    assert abs(docket.whens[name] - (before + gap)) < timedelta(seconds=5)
-    docket.replaced.clear()
-    before = datetime.now(UTC)
-    await beat(service, joined)
-    gap = timedelta(seconds=settings.ttl + LAPSE_MARGIN)
-    assert [k for k, _ in docket.replaced] == [name]
-    assert abs(docket.whens[name] - (before + gap)) < timedelta(seconds=5)
-
-
-async def test_a_leave_cancels_the_lapse(
-    hub, docket, notifications, service, members: MemberRecords
-) -> None:
-    joined = await join(service)
-    key = joined.member_key
-    await send(hub, "ops/x", text="one")
-    await leave(service, joined)
-    assert lapse_key(DEFAULT_TENANT, key) in docket.cancelled
-    assert lapse_key(DEFAULT_TENANT, key) not in docket.timers
-
-
-async def test_presence_survives_a_failing_lapse_timer(
-    hub, docket, notifications, service, members: MemberRecords, monkeypatch
-) -> None:
-    async def no_docket() -> Any:
-        raise LookupError("no docket")
-
-    monkeypatch.setattr(notifications._timers, "_docket", no_docket)
-    joined = await join(service)
-    await send(hub, "ops/x")
-    await beat(service, joined)
-    await leave(service, joined)
-    (present,) = await members.present(DEFAULT_TENANT, [joined.member_key])
-    assert not present
-    record = await members.get(DEFAULT_TENANT, joined.member_key)
-    assert record is not None and record.left
-
-
-async def test_no_docket_is_no_warning_on_a_leave(
-    hub, docket, notifications, service, members: MemberRecords, monkeypatch, caplog
-) -> None:
-    async def no_docket() -> Any:
-        raise NoScheduler("there is no scheduler here")
-
-    joined = await join(service)
-    await send(hub, "ops/x")
-    monkeypatch.setattr(notifications._timers, "_docket", no_docket)
-    caplog.set_level(logging.WARNING)
-    await beat(service, joined)
-    await leave(service, joined)
-    assert caplog.records == []
-    record = await members.get(DEFAULT_TENANT, joined.member_key)
-    assert record is not None and record.left
-
-
-# --- A presence that ends acknowledges what _next gave (MCP-32) ---
-
-NEXT = "a2a://inbox/_next"
-SECRET_URL = "redis://user:pass@db:6379"
-ENDINGS = ["leave", "lapse"]
-SENDERS = ("alice", "bob", "carol")
-
-
-async def absent_with_mail(
-    hub: Hub, service: Members, members: MemberRecords, *texts: str
-):
-    """A hookless member whose presence lapsed, and mail for it. Each message has a
-    sender of its own, so an answer to one finds the one task open from it
-    (MAIL-33)."""
-    joined = await join(service)
-    await lapse(members, joined)
-    for sender, text in zip(SENDERS[: len(texts)], texts, strict=True):
-        await hub.send(
-            DEFAULT_TENANT, sender, SendRequest(to="ops/x", message=text), wait=0
-        )
-    return joined
-
-
-async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:
-    """The member reads a2a://inbox/_next once and answers its sender over its own MCP
-    connection, then stops: it never reads ``_next`` again."""
-    import json
-
-    from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
-
-    headers = {KEY_HEADER: joined.member_key, TOKEN_HEADER: joined.member_token}
-    async with over_http(app, headers) as client:
-        got = json.loads((await client.read_resource(NEXT))[0].text)
-        given = got["message"]
-        assert given is not None
-        await client.call_tool(
-            "send_message", {"to": given["from"], "message": "ok", "wait_seconds": 0}
-        )
-    return given
-
-
-async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
-    """The presence ends: a leave, or the ``lapse:`` timer of a presence that
-    expired. The member's read renewed its presence (MBR-26), so a lapse is that
-    presence expiring too."""
-    key = joined.member_key
-    if how == "leave":
-        await member_setup.leave(app, joined.model_dump())
-    else:
-        await lapse(await app.resolve(MemberRecords), joined)
-        await docket.fire(lapse_key(DEFAULT_TENANT, key))
-
-
-async def a_hooks_take(
-    how: str, app: Any, service: Members, joined: Any, monkeypatch: Any
-) -> list[dict[str, Any]]:
-    """A hook's take afterwards, with nothing held back as too fresh. A member that
-    left takes as the next session to join its name."""
-    if how == "leave":
-        again = await join(service)
-        assert again.member_key == joined.member_key
-        joined = again
-    monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
-    return await (await app.resolve(Mail)).take(
-        DEFAULT_TENANT, joined.member_key, joined.member_token
-    )
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_presence_that_ends_acks_what_next_gave(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    members: MemberRecords,
-    how,
-    monkeypatch,
-) -> None:
-    """MCP-32: the member read ``_next`` once, answered, and stopped. Its presence
-    ending acknowledges that message, so the box is empty and no hook gets the
-    message again."""
-    joined = await absent_with_mail(hub, service, members, "one")
-    key = joined.member_key
-    await read_and_answer(app, joined)
-    await ends(how, app, docket, joined)
-    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
-    taken = await a_hooks_take(how, app, service, joined, monkeypatch)
-    assert taken == []
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_presence_that_ends_leaves_a_hooks_take_alone(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    mail: Mail,
-    members: MemberRecords,
-    how,
-) -> None:
-    """MCP-32: only ``<key>:next``'s holdings go. A message a hook took (the take
-    route's reader, the key) stays in the box, held by the hook, after the end."""
-    joined = await absent_with_mail(hub, service, members, "one", "two")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.member_key)
-    [hooked] = await mail.take(DEFAULT_TENANT, key, joined.member_token, count=1)
-    given = await read_and_answer(app, joined)
-    assert (hooked["text"], given["text"]) == ("one", "two")
-    await ends(how, app, docket, joined)
-    assert [m["id"] for m in await mail.peek(DEFAULT_TENANT, key)] == [hooked["id"]]
-    assert await inbox.pending(box, key) == [hooked["id"]]
-    assert await inbox.pending(box, next_reader(key)) == []
-
-
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_store_failure_in_the_leave_ack_never_blocks_the_end(
-    app,
-    hub,
-    docket,
-    notifications,
-    service,
-    inbox,
-    members: MemberRecords,
-    how,
-    monkeypatch,
-    caplog,
-) -> None:
-    """A store that fails the acknowledgement is one WARNING by type, and the
-    presence ends all the same: the member has left, and the message waits."""
-    from kubed.mcp.store import StoreUnavailable
-
-    async def fails(*args: Any, **kwargs: Any) -> Any:
-        raise StoreUnavailable(SECRET_URL)
-
-    joined = await absent_with_mail(hub, service, members, "one")
-    key = joined.member_key
-    await read_and_answer(app, joined)
-    caplog.set_level(logging.WARNING)
-    with monkeypatch.context() as patched:
-        patched.setattr(Inbox, "pending", fails)
-        await ends(how, app, docket, joined)
-    [warned] = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert "StoreUnavailable" in warned.getMessage()
-    assert "user:pass" not in caplog.text and "db:6379" not in caplog.text
-    assert warned.exc_info is None
-    record = await members.get(DEFAULT_TENANT, key)
-    assert record is not None and record.left == (how == "leave")
-    assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 1
-
-
-async def test_a_lapse_that_finds_the_presence_still_there_does_nothing(
-    app, hub, docket, notifications, service, inbox, members: MemberRecords
-) -> None:
-    """A ``lapse:`` timer that fires while the member is present again releases
-    nothing: what ``_next`` gave stays held."""
-    joined = await absent_with_mail(hub, service, members, "one")
-    key, box = joined.member_key, box_name(DEFAULT_TENANT, joined.member_key)
-    await read_and_answer(app, joined)
-    await docket.fire(lapse_key(DEFAULT_TENANT, key))
-    (present,) = await members.present(DEFAULT_TENANT, [key])
-    assert present
-    assert len(await inbox.pending(box, next_reader(key))) == 1
-    assert await inbox.size(box) == 1
 
 
 # --- Notifications (MAIL-36 to MAIL-38) ---
@@ -401,45 +135,42 @@ async def hook(app) -> AsyncIterator[Hook]:
         yield receiver
 
 
-async def absent(service: Members, members: MemberRecords, name: str = "x") -> Any:
-    """A member of ``web/``, which the notifier covers, whose presence lapsed."""
-    joined = await join(service, name, namespace="web")
-    await lapse(members, joined)
-    return joined
+# The covered name every test below mails, unused until then (MAIL-41).
+WEB = "web/x"
 
 
-async def mail_from(hub: Hub, sender: str, to: str = "web/x") -> TaskRecord:
+async def mail_from(hub: Hub, sender: str, to: str = WEB) -> TaskRecord:
     return await hub.send(T, sender, SendRequest(to=to, message="hi"), wait=0)
 
 
-async def series_of(app: Any, joined: Any) -> NotificationSeries | None:
-    return await (await app.resolve(TaskRecords)).series(T, joined.member_key)
+async def series_of(app: Any, inbox: str = WEB) -> NotificationSeries | None:
+    return await (await app.resolve(TaskRecords)).series(T, inbox)
 
 
-async def first_repeat(app: Any, joined: Any) -> tuple[str, str]:
+async def first_repeat(app: Any, inbox: str = WEB) -> tuple[str, str]:
     """The series' id, and the key of its repeat 0."""
-    series = await series_of(app, joined)
+    series = await series_of(app, inbox)
     assert series is not None
     nid = series.notification_id
-    return nid, repeat_key(T, joined.member_key, nid, 0)
+    return nid, repeat_key(T, inbox, nid, 0)
 
 
-def nth(joined: Any, nid: str, n: int) -> str:
-    return repeat_key(T, joined.member_key, nid, n)
+def nth(nid: str, n: int, inbox: str = WEB) -> str:
+    return repeat_key(T, inbox, nid, n)
 
 
-def _ours(joined: Any, key: str) -> bool:
-    return key.startswith(f"t:{T}:notify:{joined.member_key}:")
+def _ours(key: str, inbox: str = WEB) -> bool:
+    return key.startswith(f"t:{T}:notify:{inbox}:")
 
 
-def repeats(docket: FakeDocket, joined: Any) -> list[str]:
-    """The repeat timers scheduled for ``joined``'s box now."""
-    return sorted(k for k in docket.timers if _ours(joined, k))
+def repeats(docket: FakeDocket, inbox: str = WEB) -> list[str]:
+    """The repeat timers scheduled for ``inbox`` now."""
+    return sorted(k for k in docket.timers if _ours(k, inbox))
 
 
-def queued(docket: FakeDocket, joined: Any) -> list[str]:
-    """Every ``add`` of a repeat timer for ``joined``'s box, in order."""
-    return [k for k, _ in docket.added if _ours(joined, k)]
+def queued(docket: FakeDocket, inbox: str = WEB) -> list[str]:
+    """Every ``add`` of a repeat timer for ``inbox``, in order."""
+    return [k for k, _ in docket.added if _ours(k, inbox)]
 
 
 def near(when: datetime, at: datetime, seconds: int) -> bool:
@@ -450,26 +181,30 @@ def warnings(caplog: Any) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-async def test_mail_to_an_absent_covered_member_queues_repeat_0_and_sends_nothing_in_the_request(
-    app, hub, docket, notifications, service, members, hook
+def past_live(monkeypatch: Any) -> None:
+    """The clock is past every read's liveness (MAIL-30's 90 seconds)."""
+    after = records_module.clock() + timedelta(seconds=91)
+    monkeypatch.setattr(records_module, "clock", lambda: after)
+
+
+async def test_mail_to_a_covered_name_queues_repeat_0_and_sends_nothing_in_the_request(
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     hook.hang = True
     at = datetime.now(UTC)
     with anyio.fail_after(1):
         await mail_from(hub, "alice")
-    _, first = await first_repeat(app, joined)
-    assert repeats(docket, joined) == [first]
+    _, first = await first_repeat(app)
+    assert repeats(docket) == [first]
     assert near(docket.whens[first], at, 0)
     assert hook.requests == []
 
 
 async def test_repeat_0_carries_mail_37s_payload(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     task = await mail_from(hub, "default/alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     await docket.fire(first)
     [request] = hook.requests
     assert (request.method, str(request.url)) == ("POST", HOOK_URL)
@@ -488,16 +223,15 @@ async def test_repeat_0_carries_mail_37s_payload(
 
 
 async def test_repeats_pause_30_60_120_240_then_300(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    nid, _ = await first_repeat(app, joined)
+    nid, _ = await first_repeat(app)
     for n, pause in enumerate([30, 60, 120, 240, 300, 300]):
         at = datetime.now(UTC)
-        await docket.fire(nth(joined, nid, n))
-        after = nth(joined, nid, n + 1)
-        assert repeats(docket, joined) == [after]
+        await docket.fire(nth(nid, n))
+        after = nth(nid, n + 1)
+        assert repeats(docket) == [after]
         assert near(docket.whens[after], at, pause), n
     assert [(s["notification_id"], s["repeat"]) for s in hook.sent] == [
         (nid, n) for n in range(6)
@@ -505,12 +239,11 @@ async def test_repeats_pause_30_60_120_240_then_300(
 
 
 async def test_a_failing_webhook_is_called_again_at_the_next_repeat(
-    app, hub, docket, notifications, service, members, hook, caplog, debug_logging
+    app, hub, docket, notifications, hook, caplog, debug_logging
 ) -> None:
     hook.answers[HOOK_URL] = [503]
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     # Logging as the server does at --log-level debug.
     debug_logging()
     caplog.set_level(logging.DEBUG)
@@ -524,23 +257,22 @@ async def test_a_failing_webhook_is_called_again_at_the_next_repeat(
     assert "answered" not in text and "503" not in text
     for secret in ("hooks.example.com", "key=secret"):
         assert secret not in caplog.text
-    await docket.fire(nth(joined, nid, 1))
+    await docket.fire(nth(nid, 1))
     assert [s["repeat"] for s in hook.sent] == [0, 1]
     assert len(warnings(caplog)) == 1
 
 
 @pytest.mark.parametrize("app", [ENTRIES], indirect=True, ids=["three entries"])
 async def test_each_covering_entry_is_called_once_per_repeat_and_one_failing_spares_the_others(
-    app, hub, docket, notifications, service, members, hook, caplog
+    app, hub, docket, notifications, hook, caplog
 ) -> None:
     hook.answers[HOOK_URL] = [503, 503]
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     caplog.set_level(logging.WARNING)
     await docket.fire(first)
     assert sorted(str(r.url) for r in hook.requests) == sorted([HOOK_URL, CI_URL])
-    await docket.fire(nth(joined, nid, 1))
+    await docket.fire(nth(nid, 1))
     assert sorted(str(r.url) for r in hook.requests) == sorted([HOOK_URL, CI_URL] * 2)
     assert [s["repeat"] for s in hook.sent] == [0, 0, 1, 1]
     texts = [r.getMessage() for r in warnings(caplog)]
@@ -549,16 +281,15 @@ async def test_each_covering_entry_is_called_once_per_repeat_and_one_failing_spa
 
 
 async def test_a_second_message_joins_and_raises_waiting_without_a_new_repeat_0(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     oldest = await mail_from(hub, "alice")
     at = datetime.now(UTC)
     await mail_from(hub, "ops/bob")
-    _, first = await first_repeat(app, joined)
+    _, first = await first_repeat(app)
     # One scheduled repeat 0: the second join's queue under the same key keeps it.
-    assert repeats(docket, joined) == [first]
-    assert set(queued(docket, joined)) == {first}
+    assert repeats(docket) == [first]
+    assert set(queued(docket)) == {first}
     assert docket.whens[first] < at
     await docket.fire(first)
     [sent] = hook.sent
@@ -572,29 +303,27 @@ async def test_a_second_message_joins_and_raises_waiting_without_a_new_repeat_0(
 @pytest.mark.usefixtures("racy")
 @pytest.mark.parametrize("round_", range(6))
 async def test_ten_sends_at_once_queue_one_repeat_0(
-    app, hub, docket, notifications, service, members, hook, round_
+    app, hub, docket, notifications, hook, round_
 ) -> None:
-    joined = await absent(service, members)
     await asyncio.gather(*(mail_from(hub, f"sender-{i}") for i in range(10)))
-    _, first = await first_repeat(app, joined)
+    _, first = await first_repeat(app)
     # One series, one scheduled repeat 0: every join queues under its one key.
-    assert repeats(docket, joined) == [first]
-    assert set(queued(docket, joined)) == {first}
-    series = await series_of(app, joined)
+    assert repeats(docket) == [first]
+    assert set(queued(docket)) == {first}
+    series = await series_of(app)
     assert series is not None and len(series.waiting) == 10
 
 
 async def test_a_lost_repeat_0_is_queued_again_by_the_next_message(
-    app, hub, docket, notifications, service, members, hook, monkeypatch, caplog
+    app, hub, docket, notifications, hook, monkeypatch, caplog
 ) -> None:
     """Docket fails the starting join's queue once: the send still goes, and the
-    next message to the absent box queues the series' current repeat, now."""
-    joined = await absent(service, members)
+    next message to the box queues the series' current repeat, now."""
     real = docket.add
     failed: list[str] = []
 
     def add(function: Any, when: Any = None, *, key: str) -> Any:
-        if _ours(joined, key) and not failed:
+        if _ours(key) and not failed:
             failed.append(key)
 
             async def broken(*args: Any) -> None:
@@ -606,14 +335,14 @@ async def test_a_lost_repeat_0_is_queued_again_by_the_next_message(
     monkeypatch.setattr(docket, "add", add)
     caplog.set_level(logging.WARNING)
     oldest = await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
-    assert failed == [first] and repeats(docket, joined) == []
+    nid, first = await first_repeat(app)
+    assert failed == [first] and repeats(docket) == []
     [warned] = warnings(caplog)
     assert "RuntimeError" in warned.getMessage()
     assert "redis.example.com" not in caplog.text
     at = datetime.now(UTC)
     await mail_from(hub, "ops/bob")
-    assert repeats(docket, joined) == [first]
+    assert repeats(docket) == [first]
     assert near(docket.whens[first], at, 0)
     await docket.fire(first)
     assert [
@@ -622,51 +351,41 @@ async def test_a_lost_repeat_0_is_queued_again_by_the_next_message(
     ] == [(nid, 0, 2, oldest.task_id)]
 
 
-async def taken(app: Any, hub: Hub, docket: FakeDocket, joined: Any, task: Any) -> None:
-    mail = await app.resolve(Mail)
-    [given] = await mail.take(T, joined.member_key, joined.member_token, count=1)
-    assert given["task_id"] == task.task_id
+async def taken(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
+    given, _ = await (await app.resolve(Mail)).next(T, WEB)
+    assert given is not None and given.task_id == task.task_id
 
 
-async def refused(
-    app: Any, hub: Hub, docket: FakeDocket, joined: Any, task: Any
-) -> None:
+async def refused(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
     await hub.refuse(T, RefuseRequest(task_id=task.task_id, reason="not for me"))
 
 
-async def expired(
-    app: Any, hub: Hub, docket: FakeDocket, joined: Any, task: Any
-) -> None:
+async def expired(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
     docket.provided["mail"] = await app.resolve(Mail)
     await docket.fire(expire_key(T, task.task_id))
 
 
 @pytest.mark.parametrize("stop", [taken, refused, expired], ids=lambda f: f.__name__)
 async def test_a_taken_refused_or_expired_message_stops_the_series(
-    app, hub, docket, notifications, service, members, hook, stop
+    app, hub, docket, notifications, hook, stop
 ) -> None:
-    joined = await absent(service, members)
     task = await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     await docket.fire(first)
-    await stop(app, hub, docket, joined, task)
-    # A take proves the member, which renews its presence: absent again, so only
-    # the empty box stops the series.
-    await lapse(members, joined)
-    await docket.fire(nth(joined, nid, 1))
+    await stop(app, hub, docket, task)
+    await docket.fire(nth(nid, 1))
     assert [s["repeat"] for s in hook.sent] == [0]
-    assert repeats(docket, joined) == []
-    assert await series_of(app, joined) is None
+    assert repeats(docket) == []
+    assert await series_of(app) is None
 
 
 async def test_a_series_left_listing_only_taken_tasks_sends_and_arms_nothing(
-    app, hub, docket, notifications, service, members, hook, store, monkeypatch
+    app, hub, docket, notifications, hook, store, monkeypatch
 ) -> None:
     """The store failed the take's leave, so the series still lists the task: the
     repeat reads the task, finds nothing waiting, and stops the chain."""
-    joined = await absent(service, members)
     task = await mail_from(hub, "alice")
-    _, first = await first_repeat(app, joined)
+    _, first = await first_repeat(app)
     real = store.update
 
     async def update(key: str, *args: Any, **kwargs: Any) -> Any:
@@ -676,90 +395,44 @@ async def test_a_series_left_listing_only_taken_tasks_sends_and_arms_nothing(
 
     with monkeypatch.context() as patched:
         patched.setattr(store, "update", update)
-        await taken(app, hub, docket, joined, task)
-    await lapse(members, joined)
-    series = await series_of(app, joined)
+        await taken(app, hub, docket, task)
+    past_live(monkeypatch)
+    series = await series_of(app)
     assert series is not None and series.waiting == [task.task_id]
     await docket.fire(first)
     assert hook.requests == []
-    assert repeats(docket, joined) == []
+    assert repeats(docket) == []
 
 
-async def test_a_repeat_while_the_member_is_present_sends_and_arms_nothing(
-    app, hub, docket, notifications, service, members, hook
+async def test_a_repeat_while_the_inbox_is_live_sends_and_arms_nothing(
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    _, first = await first_repeat(app, joined)
-    await beat(service, joined)
+    _, first = await first_repeat(app)
+    await (await app.resolve(Inboxes)).read(T, WEB)
     await docket.fire(first)
     assert hook.requests == []
-    assert repeats(docket, joined) == []
-    series = await series_of(app, joined)
+    assert repeats(docket) == []
+    series = await series_of(app)
     assert series is not None and series.repeat == 0
 
 
-@pytest.mark.parametrize("how", ENDINGS)
-async def test_a_leave_or_a_lapse_with_mail_waiting_resumes_the_same_series_at_once(
-    app, hub, docket, notifications, service, members, hook, how
-) -> None:
-    joined = await absent(service, members)
-    await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
-    await docket.fire(first)
-    second = nth(joined, nid, 1)
-    await beat(service, joined)
-    await docket.fire(second)  # while present: nothing
-    assert len(hook.sent) == 1 and repeats(docket, joined) == []
-    at = datetime.now(UTC)
-    if how == "leave":
-        await leave(service, joined)
-    else:
-        await lapse(members, joined)
-        await docket.fire(lapse_key(T, joined.member_key))
-    assert repeats(docket, joined) == [second]
-    assert near(docket.whens[second], at, 0)
-    await docket.fire(second)
-    assert [(s["notification_id"], s["repeat"]) for s in hook.sent] == [
-        (nid, 0),
-        (nid, 1),
-    ]
-
-
-async def test_a_member_present_at_landing_that_leaves_sends_repeat_0_at_the_leave(
-    app, hub, docket, notifications, service, members, hook
-) -> None:
-    joined = await join(service, "x", namespace="web")
-    task = await mail_from(hub, "alice")
-    assert queued(docket, joined) == [] and repeats(docket, joined) == []
-    nid, first = await first_repeat(app, joined)
-    at = datetime.now(UTC)
-    await leave(service, joined)
-    assert repeats(docket, joined) == [first]
-    assert near(docket.whens[first], at, 0)
-    await docket.fire(first)
-    assert [(s["notification_id"], s["repeat"], s["task_id"]) for s in hook.sent] == [
-        (nid, 0, task.task_id)
-    ]
-
-
 async def test_a_stale_timer_of_an_earlier_series_sends_nothing(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, hook, monkeypatch
 ) -> None:
-    joined = await absent(service, members)
     first_task = await mail_from(hub, "alice")
-    old, first = await first_repeat(app, joined)
+    old, first = await first_repeat(app)
     await docket.fire(first)
-    stale = nth(joined, old, 1)
-    await taken(app, hub, docket, joined, first_task)  # nothing waits: it ends
-    await lapse(members, joined)
+    stale = nth(old, 1)
+    await taken(app, hub, docket, first_task)  # nothing waits: it ends
+    past_live(monkeypatch)
     second_task = await mail_from(hub, "ops/bob")
-    new, again = await first_repeat(app, joined)
+    new, again = await first_repeat(app)
     assert new != old
     await docket.fire(stale)
     assert len(hook.sent) == 1
-    assert repeats(docket, joined) == [again]
-    series = await series_of(app, joined)
+    assert repeats(docket) == [again]
+    series = await series_of(app)
     assert series is not None and series.repeat == 0
     await docket.fire(again)
     assert [(s["notification_id"], s["repeat"], s["task_id"]) for s in hook.sent] == [
@@ -769,76 +442,60 @@ async def test_a_stale_timer_of_an_earlier_series_sends_nothing(
 
 
 async def test_a_redelivered_timer_sends_nothing_twice(
-    app, hub, docket, notifications, service, members, hook
+    app, hub, docket, notifications, hook
 ) -> None:
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     timer = docket.timers[first]
     await docket.fire(first)
     docket.timers[first] = timer  # Docket runs it again
     await docket.fire(first)
     assert [s["repeat"] for s in hook.sent] == [0]
-    assert queued(docket, joined) == [first, nth(joined, nid, 1)]
+    assert queued(docket) == [first, nth(nid, 1)]
 
 
 async def test_a_crash_between_arming_and_advancing_loses_one_repeat_not_the_series(
-    app, hub, docket, notifications, service, members, hook, monkeypatch, caplog
+    app, hub, docket, notifications, hook, monkeypatch, caplog
 ) -> None:
     """``advance`` raises once (the brief's one patch of Hotline's own code): repeat
     0 has armed repeat 1 and sends nothing; repeat 1 goes out."""
-    from tests.test_inbox import failing_once
+    from tests.fakes import failing_once
 
     monkeypatch.setattr(
         TaskRecords,
         "advance",
         failing_once(TaskRecords.advance, RuntimeError("redis.example.com")),
     )
-    joined = await absent(service, members)
     await mail_from(hub, "alice")
-    nid, first = await first_repeat(app, joined)
+    nid, first = await first_repeat(app)
     caplog.set_level(logging.WARNING)
     await docket.fire(first)
     assert hook.requests == []
-    assert repeats(docket, joined) == [nth(joined, nid, 1)]
+    assert repeats(docket) == [nth(nid, 1)]
     [warned] = warnings(caplog)
     assert "RuntimeError" in warned.getMessage()
     assert "redis.example.com" not in caplog.text
-    await docket.fire(nth(joined, nid, 1))
+    await docket.fire(nth(nid, 1))
     assert [(s["notification_id"], s["repeat"]) for s in hook.sent] == [(nid, 1)]
-    assert repeats(docket, joined) == [nth(joined, nid, 2)]
+    assert repeats(docket) == [nth(nid, 2)]
 
 
-async def test_an_uncovered_name_and_a_notice_start_no_series(
-    app, hub, docket, notifications, service, members, hook, scripted, inbox
+async def test_an_uncovered_name_starts_no_series(
+    app, hub, docket, inboxes, inbox
 ) -> None:
-    from tests.test_notices import said
-
-    uncovered = await join(service)  # ops/x
-    await lapse(members, uncovered)
+    await inboxes.touch(T, "ops/x")
     await send(hub, "ops/x")
-    assert await inbox.size(box_name(T, uncovered.member_key)) == 1
-    assert await series_of(app, uncovered) is None
-    assert queued(docket, uncovered) == []
-
-    # A covered, absent member is told its task's outcome by mail (MAIL-22).
-    sender = await absent(service, members, "s")
-    scripted.results = [said("done")]
-    sent = await hub.send(
-        T, "web/s", SendRequest(to="assistant", message="hi"), wait=0, bound=True
-    )
-    await hub.run_turn(T, sent.task_id, 1, runner="r")
-    assert await inbox.size(box_name(T, sender.member_key)) == 1
-    assert await series_of(app, sender) is None
-    assert queued(docket, sender) == []
-    assert hook.requests == []
+    assert await inbox.size(box_name(T, "ops/x")) == 1
+    assert await series_of(app, "ops/x") is None
+    assert queued(docket, "ops/x") == []
 
 
 async def test_no_docket_means_no_notification_and_no_error(
-    app, docket, caplog, capsys
+    app, docket, caplog, capsys, monkeypatch
 ) -> None:
-    """Outside a serving app there is no Docket. A member present when mail landed
-    leaves: the resume has no timer to queue, and says so at DEBUG only."""
+    """Outside a serving app there is no Docket. Mail lands, its inbox is read, and
+    the read's liveness lapses: neither the landing, the read nor the resume has a
+    timer to queue, and each says so at DEBUG only."""
     from kubed.mcp.tasks import Docket
 
     requests: list[httpx2.Request] = []
@@ -850,8 +507,6 @@ async def test_no_docket_means_no_notification_and_no_error(
     app.override(Docket, docket)
     transport = httpx2.MockTransport(answer)
     app.override(httpx2.AsyncClient, httpx2.AsyncClient(transport=transport))
-    joined = await join(await app.resolve(Members), "x", namespace="web")
-    await mail_from(await app.resolve(Hub), "alice")
 
     async def gone() -> Any:
         raise LookupError("Docket")
@@ -859,10 +514,191 @@ async def test_no_docket_means_no_notification_and_no_error(
     (await app.resolve(NotificationTimers))._docket = gone
     capsys.readouterr()
     caplog.set_level(logging.DEBUG)
-    await member_setup.leave(app, joined.model_dump())
+    await mail_from(await app.resolve(Hub), "alice")
+    await (await app.resolve(Inboxes)).read(T, WEB)
+    past_live(monkeypatch)
+    await (await app.resolve(Notifications)).lapsed(T, WEB)
     assert capsys.readouterr().err == ""
     assert warnings(caplog) == []
-    series = await series_of(app, joined)
+    series = await series_of(app)
     assert series is not None and len(series.waiting) == 1
-    assert repeats(docket, joined) == [] and queued(docket, joined) == []
+    assert repeats(docket) == [] and queued(docket) == []
     assert requests == []
+
+
+# --- Liveness pauses and resumes a series (MAIL-30, MAIL-36) ---
+
+JOBS = "jobs/x"
+LAPSE = "t:default:lapse:jobs/x"
+
+
+async def test_a_live_inbox_pauses_its_series(
+    app, hub, docket, notifications, inboxes, hook
+) -> None:
+    await inboxes.read(T, JOBS)
+    task = await mail_from(hub, "alice", to=JOBS)
+    series = await series_of(app, JOBS)
+    assert series is not None and series.waiting == [task.task_id]
+    assert queued(docket, JOBS) == []
+    assert repeats(docket, JOBS) == []
+    assert LAPSE in docket.timers
+    assert hook.requests == []
+
+
+async def test_the_lapse_resumes_the_series(
+    app, hub, docket, notifications, inboxes, store, hook
+) -> None:
+    await inboxes.read(T, JOBS)
+    task = await mail_from(hub, "alice", to=JOBS)
+    nid, first = await first_repeat(app, JOBS)
+    await store.delete(live_key(T, JOBS))
+    at = datetime.now(UTC)
+    await docket.fire(LAPSE)
+    assert repeats(docket, JOBS) == [first]
+    assert near(docket.whens[first], at, 0)
+    await docket.fire(first)
+    assert [(s["notification_id"], s["repeat"], s["task_id"]) for s in hook.sent] == [
+        (nid, 0, task.task_id)
+    ]
+
+
+NOON = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+
+
+def at(monkeypatch: Any, when: datetime) -> None:
+    monkeypatch.setattr(records_module, "clock", lambda: when)
+
+
+async def test_a_lapse_while_the_inbox_is_live_re_arms_itself(
+    app, hub, docket, notifications, inboxes, hook, monkeypatch
+) -> None:
+    at(monkeypatch, NOON)
+    await inboxes.read(T, JOBS)
+    await mail_from(hub, "alice", to=JOBS)
+    await docket.fire(LAPSE)
+    assert docket.whens[LAPSE] == datetime(2026, 12, 26, 12, 1, 31, tzinfo=UTC)
+    assert repeats(docket, JOBS) == []
+    assert hook.requests == []
+
+
+async def test_a_lapse_armed_out_of_order_still_resumes_the_series(
+    app, hub, docket, notifications, inboxes, hook, monkeypatch
+) -> None:
+    """Read B kept the later expiry (12:01:40) and armed its lapse, then read A's
+    replace (12:01:30) landed last: the lapse that fires while B holds the inbox
+    live re-arms at B's expiry, and that one resumes the series."""
+    at(monkeypatch, datetime(2026, 12, 26, 12, 0, 10, tzinfo=UTC))
+    await inboxes.read(T, JOBS)
+    await notifications.seen(T, JOBS, datetime(2026, 12, 26, 12, 1, 30, tzinfo=UTC))
+    task = await mail_from(hub, "alice", to=JOBS)
+    nid, first = await first_repeat(app, JOBS)
+    assert docket.whens[LAPSE] == datetime(2026, 12, 26, 12, 1, 31, tzinfo=UTC)
+    at(monkeypatch, datetime(2026, 12, 26, 12, 1, 31, tzinfo=UTC))
+    await docket.fire(LAPSE)
+    assert docket.whens[LAPSE] == datetime(2026, 12, 26, 12, 1, 41, tzinfo=UTC)
+    assert repeats(docket, JOBS) == []
+    at(monkeypatch, datetime(2026, 12, 26, 12, 1, 41, tzinfo=UTC))
+    await docket.fire(LAPSE)
+    assert repeats(docket, JOBS) == [first]
+    await docket.fire(first)
+    assert [(s["notification_id"], s["repeat"], s["task_id"]) for s in hook.sent] == [
+        (nid, 0, task.task_id)
+    ]
+
+
+async def test_a_read_of_an_uncovered_name_arms_no_lapse(
+    hub, docket, notifications, inboxes
+) -> None:
+    await inboxes.read(T, "ops/x")
+    assert await inboxes.live(T, ["ops/x"]) == [True]
+    assert docket.replaced == []
+
+
+async def test_a_read_moves_the_lapse(
+    hub, docket, notifications, inboxes, monkeypatch
+) -> None:
+    first = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(records_module, "clock", lambda: first)
+    await inboxes.read(T, JOBS)
+    assert docket.whens[LAPSE] == datetime(2026, 12, 26, 12, 1, 31, tzinfo=UTC)
+    later = datetime(2026, 12, 26, 12, 0, 10, tzinfo=UTC)
+    monkeypatch.setattr(records_module, "clock", lambda: later)
+    await inboxes.read(T, JOBS)
+    assert docket.replaced == [(LAPSE, ("default", "jobs/x"))] * 2
+    assert docket.whens[LAPSE] == datetime(2026, 12, 26, 12, 1, 41, tzinfo=UTC)
+
+
+async def test_a_send_never_makes_a_name_live(
+    app, hub, docket, notifications, inboxes, hook
+) -> None:
+    await mail_from(hub, "alice", to=JOBS)
+    nid, first = await first_repeat(app, JOBS)
+    await hub.send(T, JOBS, SendRequest(to="assistant", message="hi"), wait=0)
+    assert await inboxes.live(T, [JOBS]) == [False]
+    assert LAPSE not in docket.timers
+    await docket.fire(first)
+    assert [(s["notification_id"], s["repeat"]) for s in hook.sent] == [(nid, 0)]
+    assert repeats(docket, JOBS) == [nth(nid, 1, JOBS)]
+
+
+async def test_a_read_survives_a_failing_lapse_timer(
+    hub, docket, notifications, inboxes, monkeypatch, caplog
+) -> None:
+    def replace(function: Any, when: Any, key: str) -> Any:
+        async def broken(*args: Any) -> None:
+            raise RuntimeError("redis.example.com")
+
+        return broken
+
+    monkeypatch.setattr(docket, "replace", replace)
+    caplog.set_level(logging.WARNING)
+    await inboxes.read(T, JOBS)
+    assert await inboxes.live(T, [JOBS]) == [True]
+    [warned] = warnings(caplog)
+    assert "RuntimeError" in warned.getMessage()
+    assert "redis.example.com" not in caplog.text
+
+
+WEBHOOK_TO_MOCK = {
+    "kind": "webhook",
+    "addresses": "jobs/*",
+    "url": "https://hooks.example.com/notify",
+}
+
+
+async def test_liveness_pauses_and_resumes_end_to_end(engine, monkeypatch) -> None:
+    """The real composition and its Docket worker, the webhook reaching the mock app.
+    Repeat 1 is due 30 s after repeat 0 (MAIL-36), so only the lapse brings it within
+    the test's bound."""
+    # The one real-time contract here: the read's liveness lasts LIVE_FOR, and the
+    # lapse fires LAPSE_MARGIN (1 s) after it, on Docket's own clock.
+    monkeypatch.setattr(inboxes_module, "LIVE_FOR", 0.5)
+    app = create_app({**config(engine), "notifiers": [WEBHOOK_TO_MOCK]})
+    mock = OpenAIMock()
+
+    def notified() -> list[Any]:
+        return [s.json for s in mock.requests if s.path == "/notify"]
+
+    async with (
+        serving(app, mock) as served,
+        served.mcp(mode="legacy") as sender,
+        served.mcp({"Hotline-Agent": JOBS}, mode="legacy") as reader,
+    ):
+        async with asyncio.timeout(ENDS):
+            await sender.call_tool(
+                "send_message", {"to": JOBS, "message": "hi", "wait_seconds": 0}
+            )
+            await until(lambda: len(notified()) == 1, timeout=ENDS)
+            await reader.read_resource("a2a://inbox/_index.md")
+            read_at = monotonic()
+            await until(lambda: len(notified()) == 2, timeout=ENDS)
+            waited = monotonic() - read_at
+            live = await (await app.resolve(Inboxes)).live(T, [JOBS])
+    first, second = notified()
+    assert (first["address"], first["repeat"]) == ("jobs/x", 0)
+    assert (second["notification_id"], second["repeat"]) == (
+        first["notification_id"],
+        1,
+    )
+    assert waited >= 1.0
+    assert live == [False]

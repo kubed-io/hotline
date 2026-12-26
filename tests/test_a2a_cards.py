@@ -18,7 +18,7 @@ from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 
 from kubed.hotline.config import address
 from kubed.hotline.domain import DEFAULT_TENANT
-from kubed.hotline.hub import Directory
+from kubed.hotline.hub import Directory, Inboxes
 from kubed.hotline.main import create_app
 from kubed.hotline.names import package_version
 from tests.conftest import AGENTS, BACKENDS
@@ -157,6 +157,17 @@ async def test_the_card_has_no_metadata() -> None:
     answer = await get_card(app, card_path("assistant"))
     assert "metadata" not in answer.json()
     assert "metadata" not in await read_card(app, "a2a://agents/default/assistant")
+
+
+async def test_an_inbox_card_is_served_on_a2a() -> None:
+    app = app_of()
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    answer = await get_card(app, card_path("docs"))
+    assert answer.status_code == 200
+    assert answer.json()["capabilities"] == {
+        "streaming": True,
+        "pushNotifications": False,
+    }
 
 
 # --- Multi-slash addresses (ruling 6) ---
@@ -319,12 +330,10 @@ async def test_one_card_per_agent_per_tenant() -> None:
 
 
 async def test_a_card_of_another_tenants_agent_is_404() -> None:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
+    from kubed.hotline.hub import Inboxes
 
     app = app_of()
-    members = await app.resolve(Members)
-    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    await (await app.resolve(Inboxes)).touch(WORK, "repo/cluster-1")
     path = card_path("repo/cluster-1")
     seen = await get_in(app, path, **{"Hotline-Tenant": WORK})
     assert seen.status_code == 200
@@ -348,8 +357,7 @@ async def test_a_bad_tenant_on_a_card_fetch_is_a_400(path: str) -> None:
 
 
 async def test_the_root_card_and_endpoint_use_the_tenants_default_agent() -> None:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
+    from kubed.hotline.hub import Inboxes
 
     # a2a.default_agent names one agent for every tenant.
     chosen = app_of(default_agent="ops/a")
@@ -360,15 +368,14 @@ async def test_the_root_card_and_endpoint_use_the_tenants_default_agent() -> Non
         "http://test/agents/ops/a/a2a",
         WORK,
     )
-    # The sole agent is counted in the request's tenant: a member only in work makes
+    # The sole agent is counted in the request's tenant: an inbox only in work makes
     # work's second agent, so work has no default and personal has the sole one.
     app = app_of([AGENTS[0]])
-    members = await app.resolve(Members)
-    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    await (await app.resolve(Inboxes)).touch(WORK, "repo/cluster-1")
     personal = await get_in(app, ROOT, **{"Hotline-Tenant": PERSONAL})
     assert personal.status_code == 200
     assert personal.json()["supportedInterfaces"][0]["tenant"] == PERSONAL
     # Configured agents are in every tenant, so the sole configured agent still is
-    # the sole agent of work: a member is not counted.
+    # the sole agent of work: an inbox is not counted.
     work = await get_in(app, ROOT, **{"Hotline-Tenant": WORK})
     assert work.status_code == 200

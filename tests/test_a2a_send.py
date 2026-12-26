@@ -16,17 +16,18 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.hotline.a2a import errors
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
-from kubed.hotline.hub import Hub, TaskRecords
+from kubed.hotline.hub import Hub, Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import completed, pending, wire
+from tests.fakes import completed, pending, until, wire
 from tests.test_hub_cancel import hang_up, held, hung_up
 
 pytestmark = pytest.mark.unit
 
 ONLY = "SendMessage reads text parts and one inputs data part."
 ONE_INPUTS = "SendMessage takes one inputs data part."
+DOCS = "/agents/default/docs/a2a"
 
 
 def message(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -172,6 +173,37 @@ async def test_return_immediately(http, hub, docket, scripted) -> None:
         got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert scripted.sent == ["hello"]
+
+
+async def inbox_docs(app: QuickMCP, *, live: bool) -> None:
+    inboxes = await app.resolve(Inboxes)
+    await (inboxes.read if live else inboxes.touch)(DEFAULT_TENANT, "docs")
+
+
+@pytest.mark.parametrize("settings", [{"max_wait": 30}])
+async def test_a2a_to_an_inbox_not_live_returns_submitted(app, http) -> None:
+    await inbox_docs(app, live=False)
+    # A real-time contract (A2A-18): the send returns at once, never at max_wait.
+    async with asyncio.timeout(1):
+        answer = await rpc(http, "SendMessage", message(), path=DOCS)
+    assert task_in(answer)["status"]["state"] == "TASK_STATE_SUBMITTED"
+
+
+@pytest.mark.parametrize("settings", [{"max_wait": 30}])
+async def test_a2a_to_a_live_inbox_waits(app, http, hub, records) -> None:
+    await inbox_docs(app, live=True)
+    sending = asyncio.create_task(rpc(http, "SendMessage", message(), path=DOCS))
+    await until(lambda: records.inbox_mail(DEFAULT_TENANT, "default/docs"))
+    [mailed] = await records.inbox_mail(DEFAULT_TENANT, "default/docs")
+    assert not sending.done()
+    await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="a2a", message="pong", task_id=mailed.task_id),
+    )
+    async with asyncio.timeout(5):
+        task = task_in(await sending)
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
 
 
 async def test_history_length_applies_to_the_answer(

@@ -15,6 +15,7 @@ from kubed.hotline.a2a.routes import base_url
 from kubed.hotline.a2a.wire import JsonRpcRequest
 from kubed.hotline.config import A2ASettings
 from kubed.hotline.domain.commands import RefuseRequest
+from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.http.events import EventBody
 from kubed.hotline.main import create_app
 
@@ -209,6 +210,36 @@ async def test_agents_filters_by_namespace_and_status() -> None:
         assert await listed("") == ["default/assistant", "default/reviewer", "ops/a"]
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "body", "status"),
+    [
+        ("GET", "/agents", None, 200),
+        ("GET", "/.well-known/agent-card.json", None, 404),
+        ("GET", "/agents/assistant/.well-known/agent-card.json", None, 200),
+        ("GET", "/agents/ops/a/.well-known/agent-card.json", None, 200),
+        ("POST", "/inbox/refuse", {"task_id": "tsk_1", "reason": "No."}, 404),
+    ],
+)
+async def test_an_http_request_with_a_name_makes_its_inbox(
+    method: str, path: str, body: dict[str, str] | None, status: int
+) -> None:
+    """MAIL-23: a plain route, a card's included, with ``Hotline-Agent`` makes that
+    name's inbox, and without it nothing is made, whatever the route answers."""
+    from kubed.hotline.domain import DEFAULT_TENANT
+    from kubed.hotline.hub import Inboxes
+
+    app = create_app({"backends": BACKENDS, "agents": ROSTER})
+    inboxes = await app.resolve(Inboxes)
+    async with client(app) as http:
+        assert (await http.request(method, path, json=body)).status_code == status
+        assert await inboxes.listing(DEFAULT_TENANT) == []
+        named = await http.request(
+            method, path, json=body, headers={"Hotline-Agent": "ops/cron"}
+        )
+        assert named.status_code == status
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+
+
 async def test_agents_refuses_an_unknown_status(http) -> None:
     answer = await http.get("/agents?status=bogus")
     assert answer.status_code == 400
@@ -219,10 +250,8 @@ async def test_agents_refuses_an_unknown_status(http) -> None:
 
 
 async def test_the_tenant_is_a_parameter_of_the_agents_route(http) -> None:
-    """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on ``/agents``, and no
-    member route is served."""
+    """TNT-1, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on ``/agents``."""
     paths = (await http.get("/openapi.json")).json()["paths"]
-    assert not any(path.startswith("/members") for path in paths)
     for method, op in paths["/agents"].items():
         if method not in HTTP_METHODS:
             continue
@@ -243,3 +272,66 @@ async def test_the_tenant_is_a_parameter_of_every_a2a_route(http) -> None:
             given = {(p["name"], p["in"]) for p in op["parameters"]}
             assert ("Hotline-Tenant", "header") in given, (method, path)
             assert ("tenant", "query") in given, (method, path)
+
+
+# GET /agents takes the selection (HTTP-2, MCP-23).
+
+
+async def with_inboxes(*touched: tuple[str, str]) -> Any:
+    """The app with each ``(tenant, address)`` inbox made."""
+    from kubed.hotline.hub import Inboxes
+
+    app = create_app({"backends": BACKENDS, "agents": ROSTER})
+    inboxes = await app.resolve(Inboxes)
+    for tenant, address in touched:
+        await inboxes.touch(tenant, address)
+    return app
+
+
+async def selected(app: Any, query: str) -> list[str]:
+    async with client(app) as http:
+        response = await http.get(f"/agents?{query}")
+    assert response.status_code == 200, response.text
+    return [f"{a['namespace']}/{a['name']}" for a in response.json()["agents"]]
+
+
+async def test_get_agents_takes_a_selection() -> None:
+    app = await with_inboxes(
+        ("default", "ops/cluster-a"), ("default", "dev/cluster-b"), ("default", "ops/x")
+    )
+    assert sorted(await selected(app, "agents=*/cluster-*")) == [
+        "dev/cluster-b",
+        "ops/cluster-a",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "detail"),
+    [
+        ("agents=Bad", "Hotline-Agents item 1 'Bad' " + SHAPE),
+        ("agents=x=assistant,ops/x", None),
+    ],
+)
+async def test_a_bad_selection_is_a_400_with_mcp_23s_text(
+    query: str, detail: str | None
+) -> None:
+    app = await with_inboxes(("default", "ops/x"))
+    async with client(app) as http:
+        response = await http.get(f"/agents?{query}")
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    if detail:
+        assert body["detail"] == detail
+    else:
+        assert body["detail"].startswith("Hotline-Agents")
+
+
+async def test_get_agents_selection_is_the_tenants() -> None:
+    app = await with_inboxes(("work", "ops/w"), ("personal", "ops/p"))
+    assert sorted(await selected(app, "agents=*/*&tenant=work")) == [
+        "default/assistant",
+        "default/reviewer",
+        "ops/a",
+        "ops/w",
+    ]

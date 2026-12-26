@@ -510,64 +510,30 @@
       "title": "LoggingSettings",
       "type": "object"
     },
-    "MembersSettings": {
+    "MailSettings": {
       "additionalProperties": false,
-      "description": "How long a member's presence and records live (CFG-13).",
+      "description": "How long a mail task waits for its answer, and an inbox for a reader (CFG-20).",
       "properties": {
-        "ttl": {
-          "arg": "--members-ttl",
-          "default": 300,
-          "description": "Seconds a member's presence lasts after a join or a proven MCP call.",
-          "env": "MEMBERS_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Ttl",
-          "type": "integer"
-        },
-        "join_ttl": {
-          "arg": "--members-join-ttl",
-          "default": 3600,
-          "description": "Seconds a joined member stays present after joining, until a proven call.",
-          "env": "MEMBERS_JOIN_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Join Ttl",
-          "type": "integer"
-        },
         "answer_timeout": {
-          "arg": "--members-answer-timeout",
+          "arg": "--mail-answer-timeout",
           "default": 3600,
-          "description": "Seconds a mail task waits for an answer before it fails; less than hub.task_ttl.",
-          "env": "MEMBERS_ANSWER_TIMEOUT",
+          "description": "Seconds a mail task waits for an answer before it fails, and its message for a reader; less than hub.task_ttl.",
+          "env": "MAIL_ANSWER_TIMEOUT",
           "exclusiveMinimum": 0,
           "title": "Answer Timeout",
           "type": "integer"
         },
-        "record_ttl": {
-          "arg": "--members-record-ttl",
+        "inbox_ttl": {
+          "arg": "--mail-inbox-ttl",
           "default": 604800,
-          "description": "Seconds a member's record lives after its last write: an idle open chat stays addressable this long.",
-          "env": "MEMBERS_RECORD_TTL",
+          "description": "Seconds an inbox is kept after its last read or mail, with what it holds; at least answer_timeout.",
+          "env": "MAIL_INBOX_TTL",
           "exclusiveMinimum": 0,
-          "title": "Record Ttl",
+          "title": "Inbox Ttl",
           "type": "integer"
-        },
-        "message_ttl": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "arg": "--members-message-ttl",
-          "default": null,
-          "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
-          "env": "MEMBERS_MESSAGE_TTL",
-          "title": "Message Ttl"
         }
       },
-      "title": "MembersSettings",
+      "title": "MailSettings",
       "type": "object"
     },
     "OpenAIResponsesConfig": {
@@ -1022,14 +988,14 @@
     "store": {
       "$ref": "#/$defs/StoreSettings"
     },
+    "mail": {
+      "$ref": "#/$defs/MailSettings"
+    },
     "hub": {
       "$ref": "#/$defs/HubSettings"
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
-    },
-    "members": {
-      "$ref": "#/$defs/MembersSettings"
     }
   },
   "title": "Config",

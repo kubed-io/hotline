@@ -28,7 +28,7 @@ def test_schema_prints_the_composed_config(capsys) -> None:
         "server",
         "hub",
         "a2a",
-        "members",
+        "mail",
         "telemetry",
         "delivery",
         "logging",
@@ -117,7 +117,7 @@ def test_serve_is_the_default_command(capsys) -> None:
     assert "server.port (arg --port)" in named
 
 
-def test_help_lists_no_member_or_hook_command(capsys) -> None:
+def test_help_lists_no_hook_command(capsys) -> None:
     assert cli(["--help"], {}) == 0
     words = [line.split()[:1] for line in capsys.readouterr().out.splitlines()]
-    assert [w for w in words if w in (["member"], ["hook"])] == []
+    assert ["hook"] not in words
