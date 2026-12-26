@@ -47,6 +47,7 @@ from kubed.hotline.hub.mail import Mail, expire_key
 from kubed.hotline.hub.member_records import box_name, next_reader
 from kubed.hotline.hub.notifications import lapse_key
 from kubed.hotline.hub.records import repeat_key
+from tests import member_setup
 from tests.fakes import FakeDocket
 
 pytestmark = pytest.mark.unit
@@ -195,17 +196,6 @@ ENDINGS = ["leave", "lapse"]
 SENDERS = ("alice", "bob", "carol")
 
 
-def web_of(app: Any) -> Any:
-    """The member routes over in-process HTTP: the hooks' and ``hotline member``'s
-    way in."""
-    import httpx2
-
-    return httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app.server.http_app()),
-        base_url="http://test",
-    )
-
-
 async def absent_with_mail(
     hub: Hub, service: Members, members: MemberRecords, *texts: str
 ):
@@ -240,18 +230,12 @@ async def read_and_answer(app: Any, joined: Any) -> dict[str, Any]:
 
 
 async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
-    """The presence ends: ``hotline member leave`` (the leave route), or the
-    ``lapse:`` timer of a presence that expired. The member's read renewed its
-    presence (MBR-26), so a lapse is that presence expiring too."""
-    from tests.test_visibility import TOKEN_HEADER
-
+    """The presence ends: a leave, or the ``lapse:`` timer of a presence that
+    expired. The member's read renewed its presence (MBR-26), so a lapse is that
+    presence expiring too."""
     key = joined.member_key
     if how == "leave":
-        async with web_of(app) as web:
-            left = await web.delete(
-                f"/members/{key}", headers={TOKEN_HEADER: joined.member_token}
-            )
-        assert left.status_code == 204
+        await member_setup.leave(app, joined.model_dump())
     else:
         await lapse(await app.resolve(MemberRecords), joined)
         await docket.fire(lapse_key(DEFAULT_TENANT, key))
@@ -259,22 +243,17 @@ async def ends(how: str, app: Any, docket: FakeDocket, joined: Any) -> None:
 
 async def a_hooks_take(
     how: str, app: Any, service: Members, joined: Any, monkeypatch: Any
-) -> Any:
-    """A hook's take afterwards (the take route), with nothing held back as too
-    fresh. A member that left takes as the next session to join its name."""
-    from tests.test_visibility import TOKEN_HEADER
-
+) -> list[dict[str, Any]]:
+    """A hook's take afterwards, with nothing held back as too fresh. A member that
+    left takes as the next session to join its name."""
     if how == "leave":
         again = await join(service)
         assert again.member_key == joined.member_key
         joined = again
     monkeypatch.setattr("kubed.hotline.hub.mail.RETAKE_IDLE", 0)
-    async with web_of(app) as web:
-        return await web.post(
-            f"/members/{joined.member_key}/inbox/take",
-            json={},
-            headers={TOKEN_HEADER: joined.member_token},
-        )
+    return await (await app.resolve(Mail)).take(
+        DEFAULT_TENANT, joined.member_key, joined.member_token
+    )
 
 
 @pytest.mark.parametrize("how", ENDINGS)
@@ -298,7 +277,7 @@ async def test_a_presence_that_ends_acks_what_next_gave(
     await ends(how, app, docket, joined)
     assert await inbox.size(box_name(DEFAULT_TENANT, key)) == 0
     taken = await a_hooks_take(how, app, service, joined, monkeypatch)
-    assert taken.status_code == 204
+    assert taken == []
 
 
 @pytest.mark.parametrize("how", ENDINGS)

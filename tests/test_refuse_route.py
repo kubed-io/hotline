@@ -10,6 +10,7 @@ import pytest
 
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hub import Hub
+from tests import member_setup
 
 pytestmark = pytest.mark.unit
 
@@ -25,20 +26,16 @@ async def web(app, hub: Hub) -> AsyncIterator[httpx2.AsyncClient]:
         yield c
 
 
-async def mailed(web, hub: Hub, tenant: str = DEFAULT_TENANT) -> str:
-    headers = {"Hotline-Tenant": tenant}
-    joined = await web.post(
-        "/members/register", json={"namespace": "ops", "name": "x"}, headers=headers
-    )
-    assert joined.status_code == 200, joined.text
+async def mailed(app, hub: Hub, tenant: str = DEFAULT_TENANT) -> str:
+    await member_setup.join(app, "ops", "x", tenant=tenant)
     record = await hub.send(
         tenant, "alice", SendRequest(to="ops/x", message="hi"), wait=0
     )
     return record.task_id
 
 
-async def test_refuse_answers_200_with_the_rejected_task(web, hub) -> None:
-    task_id = await mailed(web, hub)
+async def test_refuse_answers_200_with_the_rejected_task(web, app, hub) -> None:
+    task_id = await mailed(app, hub)
     reply = await web.post("/inbox/refuse", json={"task_id": task_id, "reason": REASON})
     assert reply.status_code == 200
     assert reply.headers["cache-control"] == "no-store"
@@ -65,7 +62,7 @@ async def test_a_missing_empty_or_overlong_reason_is_400(web, body) -> None:
     assert "secret-reason" not in reply.text
 
 
-async def test_an_unknown_task_is_404_and_an_ended_one_409(web, hub) -> None:
+async def test_an_unknown_task_is_404_and_an_ended_one_409(web, app, hub) -> None:
     for task_id in (MISSING, "not a key!"):
         gone = await web.post(
             "/inbox/refuse", json={"task_id": task_id, "reason": REASON}
@@ -74,7 +71,7 @@ async def test_an_unknown_task_is_404_and_an_ended_one_409(web, hub) -> None:
         assert gone.json() == {"error": "not_found", "detail": "no such task"}
         assert "not a key" not in gone.text
         assert REASON not in gone.text
-    task_id = await mailed(web, hub)
+    task_id = await mailed(app, hub)
     first = await web.post("/inbox/refuse", json={"task_id": task_id, "reason": REASON})
     assert first.status_code == 200
     again = await web.post(
@@ -88,8 +85,8 @@ async def test_an_unknown_task_is_404_and_an_ended_one_409(web, hub) -> None:
     assert "second" not in again.text
 
 
-async def test_refuse_is_in_the_request_tenant(web, hub) -> None:
-    task_id = await mailed(web, hub, tenant="a")
+async def test_refuse_is_in_the_request_tenant(web, app, hub) -> None:
+    task_id = await mailed(app, hub, tenant="a")
     ask = {"task_id": task_id, "reason": REASON}
     other = await web.post("/inbox/refuse", json=ask, headers={"Hotline-Tenant": "b"})
     assert other.status_code == 404
@@ -97,8 +94,8 @@ async def test_refuse_is_in_the_request_tenant(web, hub) -> None:
     assert own.status_code == 200
 
 
-async def test_any_admitted_caller_may_refuse(web, hub) -> None:
-    first = await mailed(web, hub)
+async def test_any_admitted_caller_may_refuse(web, app, hub) -> None:
+    first = await mailed(app, hub)
     anonymous = await web.post(
         "/inbox/refuse", json={"task_id": first, "reason": REASON}
     )

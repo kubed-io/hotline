@@ -18,13 +18,13 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.main import create_app
 from kubed.hotline.member_cli import run
+from tests import member_setup
 from tests.member_seams import Bridge, OnLoop
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
 pytestmark = pytest.mark.unit
 
-KEY = "Hotline-Member-Key"
 TOKEN = "Hotline-Member-Token"
 CLUSTER = "*/cluster-*"
 GHOST_TEXT = {"error": "unknown_agent", "detail": "no such agent"}
@@ -44,17 +44,11 @@ async def join(
     accepts: str | None = None,
     labels: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Joins ``address`` over HTTP; its key and token, as headers too."""
+    """Joins ``address`` through the hub: its key, token and address."""
     namespace, name = address.split("/")
-    body: dict[str, Any] = {"namespace": namespace, "name": name}
-    if accepts is not None:
-        body["accepts"] = accepts
-    if labels:
-        body["labels"] = labels
-    reply = await served.http.post("/members/register", json=body)
-    assert reply.status_code == 200, reply.text
-    joined = reply.json()
-    return {KEY: joined["member_key"], TOKEN: joined["member_token"]}
+    return await member_setup.join(
+        served.app, namespace, name, accepts=accepts, labels=labels
+    )
 
 
 def sent(to: str, text: str = "hi") -> dict[str, Any]:
@@ -148,9 +142,9 @@ async def test_the_members_route_reads_as_a_ghost(engine) -> None:
             for to in ("ops/x", "ops/ghost"):
                 replies.append(
                     await served.http.post(
-                        f"/members/{sender[KEY]}/send",
+                        f"/members/{sender['member_key']}/send",
                         json={"to": to, "text": "hi"},
-                        headers={TOKEN: sender[TOKEN]},
+                        headers={TOKEN: sender["member_token"]},
                     )
                 )
     assert [r.status_code for r in replies] == [404, 404]
@@ -202,15 +196,12 @@ async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
         async with asyncio.timeout(ENDS):
             asker = await join(served, "ops/x", accepts=CLUSTER)
             answerer = await join(served, "ops/y")
-            asked = await served.http.post(
-                f"/members/{asker[KEY]}/send",
-                json={"to": "ops/y", "text": "question"},
-                headers={TOKEN: asker[TOKEN]},
-            )
-            assert asked.status_code == 200, asked.text
-            task_id = asked.json()["task_id"]
+            asked = await member_setup.answer(served, asker, "ops/y", "question")
+            task_id = asked["task_id"]
             if door == "mcp":
-                async with served.mcp(answerer, mode="legacy") as client:
+                async with served.mcp(
+                    member_setup.member_headers(answerer), mode="legacy"
+                ) as client:
                     done = (
                         await client.call_tool("send_message", sent("ops/x", "answer"))
                     ).structured_content
@@ -225,9 +216,9 @@ async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
                 state, landed = task["status"]["state"], task["id"]
             else:
                 reply = await served.http.post(
-                    f"/members/{answerer[KEY]}/send",
+                    f"/members/{answerer['member_key']}/send",
                     json={"to": "ops/x", "text": "answer"},
-                    headers={TOKEN: answerer[TOKEN]},
+                    headers={TOKEN: answerer["member_token"]},
                 )
                 assert reply.status_code == 200, reply.text
                 state, landed = reply.json()["state"], reply.json()["task_id"]
@@ -265,11 +256,13 @@ async def test_only_a_bound_member_lends_its_labels(engine) -> None:
             await join(served, "ops/x", accepts="label:team=party")
             party = await join(served, "ops/p", labels=PARTY)
             routed = await served.http.post(
-                f"/members/{party[KEY]}/send",
+                f"/members/{party['member_key']}/send",
                 json={"to": "ops/x", "text": "hi"},
-                headers={TOKEN: party[TOKEN]},
+                headers={TOKEN: party["member_token"]},
             )
-            async with served.mcp(party, mode="legacy") as client:
+            async with served.mcp(
+                member_setup.member_headers(party), mode="legacy"
+            ) as client:
                 bound = (
                     await client.call_tool("send_message", sent("ops/x"))
                 ).structured_content
@@ -294,7 +287,10 @@ async def member_send(
     """``hotline member send`` as the member holding ``held``: its exit code, stdout
     and stderr, run on a thread so the served app keeps its loop."""
     loop = asyncio.get_running_loop()
-    environ = {"HOTLINE_MEMBER_KEY": held[KEY], "HOTLINE_MEMBER_TOKEN": held[TOKEN]}
+    environ = {
+        "HOTLINE_MEMBER_KEY": held["member_key"],
+        "HOTLINE_MEMBER_TOKEN": held["member_token"],
+    }
     argv = ["send", to, text]
     if mode == "http":
         code = await asyncio.to_thread(
@@ -337,18 +333,13 @@ async def test_member_send_reads_as_a_ghost_and_an_answer_lands(
         async with asyncio.timeout(ENDS):
             asker = await join(served, "ops/x", accepts=CLUSTER)
             answerer = await join(served, "ops/y")
-            asked = await served.http.post(
-                f"/members/{asker[KEY]}/send",
-                json={"to": "ops/y", "text": "question"},
-                headers={TOKEN: asker[TOKEN]},
-            )
+            asked = await member_setup.answer(served, asker, "ops/y", "question")
             answered = await member_send(served, mode, answerer, "ops/x", "hi", capfd)
     # ops/x asked first, so ops/y's send is the answer, though ops/x refuses ops/y.
-    assert asked.status_code == 200, asked.text
     code, out, err = answered
     assert (code, err) == (0, "")
     done = json.loads(out)
-    assert done == {"task_id": asked.json()["task_id"], "state": "completed"}
+    assert done == {"task_id": asked["task_id"], "state": "completed"}
 
 
 @pytest.mark.parametrize("mode", ["http", "store"])

@@ -20,13 +20,14 @@ from kubed.mcp.logs import HELD_LOGGERS
 from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import Store, StoreUnavailable
 
-from kubed.hotline.domain import DEFAULT_TENANT, TOOL_NAME
-from kubed.hotline.hub import Mail, MemberRecords
+from kubed.hotline.domain import DEFAULT_TENANT, TOOL_NAME, Registration
+from kubed.hotline.hub import Mail, MemberRecords, Members
 from kubed.hotline.hub import members as members_module
 from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
 from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
+from tests import member_setup
 from tests.conftest import covering
 from tests.mock_backends import OpenAIMock
 from tests.served import AGENTS, ENDS, config, serving
@@ -298,18 +299,17 @@ async def test_leave_acks_what_next_gave_and_keeps_the_rest(engine) -> None:
         )
         # The same session over HTTP, for a token to read with until MCP-36's read
         # address: the same member, its key kept.
-        again = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:s-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "alias": "docs",
-            },
+        again = await (await app.resolve(Members)).register(
+            DEFAULT_TENANT,
+            Registration(
+                member_id="claude:s-1",
+                harness="claude",
+                namespace="cluster",
+                alias="docs",
+            ),
         )
-        assert again.status_code == 200, again.text
-        token = again.json()["member_token"]
-        assert again.json()["member_key"] == got["member_key"]
+        token = again.member_token
+        assert again.member_key == got["member_key"]
         for sender, text in (("dev/alice", "one"), ("dev/bob", "two")):
             async with served.mcp({"Hotline-Agent": sender}) as them:
                 await call(
@@ -357,29 +357,11 @@ async def test_a_join_after_leave_revives_the_same_member(engine) -> None:
     assert row["_meta"][STATUS] == "online"
 
 
-async def runner_bound(served: Any, member_id: str) -> dict[str, Any]:
-    """A member a runner joined (``POST /members/register`` with a name and no
-    ``member_id``), then bound to the session ``member_id`` by a heartbeat (MBR-16):
-    the joined answer, its token included."""
-    joined = await served.http.post(
-        "/members/register", json={"namespace": "cluster", "name": "job"}
-    )
-    assert joined.status_code == 200, joined.text
-    got = joined.json()
-    bound = await served.http.post(
-        f"/members/{got['member_key']}/heartbeat",
-        json={"member_id": member_id},
-        headers={"Hotline-Member-Token": got["member_token"]},
-    )
-    assert bound.status_code == 204, bound.text
-    return got
-
-
 async def test_leave_refuses_a_member_a_runner_joined(engine) -> None:
     """A SessionEnd never leaves a runner-joined member: the runner's job owns it
     (MBR-16, MBR-25). ``leave`` refuses it as ``join`` does, and it stays online."""
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        await runner_bound(served, "claude:r-1")
+        await member_setup.runner_joined(served.app, "cluster", "job", "claude:r-1")
         with pytest.raises(ToolError) as refused:
             await call(client, "leave", member_id="claude:r-1")
         row = agents_row(await read(client, "a2a://agents/_index.json"), "cluster/job")
@@ -483,7 +465,7 @@ async def test_a_runner_joined_member_is_never_proven_by_member_id(engine) -> No
     ``join`` by that ``member_id`` is refused (MBR-1, MBR-16)."""
     app = build(engine)
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        await runner_bound(served, "claude:r-1")
+        await member_setup.runner_joined(served.app, "cluster", "job", "claude:r-1")
         ops = await join(
             client, namespace="cluster", member_id="claude:s-2", name="ops"
         )
@@ -511,20 +493,16 @@ async def test_headers_win_over_a_member_id_argument(engine) -> None:
             ops = await join(
                 client, namespace="cluster", member_id="claude:s-2", name="ops"
             )
-        registered = await served.http.post(
-            "/members/register",
-            json={
-                "member_id": "claude:h-1",
-                "harness": "claude",
-                "namespace": "cluster",
-                "alias": "hdr",
-            },
+        me = await (await app.resolve(Members)).register(
+            DEFAULT_TENANT,
+            Registration(
+                member_id="claude:h-1",
+                harness="claude",
+                namespace="cluster",
+                alias="hdr",
+            ),
         )
-        me = registered.json()
-        proof = {
-            "Hotline-Member-Key": me["member_key"],
-            "Hotline-Member-Token": me["member_token"],
-        }
+        proof = member_setup.member_headers(me.model_dump())
         async with served.mcp(proof) as client:
             for member_id in ("claude:s-1", "claude:never", 7):
                 await call(
@@ -1205,7 +1183,9 @@ async def test_a_runner_joined_member_keeps_its_name_whatever_its_title(
     engine,
 ) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        got = await runner_bound(served, "claude:s-1")
+        got = await member_setup.runner_joined(
+            served.app, "cluster", "job", "claude:s-1"
+        )
         beat = await served.http.post(
             f"/members/{got['member_key']}/heartbeat",
             json={"title": "Another title"},

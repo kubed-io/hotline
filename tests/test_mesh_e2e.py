@@ -24,8 +24,10 @@ from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP, ToolError
 
-from kubed.hotline.domain import TaskNotFound, TaskState
+from kubed.hotline.domain import Registration, TaskNotFound, TaskState
+from kubed.hotline.hub import Mail, Members
 from kubed.hotline.main import create_app
+from tests import member_setup
 from tests.a2a_client import rpc
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.fakes import agent_tools
@@ -52,6 +54,11 @@ def build(engine: dict[str, Any]) -> QuickMCP:
     return create_app({**config(engine), "members": {}})
 
 
+def held(member: dict[str, str]) -> dict[str, str]:
+    """``member`` (its headers) as the joined dict ``member_setup`` takes."""
+    return {"member_key": member[KEY], "member_token": member[TOKEN]}
+
+
 async def join(
     served: Served,
     tenant: str,
@@ -60,34 +67,28 @@ async def join(
     labels: dict[str, str] | None = None,
     accepts: str | None = None,
 ) -> dict[str, str]:
-    """Joins ``address`` in ``tenant`` over HTTP: its key, token and tenant, as the
-    headers a member's MCP connection and routes send."""
+    """Joins ``address`` in ``tenant``: its key, token and tenant, as the headers a
+    member's MCP connection and routes send."""
     namespace, name = address.split("/")
-    body: dict[str, Any] = {"namespace": namespace, "name": name}
-    if labels:
-        body["labels"] = labels
-    if accepts is not None:
-        body["accepts"] = accepts
-    reply = await served.http.post(
-        "/members/register", json=body, headers={TENANT: tenant}
+    joined = await member_setup.join(
+        served.app, namespace, name, tenant=tenant, labels=labels, accepts=accepts
     )
-    assert reply.status_code == 200, reply.text
-    joined = reply.json()
     assert joined["address"] == address
     return {KEY: joined["member_key"], TOKEN: joined["member_token"], TENANT: tenant}
 
 
-async def take(served: Served, member: dict[str, str], wait: int = 1) -> list[Any]:
-    """The member's mail, taken over HTTP: ``[]`` when its box stays empty."""
-    reply = await served.http.post(
-        f"/members/{member[KEY]}/inbox/take",
-        json={"wait": wait},
-        headers={TOKEN: member[TOKEN], TENANT: member[TENANT]},
+async def take(served: Served, member: dict[str, str]) -> list[Any]:
+    """The member's mail, once it has some."""
+    return await member_setup.take(served.app, held(member), tenant=member[TENANT])
+
+
+async def send_as(
+    served: Served, member: dict[str, str], to: str, text: str
+) -> dict[str, Any]:
+    """A send as ``member`` over MCP: the task it made or answered."""
+    return await member_setup.answer(
+        served, held(member), to, text, tenant=member[TENANT]
     )
-    if reply.status_code == 204:
-        return []
-    assert reply.status_code == 200, reply.text
-    return list(reply.json()["messages"])
 
 
 async def route_send(
@@ -211,7 +212,11 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
                 assert over_a2a.status_code == 200, over_a2a.text
             mail = {t: await take(served, peers[t]) for t in TENANTS}
             # The takes emptied both boxes: nothing more arrives from the other.
-            again = {t: await take(served, peers[t], 0) for t in TENANTS}
+            mail_box = await app.resolve(Mail)
+            again = {
+                t: await mail_box.take(t, peers[t][KEY], peers[t][TOKEN])
+                for t in TENANTS
+            }
     for tenant in TENANTS:
         assert sorted((m["from"], m["text"]) for m in mail[tenant]) == [
             ("a2a", f"a2a {tenant}"),
@@ -349,21 +354,18 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
         async with asyncio.timeout(ENDS):
 
             async def session(alias: str) -> dict[str, str]:
-                reply = await served.http.post(
-                    "/members/register",
-                    json={
-                        "namespace": "cluster",
-                        "member_id": "claude:s-1",
-                        "harness": "claude",
-                        "alias": alias,
-                    },
-                    headers={TENANT: WORK},
+                joined = await (await app.resolve(Members)).register(
+                    WORK,
+                    Registration(
+                        namespace="cluster",
+                        member_id="claude:s-1",
+                        harness="claude",
+                        alias=alias,
+                    ),
                 )
-                assert reply.status_code == 200, reply.text
-                joined = reply.json()
                 return {
-                    KEY: joined["member_key"],
-                    TOKEN: joined["member_token"],
+                    KEY: joined.member_key,
+                    TOKEN: joined.member_token,
                     TENANT: WORK,
                 }
 
@@ -433,7 +435,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
                 a_to_b = await client.call_tool(
                     "b", {"message": "a to b", "wait_seconds": 0}
                 )
-            b_to_c = await route_send(served, party["cluster/b"], "actions/c", "b to c")
+            b_to_c = await send_as(served, party["cluster/b"], "actions/c", "b to c")
             # c's send runs on the worker (MCP's task path).
             async with served.mcp(in_party(party["actions/c"])) as client:
                 running = await call_tool_task(
@@ -451,7 +453,7 @@ async def test_a_label_group_reaches_each_other(engine) -> None:
     assert a_sees == ["a", "b", "c", "cancel_task"]
     assert d_sees == a_sees
     assert a_to_b.structured_content["agent"] == "cluster/b"
-    assert b_to_c.status_code == 200, b_to_c.text
+    assert b_to_c["agent"] == "actions/c"
     assert c_to_a["agent"] == "ops/a"
     assert {a: [(m["from"], m["text"]) for m in got] for a, got in mail.items()} == {
         "ops/a": [("actions/c", "c to a")],
@@ -488,15 +490,14 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
                     )
                 )
             # The same send in personal lands, and a cluster session lands in work.
-            elsewhere = await route_send(served, y[PERSONAL], "ops/x", "hi")
+            landed = await send_as(served, y[PERSONAL], "ops/x", "hi")
             insider = await a2a_post(
                 served, "ops/x", WORK, "hi", caller="cluster/cluster-15"
             )
             # ops/x asks ops/y twice; ops/y answers once by MCP, once by A2A.
             answers = []
             for door in ("mcp", "a2a"):
-                asked = await route_send(served, x[WORK], "ops/y", f"ask {door}")
-                assert asked.status_code == 200, asked.text
+                asked = await send_as(served, x[WORK], "ops/y", f"ask {door}")
                 [question] = await take(served, y[WORK])
                 if door == "mcp":
                     async with served.mcp(y[WORK], mode="legacy") as client:
@@ -504,7 +505,7 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
                             "send_message", sent(question["from"], "answer")
                         )
                     answers.append(
-                        (asked.json()["task_id"], done.structured_content["task_id"])
+                        (asked["task_id"], done.structured_content["task_id"])
                     )
                 else:
                     reply = await a2a_post(
@@ -512,9 +513,9 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
                     )
                     assert reply.status_code == 200, reply.text
                     answers.append(
-                        (asked.json()["task_id"], reply.json()["result"]["task"]["id"])
+                        (asked["task_id"], reply.json()["result"]["task"]["id"])
                     )
-                ended = await stored(app, asked.json()["task_id"], "ops/x", tenant=WORK)
+                ended = await stored(app, asked["task_id"], "ops/x", tenant=WORK)
                 assert ended.state == TaskState.COMPLETED, door
             x_mail = await take(served, x[WORK])
     refused, ghost = texts
@@ -522,7 +523,7 @@ async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -
     assert refused[0].startswith("Unknown agent '<to>'")
     assert refused[1] == (404, GHOST_TEXT)
     assert refused[2] == (404, NO_AGENT)
-    assert elsewhere.status_code == 200, elsewhere.text
+    assert landed["agent"] == "ops/x"
     assert insider.status_code == 200, insider.text
     assert insider.json()["result"]["task"]["status"]["state"] == (
         "TASK_STATE_SUBMITTED"
