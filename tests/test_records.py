@@ -762,6 +762,7 @@ def test_context_pair_and_answer_keys_carry_the_tenant() -> None:
     assert r.task_key("work", "tsk_1") == "t:work:task:tsk_1"
     assert r.context_key("work", "alice", "ns/a", "c1") == "t:work:ctx:alice:ns/a:c1"
     assert r.pair_key("work", "alice", "ns/a") == "t:work:pair:default/alice:ns/a"
+    assert r.open_key("work", "alice", "ns/a") == "t:work:open:default/alice:ns/a"
     assert r.answer_key("work", "msg_1") == "t:work:ans:msg_1"
     assert r.caller_index_key("work", "alice") == "t:work:idx:caller:alice"
     assert (
@@ -929,3 +930,119 @@ def test_a_task_record_requires_and_round_trips_its_tenant() -> None:
         )
     t = task(tenant="work")
     assert TaskRecord.model_validate(t.model_dump(mode="json")).tenant == "work"
+
+
+ASKER, ANSWERER = "ops/x", "default/alice"
+
+
+def mail(**overrides: Any) -> TaskRecord:
+    return task(caller=ASKER, agent="alice", box="mbr_1", **overrides)
+
+
+def open_key_of() -> str:
+    return records_module.open_key(DEFAULT_TENANT, ASKER, ANSWERER)
+
+
+async def open_ids(records) -> list[str]:
+    found = await records.open_tasks(DEFAULT_TENANT, ASKER, ANSWERER)
+    return [r.task_id for r in found]
+
+
+async def end(records, task_id: str) -> None:
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
+    )
+
+
+async def test_a_mail_task_joins_the_open_list_and_leaves_when_it_ends(
+    records, store
+) -> None:
+    a, b = mail(), mail()
+    await records.create(a)
+    await records.create(b)
+    assert await open_ids(records) == [a.task_id, b.task_id]
+    await end(records, a.task_id)
+    assert await open_ids(records) == [b.task_id]
+    await end(records, b.task_id)
+    assert await open_ids(records) == []
+    assert await store.get(open_key_of()) is None
+
+
+async def test_a_task_with_no_box_never_joins_the_open_list(records, store) -> None:
+    await records.create(task(caller=ASKER, agent="alice"))
+    assert await open_ids(records) == []
+    assert await store.get(open_key_of()) is None
+
+
+async def test_the_open_list_skips_and_prunes_ended_ids(records, store) -> None:
+    done = mail(state=TaskState.COMPLETED)
+    await records.create(done)
+    await store.put(open_key_of(), ["tsk_gone", done.task_id], ttl=600)
+    fresh = mail()
+    await records.create(fresh)
+    assert await open_ids(records) == [fresh.task_id]
+    assert await store.get(open_key_of()) == [fresh.task_id]
+
+
+async def test_an_ended_id_in_the_list_is_skipped_by_the_reader(records, store) -> None:
+    done = mail(state=TaskState.COMPLETED)
+    await records.create(done)
+    await store.put(open_key_of(), [done.task_id], ttl=600)
+    assert await open_ids(records) == []
+
+
+async def test_creating_a_mail_task_twice_lists_it_once(records) -> None:
+    a = mail()
+    await records.create(a)
+    await records.create(a)
+    assert await open_ids(records) == [a.task_id]
+
+
+@pytest.mark.usefixtures("racy")
+@pytest.mark.parametrize("round_", range(6))
+async def test_two_mail_creates_at_once_both_join(records, round_: int) -> None:
+    a, b = mail(), mail()
+    await asyncio.gather(records.create(a), records.create(b))
+    assert sorted(await open_ids(records)) == sorted([a.task_id, b.task_id])
+
+
+async def test_the_open_list_lives_answer_timeout_plus_60(app, records) -> None:
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.config import MembersSettings
+
+    await records.create(mail())
+    store = await app.resolve(Store)
+    conn = await store._conn()
+    ttl = await conn.ttl(store._full(open_key_of()))
+    limit = (await app.resolve(MembersSettings)).answer_timeout + 60
+    assert 0 < ttl <= limit
+    assert ttl > limit - 30
+
+
+async def test_a_failed_drop_does_not_fail_the_update(
+    records, store, monkeypatch, caplog
+) -> None:
+    a = mail()
+    await records.create(a)
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":open:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    with caplog.at_level("WARNING"):
+        out = await records.update(
+            DEFAULT_TENANT,
+            a.task_id,
+            lambda old: old.model_copy(update={"state": TaskState.CANCELLED}),
+        )
+    assert out is not None and out.state == TaskState.CANCELLED
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text

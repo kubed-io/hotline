@@ -44,9 +44,10 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds a pair key outlives ``members.answer_timeout``, so a crash can't leave it
-# for good while the timer, which ends the task and clears it, has room to fire.
-PAIR_MARGIN = 60
+# Seconds the open list (and, until it goes, the pair key) outlives
+# ``members.answer_timeout``, so a crash can't leave it for good while the timer,
+# which ends the task and drops it, has room to fire.
+OPEN_MARGIN = 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -95,6 +96,12 @@ def context_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
 def pair_key(tenant: str, caller: str, agent: str) -> str:
     """The key of the open mail task from ``caller`` to ``agent``, both addresses."""
     return tenant_key(tenant, f"pair:{canonical(caller)}:{canonical(agent)}")
+
+
+def open_key(tenant: str, caller: str, agent: str) -> str:
+    """The key of the list of open mail tasks ``caller`` sent ``agent``, both
+    addresses (STA-1)."""
+    return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
 
 
 def answer_key(tenant: str, message_id: str) -> str:
@@ -220,7 +227,61 @@ class TaskRecords:
             cap=CONTEXT_INDEX_MAX,
             ttl=self._settings.context_ttl,
         )
+        if stored.box is not None and stored.state not in TERMINAL_STATES:
+            await self._add_open(stored)
         return stored
+
+    async def _add_open(self, record: TaskRecord) -> None:
+        """Appends ``record`` to its open list, once, without the ids whose task has
+        ended or gone."""
+        tenant = record.tenant
+        key = open_key(tenant, record.caller, record.agent)
+        current = await self._store.get(key) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in current)
+        drop: set[str] = set()
+        for i, value in zip(current, found, strict=True):
+            old = None if value is None else _ours(tenant, value)
+            if old is None or old.state in TERMINAL_STATES:
+                drop.add(i)
+
+        def write(ids: Any) -> list[str]:
+            kept = [i for i in ids or [] if i not in drop and i != record.task_id]
+            return [*kept, record.task_id]
+
+        await self._store.update(
+            key, write, create=True, ttl=self._members.answer_timeout + OPEN_MARGIN
+        )
+
+    async def _drop_open(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its open list; an emptied list is deleted."""
+
+        def write(ids: Any) -> Any:
+            kept = [i for i in ids or [] if i != record.task_id]
+            if len(kept) == len(ids or []):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        await self._store.update(
+            open_key(record.tenant, record.caller, record.agent),
+            write,
+            ttl=self._members.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def open_tasks(
+        self, tenant: str, caller: str, agent: str
+    ) -> list[TaskRecord]:
+        """The mail tasks ``caller`` sent ``agent`` that are still submitted or
+        working, oldest first."""
+        ids = await self._store.get(open_key(tenant, caller, agent)) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box is not None
+            and r.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        ]
 
     async def _prepend(
         self, tenant: str, key: str, entry: Any, *, task_id: str, cap: int, ttl: int
@@ -297,6 +358,14 @@ class TaskRecords:
         # task is left alone.
         if new.box is not None and new.state in TERMINAL_STATES:
             await self.release_pair(tenant, new.caller, new.agent, new.task_id)
+            try:
+                await self._drop_open(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an ended id
+                log.warning(
+                    "task %s: it wasn't taken off its open list (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
         if mailed:
             await self._notices.post(new)
         return new
@@ -404,7 +473,7 @@ class TaskRecords:
             pair_key(tenant, caller, agent),
             write,
             create=True,
-            ttl=self._members.answer_timeout + PAIR_MARGIN,
+            ttl=self._members.answer_timeout + OPEN_MARGIN,
         )
         return displaced[0] if displaced else None
 
