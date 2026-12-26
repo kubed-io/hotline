@@ -358,14 +358,12 @@ async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
     assert len(ran_on) == 1
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="#147 Task 9: once polled, the task is pending: no runner_key, and path "
-    "A's execution waits in _waited, off the cancel topic; Redis only, not run here",
-)
 async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
     shared, ran_on, listeners
 ) -> None:
+    """``worker``'s turn goes to the background (BCK-32): no runner holds it, and
+    path A's execution waits on the task's changes (MCP-12), which the other
+    replica's cancel writes. The backend is told once, by ``unjob:``."""
     mock = OpenAIMock()
     async with replicas(shared, mock) as pair, pair[0].mcp() as on_a:
         async with asyncio.timeout(ENDS):
@@ -378,17 +376,23 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
                 DEFAULT_TENANT, CALLER, TaskQuery(agent="worker")
             )
             [running] = page.tasks
-            # The runner, path A's execution, listens on the task's cancel topic.
+
+            async def waits() -> bool:
+                changed = changed_topic(DEFAULT_TENANT, running.task_id)
+                return await listeners(changed) == 1
+
+            # The execution waits on the task's changes, and nobody on its cancel.
+            await until(waits, timeout=ENDS)
             heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
             _, there = await a2a_client(other.http, "worker")
             cancelled = await there.cancel_task(CancelTaskRequest(id=running.task_id))
-            # It ends only if its runner heard: its stuck poll never would.
+            # It ends only if its wait heard the cancel's write.
             out = (await task.result()).structured_content
             await until(lambda: mock.cancelled, timeout=ENDS)
             record = await stored(other.app, running.task_id, CALLER)
         told, seen = list(mock.cancelled), posts(mock)
-    assert running.runner_key == f"mcp:{running.task_id}"
-    assert heard == 1
+    assert (running.runner_key, running.job) == (None, "resp_1")
+    assert heard == 0
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
     assert (out["task_id"], out["state"]) == (running.task_id, "cancelled")
     assert (record.state, record.status_message, record.runner_key) == (

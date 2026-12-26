@@ -121,11 +121,6 @@ async def test_mcp_path_a_end_to_end(app, queued) -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#147 Task 9: path A's wait on a pending task hears no tasks/cancel "
-    "(it waits in _waited, which a cancel never abandons) until Decided 13's withdraw",
-)
 async def test_path_a_cancel_tells_the_backend(app, queued) -> None:
     mock = OpenAIMock()
     async with serving(app, mock) as served, served.mcp() as client:

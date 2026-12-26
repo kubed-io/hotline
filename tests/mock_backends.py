@@ -287,7 +287,8 @@ class OpenAIMock(_Mock):
     event, which needs a running loop.
 
     A background create answers ``queued``, and ``GET /v1/responses/{id}`` answers
-    ``in_progress`` until ``finish(id)``. ``script`` makes the next GET answer a
+    ``in_progress`` until ``finish(id)``; a "deploy" asks its approval at once,
+    background or not, so the answer's turn is the job. ``script`` makes the next GET answer a
     status of its own, and ``delay`` holds every create and GET that long."""
 
     def __init__(self, require_auth: bool = True) -> None:
@@ -413,7 +414,8 @@ class OpenAIMock(_Mock):
             await self._hang()
         if given == "garbage":
             return PlainTextResponse("not json")
-        if body.get("background") is True:
+        asks = given in ("deploy", "deploy twice") and "tools" in body
+        if body.get("background") is True and not asks:
             self._jobs[response_id] = "in_progress"
             return JSONResponse(_response(response_id, [], "queued"))
         if isinstance(given, list):
@@ -429,7 +431,7 @@ class OpenAIMock(_Mock):
                 why = (answer or {}).get("reason", "")
                 output = [_message(f"not deployed: {why}")]
             return JSONResponse(_response(response_id, output))
-        if given in ("deploy", "deploy twice") and "tools" in body:
+        if asks:
             # "deploy twice" asks two approvals: ``mcpr_<n>`` and ``mcpr_<n>b``.
             ids = [f"mcpr_{self._count}"]
             if given == "deploy twice":
