@@ -173,8 +173,8 @@ class Scripted(Backend):
 
     Each call is recorded first: ``sent`` holds the texts, ``answered`` the
     ``(input_id, value, reason)`` of each input an answer answers, ``cancelled`` the
-    task ids. Then the call waits on ``gate`` when given, and raises ``raises`` when
-    given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
+    task ids, ``handed`` the ``backend_state`` each ``send`` was handed. Then the call
+    waits on ``gate`` when given, and raises ``raises`` when given. Installed with ``app.override(OpenAIResponsesBackend, scripted)``.
     """
 
     kind = "scripted"
@@ -191,6 +191,7 @@ class Scripted(Backend):
         self.sent: list[str] = []
         self.answered: list[tuple[str, bool, str | None]] = []
         self.cancelled: list[str] = []
+        self.handed: list[dict[str, Any]] = []
 
     async def _next(self) -> TurnResult:
         if self.gate is not None:
@@ -208,6 +209,7 @@ class Scripted(Backend):
         progress: Progress | None = None,
     ) -> TurnResult:
         self.sent.append(text)
+        self.handed.append(dict(task.backend_state))
         return await self._next()
 
     async def answer(

@@ -146,7 +146,9 @@ async def test_a_carried_id_names_the_task_and_its_message(hub) -> None:
     assert accepted.record.messages[0].message_id == message_id_for(tid)
 
 
-async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
+async def test_a_new_task_holds_no_cursor_until_its_turn_is_claimed(
+    hub, records
+) -> None:
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
@@ -164,7 +166,7 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
         SendRequest(to="assistant", message="more", context_id="ctx_1"),
     )
     assert accepted.record.context_id == "ctx_1"
-    assert accepted.record.backend_state == {"cursor": "resp_1"}
+    assert accepted.record.backend_state == {}
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert ctx is not None
     assert (ctx.latest_task_id, ctx.backend_cursor) == (

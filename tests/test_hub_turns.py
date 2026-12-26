@@ -16,6 +16,7 @@ from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     Artifact,
+    ContextRecord,
     DataPart,
     Message,
     PendingInput,
@@ -91,8 +92,8 @@ async def test_a_turn_claims_sends_once_and_applies(hub, records, scripted) -> N
 async def test_the_context_is_written_before_the_result_is_applied(
     hub, records, scripted, monkeypatch
 ) -> None:
-    """While the cursor is written the task is still working, so its context is
-    still busy: no send can start on it and copy the previous cursor (BCK-19)."""
+    """While the cursor is written the task is still working, so a turn claimed
+    once it has ended reads the new cursor (BCK-19)."""
     scripted.results = [completed(cursor="r1")]
     record = await new_task(hub)
     seen: list[TaskState] = []
@@ -108,13 +109,48 @@ async def test_the_context_is_written_before_the_result_is_applied(
     done = await run(hub, record.task_id)
     assert seen == [TaskState.WORKING]
     assert done.state == TaskState.COMPLETED
-    # A send right after the turn continues from the new cursor.
-    follow = await hub.accept(
+
+
+async def test_a_task_made_while_another_runs_sends_the_cursor_that_one_stored(
+    hub, scripted
+) -> None:
+    scripted.results = [completed(cursor="resp_a"), completed()]
+    first = await new_task(hub)
+    second = await hub.accept(
         DEFAULT_TENANT,
         "alice",
-        SendRequest(to="assistant", message="more", context_id=record.context_id),
+        SendRequest(to="assistant", message="more", context_id=first.context_id),
     )
-    assert follow.record.backend_state == {"cursor": "r1"}
+    await run(hub, first.task_id)
+    await run(hub, second.record.task_id)
+    assert [h.get("cursor") for h in scripted.handed] == [None, "resp_a"]
+
+
+async def test_a_redelivered_claim_keeps_the_cursor_it_sent(
+    hub, records, scripted
+) -> None:
+    record = await new_task(hub)
+    tid = record.task_id
+
+    async def cursor(value: str) -> None:
+        await records.put_context(
+            DEFAULT_TENANT,
+            "alice",
+            "assistant",
+            record.context_id,
+            ContextRecord(
+                latest_task_id=tid, backend_cursor=value, updated_at=utc_now()
+            ),
+        )
+
+    await cursor("resp_a")
+    scripted.raises = Crash()
+    with pytest.raises(Crash):
+        await run(hub, tid)
+    await cursor("resp_b")
+    done = await run(hub, tid)
+    assert done.status_message == "interrupted by a restart; send again"
+    assert done.backend_state["cursor"] == "resp_a"
 
 
 async def test_pending_inputs_are_replaced(hub, records, scripted) -> None:

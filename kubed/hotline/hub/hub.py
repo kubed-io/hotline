@@ -26,6 +26,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from typing import Any
 
 import anyio
 from kubed.mcp.bus import Bus
@@ -798,11 +799,6 @@ class Hub:
             ],
             box=box,
             notice=notice,
-            backend_state=(
-                {"cursor": ctx.backend_cursor}
-                if ctx is not None and ctx.backend_cursor is not None
-                else {}
-            ),
             created_at=now,
             updated_at=now,
         )
@@ -909,9 +905,10 @@ class Hub:
         """Runs turn ``number`` to its result and stores it; returns the record.
 
         Claims the task for ``runner`` before sending, and never sends a turn twice:
-        a redelivered turn is marked failed (STA-9, STA-11). Stores the backend's
-        cursor on the context, or forgets the context (BCK-19), before the result,
-        so the context stays busy until the task is. Whatever backend answered, its
+        a redelivered turn is marked failed (STA-9, STA-11). The claim of a first turn
+        takes the context's cursor (BCK-19). Stores the backend's cursor on the
+        context, or forgets the context, before the result, so a turn claimed once
+        this task has ended reads the new one. Whatever backend answered, its
         ``status_message`` is stored with URL userinfo and the agent's secrets
         removed (BCK-15). Cancelled, it marks the task cancelled and re-raises.
 
@@ -943,6 +940,8 @@ class Hub:
         progress: Progress | None,
         cancels: AsyncIterator[object] | None,
     ) -> TaskRecord:
+        cursor = await self._cursor(tenant, task_id) if number == 1 else None
+
         def claim(old: TaskRecord) -> TaskRecord | None:
             if old.state in TERMINAL_STATES:
                 return _released(old, runner)  # a cancel left this runner's key
@@ -952,13 +951,16 @@ class Hub:
                 return None  # another runner holds it
             if old.turn >= number and old.state != TaskState.WORKING:
                 return None  # this turn is done already
-            return old.model_copy(
-                update={
-                    "runner_key": runner,
-                    "turn": number,
-                    "state": TaskState.WORKING,
-                }
-            )
+            update: dict[str, Any] = {
+                "runner_key": runner,
+                "turn": number,
+                "state": TaskState.WORKING,
+            }
+            redelivered = old.runner_key is not None or "sent_turn" in old.backend_state
+            if cursor is not None and not redelivered:
+                # A redelivery keeps the cursor its first claim took (BCK-19).
+                update["backend_state"] = {**old.backend_state, "cursor": cursor}
+            return old.model_copy(update=update)
 
         record = self._found(
             task_id,
@@ -973,6 +975,17 @@ class Hub:
         finally:
             if self._running.get(running) == runner:
                 del self._running[running]
+
+    async def _cursor(self, tenant: str, task_id: str) -> str | None:
+        """The ``backend_cursor`` of the conversation the task is on, which its first
+        turn takes when claimed (BCK-19); None without a task, a context or a cursor."""
+        record = await self._records.get(tenant, task_id)
+        if record is None:
+            return None
+        ctx = await self._records.context(
+            tenant, record.caller, record.agent, record.context_id
+        )
+        return None if ctx is None else ctx.backend_cursor
 
     async def _interrupted(self, record: TaskRecord, runner: str) -> TaskRecord:
         """STA-11: the turn was sent by a runner that never stored its result, so
@@ -1161,8 +1174,8 @@ class Hub:
                 status_message=f"the agent's backend failed ({type(exc).__name__})",
             )
 
-        # The context first: until the result is applied the task is working, so
-        # no new task can start on the context and copy its previous cursor.
+        # The context first: until the result is applied the task is working, so a
+        # turn claimed once it has ended takes the new cursor (BCK-19).
         # Shielded: the backend answered, so its conversation moved, and a cancel
         # landing now still writes the cursor (or forgets the context). Out of time,
         # it raises: going on would apply the result over a stale cursor.
