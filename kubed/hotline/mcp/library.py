@@ -43,8 +43,6 @@ from ..domain import (
     AgentCard,
     HotlineError,
     InvalidRequest,
-    MemberForbidden,
-    MemberNotFound,
     TaskNotFound,
     TaskRecord,
     UnknownAgent,
@@ -132,7 +130,7 @@ async def answered(read: Awaitable[T]) -> T:
         raise
     except InvalidRequest as refused:
         raise NotFound(str(refused)) from None
-    except (UnknownAgent, TaskNotFound, MemberNotFound, MemberForbidden):
+    except (UnknownAgent, TaskNotFound):
         raise NotFound() from None
     except HotlineError as refused:
         raise NotFound(str(refused)) from None

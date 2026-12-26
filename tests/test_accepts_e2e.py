@@ -1,8 +1,8 @@
-"""Accept lists on every door, end to end (A2A-7, MBR-5, MCP-30): the real composition,
-its lifespan and Docket worker. A caller an agent's ``accepts`` refuse reads exactly
-what it reads for an agent that isn't there, on the MCP tools and A2A; and an answer
-always lands. The module takes ``engine``, so it runs on the memory engine and, with a
-Redis at hand, on Redis too."""
+"""Accept lists on every door, end to end (A2A-7, TNT-12, MCP-30): the real
+composition, its lifespan and Docket worker. A caller an agent's ``accepts`` refuse
+reads exactly what it reads for an agent that isn't there, on the MCP tools and A2A.
+The module takes ``engine``, so it runs on the memory engine and, with a Redis at hand,
+on Redis too."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 from kubed.mcp import QuickMCP, ToolError
 
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
@@ -22,10 +21,6 @@ pytestmark = pytest.mark.unit
 CLUSTER = "*/cluster-*"
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
-
-
-def build(engine: dict[str, Any]) -> QuickMCP:
-    return create_app({**config(engine), "members": {}})
 
 
 def guarded(engine: dict[str, Any]) -> QuickMCP:
@@ -39,17 +34,6 @@ def guarded(engine: dict[str, Any]) -> QuickMCP:
         "accepts": CLUSTER,
     }
     return create_app({**config(engine), "agents": [*agents, entry]})
-
-
-async def join(
-    served: Served,
-    address: str,
-    *,
-    accepts: str | None = None,
-) -> dict[str, str]:
-    """Joins ``address`` through the hub: its key, token and address."""
-    namespace, name = address.split("/")
-    return await member_setup.join(served.app, namespace, name, accepts=accepts)
 
 
 def sent(to: str, text: str = "hi") -> dict[str, Any]:
@@ -153,53 +137,3 @@ async def test_a2a_default_endpoint_refusal_is_no_default(engine) -> None:
     assert (refused.status_code, refused.json()) == (404, NO_DEFAULT)
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["result"]["task"]["id"]
-
-
-@pytest.mark.parametrize("door", ["mcp", "a2a"])
-async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            asker = await join(served, "ops/x", accepts=CLUSTER)
-            answerer = await join(served, "ops/y")
-            asked = await member_setup.answer(served, asker, "ops/y", "question")
-            task_id = asked["task_id"]
-            if door == "mcp":
-                async with served.mcp(
-                    member_setup.member_headers(answerer), mode="legacy"
-                ) as client:
-                    done = (
-                        await client.call_tool("send_message", sent("ops/x", "answer"))
-                    ).structured_content
-                state = done["state"]
-                landed = done["task_id"]
-            else:
-                reply = await a2a(
-                    served, "/agents/ops/x/a2a", "SendMessage", "ops/y", text="answer"
-                )
-                assert reply.status_code == 200, reply.text
-                task = reply.json()["result"]["task"]
-                state, landed = task["status"]["state"], task["id"]
-    assert landed == task_id
-    assert state in ("completed", "TASK_STATE_COMPLETED")
-
-
-async def test_an_accepted_caller_still_sends_through_every_door(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            async with served.mcp(
-                {"Hotline-Agent": "cluster/cluster-15"}, mode="legacy"
-            ) as client:
-                over_mcp = (
-                    await client.call_tool("send_message", sent("ops/x"))
-                ).structured_content
-            over_a2a = await a2a(
-                served, "/agents/ops/x/a2a", "SendMessage", "cluster/cluster-15"
-            )
-    assert over_mcp["state"] == "submitted"
-    assert over_a2a.status_code == 200, over_a2a.text
-    assert over_a2a.json()["result"]["task"]["status"]["state"] == (
-        "TASK_STATE_SUBMITTED"
-    )

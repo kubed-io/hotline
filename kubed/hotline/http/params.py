@@ -9,7 +9,7 @@ TENANT = Param(
     "Hotline-Tenant",
     in_="header",
     description=(
-        "The tenant the call is in: a slug. Defaults to default. Members, mail and "
+        "The tenant the call is in: a slug. Defaults to default. Inboxes, mail and "
         "the directory are each tenant's own."
     ),
 )

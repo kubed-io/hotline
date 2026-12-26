@@ -10,14 +10,13 @@ from kubed.mcp.queue import Inbox
 
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Registration,
     SendRequest,
     TaskNotFound,
     TaskState,
     TaskTerminal,
 )
 from kubed.hotline.domain.commands import RefuseRequest
-from kubed.hotline.hub import Hub, Mail, Members
+from kubed.hotline.hub import Hub, Inboxes, Mail
 from kubed.hotline.hub.mail import expire_key
 from kubed.hotline.hub.records import box_name
 
@@ -32,9 +31,11 @@ def app(state):
     return state(mail={"inbox_ttl": 120, "answer_timeout": 60})
 
 
-async def enrol(app, name: str = "x", namespace: str = "ops"):
-    members = await app.resolve(Members)
-    return await members.register(T, Registration(namespace=namespace, name=name))
+async def enrol(app, name: str = "x", namespace: str = "ops") -> str:
+    """The name's inbox, made; its address."""
+    address = f"{namespace}/{name}"
+    await (await app.resolve(Inboxes)).touch(T, address)
+    return address
 
 
 async def mailed(hub: Hub, text: str = "hi", **kwargs):
@@ -65,18 +66,18 @@ async def test_a_refused_message_ends_rejected_with_its_reason(
 async def test_a_refused_message_leaves_its_box_taken_or_not(
     app, hub: Hub, taken: bool
 ) -> None:
-    joined = await enrol(app)
+    box = await enrol(app)
     mail = await app.resolve(Mail)
     kept = await mailed(hub, "keep")
     asked = await mailed(hub, "refuse me")
     if taken:
-        await mail.next(T, joined.address)
-    assert await in_box(app, joined.address) == (
+        await mail.next(T, box)
+    assert await in_box(app, box) == (
         [asked.task_id] if taken else [kept.task_id, asked.task_id]
     )
     await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    assert await in_box(app, joined.address) == ([] if taken else [kept.task_id])
-    given, _ = await mail.next(T, joined.address)
+    assert await in_box(app, box) == ([] if taken else [kept.task_id])
+    given, _ = await mail.next(T, box)
     assert given is None if taken else given.task_id == kept.task_id
 
 
@@ -117,12 +118,12 @@ async def test_an_ended_task_or_a_second_refusal_is_task_terminal(
 
 
 async def test_an_ended_task_keeps_its_message_when_refused(app, hub: Hub) -> None:
-    joined = await enrol(app)
+    box = await enrol(app)
     asked = await mailed(hub)
     await hub.cancel(T, "alice", asked.task_id)
     with pytest.raises(TaskTerminal):
         await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
-    assert await in_box(app, joined.address) == [asked.task_id]
+    assert await in_box(app, box) == [asked.task_id]
 
 
 async def test_an_unknown_id_a_key_unsafe_id_or_a_turn_task_is_not_found(

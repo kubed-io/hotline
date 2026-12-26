@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 
 from .errors import InvalidRequest
-from .members import SLUG
+
+# Every name's pattern: a tenant, a namespace, an agent's name (CFG-8). The one
+# definition; ``backends.base`` imports it, as this package imports no backend.
+SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 
 DEFAULT_TENANT = "default"
 

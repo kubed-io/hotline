@@ -20,7 +20,6 @@ from .components import (
     HubComponent,
     MailComponent,
     McpComponent,
-    MembersComponent,
     TasksComponent,
 )
 from .names import DISTRIBUTION, HEADER_PREFIX, SERVER_NAME, package_version
@@ -38,7 +37,6 @@ def components() -> tuple[Component, ...]:
         McpComponent(),
         A2AComponent(),
         HttpComponent(),
-        MembersComponent(),
         # Last, so HotlineVisibility's middleware runs before the carry (a bad
         # Hotline-Agent is refused with its own text, not as an internal error).
         TasksComponent(),

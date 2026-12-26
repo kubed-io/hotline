@@ -19,20 +19,18 @@ from kubed.mcp import QuickMCP
 from kubed.mcp.store import Store
 
 from kubed.hotline.caller import A2A_ANONYMOUS
-from kubed.hotline.domain import TaskNotFound, TaskState
-from kubed.hotline.hub import Mail, TaskRecords
+from kubed.hotline.domain import DEFAULT_TENANT, TaskNotFound, TaskState
+from kubed.hotline.hub import Inboxes, Mail, TaskRecords
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.fakes import CALLER, until
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, config, posts, serving, stored
+from tests.served import ENDS, Served, config, posts, serving, stored
 
 pytestmark = pytest.mark.unit
 
 WORK, PERSONAL = "work", "personal"
 TENANT = "Hotline-Tenant"
-TOKEN = "Hotline-Member-Token"
 AGENT = "default/assistant"
 
 
@@ -42,6 +40,31 @@ def build(engine: dict[str, Any], mail: dict[str, Any] | None = None) -> QuickMC
 
 def in_tenant(tenant: str) -> dict[str, str]:
     return {TENANT: tenant}
+
+
+async def helper_in(app: QuickMCP, tenant: str) -> None:
+    """``default/helper``'s inbox in ``tenant``, made."""
+    await (await app.resolve(Inboxes)).touch(tenant, "default/helper")
+
+
+async def take(app: QuickMCP, tenant: str) -> list[dict[str, Any]]:
+    """The next message in ``default/helper``'s inbox in ``tenant``, as
+    ``a2a://inbox/next`` gives it, taken again until it gives one."""
+    mail = await app.resolve(Mail)
+    while True:
+        message, _ = await mail.next(tenant, "default/helper")
+        if message is not None:
+            return [message.model_dump(mode="json", by_alias=True)]
+        await asyncio.sleep(0.05)
+
+
+async def answer(served: Served, tenant: str, to: str, text: str) -> dict[str, Any]:
+    """``default/helper``'s ``send_message`` to ``to`` in ``tenant``, which answers
+    its open mail (MAIL-33): its structured content."""
+    headers = {"Hotline-Agent": "default/helper", TENANT: tenant}
+    sent = {"to": to, "message": text, "wait_seconds": 0}
+    async with served.mcp(headers, mode="legacy") as client:
+        return (await client.call_tool("send_message", sent)).structured_content
 
 
 async def missing(app: QuickMCP, task_id: str, caller: str, tenant: str) -> None:
@@ -194,25 +217,20 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
     app = build(engine, {"answer_timeout": 1})
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            members = {
-                t: await member_setup.join(app, "default", "helper", tenant=t)
-                for t in (WORK, PERSONAL)
-            }
+            for tenant in (WORK, PERSONAL):
+                await helper_in(app, tenant)
             sender: dict[str, Any] = {}
             for tenant in (WORK, PERSONAL):
                 _, sender[tenant] = await a2a_client(
                     served.http, "helper", tenant=tenant, polling=True
                 )
-            # Personal first: the member answers well before any timer.
+            # Personal first: the helper answers well before any timer.
             asked = await a2a_send(sender[PERSONAL], "ask")
-            taken = await member_setup.take(app, members[PERSONAL], tenant=PERSONAL)
-            message = taken[-1]
-            answered = await member_setup.answer(
-                served, members[PERSONAL], A2A_ANONYMOUS, "done", tenant=PERSONAL
-            )
+            [message] = await take(app, PERSONAL)
+            answered = await answer(served, PERSONAL, A2A_ANONYMOUS, "done")
             assert answered["state"] == "completed"
             mine = await a2a_send(sender[WORK], "ping")
-            [mail] = await member_setup.take(app, members[WORK], tenant=WORK)
+            [mail] = await take(app, WORK)
             nobody, _ = await (await app.resolve(Mail)).next(PERSONAL, "default/helper")
 
             async def failed() -> bool:
@@ -249,7 +267,7 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
             got = await a2a.get_task(GetTaskRequest(id=task.id))
             record = await stored(app, sent["task_id"])
             theirs = await stored(app, task.id, "default/a2a")
-            joined = await member_setup.join(app, "default", "m")
+            await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/m")
             listed = await served.http.get("/agents")
             raw = await served.http.get("/agents/assistant/.well-known/agent-card.json")
     assert (sent["state"], sent["message"]) == ("completed", "turn 1")
@@ -259,4 +277,5 @@ async def test_default_still_works_with_no_tenant_anywhere(engine) -> None:
     assert (record.tenant, theirs.tenant) == ("default", "default")
     assert [i.tenant for i in card.supported_interfaces] == [""]
     assert all("tenant" not in i for i in raw.json()["supportedInterfaces"])
-    assert joined["address"] == "default/m" and listed.status_code == 200
+    assert listed.status_code == 200
+    assert "m" in {agent["name"] for agent in listed.json()["agents"]}

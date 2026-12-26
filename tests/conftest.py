@@ -13,7 +13,7 @@ import httpx2
 import pytest
 from kubed.mcp.store import Store
 
-from kubed.hotline.hub import Hub, MemberRecords, TaskRecords
+from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.fakes import FakeDocket, Scripted
 from tests.served import fast_checks, slow_checks  # noqa: F401 - a fixture every module takes by name
@@ -137,7 +137,6 @@ SHORT_JOBS: list[dict[str, Any]] = [{**BACKENDS[0], "job_timeout": 1}]
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
     def build(
-        members: dict[str, Any] | None = None,
         notifiers: list[dict[str, Any]] | None = None,
         mail: dict[str, Any] | None = None,
         backends: list[dict[str, Any]] | None = None,
@@ -147,7 +146,6 @@ def state(engine) -> Callable[..., Any]:
             {
                 **engine,
                 "hub": hub,
-                "members": members or {},
                 "mail": mail or {},
                 "backends": BACKENDS if backends is None else backends,
                 "agents": AGENTS,
@@ -166,12 +164,6 @@ def app(state):
 @pytest.fixture
 async def records(app) -> TaskRecords:
     return await app.resolve(TaskRecords)
-
-
-@pytest.fixture
-async def members(app) -> MemberRecords:
-    """The member records of ``app``, on the same store as ``store`` and ``racy``."""
-    return await app.resolve(MemberRecords)
 
 
 @pytest.fixture

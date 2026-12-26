@@ -143,44 +143,6 @@ class A2ASettings(BaseModel):
     )
 
 
-@config("members")
-class MembersSettings(BaseModel):
-    """How long a member's presence and records live (CFG-13)."""
-
-    # The rest of CFG-13 (bus_ingress) lands in #17, when it reads it.
-
-    model_config = STRICT
-
-    ttl: int = Item(
-        300,
-        gt=0,
-        doc="Seconds a member's presence lasts after a join or a proven MCP call.",
-        env="MEMBERS_TTL",
-        arg="--members-ttl",
-    )
-    join_ttl: int = Item(
-        3600,
-        gt=0,
-        doc="Seconds a joined member stays present after joining, until a proven call.",
-        env="MEMBERS_JOIN_TTL",
-        arg="--members-join-ttl",
-    )
-    record_ttl: int = Item(
-        604800,
-        gt=0,
-        doc="Seconds a member's record lives after its last write: an idle open chat "
-        "stays addressable this long.",
-        env="MEMBERS_RECORD_TTL",
-        arg="--members-record-ttl",
-    )
-
-    @model_validator(mode="after")
-    def _a_record_outlives_its_presence(self) -> MembersSettings:
-        if self.record_ttl < max(self.ttl, self.join_ttl):
-            raise ValueError("record_ttl must be at least ttl and join_ttl")
-        return self
-
-
 @config("mail")
 class MailSettings(BaseModel):
     """How long a mail task waits for its answer, and an inbox for a reader (CFG-20)."""

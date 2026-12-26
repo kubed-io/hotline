@@ -1,7 +1,7 @@
 """Two tenants never cross, on every door (TNT-4, TNT-5, TNT-8, TNT-15, MCP-29).
 
 Two tenants, ``work`` and ``personal``, hold the same names: the configured agent
-``assistant``, a member ``repo/peer`` and a caller ``alice``. Each test goes in by
+``assistant``, an inbox ``repo/peer`` and a caller ``alice``. Each test goes in by
 the doors a client has (MCP, ``/agents``, A2A, the CLI) and
 asks what the other tenant can see, take or change: nothing, and the text it is
 refused with is the one an unknown id or name gets. The module takes ``engine``, so
@@ -25,13 +25,12 @@ from kubed.mcp.queue import Inbox
 from kubed.mcp.store import Store
 
 from kubed.hotline.domain import (
-    Registration,
     SendRequest,
     TaskNotFound,
     TaskQuery,
     TaskState,
 )
-from kubed.hotline.hub import Hub, Mail, MemberRecords, Members, TaskRecords, work
+from kubed.hotline.hub import Hub, Inboxes, Mail, TaskRecords, work
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
@@ -46,7 +45,6 @@ TENANTS = (WORK, PERSONAL)
 THEIRS = {WORK: PERSONAL, PERSONAL: WORK}
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
-TOKEN = "Hotline-Member-Token"
 NEXT = "a2a://inbox/next"
 ENDS = 5.0
 PEER_A2A = "/agents/repo/peer/a2a"
@@ -60,8 +58,8 @@ WORKER = {
     "backend": "main",
     "tenants": [WORK],
 }
-# Each tenant holds ``peer`` (the same name twice) and one member of its own.
-MEMBERS = {
+# Each tenant holds ``peer`` (the same name twice) and one inbox of its own.
+INBOXES = {
     WORK: ["peer", "asker", "workonly"],
     PERSONAL: ["peer", "asker", "homeonly"],
 }
@@ -85,18 +83,16 @@ def app(engine):
 
 
 @pytest.fixture
-async def world(app, hub: Hub) -> dict[str, dict[str, Any]]:
-    """Each tenant's members, joined: ``world[tenant][name]``."""
-    service = await app.resolve(Members)
-    return {
-        tenant: {
-            name: await service.register(
-                tenant, Registration(namespace="repo", name=name)
-            )
-            for name in MEMBERS[tenant]
-        }
-        for tenant in TENANTS
-    }
+async def world(app, hub: Hub) -> dict[str, dict[str, str]]:
+    """Each tenant's inboxes, made: ``world[tenant][name]`` is the address."""
+    inboxes = await app.resolve(Inboxes)
+    made: dict[str, dict[str, str]] = {}
+    for tenant in TENANTS:
+        made[tenant] = {}
+        for name in INBOXES[tenant]:
+            await inboxes.touch(tenant, f"repo/{name}")
+            made[tenant][name] = f"repo/{name}"
+    return made
 
 
 @pytest.fixture
@@ -225,7 +221,7 @@ async def test_an_unknown_agent_names_only_its_tenants_agents(
             headers={TENANT: tenant},
         )
         assert sent.status_code == 404 and other not in sent.text
-    # The other tenant's own member is as unknown as a ghost.
+    # The other tenant's own inbox is as unknown as a ghost.
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError, match="Available agents"):
             await client.call_tool(
@@ -265,11 +261,10 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     theirs = THEIRS[sender]
     before = await keys_of(store)
     task_id = await send_work(app, web, world, door, sender)
-    # The other tenant's member box is empty, and it has no such task, index or key.
+    # The other tenant's inboxes are empty, and it has no such task, index or key.
     inbox = await app.resolve(Inbox)
-    for name in MEMBERS[theirs]:
-        member = world[theirs][name]
-        assert await inbox.size(box_name(theirs, member.address)) == 0
+    for name in INBOXES[theirs]:
+        assert await inbox.size(box_name(theirs, world[theirs][name])) == 0
     for caller in ("default/alice", "repo/workonly", "repo/homeonly"):
         assert await tasks_of(records, theirs, caller) == []
     assert await records.get(theirs, task_id) is None
@@ -283,19 +278,19 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     assert not any(f"t:{theirs}:task:" in k for k in await keys_of(store))
     # The sender's peer holds the one message.
     peer = world[sender]["peer"]
-    assert await inbox.size(box_name(sender, peer.address)) == 1
+    assert await inbox.size(box_name(sender, peer)) == 1
 
 
-# A member's key and token in another tenant (TNT-7).
+# An inbox's name in another tenant (TNT-4).
 
 
 async def test_a_take_is_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     inbox = await app.resolve(Inbox)
     peer = world[WORK]["peer"]
-    box = box_name(WORK, peer.address)
-    # The work member's name in personal takes nothing; the mail stays.
-    async with mcp_in(app, PERSONAL, **{AGENT: peer.address}) as client:
+    box = box_name(WORK, peer)
+    # The work inbox's name in personal takes nothing; the mail stays.
+    async with mcp_in(app, PERSONAL, **{AGENT: peer}) as client:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got == {"message": None, "uri": None, "waiting": 0}
     assert await inbox.size(box) == 1
@@ -304,11 +299,11 @@ async def test_a_take_is_in_its_tenant(app, world, web) -> None:
 async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
-    async with mcp_in(app, WORK, **{AGENT: peer.address}) as client:
+    async with mcp_in(app, WORK, **{AGENT: peer}) as client:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
-    assert await inbox.size(box_name(PERSONAL, there.address)) == 0
+    assert await inbox.size(box_name(PERSONAL, there)) == 0
 
 
 # Get, list, cancel and subscribe (MCP-29, A2A-3, A2A-4).
@@ -443,22 +438,7 @@ async def test_open_lists_and_answers_never_cross(
     assert survivor is not None and survivor.state == TaskState.SUBMITTED
 
 
-# Members and cards (TNT-6, TNT-7).
-
-
-async def test_a_member_is_unreachable_with_another_tenant(app, world) -> None:
-    peer = world[WORK]["peer"]
-    members = await app.resolve(MemberRecords)
-    async with mcp_in(
-        app,
-        PERSONAL,
-        **{"Hotline-Member-Key": peer.member_key, TOKEN: peer.member_token},
-    ) as client:
-        await client.read_resource("a2a://agents/_index.md")
-    # Nothing changed: the member is still there, and still work's.
-    still = await members.get(WORK, peer.member_key)
-    assert still is not None and still.tenant == WORK
-    assert await members.get(PERSONAL, peer.member_key) is None
+# Cards (TNT-6).
 
 
 async def test_a_card_declares_exactly_its_own_tenant(web, world) -> None:
@@ -643,14 +623,8 @@ async def test_every_key_is_in_a_tenant_after_a_full_flow(
 async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
     racy, app, hub, docket, scripted, records
 ) -> None:
-    service = await app.resolve(Members)
-    joined = await asyncio.gather(
-        *[
-            service.register(tenant, Registration(namespace="repo", name="same"))
-            for tenant in TENANTS
-        ]
-    )
-    assert joined[0].member_key != joined[1].member_key
+    inboxes = await app.resolve(Inboxes)
+    await asyncio.gather(*[inboxes.touch(tenant, "repo/same") for tenant in TENANTS])
     ask = SendRequest(to="repo/same", message="q")
     sent = await asyncio.gather(
         *[hub.send(t, "default/alice", ask, wait=0) for t in TENANTS for _ in range(3)]

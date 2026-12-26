@@ -1,7 +1,7 @@
 """Two tenants and the mesh end to end (#62): the real composition, its lifespan and
 Docket worker, and the real ``openai_responses`` backend speaking to ``OpenAIMock``.
 
-``work`` and ``personal`` hold the same names (the configured agents, a member
+``work`` and ``personal`` hold the same names (the configured agents, an inbox
 ``repo/peer``) and never see each other's directory, mail or tasks on MCP, HTTP and
 A2A (TNT-4, MCP-29, A2A-7, A2A-8). An A2A client copies its card's ``tenant`` onto
 every request (TNT-10, A2A-5). The module takes ``engine``, so it runs on the memory
@@ -22,9 +22,8 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP, ToolError
 
 from kubed.hotline.domain import TaskNotFound, TaskState
-from kubed.hotline.hub import Mail
+from kubed.hotline.hub import Inboxes, Mail
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.a2a_client import rpc
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.mock_backends import OpenAIMock
@@ -36,42 +35,26 @@ WORK, PERSONAL = "work", "personal"
 TENANTS = (WORK, PERSONAL)
 TENANT = "Hotline-Tenant"
 AGENT = "Hotline-Agent"
-KEY = "Hotline-Member-Key"
-TOKEN = "Hotline-Member-Token"
 CONFIGURED = {"assistant", "deployer", "worker", "streamer"}
 
 
 def build(engine: dict[str, Any]) -> QuickMCP:
-    return create_app({**config(engine), "members": {}})
+    return create_app(config(engine))
 
 
-async def join(
-    served: Served,
-    tenant: str,
-    address: str,
-    *,
-    title: str = "",
-    accepts: str | None = None,
-) -> dict[str, str]:
-    """Joins ``address`` in ``tenant``: its key, token and tenant, as the headers a
-    member's MCP connection sends."""
-    namespace, name = address.split("/")
-    joined = await member_setup.join(
-        served.app, namespace, name, tenant=tenant, title=title, accepts=accepts
-    )
-    assert joined["address"] == address
-    return {KEY: joined["member_key"], TOKEN: joined["member_token"], TENANT: tenant}
+async def opened(served: Served, tenant: str, address: str = "repo/peer") -> str:
+    """``address``'s inbox in ``tenant``, made; the tenant."""
+    await (await served.app.resolve(Inboxes)).touch(tenant, address)
+    return tenant
 
 
-async def take(
-    served: Served, member: dict[str, str], address: str = "repo/peer"
-) -> list[Any]:
-    """Every message waiting in the inbox of ``address``, the member's, in its
-    tenant: ``a2a://inbox/next`` read until it gives none."""
+async def take(served: Served, tenant: str, address: str = "repo/peer") -> list[Any]:
+    """Every message waiting in the inbox of ``address`` in ``tenant``:
+    ``a2a://inbox/next`` read until it gives none."""
     mail = await served.app.resolve(Mail)
     taken = []
     while True:
-        message, _ = await mail.next(member[TENANT], address)
+        message, _ = await mail.next(tenant, address)
         if message is None:
             return taken
         taken.append(message.model_dump(mode="json", by_alias=True))
@@ -110,10 +93,8 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peers = {
-                t: await join(served, t, "repo/peer", title=f"{t} peer")
-                for t in TENANTS
-            }
+            for tenant in TENANTS:
+                await opened(served, tenant)
             seen: dict[str, dict[str, Any]] = {}
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
@@ -133,8 +114,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
                     "http": over_http.json()["agents"],
                     "card": card.json(),
                 }
-    assert peers[WORK][KEY] != peers[PERSONAL][KEY]
-    # Each tenant's inboxes: the member's and the caller's (MAIL-23).
+    # Each tenant's inboxes: the peer's and the caller's (MAIL-23).
     names = CONFIGURED | {"peer", "alice"}
     for tenant in TENANTS:
         rows = seen[tenant]["http"]
@@ -150,11 +130,12 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
             assert card["name"] == "peer", door
 
 
-async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None:
+async def test_mail_sent_in_a_tenant_reaches_only_its_own_inbox(engine) -> None:
     app = build(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peers = {t: await join(served, t, "repo/peer") for t in TENANTS}
+            for tenant in TENANTS:
+                await opened(served, tenant)
             for tenant in TENANTS:
                 headers = {TENANT: tenant, AGENT: "alice"}
                 async with served.mcp(headers, mode="legacy") as client:
@@ -164,9 +145,9 @@ async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None
                 assert over_mcp.structured_content["state"] == "submitted"
                 over_a2a = await a2a_post(served, "repo/peer", tenant, f"a2a {tenant}")
                 assert over_a2a.status_code == 200, over_a2a.text
-            mail = {t: await take(served, peers[t]) for t in TENANTS}
+            mail = {t: await take(served, t) for t in TENANTS}
             # The takes emptied both boxes: nothing more arrives from the other.
-            again = {t: await take(served, peers[t]) for t in TENANTS}
+            again = {t: await take(served, t) for t in TENANTS}
     for tenant in TENANTS:
         assert sorted((m["from"], m["text"]) for m in mail[tenant]) == [
             ("a2a", f"a2a {tenant}"),
@@ -252,7 +233,7 @@ async def test_an_a2a_client_echoes_its_cards_tenant(engine) -> None:
 
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            peer = await join(served, WORK, "repo/peer")
+            peer = await opened(served, WORK)
             served.http.event_hooks["request"].append(record)
             tasks = {}
             cards = {}
@@ -261,7 +242,7 @@ async def test_an_a2a_client_echoes_its_cards_tenant(engine) -> None:
                     served.http, "assistant", tenant=tenant
                 )
                 tasks[tenant] = await a2a_send(client, f"hi {tenant}")
-            # A member's card, read in work, sends to it in work.
+            # An inbox's card, read in work, sends to it in work.
             card = await A2ACardResolver(
                 served.http, f"{BASE}/agents/repo/peer"
             ).get_agent_card(http_kwargs={"headers": {TENANT: WORK}})

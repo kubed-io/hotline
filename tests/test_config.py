@@ -28,12 +28,12 @@ from kubed.hotline.config import (
     HotlineConfig,
     HubSettings,
     MailSettings,
-    MembersSettings,
     address,
     canonical,
     display,
     execution_ttl,
 )
+from kubed.hotline.domain import Selection
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
@@ -200,15 +200,22 @@ def test_a_name_off_the_slug_rule_fails(name: str) -> None:
         agents({**AGENT, "name": name})
 
 
-@pytest.mark.parametrize("name", ["join", "leave"])
-def test_an_agent_named_as_a_member_tool_fails(name: str) -> None:
-    """``join`` and ``leave`` are listed beside the agent tools (MCP-4), so an agent
-    of either name could never be called by its tool."""
-    with pytest.raises(
-        ValueError,
-        match="an agent is never named join or leave: those are Hotline's tools",
-    ):
-        agents({**AGENT, "name": name})
+def test_join_and_leave_are_names() -> None:
+    """No Hotline tool is named ``join`` or ``leave`` any more: an agent may be, and a
+    selection may name one."""
+    config = agents({**AGENT, "name": "join"}, {**AGENT, "name": "leave"})
+    assert [agent.name for agent in config.agents] == ["join", "leave"]
+    [item] = Selection.parse("join").items or ()
+    assert item.exact == "default/join"
+
+
+def test_a_members_section_fails_the_load(tmp_path) -> None:
+    """The section is gone: kubed-mcp refuses it as any unknown section (CFG-4)."""
+    file = tmp_path / "config.yaml"
+    file.write_text("members:\n  ttl: 300\n")
+    with pytest.raises(ValueError) as info:
+        load(["--config-file", str(file)])
+    assert "members" in str(info.value)
 
 
 def test_an_agent_must_name_a_configured_backend() -> None:
@@ -880,17 +887,6 @@ def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
     config = load(["--config-file", str(EXAMPLE)])
     listed = [a for a in config.agents if a.tenants]
     assert len(listed) == 1 and listed[0].tenants
-
-
-def test_record_ttl_defaults_to_a_week() -> None:
-    assert MembersSettings().record_ttl == 604800
-
-
-def test_a_record_outlives_its_presence() -> None:
-    with pytest.raises(
-        ValidationError, match="record_ttl must be at least ttl and join_ttl"
-    ):
-        MembersSettings(record_ttl=600, join_ttl=3600)
 
 
 def test_an_agent_sets_its_own_job_timeout_over_its_backends() -> None:

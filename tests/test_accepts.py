@@ -113,6 +113,16 @@ async def test_a_caller_inside_accepts_is_accepted(hub) -> None:
     assert accepted.record.agent == "default/guarded"
 
 
+async def test_an_answer_passes_the_askers_accept_list(app, hub) -> None:
+    """TNT-14: mail sent as ``default/guarded`` is answered by ``to="guarded"`` with no
+    ``task_id``, from a caller its ``accepts`` leave out."""
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    asked = await send(hub, "default/guarded", "ops/x", "q")
+    answer = await send(hub, "ops/x", "guarded", "a")
+    assert answer.record.task_id == asked.record.task_id
+    assert answer.record.state == TaskState.COMPLETED
+
+
 async def test_the_listing_leaves_out_agents_that_refuse_the_caller(app, hub) -> None:
     await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "cluster/cluster-15")
     scope = Selection.parse("*/*")

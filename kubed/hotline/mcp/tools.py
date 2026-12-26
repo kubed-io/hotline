@@ -1,11 +1,11 @@
 """The tools: ``send_message`` and ``cancel_task``. Each is its arguments, a call on
 the hub, and a view of the answer: no rule lives here. The agents are read at
-``a2a://agents``, a task at ``a2a://tasks/{task_id}`` and a member's mail at
+``a2a://agents``, a task at ``a2a://tasks/{task_id}`` and the caller's mail at
 ``a2a://inbox`` (``library.py``). A task waiting on input is answered with
 ``send_message(..., task_id, inputs)`` (MCP-35), and cancelled with ``cancel_task``
 or, by a tasks client, MCP ``tasks/cancel`` (MCP-17).
 
-A tool has no identity argument: the caller is the request's (MCP-2), read with
+A tool has no identity argument: the caller is the request's (MCP-37), read with
 ``caller_of()`` in the body. In ``send_message`` that is required: as an MCP task, its
 body runs on the Docket worker, outside any call, where kubed-mcp resolves only what
 lives until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the

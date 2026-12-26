@@ -20,7 +20,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -183,7 +183,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -239,7 +239,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -379,7 +379,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -607,7 +607,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -1128,14 +1128,6 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
-        members:
-          anyOf:
-          - additionalProperties: true
-            type: object
-          - $ref: '#/components/schemas/ComponentFailed'
-          - type: 'null'
-          default: null
-          title: Members
         TasksComponent:
           anyOf:
           - additionalProperties: true

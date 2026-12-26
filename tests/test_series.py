@@ -14,7 +14,6 @@ import pytest
 from kubed.hotline import domain
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Registration,
     SendRequest,
     TaskRecord,
     TaskState,
@@ -22,7 +21,7 @@ from kubed.hotline.domain import (
     utc_now,
 )
 from kubed.hotline.domain.commands import RefuseRequest
-from kubed.hotline.hub import Hub, Mail, Members
+from kubed.hotline.hub import Hub, Inboxes, Mail
 from kubed.hotline.hub import records as records_module
 from tests.conftest import covering
 
@@ -127,31 +126,30 @@ async def test_a_join_for_a_task_taken_since_it_landed_lists_nothing(records) ->
     assert await records.series(T, BOX) == series
 
 
-async def register(app) -> tuple[str, str]:
-    members = await app.resolve(Members)
-    joined = await members.register(T, Registration(namespace="ops", name="x"))
-    return joined.member_key, joined.member_token
+async def opened(app) -> None:
+    """``ops/x``'s inbox, made."""
+    await (await app.resolve(Inboxes)).touch(T, "ops/x")
 
 
-async def take(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def take(app, hub: Hub, task_id: str) -> None:
     given, _ = await (await app.resolve(Mail)).next(T, "ops/x")
     assert given is not None and given.task_id == task_id
 
 
-async def answer(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def answer(app, hub: Hub, task_id: str) -> None:
     request = SendRequest(to="alice", message="done", task_id=task_id)
     await hub.send(T, "ops/x", request, wait=0)
 
 
-async def refuse(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def refuse(app, hub: Hub, task_id: str) -> None:
     await hub.refuse(T, RefuseRequest(task_id=task_id, reason="not for me"))
 
 
-async def cancel(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def cancel(app, hub: Hub, task_id: str) -> None:
     await hub.cancel(T, "alice", task_id)
 
 
-async def expire(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def expire(app, hub: Hub, task_id: str) -> None:
     await (await app.resolve(Mail)).expire(T, task_id, "ops/x")
 
 
@@ -169,7 +167,7 @@ async def expire(app, hub: Hub, key: str, token: str, task_id: str) -> None:
 async def test_a_task_leaves_when_it_stops_being_submitted(
     app, hub: Hub, records, writer, ends: TaskState
 ) -> None:
-    key, token = await register(app)
+    await opened(app)
     asked = [
         await hub.send(T, "alice", SendRequest(to="ops/x", message=text), wait=0)
         for text in ("first", "second")
@@ -178,7 +176,7 @@ async def test_a_task_leaves_when_it_stops_being_submitted(
         await records.join_series(await records.get(T, record.task_id))
     first, second = (r.task_id for r in asked)
     assert await listed(records, "ops/x") == [first, second]
-    await writer(app, hub, key, token, first)
+    await writer(app, hub, first)
     stored = await records.get(T, first)
     assert stored is not None and stored.state == ends
     assert await listed(records, "ops/x") == [second]

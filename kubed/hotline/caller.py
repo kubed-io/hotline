@@ -1,4 +1,4 @@
-"""Who a request is from, and how it wants the surface shaped (MCP-1, MCP-2).
+"""Who a request is from, and how it wants the surface shaped (MCP-1, MCP-37).
 
 ``Caller`` is built once per call from the request's headers and query, a header
 beating a query parameter. A tool takes it as ``Inject[Caller]`` and a route builds
@@ -50,24 +50,6 @@ TASKS = ("hotline-tasks", "tasks")
 TOOLS = ("hotline-tools", "tools")
 AGENTS = ("hotline-agents", "agents")
 TENANT = ("hotline-tenant", "tenant")
-# A member's own key and token (MBR-7): headers only, never a query parameter, which a
-# URL would carry into a log. Neither is carried: a tool call strips both once it has
-# bound the member.
-MEMBER_KEY = "hotline-member-key"
-MEMBER_TOKEN = "hotline-member-token"
-# The member address ``HotlineVisibility`` resolved on the live request from the key
-# and token, and wrote on every MCP call (a worker's snapshot too): never the token.
-CARRIED_MEMBER = "hotline-carried-member"
-# Beside it, the member key that proved it, so a worker knows the member's box
-# whatever its address has become by then.
-CARRIED_KEY = "hotline-carried-member-key"
-# Where ``HotlineVisibility`` notes, on the live request's ASGI scope, the member it
-# resolved. A scope is the server's own: a client's header can't write it, which is why
-# ``caller_of`` reads the member from here and never from the client's headers.
-BOUND_MEMBER = "hotline.member"
-# Beside it, the member key that was proven: what the inbox's hooks read for a box,
-# a read nested in a tool call included, whose key and token that call stripped.
-BOUND_KEY = "hotline.member_key"
 # What kubed-mcp's carry writes for a tasked call's worker (MCP-16).
 CARRIED_AGENT = "hotline-carried-agent"
 CARRIED_TASK = "hotline-carried-task"
@@ -89,13 +71,6 @@ class Caller(BaseModel):
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
     tenant: str
-    # The agent is a member proven by its key and token on this request, not an
-    # address the client wrote: only then does a send's result link its inbox
-    # (MCP-33).
-    bound: bool = False
-    # The member key that proved ``agent``, when ``bound``: an identifier, never the
-    # token. A sender's own box, whatever its address becomes.
-    member_key: str | None = None
 
     @field_validator("agent")
     @classmethod
@@ -305,10 +280,6 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     the carry snapshotted (the query is lost there); on a live request
     ``hotline-carried-*`` is ignored. Off HTTP the agent is the process's
     ``HOTLINE_AGENT`` and every other value is its default.
-
-    A member's address is the caller only where it was resolved from a key and a token:
-    on a worker from the carry, on a live call from what ``HotlineVisibility`` bound to
-    it. Never from a raw ``Hotline-Carried-Member`` header, which is the client's own.
     """
     from kubed.mcp.request import request_values
 
@@ -324,20 +295,6 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
     agent = _agent(agent, default)
-    proven = False
-    key: str | None = None
-    if request is None:
-        # A member's own address, resolved from its key and token by
-        # ``HotlineVisibility`` on every MCP call. On a worker it is in the carry,
-        # whose snapshot that middleware wrote; on a live call it is what the
-        # middleware bound, and none where no hook ran (the handshake): the client's
-        # own header there is never trusted. A route's request is the client's too.
-        worker = on_worker()
-        found = _read({}, headers, (CARRIED_MEMBER, "")) if worker else bound_member()
-        agent = found or agent
-        proven = found is not None
-        if proven:
-            key = _read({}, headers, (CARRIED_KEY, "")) if worker else bound_key()
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
@@ -346,53 +303,10 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
     return Caller(
         agent=agent,
-        bound=proven,
-        member_key=key if proven else None,
         tasks=tasks,  # type: ignore[arg-type]
         tools=tools,  # type: ignore[arg-type]
         agents=selection_of(request),
         tenant=tenant_of(request),
-    )
-
-
-def bound_member() -> str | None:
-    """The member address ``HotlineVisibility`` bound to the live MCP call, or None:
-    no member, no hook yet (the handshake), or no live request."""
-    from kubed.mcp.request import get_http_request
-
-    try:
-        found = get_http_request().scope.get(BOUND_MEMBER)
-    except RuntimeError:  # no live HTTP request
-        return None
-    return found if isinstance(found, str) and found else None
-
-
-def bound_key() -> str | None:
-    """The member key ``HotlineVisibility`` proved and bound to the live MCP call,
-    beside ``bound_member()``'s address, or None: the ``Caller``'s ``member_key``."""
-    from kubed.mcp.request import get_http_request
-
-    try:
-        found = get_http_request().scope.get(BOUND_KEY)
-    except RuntimeError:  # no live HTTP request
-        return None
-    return found if isinstance(found, str) and found else None
-
-
-def member_of(request: Request | None = None) -> tuple[str | None, str | None]:
-    """The member key and token the request's headers carry, None for each that is
-    absent or blank. Never in ``Caller``, so no repr, log or snapshot holds the token;
-    only a member's proof reads it (``HotlineVisibility``), and hands it straight to
-    ``Members``."""
-    from kubed.mcp.request import request_values
-
-    values = request_values(request)
-    if values is None:
-        return None, None
-    headers = values[1]
-    return (
-        _read({}, headers, (MEMBER_KEY, "")),
-        _read({}, headers, (MEMBER_TOKEN, "")),
     )
 
 

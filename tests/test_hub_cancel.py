@@ -19,7 +19,6 @@ from kubed.hotline.backends import BackendRegistry, TurnResult
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Registration,
     SendRequest,
     TaskNotCancelable,
     TaskNotFound,
@@ -35,7 +34,6 @@ from kubed.hotline.hub import (
     InputTimers,
     Jobs,
     Mail,
-    Members,
     Notifications,
     TaskRecords,
     Turns,
@@ -1677,8 +1675,7 @@ async def test_a_send_cancelled_on_its_claim_ends_with_the_store_down(
 async def test_a_mail_cancelled_on_its_claim_ends_with_the_store_down(
     app, hub, records, monkeypatch, caplog, unreachable
 ) -> None:
-    service = await app.resolve(Members)
-    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     reached = hang_here(monkeypatch, records, "claim_context", unreachable)
     request = SendRequest(to="ops/x", message="hi")
     await hang_up_level(
@@ -1771,8 +1768,7 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
     from kubed.hotline.caller import Caller
     from kubed.hotline.mcp.tools import deliver
 
-    service = await app.resolve(Members)
-    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     reached = hang_here(monkeypatch, hub, "settle", unreachable)
     await hang_up_level(
         lambda: deliver(

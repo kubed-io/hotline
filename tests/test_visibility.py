@@ -33,16 +33,15 @@ from kubed.hotline.domain import DEFAULT_TENANT, InvalidRequest, SendRequest
 from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
-from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
 from tests.fakes import CALLER, Scripted, completed, docketed, naming
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
 
-EVERY = ["cancel_task", "join", "leave", "send_message"]
+EVERY = ["cancel_task", "send_message"]
 # What a tasks client is shown in the directory mode: it cancels with tasks/cancel.
-TASKS_CLIENT = ["join", "leave", "send_message"]
+TASKS_CLIENT = ["send_message"]
 TASKS = TasksExtension.identifier
 CAPS = types.CLIENT_CAPABILITIES_META_KEY
 ENDS = 5.0
@@ -98,7 +97,7 @@ async def test_the_directory_mode_lists_send_message(served) -> None:
 
 async def test_the_agents_mode_lists_the_agent_tools(served) -> None:
     async with over_http(served, AGENTS_MODE) as client:
-        assert await listed(client) == ["assistant", "join", "leave"]
+        assert await listed(client) == ["assistant"]
 
 
 async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> None:
@@ -106,8 +105,6 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
     tools, in the agents mode too: there is no other way to read a task."""
     async with over_http(served, url=VSCODE) as client:
         assert await listed(client) == [
-            "join",
-            "leave",
             "list_resources",
             "read_resource",
             "send_message",
@@ -115,8 +112,6 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
     async with over_http(served, AGENTS_MODE, url=VSCODE) as client:
         assert await listed(client) == [
             "assistant",
-            "join",
-            "leave",
             "list_resources",
             "read_resource",
         ]
@@ -551,23 +546,6 @@ async def test_agent_uri_is_not_served_beside_the_plugin(mcp) -> None:
     assert [p.namespace for p in mcp.plugins] == ["hotline"]
 
 
-# A member (MBR-7): its headers, never its arguments. Its mail is a2a://inbox
-# (tests/test_inbox.py).
-
-KEY_HEADER = "Hotline-Member-Key"
-TOKEN_HEADER = "Hotline-Member-Token"
-
-
-async def joined_member(mcp: QuickMCP) -> Any:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
-
-    members = await mcp.resolve(Members)
-    return await members.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
-
-
 async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
     """kubed-mcp 0.12 names the client from ?client= (its DLV-15 vscode row)."""
     async with over_http(mcp) as plain:
@@ -576,29 +554,14 @@ async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
         assert {"list_resources", "read_resource"} <= set(await listed(vscode))
 
 
-async def test_no_argument_schema_takes_the_key_or_the_token(mcp) -> None:
-    """A client plugin's membership tools take the session's member_id, and nothing
-    else takes a member at all (MCP-2, MBR-24)."""
-    async with over_http(mcp, {KEY_HEADER: "mbr_1"}, url=VSCODE) as client:
-        tools = await client.list_tools()
-    schemas = json.dumps([t.input_schema for t in tools]).lower()
-    others = json.dumps(
-        [t.input_schema for t in tools if t.name not in MEMBER_TOOLS]
-    ).lower()
-    assert "token" not in schemas and "member_key" not in schemas
-    assert "member" not in others
-
-
 async def test_check_inbox_is_gone(mcp) -> None:
-    """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a member's
-    call of it is FastMCP's unknown tool, or in the agents mode the unknown agent."""
-    member = await joined_member(mcp)
-    creds = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-    async with over_http(mcp, creds) as client:
+    """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a call of it
+    is FastMCP's unknown tool, or in the agents mode the unknown agent."""
+    async with over_http(mcp) as client:
         shown = await listed(client)
         with pytest.raises(ToolError) as unknown:
             await client.call_tool("check_inbox", {})
-    async with over_http(mcp, {**creds, "Hotline-Tools": "agents"}, url=VSCODE) as c:
+    async with over_http(mcp, {"Hotline-Tools": "agents"}, url=VSCODE) as c:
         agents = await listed(c)
         with pytest.raises(ToolError) as no_agent:
             await c.call_tool("check_inbox", {})
@@ -656,34 +619,20 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     assert max(lengths.values()) == lengths[("directory", True)] == 591
 
 
-def test_the_token_is_not_in_a_callers_repr() -> None:
-    from kubed.hotline.caller import member_of
-
-    request = _request(headers={TOKEN_HEADER: "s3cret", KEY_HEADER: "mbr_1"})
-    assert "s3cret" not in repr(caller_of(request))
-    assert member_of(request) == ("mbr_1", "s3cret")
-
-
-# Tenants (TNT-7, MCP-1): the member and the directory are the request's tenant's.
+# Tenants (TNT-1, MCP-1): the inbox and the directory are the request's tenant's.
 
 TENANT = "Hotline-Tenant"
-
-
-async def member_in(mcp: QuickMCP, tenant: str, name: str = "x") -> Any:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
-
-    members = await mcp.resolve(Members)
-    return await members.register(tenant, Registration(namespace="ops", name=name))
 
 
 async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> None:
     from kubed.mcp.queue import Inbox
 
+    from kubed.hotline.hub import Inboxes
     from kubed.hotline.hub.records import box_name
 
-    work = await member_in(mcp, "work", "w")
-    await member_in(mcp, "personal", "p")
+    inboxes = await mcp.resolve(Inboxes)
+    await inboxes.touch("work", "ops/w")
+    await inboxes.touch("personal", "ops/p")
     inbox = await mcp.resolve(Inbox)
     async with over_http(mcp, {TENANT: "work"}) as client:
         await client.call_tool(
@@ -700,7 +649,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
     assert "w" not in await agents({TENANT: "personal"})
     assert "w" not in await agents({})
 
-    named = {"Hotline-Agent": work.address}
+    named = {"Hotline-Agent": "ops/w"}
     taken = {}
     for tenant in ("personal", "work"):
         async with over_http(mcp, {**named, TENANT: tenant}) as client:
@@ -708,25 +657,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
         taken[tenant] = json.loads(got[0].text)["message"]
     assert taken["personal"] is None
     assert taken["work"]["text"] == "hi"
-    assert await inbox.size(box_name("work", work.address)) == 0
-
-
-async def test_visibility_binds_the_member_in_the_requests_tenant(mcp) -> None:
-    work = await member_in(mcp, "work")
-    creds = {KEY_HEADER: work.member_key, TOKEN_HEADER: work.member_token}
-    # tools/call is strict: another tenant's member is refused, by the same text.
-    index = {"uri": "a2a://agents/_index.md"}
-    async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("read_resource", index)
-    async with over_http(mcp, creds) as client:
-        with pytest.raises(ToolError, match="no such member"):
-            await client.call_tool("read_resource", index)
-    # tools/list only shapes: it is simply no member there.
-    async with over_http(mcp, {**creds, TENANT: "personal"}) as client:
-        assert await listed(client) == TASKS_CLIENT
-    async with over_http(mcp, {**creds, TENANT: "work"}) as client:
-        await client.call_tool("read_resource", index)
+    assert await inbox.size(box_name("work", "ops/w")) == 0
 
 
 async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:

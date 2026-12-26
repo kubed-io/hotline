@@ -15,17 +15,17 @@ from kubed.mcp import ToolError
 from kubed.mcp.protocol import INVALID_PARAMS, MCPError
 from kubed.mcp.queue import Inbox
 
-from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.domain.selection import SHAPE
-from kubed.hotline.hub import Hub, Inboxes, Members
+from kubed.hotline.hub import Hub, Inboxes
 from kubed.hotline.hub.records import box_name
-from tests.fakes import CALLER, agent_tools
+from tests.fakes import CALLER
 from tests.test_agent_tools import over_http
-from tests.test_visibility import KEY_HEADER, TOKEN_HEADER
 
 pytestmark = pytest.mark.unit
 
 ENDS = 5.0
+AGENT = "Hotline-Agent"
 AGENTS = "Hotline-Agents"
 MODE = "Hotline-Tools"
 
@@ -35,21 +35,17 @@ def app(state):
     return state()
 
 
-async def join(app, namespace: str, name: str) -> Any:
-    members = await app.resolve(Members)
-    return await members.register(
-        DEFAULT_TENANT, Registration(namespace=namespace, name=name)
-    )
+async def opened(app, namespace: str, name: str) -> str:
+    """The name's inbox, made; its address."""
+    address = f"{namespace}/{name}"
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
+    return address
 
 
-def creds(joined: Any, **more: str) -> dict[str, str]:
-    return {KEY_HEADER: joined.member_key, TOKEN_HEADER: joined.member_token, **more}
-
-
-async def mail_of(app, joined: Any) -> list[dict[str, Any]]:
+async def mail_of(app, address: str) -> list[dict[str, Any]]:
     inbox = await app.resolve(Inbox)
     taken = await inbox.take(
-        box_name(DEFAULT_TENANT, joined.address), reader="the-test", count=10
+        box_name(DEFAULT_TENANT, address), reader="the-test", count=10
     )
     return [message for _, message in taken]
 
@@ -60,25 +56,25 @@ async def refusal(client, tool: str, arguments: dict[str, Any]) -> str:
     return str(refused.value)
 
 
-async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
-    await join(app, "ops", "x")
-    await join(app, "cluster", "cluster-15")
-    await join(app, "ops", "p")
-    await join(app, "cluster", "cluster-16")
+async def test_the_agents_mode_lists_a_tool_per_selected_inbox(app) -> None:
+    await opened(app, "ops", "x")
+    await opened(app, "cluster", "cluster-15")
+    await opened(app, "ops", "p")
+    await opened(app, "cluster", "cluster-16")
     headers = {MODE: "agents", AGENTS: "*/cluster-*,ops/p"}
     async with over_http(app, headers, mode="legacy") as client:
-        names = [tool.name for tool in agent_tools(await client.list_tools())]
+        names = [tool.name for tool in await client.list_tools()]
     # Newest first; the configured agents are not selected. A client without tasks
     # is listed cancel_task too (MCP-4).
     assert names == ["cluster-16", "p", "cluster-15", "cancel_task"]
 
 
 async def test_the_agents_mode_lists_inboxes_only_under_a_selection(app) -> None:
-    await join(app, "cluster", "cluster-15")
+    await opened(app, "cluster", "cluster-15")
     async with over_http(app, {MODE: "agents"}, mode="legacy") as client:
-        none = [tool.name for tool in agent_tools(await client.list_tools())]
+        none = [tool.name for tool in await client.list_tools()]
     async with over_http(app, {MODE: "agents", AGENTS: "*/*"}, mode="legacy") as client:
-        every = [tool.name for tool in agent_tools(await client.list_tools())]
+        every = [tool.name for tool in await client.list_tools()]
     # R1: no selection keeps the configured agents; any item, even */*, reaches
     # inboxes, the caller's own too.
     assert none == ["assistant", "reviewer", "cancel_task"]
@@ -86,8 +82,8 @@ async def test_the_agents_mode_lists_inboxes_only_under_a_selection(app) -> None
 
 
 async def test_a2a_agents_is_the_selection(app) -> None:
-    await join(app, "ops", "x")
-    await join(app, "ops", "p")
+    await opened(app, "ops", "x")
+    await opened(app, "ops", "p")
     url = "http://test/mcp?agents=assistant&agents=ops/p"
     async with over_http(app, url=url, mode="legacy") as client:
         result = await client.read_resource("a2a://agents/_index.json")
@@ -95,10 +91,10 @@ async def test_a2a_agents_is_the_selection(app) -> None:
     assert sorted(names) == ["assistant", "ops/p"]
 
 
-async def test_a_member_tool_sends_mail(app) -> None:
-    target = await join(app, "cluster", "cluster-15")
-    sender = await join(app, "ops", "x")
-    headers = creds(sender, **{MODE: "agents", AGENTS: "*/cluster-*"})
+async def test_an_inbox_tool_sends_mail(app) -> None:
+    target = await opened(app, "cluster", "cluster-15")
+    sender = await opened(app, "ops", "x")
+    headers = {AGENT: sender, MODE: "agents", AGENTS: "*/cluster-*"}
     async with over_http(app, headers, mode="legacy") as client:
         sent = await client.call_tool(
             "cluster-15", {"message": "hi", "wait_seconds": 0}
@@ -110,7 +106,7 @@ async def test_a_member_tool_sends_mail(app) -> None:
 
 
 async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
-    await join(app, "ops", "x")
+    await opened(app, "ops", "x")
     # Live, so the refusals list it.
     await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "cluster/cluster-15")
     async with over_http(app, {AGENTS: "*/cluster-*"}, mode="legacy") as client:
@@ -135,8 +131,8 @@ async def test_a_send_outside_the_selection_is_a_ghost(app) -> None:
 
 
 async def test_a_card_outside_the_selection_is_the_plain_miss(app) -> None:
-    await join(app, "ops", "x")
-    await join(app, "cluster", "cluster-15")
+    await opened(app, "ops", "x")
+    await opened(app, "cluster", "cluster-15")
     async with over_http(app, {AGENTS: "*/cluster-*"}, mode="legacy") as client:
         texts = []
         for name in ("x", "ghost"):
@@ -171,7 +167,7 @@ async def test_a_bad_item_is_invalid_params_on_every_request(app, mode: str) -> 
 async def test_path_a_keeps_a_repeated_selection(app) -> None:
     """The worker reads the selection from the carry: with only the first repeat
     carried, ``cluster-15`` would be an unknown agent there."""
-    target = await join(app, "cluster", "cluster-15")
+    target = await opened(app, "cluster", "cluster-15")
     url = "http://test/mcp?agents=assistant&agents=*/cluster-*"
     async with over_http(app, {MODE: "agents"}, url=url) as client:
         task = await call_tool_task(
@@ -184,9 +180,9 @@ async def test_path_a_keeps_a_repeated_selection(app) -> None:
 
 
 async def test_an_answer_outside_the_selection_lands(app) -> None:
-    bob = await join(app, "ops", "bob")
-    cluster = await join(app, "cluster", "cluster-15")
-    async with over_http(app, creds(bob), mode="legacy") as client:
+    bob = await opened(app, "ops", "bob")
+    cluster = await opened(app, "cluster", "cluster-15")
+    async with over_http(app, {AGENT: bob}, mode="legacy") as client:
         sent = await client.call_tool(
             "send_message",
             {"to": "cluster/cluster-15", "message": "hi", "wait_seconds": 0},
@@ -195,7 +191,7 @@ async def test_an_answer_outside_the_selection_lands(app) -> None:
     [message] = await mail_of(app, cluster)
     # The answerer selects only the configured agent: bob is outside it.
     async with over_http(
-        app, creds(cluster, **{AGENTS: "assistant"}), mode="legacy"
+        app, {AGENT: cluster, AGENTS: "assistant"}, mode="legacy"
     ) as c:
         await c.call_tool(
             "send_message",
@@ -206,25 +202,23 @@ async def test_an_answer_outside_the_selection_lands(app) -> None:
 
 
 async def test_a_selection_follows_a_new_name(app) -> None:
-    old = await join(app, "cluster", "cluster-15")
+    await opened(app, "cluster", "cluster-15")
     headers = {MODE: "agents", AGENTS: "cluster/cluster-*"}
     async with over_http(app, headers, mode="legacy") as client:
-        before = [tool.name for tool in agent_tools(await client.list_tools())]
-        members = await app.resolve(Members)
-        await members.leave(DEFAULT_TENANT, old.member_key, old.member_token)
-        await join(app, "cluster", "cluster-16")
-        after = [tool.name for tool in agent_tools(await client.list_tools())]
+        before = [tool.name for tool in await client.list_tools()]
+        await opened(app, "cluster", "cluster-16")
+        after = [tool.name for tool in await client.list_tools()]
     assert before == ["cluster-15", "cancel_task"]
-    # The left member's record lives, so it stays selected (MCP-23).
+    # The old inbox lives, so it stays selected (MCP-23).
     assert after == ["cluster-16", "cluster-15", "cancel_task"]
 
 
-async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
+async def test_an_inbox_appearing_leaves_an_exact_tool_as_it_is(app) -> None:
     headers = {MODE: "agents", AGENTS: "reviewer, ops/*"}
     async with over_http(app, headers, mode="legacy") as client:
-        before = [tool.name for tool in agent_tools(await client.list_tools())]
-        await join(app, "ops", "reviewer")
-        after = [tool.name for tool in agent_tools(await client.list_tools())]
+        before = [tool.name for tool in await client.list_tools()]
+        await opened(app, "ops", "reviewer")
+        after = [tool.name for tool in await client.list_tools()]
         # The exact item still names the configured agent (offline here), never
         # MCP-24's stale tool.
         text = await refusal(client, "reviewer", {"message": "hi"})

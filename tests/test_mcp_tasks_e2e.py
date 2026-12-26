@@ -972,15 +972,14 @@ async def test_tasks_cancel_of_another_tenant_changes_nothing(engine) -> None:
 
 
 async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
-    """MAIL-23: a path A send to a member, cancelled while it waits, cancels the mail
+    """MAIL-23: a path A send to an inbox, cancelled while it waits, cancels the mail
     task; ``next`` then skips its message (MAIL-28)."""
     from kubed.hotline.domain import DEFAULT_TENANT
-    from kubed.hotline.hub import Mail
-    from tests import member_setup
+    from kubed.hotline.hub import Inboxes, Mail
 
     app = create_app({**config(engine), "mail": {"answer_timeout": 30}})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        await member_setup.join(app, "default", "helper")
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/helper")
         mail = await app.resolve(Mail)
         async with asyncio.timeout(ENDS):
             task = await call_tool_task(

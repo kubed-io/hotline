@@ -16,7 +16,6 @@ from ..backends.base import SLUG
 from ..config import address, display
 from ..domain import (
     EVERY,
-    MEMBER_TOOLS,
     AgentCapabilities,
     AgentCard,
     AgentOffline,
@@ -78,19 +77,13 @@ class Directory:
         live = await self._inboxes.live(tenant, inboxes)
         return list(map(self.inbox_card, inboxes, live))
 
-    async def _index(self, tenant: str) -> list[str]:
-        """The tenant's inboxes (``Inboxes.listing``) less any named ``join`` or
-        ``leave``: no agent has a membership tool's name (MCP-4)."""
-        listed = await self._inboxes.listing(tenant)
-        return [a for a in listed if address(a)[1] not in MEMBER_TOOLS]
-
     async def _reaches(self, tenant: str, namespace: str, name: str) -> bool:
         """Whether a name an exact item or a lookup gives has an inbox: one that
-        exists, or one a notifier covers (MAIL-41). A configured agent's name, a
-        membership tool's and anything not a slug has none, and asks no store."""
+        exists, or one a notifier covers (MAIL-41). A configured agent's name and
+        anything not a slug has none, and asks no store."""
         if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
             return False
-        if name in MEMBER_TOOLS or f"{namespace}/{name}" in self._backends.addresses:
+        if f"{namespace}/{name}" in self._backends.addresses:
             return False
         return self._notifiers.covers(namespace, name) or await self._inboxes.exists(
             tenant, f"{namespace}/{name}"
@@ -135,7 +128,9 @@ class Directory:
         if scope.items is None:
             return [(card, []) for card in cards]
         if inboxes:
-            cards += await self._inbox_cards(tenant, await self._index(tenant))
+            cards += await self._inbox_cards(
+                tenant, await self._inboxes.listing(tenant)
+            )
         chosen = []
         for card in cards:
             given = [
@@ -310,7 +305,9 @@ class Directory:
         every inbox out. Only ``namespace``'s are kept when it is given."""
         cards = await self._candidates(tenant, scope, inboxes=inboxes)
         if inboxes and scope.items is None and kind in (None, "inbox"):
-            cards += await self._inbox_cards(tenant, await self._index(tenant))
+            cards += await self._inbox_cards(
+                tenant, await self._inboxes.listing(tenant)
+            )
         return [
             card
             for card in cards

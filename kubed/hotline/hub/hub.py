@@ -79,7 +79,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
-from ..domain.members import SLUG
+from ..domain.tenant import SLUG
 from . import cleanup, jobs
 from .directory import Directory
 from .inboxes import Inboxes

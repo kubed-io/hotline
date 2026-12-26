@@ -20,14 +20,15 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import StoreUnavailable
 
-from kubed.hotline.hub import TaskRecords
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.hints import TASK_HINT
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import Scripted
 from tests.test_hints import ENDS, OFF, links_of
 from tests.test_inbox import SECRET_URL
-from tests.test_visibility import joined_member, over_http
+from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
@@ -54,6 +55,11 @@ def blocks_of(result: Any) -> list[str]:
     return [*said, json.dumps(result.structured_content)]
 
 
+async def inbox_x(served: QuickMCP) -> None:
+    """``ops/x``'s inbox, which mail is sent to."""
+    await (await served.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+
+
 async def still_working(served: QuickMCP, path: str, headers: dict[str, str]) -> Any:
     """A mail send to ``ops/x`` that stays ``submitted``, on ``path``."""
     sent = {"to": "ops/x", "message": "hi", "wait_seconds": 0}
@@ -71,7 +77,7 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
 ) -> None:
     """Review Focus 3: kubed-mcp writes no path A result, so Hotline writes it, and
     path B's second write leaves it as it is."""
-    await joined_member(served)
+    await inbox_x(served)
     r = await still_working(served, path, P)
     task_id = r.structured_content["task_id"]
     address = f"{PREFIX}a2a://tasks/{task_id}"
@@ -88,7 +94,7 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
 
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_with_no_prefix_nothing_is_written(served, path: str) -> None:
-    await joined_member(served)
+    await inbox_x(served)
     r = await still_working(served, path, {})
     task_id = r.structured_content["task_id"]
     [link] = links_of(r)
@@ -101,7 +107,7 @@ async def test_with_no_prefix_nothing_is_written(served, path: str) -> None:
 
 async def test_next_s_uri_carries_the_prefix(served) -> None:
     """kubed-mcp writes the library's JSON: ``next``'s ``uri`` is in the prefix."""
-    await joined_member(served)
+    await inbox_x(served)
     async with over_http(served, {**P, **OFF}) as client:
         sent = await client.call_tool(
             "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}

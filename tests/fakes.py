@@ -25,7 +25,6 @@ from kubed.hotline.domain import (
     agent_message,
 )
 from kubed.hotline.hub import Hub
-from kubed.hotline.mcp.membership import MEMBER_TOOLS
 
 # The name a test's MCP client sends unless it names its own: a send needs one
 # (MCP-41).
@@ -298,10 +297,3 @@ class Scripted(Backend):
 
     def event(self, entry: Any, body: Mapping[str, Any]) -> JobEvent | None:
         return self.events.pop(0)
-
-
-def agent_tools(tools: list[Any]) -> list[Any]:
-    """A listing without a client plugin's ``join`` and ``leave``, which every
-    sending mode lists beside the agent tools (MCP-4): what a test of the agent tools
-    compares. ``tests/test_join_e2e.py`` holds that they are listed."""
-    return [tool for tool in tools if tool.name not in MEMBER_TOOLS]

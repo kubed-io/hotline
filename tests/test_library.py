@@ -16,8 +16,8 @@ from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import INTERNAL_ERROR, INVALID_PARAMS, MCPError
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
-from kubed.hotline.domain import DEFAULT_TENANT, Registration
-from kubed.hotline.hub import Directory, Inboxes, Members
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Directory, Inboxes
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import CALLER, docketed
@@ -170,10 +170,9 @@ async def test_a_card_outside_the_selection_misses_like_an_absent_one() -> None:
     )
 
 
-async def test_a_card_of_another_tenants_member_is_the_plain_miss() -> None:
+async def test_a_card_of_another_tenants_inbox_is_the_plain_miss() -> None:
     app = app_of()
-    members = await app.resolve(Members)
-    await members.register("work", Registration(namespace="repo", name="peer"))
+    await (await app.resolve(Inboxes)).touch("work", "repo/peer")
     async with over_http(app, {"Hotline-Tenant": "work"}) as client:
         assert "peer" in await read_text(client, "a2a://agents/repo/peer")
     async with over_http(app, {}) as client:
@@ -301,7 +300,6 @@ async def test_a_store_failure_under_the_folder_is_a_fixed_miss(
 
     app = app_of()
     monkeypatch.setattr(Directory, "cards", fails)
-    monkeypatch.setattr(Members, "find", fails)
     caplog.set_level(logging.DEBUG)
     async with Client(app.server) as client:
         folder = await miss(client, INDEX_MD)
@@ -335,8 +333,6 @@ async def test_any_other_failure_is_an_internal_error_with_no_text(
 
 ANONYMOUS = "default/anonymous"  # every in-process read's caller
 ENDS = 5.0
-KEY_HEADER = "Hotline-Member-Key"
-TOKEN_HEADER = "Hotline-Member-Token"
 VSCODE = "http://test/mcp?client=vscode"  # resources off: the resource tools (DLV-6)
 
 
@@ -667,103 +663,12 @@ async def test_a_task_read_names_the_agent_tool_in_the_agents_mode(app) -> None:
     )
 
 
-# --- A member's own task, through the resource tools (Review Focus 1) ---
-
-
-async def test_a_member_reads_its_task_through_read_resource(app) -> None:
-    """``on_call_tool`` binds the member and strips its key and token; the nested
-    ``resources/read`` must keep that member, or its own task misses."""
-    members = await app.resolve(Members)
-    member = await members.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
-    mine = await accepted(app, "ops/x")
-    theirs = await accepted(app, ANONYMOUS)
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-    async with over_http(app, headers, url=VSCODE) as client:
-        assert "read_resource" in {t.name for t in await client.list_tools()}
-        read = await client.call_tool("read_resource", {"uri": task_uri(mine)})
-        with pytest.raises(Exception) as missing:
-            await client.call_tool("read_resource", {"uri": task_uri(theirs)})
-        # Directly too, and the member stays bound after a nested read.
-        direct = await read_task(client, mine)
-    assert json.loads(read.content[0].text)["task_id"] == mine
-    assert str(missing.value) == f"Resource not found: '{task_uri(theirs)}'"
-    assert direct["task_id"] == mine
-
-
-async def test_a_member_with_a_wrong_token_reads_no_task(app) -> None:
-    members = await app.resolve(Members)
-    member = await members.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
-    mine = await accepted(app, "ops/x")
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "wrong"}
-    async with over_http(app, headers, url=VSCODE) as client:
-        with pytest.raises(Exception) as through_tool:
-            await client.call_tool("read_resource", {"uri": task_uri(mine)})
-        with pytest.raises(MCPError) as direct:
-            await client.read_resource(task_uri(mine))
-    assert "token" in str(through_tool.value)
-    assert "token" in direct.value.error.message
-
-
-async def test_a_forged_carried_member_reads_no_task(app) -> None:
-    mine = await accepted(app, "ops/x")
-    forged = {"Hotline-Carried-Member": "ops/x"}
-    async with over_http(app, forged, url=VSCODE) as client:
-        with pytest.raises(Exception) as through_tool:
-            await client.call_tool("read_resource", {"uri": task_uri(mine)})
-        error = await miss(client, task_uri(mine))
-    assert str(through_tool.value) == f"Resource not found: '{task_uri(mine)}'"
-    assert error.message == f"Resource not found: '{task_uri(mine)}'"
-
-
-async def test_a_binding_ends_with_its_request(app) -> None:
-    """A member bound on one request is not the caller of the next: a request with no
-    member headers, after one that bound a member, reads as anonymous (the
-    ``_identify`` early return keeps only this request's own binding)."""
-    members = await app.resolve(Members)
-    member = await members.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
-    mine = await accepted(app, "ops/x")
-    anonymous = await accepted(app, ANONYMOUS)
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: member.member_token}
-    async with two_connections(app, (headers, {})) as (bound, plain):
-        read = await bound.call_tool("read_resource", {"uri": task_uri(mine)})
-        assert json.loads(read.content[0].text)["task_id"] == mine
-        with pytest.raises(Exception) as through_tool:
-            await plain.call_tool("read_resource", {"uri": task_uri(mine)})
-        direct = await miss(plain, task_uri(mine))
-        own = await read_task(plain, anonymous)
-    assert str(through_tool.value) == f"Resource not found: '{task_uri(mine)}'"
-    assert direct.message == f"Resource not found: '{task_uri(mine)}'"
-    assert own["task_id"] == anonymous
-
-
 async def raw_read(client: Client, uri: str) -> Any:
     """The error a ``resources/read`` of ``uri`` answers with, ``uri`` sent as written:
     fastmcp's ``Client`` would lowercase its scheme first."""
     with pytest.raises(MCPError) as raised:
         await ext_request(client, "resources/read", uri=uri)
     return raised.value.error
-
-
-async def test_a_wrong_token_is_refused_whatever_the_schemes_case(app) -> None:
-    """``HotlineVisibility`` matches the scheme in any case, as kubed-mcp serves it:
-    ``A2A://tasks/<id>`` proves its member as ``a2a://tasks/<id>`` does."""
-    members = await app.resolve(Members)
-    member = await members.register(
-        DEFAULT_TENANT, Registration(namespace="ops", name="x")
-    )
-    mine = await accepted(app, "ops/x")
-    headers = {KEY_HEADER: member.member_key, TOKEN_HEADER: "wrong"}
-    async with over_http(app, headers) as client:
-        lower = await raw_read(client, f"a2a://tasks/{mine}")
-        upper = await raw_read(client, f"A2A://tasks/{mine}")
-    assert "token" in lower.message
-    assert (upper.code, upper.message) == (lower.code, lower.message)
 
 
 async def test_a_clashing_selection_is_refused_whatever_the_schemes_case() -> None:

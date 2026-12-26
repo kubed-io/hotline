@@ -899,11 +899,9 @@ async def test_the_order_of_refusals_is_unchanged(http) -> None:
 
 
 async def test_an_agent_not_in_the_tenant_is_404(app, http) -> None:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
+    from kubed.hotline.hub import Inboxes
 
-    members = await app.resolve(Members)
-    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    await (await app.resolve(Inboxes)).touch(WORK, "repo/cluster-1")
     path = "/agents/repo/cluster-1/a2a"
     seen = await rpc(http, "ListTasks", {"tenant": WORK}, path=path)
     assert result_of(seen)["tasks"] == []

@@ -236,10 +236,8 @@ async def test_agents_refuses_an_unknown_status(http) -> None:
 
 
 async def test_the_tenant_is_a_parameter_of_the_agents_route(http) -> None:
-    """TNT-7, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on ``/agents``, and no
-    member route is served."""
+    """TNT-1, HTTP-2: ``Hotline-Tenant`` and ``?tenant=`` on ``/agents``."""
     paths = (await http.get("/openapi.json")).json()["paths"]
-    assert not any(path.startswith("/members") for path in paths)
     for method, op in paths["/agents"].items():
         if method not in HTTP_METHODS:
             continue

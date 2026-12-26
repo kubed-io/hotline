@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict
 
 from .cards import AgentCard
 from .errors import InvalidSelection
-from .members import MEMBER_TOOLS, TOOL_NAME
 
 STRICT = ConfigDict(extra="forbid", frozen=True)
 
@@ -112,9 +111,7 @@ class SelectionItem(BaseModel):
         return f"item {self.position}"
 
 
-def _item(
-    position: int, text: str, source: str, quoted: bool, tools: bool
-) -> SelectionItem:
+def _item(position: int, text: str, source: str, quoted: bool) -> SelectionItem:
     alias = None
     rest = text
     match = _ALIAS.match(text)
@@ -135,10 +132,6 @@ def _item(
     )
     if alias is not None and item.exact is None:
         raise InvalidSelection(f"{source} {item.named(quoted=quoted)} {ALIASED}")
-    # The tool an item lists is its alias, else its name (MCP-25): never a membership
-    # tool's, which the ``agents`` mode lists beside it (MCP-4, MAIL-15).
-    if tools and (alias or (item.exact or "").rpartition("/")[2]) in MEMBER_TOOLS:
-        raise InvalidSelection(f"{source} {item.named(quoted=quoted)} {TOOL_NAME}.")
     return item
 
 
@@ -156,18 +149,16 @@ class Selection(BaseModel):
         *,
         source: str = "Hotline-Agents",
         quoted: bool = True,
-        tools: bool = True,
     ) -> Selection:
         """``source`` begins every refusal; ``quoted`` False names an item by position
-        only (a refusal that must not echo the text); ``tools`` False is a selection
-        no tool is listed from, which may name ``join`` or ``leave``."""
+        only (a refusal that must not echo the text)."""
         if value is None:
             return EVERY
         items: list[SelectionItem] = []
         for part in value.split(","):
             text = part.strip()
             if text:
-                items.append(_item(len(items) + 1, text, source, quoted, tools))
+                items.append(_item(len(items) + 1, text, source, quoted))
         if not items:
             raise InvalidSelection(f"{source} names no agent.")
         return cls(items=tuple(items))
@@ -186,7 +177,7 @@ def _unaliased(text: str, source: str) -> Selection:
     """``text`` in this grammar without aliases, named by position only."""
     if len(text) > MAX_ACCEPTS:
         raise InvalidSelection(f"{source} is at most {MAX_ACCEPTS} characters.")
-    parsed = Selection.parse(text, source=source, quoted=False, tools=False)
+    parsed = Selection.parse(text, source=source, quoted=False)
     for item in parsed.items or ():
         if item.alias is not None:
             raise InvalidSelection(f"{source} {item.named(quoted=False)} {NO_ALIAS}")

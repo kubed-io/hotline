@@ -2,8 +2,7 @@
 repeats, pauses while the inbox is live, and resumes at the lapse of its liveness
 (MAIL-30), which every inbox read moves.
 
-A send goes in through ``Hub.send``, the one entry both the MCP tool and the member
-route call; ``FakeDocket`` holds the timers, and a webhook answers on
+A send goes in through ``Hub.send``, the one entry both the MCP tool and A2A call; ``FakeDocket`` holds the timers, and a webhook answers on
 ``httpx2.MockTransport``. The module's app has two webhooks: one covering ``web/*``
 and one ``jobs/*``.
 """

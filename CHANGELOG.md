@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A member's notices: a finished task no longer reaches its sender's inbox as mail.
 - The Mail extension on member cards.
 - `a2a://inbox/_next` and one-use read addresses.
+- `join`, `leave`, `member_id` and the `members` config section; a `send_message` that still passes `member_id` is refused, and a config that still has `members` fails to load.
 
 ### Fixed
 

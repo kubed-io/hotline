@@ -473,9 +473,9 @@ async def test_an_exact_item_reaches_a_covered_name() -> None:
     assert await d.select(DEFAULT_TENANT, Selection.parse("jobs/*")) == []
 
 
-async def test_an_inbox_named_for_a_member_tool_is_never_listed() -> None:
-    """No agent has a membership tool's name (MCP-4): an inbox a caller made as
-    ``join`` or ``leave`` is in no glob and no listing."""
+async def test_an_inbox_named_join_or_leave_is_listed_as_any_other() -> None:
+    """No Hotline tool is named ``join`` or ``leave``: an inbox of either name is in
+    a glob and the listing as any other."""
     app = create_app({"backends": [BACKEND], "agents": ROSTER})
     d, inboxes = await app.resolve(Directory), await app.resolve(Inboxes)
     for name in ("join", "ops/leave", "ops/x"):
@@ -486,10 +486,11 @@ async def test_an_inbox_named_for_a_member_tool_is_never_listed() -> None:
         "reviewer",
         "ops__assistant",
         "x",
+        "leave",
+        "join",
     ]
     listed = addresses(await d.cards(DEFAULT_TENANT, status="all"))
-    assert listed[-1] == "ops/x" and "default/join" not in listed
-    assert "ops/leave" not in listed
+    assert listed[-3:] == ["ops/x", "ops/leave", "default/join"]
 
 
 async def test_inbox_cards_filter_by_namespace_and_kind() -> None:

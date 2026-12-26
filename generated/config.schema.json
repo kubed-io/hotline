@@ -536,41 +536,6 @@
       "title": "MailSettings",
       "type": "object"
     },
-    "MembersSettings": {
-      "additionalProperties": false,
-      "description": "How long a member's presence and records live (CFG-13).",
-      "properties": {
-        "ttl": {
-          "arg": "--members-ttl",
-          "default": 300,
-          "description": "Seconds a member's presence lasts after a join or a proven MCP call.",
-          "env": "MEMBERS_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Ttl",
-          "type": "integer"
-        },
-        "join_ttl": {
-          "arg": "--members-join-ttl",
-          "default": 3600,
-          "description": "Seconds a joined member stays present after joining, until a proven call.",
-          "env": "MEMBERS_JOIN_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Join Ttl",
-          "type": "integer"
-        },
-        "record_ttl": {
-          "arg": "--members-record-ttl",
-          "default": 604800,
-          "description": "Seconds a member's record lives after its last write: an idle open chat stays addressable this long.",
-          "env": "MEMBERS_RECORD_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Record Ttl",
-          "type": "integer"
-        }
-      },
-      "title": "MembersSettings",
-      "type": "object"
-    },
     "OpenAIResponsesConfig": {
       "additionalProperties": false,
       "description": "A connection to a Responses endpoint. An agent may set its own ``model`` and\n``body``.",
@@ -1031,9 +996,6 @@
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
-    },
-    "members": {
-      "$ref": "#/$defs/MembersSettings"
     }
   },
   "title": "Config",

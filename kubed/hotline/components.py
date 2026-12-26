@@ -29,7 +29,6 @@ from .config import (
     HotlineConfig,
     HubSettings,
     MailSettings,
-    MembersSettings,
     display,
     execution_ttl,
 )
@@ -177,8 +176,8 @@ class McpComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .a2a.service import A2A
         from .caller import Caller, caller_of
-        from .hub import Directory, Hub, Mail, Members
-        from .mcp import membership, tools
+        from .hub import Directory, Hub, Mail
+        from .mcp import tools
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
         from .mcp.library import A2ALibrary
@@ -187,7 +186,6 @@ class McpComponent(Component):
         # One per call, so every tool and resource in a call sees one caller.
         mcp.transient(Caller, caller_of)
         tools.register(mcp)
-        membership.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared
         # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
         a2a_on = getattr(mcp.config, "a2a").enabled  # noqa: B009 - a section key
@@ -203,7 +201,6 @@ class McpComponent(Component):
         mcp.add_middleware(
             HotlineVisibility(
                 lambda: mcp.resolve(Directory),
-                lambda: mcp.resolve(Members),
                 lambda: mcp.resolve(Hub),
             )
         )
@@ -211,20 +208,6 @@ class McpComponent(Component):
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
-
-
-class MembersComponent(Component):
-    """The members' directory (CFG-13): its config section."""
-
-    section = MembersSettings
-
-    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .http import inbox
-        from .hub import MemberRecords, Members
-
-        mcp.singleton(MemberRecords)
-        mcp.singleton(Members)
-        inbox.register(mcp)
 
 
 class TasksComponent(Component):
@@ -272,7 +255,8 @@ class A2AComponent(Component):
 
 
 class HttpComponent(Component):
-    """The plain HTTP front door: the roster, and the OpenAPI document's server."""
+    """The plain HTTP front door: the roster, the inbox's refusal, a backend's events,
+    and the OpenAPI document's server."""
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .http import routes

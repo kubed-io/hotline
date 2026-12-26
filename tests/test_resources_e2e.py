@@ -86,9 +86,9 @@ async def test_two_names_need_only_send_message_and_resources(
     seen = Seen()
     gateway = {**GATEWAY, **(OFF if path == "B" else {})}
     # With tasks off, cancel_task stands in for tasks/cancel (MCP-4).
-    tools = ["send_message", "join", "leave"]
+    tools = ["send_message"]
     if path == "B":
-        tools = ["send_message", "cancel_task", "join", "leave"]
+        tools = ["send_message", "cancel_task"]
     helper_headers = {**gateway, AGENT: "ops/helper"}
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
         # The helper's first request makes its inbox (MAIL-23).
@@ -99,7 +99,6 @@ async def test_two_names_need_only_send_message_and_resources(
         # its card, and mails it.
         async with served.mcp({**gateway, AGENT: "dev/alice"}) as alice:
             assert DIRECTORY in seen.told(alice)
-            # ``join`` and ``leave`` are a client plugin's, which hides them.
             assert await seen.tools(alice) == tools
             directory = await seen.read(alice, DIRECTORY)
             [row] = [
