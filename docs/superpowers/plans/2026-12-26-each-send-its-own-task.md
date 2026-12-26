@@ -399,3 +399,8 @@ its ids. A2A is not a seam here (Decided 4).
   apart from its configured agent sentence, MAIL-33's place for the several-open refusal (where the
   lookup refuses `to`), MCP-9's texts (`ANSWERED`, `SEVERAL_OPEN`), MCP-24's exception, the
   instruction lengths, and Mismatch notes on the rows the code does not meet yet.
+- 2026-12-26: built, one task per commit. The whole-branch review added two decisions: the open
+  list keeps at most `OPEN_MAX` (100) ids, the oldest dropped (STA-1), and a failed join is
+  logged by type as a failed drop is, so the message is still posted. Decided 7 stands: the member
+  route, `hotline member send` and the hooks' text get `task_id` in #150, before the epic
+  releases.

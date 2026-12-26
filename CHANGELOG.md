@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Requires `kubed-mcp` 0.16.
+- A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
 
 ## [0.7.3] - 2026-12-19
 

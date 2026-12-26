@@ -78,10 +78,11 @@ take it in order: each read of `_next` acknowledges the message it gave before (
 `read_resource` when resources are tools). Read it until its message is null: that
 read acknowledges the last one, which otherwise stays in your box. A message is
 `{id, from, task_id, context_id, text}`. There is no reply: answer a message by
-sending to its `from` with `send_message(to=<from>, message=...)`. Don't pass
-`task_id`. A send to an agent that holds an open task to you answers that task; a
-new send to the same agent replaces your open one. Anonymous callers share one
-identity, so they replace each other's. In a Claude Code session with Hotline's
+sending to its `from` with `send_message(to=<from>, task_id=<its task_id>,
+message=...)`. Every message is a task of its own and nothing replaces another. A
+send without `task_id` answers only when exactly one message from that sender
+waits, so pass it. Anonymous callers share one identity; their messages are
+answered by `task_id` like any other. In a Claude Code session with Hotline's
 hooks, mail arrives in the context the same shape, and is answered the same way.
 When you are a member with mail waiting, a `send_message` result ends with a link to
 `a2a://inbox/_next` and how many messages wait.

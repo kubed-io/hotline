@@ -104,7 +104,8 @@ INBOX_DESCRIPTION = (
 )
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, {id, from, task_id, context_id, text}. Reading it "
-    "acknowledges nothing; answer with send_message(to=<its from>, message=...)."
+    "acknowledges nothing; answer with send_message(to=<its from>, "
+    "task_id=<its task_id>, message=...)."
 )
 NEXT_DESCRIPTION = (
     "Takes your next message: each read acknowledges the one it gave you before, then "

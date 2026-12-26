@@ -25,12 +25,12 @@ REACH = "Who you can reach: a2a://agents/_index.md."
 # directory mode only answers what it was sent.
 MEMBER_MAIL = (
     "- Mail: read a2a://inbox/_next until its message is null; each read acknowledges "
-    "the one before. Answer each with send_message(to=<its from>, message=...), no "
-    "task_id.\n"
+    "the one before. Answer each with send_message(to=<its from>, task_id=<its "
+    "task_id>, message=...).\n"
 )
 CALLER_MAIL = (
-    "- Mail: answer a message with send_message(to=<its from>, message=...), no "
-    "task_id.\n"
+    "- Mail: answer a message with send_message(to=<its from>, task_id=<its "
+    "task_id>, message=...).\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
 CONTEXT = "- context_id: pass a message's to continue it; omit to start anew.\n"

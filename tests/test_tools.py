@@ -987,7 +987,10 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "task_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
-            "description": "The task waiting on input that this answers.",
+            "description": (
+                "The task this answers: one of yours waiting on input, or a "
+                "message in your inbox, by its task_id."
+            ),
         },
         "inputs": {
             "anyOf": [

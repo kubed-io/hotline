@@ -47,6 +47,7 @@ CONTEXT_INDEX_MAX = 100
 # Seconds the open list outlives ``members.answer_timeout``, so a crash can't leave
 # it for good while the timer, which ends the task and drops it, has room to fire.
 OPEN_MARGIN = 60
+OPEN_MAX = 100  # most ids on one open list; the oldest are dropped (STA-1)
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -222,7 +223,14 @@ class TaskRecords:
             ttl=self._settings.context_ttl,
         )
         if stored.box is not None and stored.state not in TERMINAL_STATES:
-            await self._add_open(stored)
+            try:
+                await self._add_open(stored)
+            except Exception as exc:  # noqa: BLE001 - the task is stored; its list is a hint
+                log.warning(
+                    "task %s: it wasn't put on its open list (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
         return stored
 
     async def _add_open(self, record: TaskRecord) -> None:
@@ -240,7 +248,7 @@ class TaskRecords:
 
         def write(ids: Any) -> list[str]:
             kept = [i for i in ids or [] if i not in drop and i != record.task_id]
-            return [*kept, record.task_id]
+            return [*kept, record.task_id][-OPEN_MAX:]
 
         await self._store.update(
             key, write, create=True, ttl=self._members.answer_timeout + OPEN_MARGIN

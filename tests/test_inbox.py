@@ -364,11 +364,18 @@ async def test_next_is_never_listed(mcp) -> None:
     member = await joined_member(mcp)
     async with mailed(mcp, "hi"), over_http(mcp, headers_of(member)) as client:
         resources = [str(r.uri) for r in await client.list_resources()]
-        templates = [t.uri_template for t in await client.list_resource_templates()]
+        found = await client.list_resource_templates()
+        templates = [t.uri_template for t in found]
         index = await read_text(client, INDEX_MD)
         rows = await read_text(client, INDEX_JSON)
     assert not any("_next" in uri for uri in (*resources, *templates))
     assert "_next" not in index and "_next" not in rows
+    # The message item says how to answer it: by its task_id, naming no address.
+    said = " ".join(
+        t.description or "" for t in found if "{message_id}" in t.uri_template
+    )
+    assert "send_message(to=<its from>, task_id=<its task_id>, message=...)" in said
+    assert "no task_id" not in said
 
 
 async def test_next_takes_no_wait(mcp) -> None:

@@ -1049,3 +1049,35 @@ async def test_a_failed_drop_does_not_fail_the_update(
     assert len(warned) == 1
     assert "RuntimeError" in warned[0].getMessage()
     assert "redis.example.com" not in caplog.text
+
+
+async def test_the_open_list_is_capped(records, store, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "OPEN_MAX", 3)
+    made = [mail() for _ in range(5)]
+    for t in made:
+        await records.create(t)
+    expected = [t.task_id for t in made[2:]]
+    assert await store.get(open_key_of()) == expected
+    assert await open_ids(records) == expected
+
+
+async def test_a_failed_join_does_not_fail_the_create(
+    records, store, monkeypatch, caplog
+) -> None:
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":open:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    a = mail()
+    with caplog.at_level("WARNING"):
+        out = await records.create(a)
+    assert out.task_id == a.task_id
+    assert await records.get(DEFAULT_TENANT, a.task_id) is not None
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text
