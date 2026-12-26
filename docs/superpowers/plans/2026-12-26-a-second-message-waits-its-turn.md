@@ -57,11 +57,18 @@ CFG-15 and DOM-8, in the wiki's `superpowers/specs/`. The epic's plan is
    first join failed. `update` leaves on a terminal write, as `_drop_open` does. Both prune entries
    whose task has ended or gone. A failed join or leave is one WARNING by type. `is_head` answers
    true for a task with no entry (STA-17).
-5. **The head's leave starts the next turn** (STA-18). `_leave_queue` reads the entries' records
-   first (one `get_many`), then removes the entry by compare-and-set. It returns the new head's
-   `(task_id, turn)` only when this write removed the entry and every entry before it had ended
-   or gone: the leaving task counts as live for that question, so two tasks ending together still
-   start the next. `update` then calls `Turns.enqueue` for it. `TaskRecords` takes `Turns` (the
+5. **The head's leave starts the next turn** (STA-18). Only the write that makes a task terminal
+   (its old state was not) leaves, so a second write to an ended task starts nothing.
+   `_leave_queue` reads the entries' records first (one `get_many`), then removes the entry and
+   the dead ones by compare-and-set. It returns the new head's `(task_id, turn)` when no live
+   entry stood before the leaving task's own and the head has not run that turn (`submitted`,
+   `turn` below the entry's). The read comes after the ending write, so of two tasks ending
+   together the last to read sees both ended and starts the third. Ruling (Task 4): the build
+   does not require that this write removed the entry, as first planned: a join prunes an ended
+   task's entry, and one landing between a head's ending write and its leave would otherwise
+   leave the next task to the 60-second fallback. An entry already pruned starts the head when
+   its turn has not run; a second `add` of a turn is idempotent. `update` then calls
+   `Turns.enqueue` for it. `TaskRecords` takes `Turns` (the
    container builds both; `Turns` needs nothing of records). A failure there, `NoScheduler`
    included (`hotline member` on the store), is one WARNING by type and never fails the write: the
    fallback runs it. `Hub.stop`'s writes leave their queues too, inside its one 10-second bound;
