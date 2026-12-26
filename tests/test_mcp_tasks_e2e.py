@@ -29,7 +29,7 @@ from fastmcp_tasks.client_models import (
 from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import types
 
-from kubed.hotline.domain import TaskRecord, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import until
@@ -990,3 +990,124 @@ async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
             [message] = await take(served, joined)
     assert record.status_message == "cancelled by the caller"
     assert (message["task_id"], message["text"]) == (sent.task_id, "ping")
+
+
+# A path A send that waits in its conversation's queue (MCP-12, STA-18).
+
+
+async def held_head(client: Any, mock: OpenAIMock) -> dict[str, Any]:
+    """A path B send held running at the mock: its conversation's head."""
+    sent = await client.call_tool(
+        "send_message", {"to": "assistant", "message": "gated", "wait_seconds": 0}
+    )
+    await until(lambda: mock.waiting == 1, timeout=ENDS)
+    return sent.structured_content
+
+
+def behind(head: dict[str, Any], wait: float) -> dict[str, Any]:
+    return {
+        "to": "assistant",
+        "message": "next",
+        "context_id": head["context_id"],
+        "wait_seconds": wait,
+    }
+
+
+async def second(app: QuickMCP, head_id: str) -> TaskRecord:
+    """The caller's task other than the head, once it waits behind it."""
+    hub = await app.resolve(Hub)
+    found: list[TaskRecord] = []
+
+    async def waits() -> bool:
+        page = await hub.list_tasks(
+            DEFAULT_TENANT, "default/anonymous", TaskQuery(agent="assistant")
+        )
+        found[:] = [t for t in page.tasks if t.task_id != head_id]
+        return bool(found) and found[0].status_message is not None
+
+    await until(waits, timeout=ENDS)
+    return found[0]
+
+
+async def still_waits(task: ToolTask) -> None:
+    """The MCP task's execution is still waiting on its Hotline task: given a tenth
+    of a second, one that returned at once would read ``completed``."""
+    await asyncio.sleep(0.1)
+    assert (await task.status()).status == "working"
+
+
+@pytest.fixture
+def enqueued(monkeypatch) -> list[str]:
+    """The task of every turn queued on Docket; each goes on to the real method."""
+    seen: list[str] = []
+    real = Turns.enqueue
+
+    async def enqueue(self: Turns, tenant: str, task_id: str, number: int) -> str:
+        seen.append(task_id)
+        return await real(self, tenant, task_id, number)
+
+    monkeypatch.setattr(Turns, "enqueue", enqueue)
+    return seen
+
+
+async def test_a_waiting_mcp_task_runs_on_docket_and_returns_at_its_wait(
+    engine, enqueued
+) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            head = await held_head(plain, mock)
+            task = await call_tool_task(client, "send_message", behind(head, 0))
+            out = (await task.result()).structured_content
+            mock.gate.set()
+            done = await settles(app, out["task_id"], TaskState.COMPLETED)
+    assert out["state"] == "submitted"
+    assert out["status_message"].startswith("Still working")
+    assert done.messages[-1].parts[0].text == "turn 2"
+    assert out["task_id"] in enqueued, "its turn is Docket work"
+
+
+async def test_a_waiting_mcp_task_that_settles_in_its_wait_is_returned_whole(
+    engine,
+) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            head = await held_head(plain, mock)
+            task = await call_tool_task(client, "send_message", behind(head, ENDS))
+            await second(app, head["task_id"])
+            await still_waits(task)
+            mock.gate.set()
+            out = (await task.result()).structured_content
+    assert (out["state"], out["message"]) == ("completed", "turn 2")
+
+
+async def test_cancelling_a_waiting_mcp_task_leaves_the_head_alone(engine) -> None:
+    app, mock = create_app(config(engine)), OpenAIMock()
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        async with asyncio.timeout(ENDS):
+            head = await held_head(plain, mock)
+            task = await call_tool_task(client, "send_message", behind(head, ENDS))
+            waiting = await second(app, head["task_id"])
+            await still_waits(task)
+            await task.cancel()
+            cancelled = await settles(app, waiting.task_id, TaskState.CANCELLED)
+            held = mock.waiting
+            mock.gate.set()
+            await settles(app, head["task_id"], TaskState.COMPLETED)
+        seen = posts(mock)
+    assert cancelled.status_message == "cancelled by the caller"
+    assert held == 1, "the head still runs"
+    assert [p.json["input"] for p in seen] == ["gated"]

@@ -226,7 +226,7 @@ def register(mcp: QuickMCP) -> None:
             400: "The body isn't a send, its text is blank, or the tenant is no slug.",
             403: "The token is missing, wrong or superseded, or the member left.",
             404: "No such member, agent or conversation.",
-            409: "The conversation is busy, or the agent is offline.",
+            409: "The agent is offline, or the task it answers has ended.",
             503: "Hotline's store is busy; try again.",
         },
         tags=["members"],

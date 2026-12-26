@@ -35,7 +35,7 @@ from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
-from tests.fakes import Scripted, completed
+from tests.fakes import Scripted, completed, docketed
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
@@ -489,6 +489,7 @@ def test_a_conflicting_selection_gets_the_agents_instructions(
 
 
 async def test_a_task_read_hides_backend_state(app, records: TaskRecords) -> None:
+    docketed(app)
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "default/anonymous", SendRequest(to="assistant", message="hi")
@@ -523,6 +524,7 @@ async def test_a_bad_agent_on_a_task_read_is_refused_with_its_text(
 
 
 async def test_a_task_read_is_the_plain_miss_for_another_caller(app) -> None:
+    docketed(app)
     hub = await app.resolve(Hub)
     accepted = await hub.accept(
         DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi")

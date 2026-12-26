@@ -32,6 +32,8 @@ class FakeTask:
     """The part of a task a backend reads (``backends.BackendTask``)."""
 
     task_id: str = "tsk_1"
+    context_id: str = "ctx_1"
+    caller: str = "default/alice"
     backend_state: dict[str, Any] = field(default_factory=dict)
     pending_inputs: list[PendingInput] = field(default_factory=list)
 

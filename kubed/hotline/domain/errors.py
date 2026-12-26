@@ -118,10 +118,6 @@ class ContextNotFound(HotlineError):
     """No such conversation for this caller and agent."""
 
 
-class ContextBusy(HotlineError):
-    """The conversation's latest task is still working or waiting on an input."""
-
-
 class TaskNotAcceptingInput(HotlineError):
     """The task is terminal or working, so it takes no message and no inputs."""
 

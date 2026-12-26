@@ -918,7 +918,7 @@ paths:
             application/json:
               schema: *id001
         '409':
-          description: The conversation is busy, or the agent is offline.
+          description: The agent is offline, or the task it answers has ended.
           content:
             application/json:
               schema: *id001

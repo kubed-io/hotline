@@ -22,11 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody is there.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected`.
+- Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 
 ### Changed
 
 - Requires `kubed-mcp` 0.16.
 - A second message to an inbox no longer cancels the first: each is a task of its own, answered with its `task_id`.
+- A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
 - A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`, and a member's notice with `state: rejected`.
 
 ### Removed

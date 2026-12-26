@@ -20,6 +20,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, Registration
 from kubed.hotline.hub import Directory, Members
 from kubed.hotline.main import create_app
 from tests.conftest import AGENTS, BACKENDS
+from tests.fakes import docketed
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -389,6 +390,7 @@ async def accepted(app: QuickMCP, caller: str = ANONYMOUS) -> str:
     from kubed.hotline.domain import SendRequest
     from kubed.hotline.hub import Hub
 
+    docketed(app)
     hub = await app.resolve(Hub)
     done = await hub.accept(
         DEFAULT_TENANT, caller, SendRequest(to="assistant", message="hi")

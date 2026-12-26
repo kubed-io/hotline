@@ -20,7 +20,6 @@ from .content import (
 from .errors import (
     MCP_WORDS,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     Given,
     HotlineError,
@@ -108,7 +107,6 @@ __all__ = [
     "AgentStatus",
     "AgentTool",
     "Artifact",
-    "ContextBusy",
     "ContextNotFound",
     "ContextRecord",
     "DataPart",

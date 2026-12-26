@@ -22,7 +22,6 @@ from starlette.responses import JSONResponse, Response
 from ..domain import (
     AckRequest,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     Heartbeat,
     HotlineError,
@@ -50,7 +49,6 @@ BUSY = "Hotline's store is busy; try again."
 FIXED: tuple[tuple[type[Exception], str], ...] = (
     (UnknownAgent, "no such agent"),
     (ContextNotFound, "no such conversation with that agent"),
-    (ContextBusy, "the conversation is busy with an earlier task"),
     (AgentOffline, "the agent is offline"),
     (NoScheduler, "the scheduler isn't available; try again."),
     (TaskNotFound, "no such task"),
@@ -66,7 +64,6 @@ REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (NameTaken, 409, "conflict"),
     (UnknownAgent, 404, "unknown_agent"),
     (ContextNotFound, 404, "context_not_found"),
-    (ContextBusy, 409, "context_busy"),
     (AgentOffline, 409, "agent_offline"),
     (TaskNotFound, 404, "not_found"),
     (TaskTerminal, 409, "task_terminal"),

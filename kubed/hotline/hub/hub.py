@@ -26,6 +26,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from typing import Any
 
 import anyio
 from kubed.mcp.bus import Bus
@@ -44,7 +45,6 @@ from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
-    ContextBusy,
     ContextNotFound,
     ContextRecord,
     DataPart,
@@ -81,20 +81,9 @@ from .turns import Turns
 
 log = logging.getLogger(__name__)
 
-# Seconds a context claimed for a task that has no record yet stays busy: its sender
-# is between the claim and the create. A sender that died there blocks it this long,
-# by the clocks of two replicas (``_age``): their skew shortens or lengthens it. One
-# cancelled there frees it at once (``_unclaimed``).
-CLAIM_GRACE = 10.0
-
 # How many more times ``accept`` creates a task after a ``StoreConflict``, and how
-# many times a mail send claims its conversation again after losing (MAIL-32).
+# many times a send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
-
-# The states that keep a conversation's latest task in the way of a new one.
-_BUSY_STATES = frozenset(
-    {TaskState.SUBMITTED, TaskState.WORKING, TaskState.INPUT_REQUIRED}
-)
 
 # The states of a mail task nobody has answered, taken or not.
 _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
@@ -103,6 +92,8 @@ INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
+# A task behind its queue's head (STA-17); the claim of its turn clears it.
+WAITING = "waiting for the tasks before it in this conversation"
 NOT_POSTED = "the mail couldn't be posted; send again"
 NO_INPUT_ANSWER = "no answer to its input in time; send again"
 
@@ -117,10 +108,13 @@ MCP_RUNNER = "mcp:"
 
 @dataclass(frozen=True)
 class Accepted:
-    """A request the hub took: its task, and the turn its user message starts."""
+    """A request the hub took: its task, and the turn its user message starts.
+    ``waits`` says the task stands behind its queue's head: its turn is not queued
+    until the head's leave or its fallback starts it (STA-18)."""
 
     record: TaskRecord
     turn: int
+    waits: bool = False
 
     @property
     def mail(self) -> bool:
@@ -149,16 +143,6 @@ def message_id_for(request_id: str | None) -> str:
     if request_id is None:
         return new_id("msg")
     return "msg_" + request_id.rpartition("_")[2]
-
-
-def _age(timestamp: str) -> float:
-    """Seconds since ``timestamp``, an ISO-8601 UTC time as ``utc_now`` writes it.
-
-    The time may be another replica's, so this compares two clocks: their skew
-    shortens or lengthens ``CLAIM_GRACE`` by as much, and a skew beyond it can undo
-    the grace or double it."""
-    now = datetime.fromisoformat(utc_now())
-    return (now - datetime.fromisoformat(timestamp)).total_seconds()
 
 
 NO_MESSAGE = "{send} needs a message, or {inputs} with {task_id}."
@@ -361,13 +345,6 @@ def _turn_input(
     return text, inputs
 
 
-def _context_busy(context_id: str, task_id: str, state: TaskState) -> ContextBusy:
-    return ContextBusy(
-        f"Context '{context_id}' is busy with task '{task_id}' ({state}); "
-        "poll or answer it first."
-    )
-
-
 class Hub:
     def __init__(
         self,
@@ -441,9 +418,9 @@ class Hub:
         needs Docket for its expiry whoever calls, and is refused the same way at its
         arm. An answer needs none.
 
-        A new task on a conversation claims it first (``claim_context``), so of two
-        senders on one configured agent's conversation one is accepted and the other is
-        ``ContextBusy``; mail never makes a conversation busy (MAIL-32).
+        A new task on a conversation claims it first (``claim_context``). No send makes
+        its conversation busy (MAIL-32): a claim another sender beat is read and made
+        again, so two senders racing on one conversation are both accepted.
 
         A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
         first (``Mail.arm``), then the task is recorded, then its message is posted
@@ -850,14 +827,17 @@ class Hub:
             if found is not None:
                 if found.caller != caller or found.agent != agent:
                     raise TaskNotFound(f"Task '{task_id}' not found.")
-                return Accepted(found, 1), False
+                return await self._waits(Accepted(found, 1)), False
         new = task_id or new_id("tsk")
         context_id = new_id("ctx") if request.context_id is None else request.context_id
         ctx: ContextRecord | None = None
         if request.context_id is not None:
-            ctx = await self._free_context(
-                tenant, caller, agent, shown, context_id, own=new, mail=box is not None
-            )
+            ctx = await self._free_context(tenant, caller, agent, shown, context_id)
+        queue = box is None and self._queues(agent)
+        if queue:
+            # Before the create, as mail's expiry: whatever fails after, the task has
+            # a way to run (STA-18). A head's check later finds its turn run.
+            await self._turns.recheck(tenant, new, 1)
         now = utc_now()
         record = TaskRecord(
             tenant=tenant,
@@ -877,11 +857,7 @@ class Hub:
             ],
             box=box,
             notice=notice,
-            backend_state=(
-                {"cursor": ctx.backend_cursor}
-                if ctx is not None and ctx.backend_cursor is not None
-                else {}
-            ),
+            queue=queue,
             created_at=now,
             updated_at=now,
         )
@@ -890,13 +866,13 @@ class Hub:
             claimed = await self._records.claim_context(
                 tenant, caller, agent, context_id, task_id=new, expected=expected
             )
-            # Mail never makes a conversation busy (MAIL-32): a claim another sender
+            # No send makes its conversation busy (MAIL-32): a claim another sender
             # beat is read and made again, a bounded number of times.
-            for _ in range(CREATE_RETRIES if box is not None else 0):
+            for _ in range(CREATE_RETRIES):
                 if claimed:
                     break
                 again = await self._free_context(
-                    tenant, caller, agent, shown, context_id, own=new, mail=True
+                    tenant, caller, agent, shown, context_id
                 )
                 claimed = await self._records.claim_context(
                     tenant,
@@ -906,41 +882,56 @@ class Hub:
                     task_id=new,
                     expected=again.latest_task_id,
                 )
-            if not claimed and box is not None:
+            if not claimed:
                 raise StoreConflict("the conversation kept moving")
-            if claimed:
-                retries = 0
-                while True:
-                    try:
-                        created = await self._records.create(record)
-                        return Accepted(created, 1), created.created_at == now
-                    except StoreConflict:
-                        retries += 1
-                        if retries > CREATE_RETRIES:
-                            raise
+            retries = 0
+            while True:
+                try:
+                    created = await self._records.create(record)
+                    break
+                except StoreConflict:
+                    retries += 1
+                    if retries > CREATE_RETRIES:
+                        raise
         except anyio.get_cancelled_exc_class():
             with cleanup.shielded(UNFREED, record.task_id):
                 await self._unclaimed(record)
             raise
-        # Another sender moved the conversation on since it was read: refuse as a
-        # moment later, or name the claim whose task isn't created yet.
-        again = await self._free_context(
-            tenant, caller, agent, shown, context_id, own=new
-        )
-        raise _context_busy(context_id, again.latest_task_id, TaskState.SUBMITTED)
+        return await self._waits(Accepted(created, 1)), created.created_at == now
+
+    async def _waits(self, a: Accepted) -> Accepted:
+        """``a``, marked ``waits`` when its task is still ``submitted`` at turn 0
+        behind its queue's head, and written ``WAITING`` (STA-17). Read after the
+        join: a head that leaves later starts this turn itself, and one that left
+        before made this task the head."""
+        record = a.record
+        if not (record.queue and record.state == TaskState.SUBMITTED):
+            return a
+        if record.turn != 0 or await self._records.is_head(record):
+            return a
+
+        def waiting(old: TaskRecord) -> TaskRecord | None:
+            if old.state != TaskState.SUBMITTED or old.turn != 0:
+                return None  # started since the read: its claim cleared the wait
+            if old.status_message == WAITING:
+                return None
+            return old.model_copy(update={"status_message": WAITING})
+
+        written = await self._records.update(record.tenant, record.task_id, waiting)
+        return Accepted(written or record, a.turn, waits=True)
 
     async def _unclaimed(self, record: TaskRecord) -> None:
         """A send cancelled between its context claim and its create (#51): the
-        claim names a task nobody will create, which keeps the conversation busy for
-        ``CLAIM_GRACE``. While the claim is still ``record``'s, the task is created
-        ended (``_ended``), as a cancel a moment later leaves it, so the conversation
-        takes the next message at once. A claim never written makes nothing, and a
-        record already there is kept as it is (``create`` writes only an absent
-        key): the send's own cleanup ends it.
+        claim names a task nobody will create. While the claim is still ``record``'s,
+        the task is created ended (``_ended``), as a cancel a moment later leaves it,
+        so the conversation's latest task is one that exists (STA-13). A claim never
+        written makes nothing, and a record already there is kept as it is (``create``
+        writes only an absent key): the send's own cleanup ends it.
 
         The context itself is never written, so no other sender's claim is undone.
         A failure is logged, redacted, and never raised: the cancellation goes on,
-        and the claim lapses after ``CLAIM_GRACE``, as a sender that died there."""
+        and the claim is left naming a task nobody creates, as a sender that died
+        there leaves it."""
         try:
             ctx = await self._records.context(
                 record.tenant, record.caller, record.agent, record.context_id
@@ -962,16 +953,12 @@ class Hub:
         agent: str,
         shown: str,
         context_id: str,
-        *,
-        own: str,
-        mail: bool = False,
     ) -> ContextRecord:
-        """The conversation ``context_id``, when a new task ``own`` may join it.
-        Mail (MAIL-32) joins any conversation that exists, busy or not.
+        """The conversation ``context_id``, which any new task may join: no send
+        makes a conversation busy (MAIL-32).
 
         Raises:
             ContextNotFound: there is no such conversation.
-            ContextBusy: its latest task is in the way (``_busy``).
         """
         ctx = (
             await self._records.context(tenant, caller, agent, context_id)
@@ -980,31 +967,7 @@ class Hub:
         )
         if ctx is None:
             raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        busy = None if mail else await self._busy(tenant, ctx, own=own)
-        if busy is not None:
-            raise _context_busy(context_id, *busy)
         return ctx
-
-    async def _busy(
-        self, tenant: str, ctx: ContextRecord, *, own: str
-    ) -> tuple[str, TaskState] | None:
-        """The task that keeps the conversation busy, with its state, or None.
-
-        That is its latest task while it is submitted, working or waiting on an
-        input; or, for a latest task with no record, a claim younger than
-        ``CLAIM_GRACE``, whose sender is still creating it. ``own``, the task being
-        accepted, is never in its own way.
-        """
-        if ctx.latest_task_id == own:
-            return None
-        latest = await self._records.get(tenant, ctx.latest_task_id)
-        if latest is not None:
-            if latest.state in _BUSY_STATES:
-                return latest.task_id, latest.state
-            return None
-        if _age(ctx.updated_at) < CLAIM_GRACE:
-            return ctx.latest_task_id, TaskState.SUBMITTED
-        return None
 
     async def start(self, tenant: str, task_id: str, turn: int) -> str:
         """Queues turn ``turn`` of the task, in its tenant, on Docket (STA-7); returns
@@ -1023,9 +986,10 @@ class Hub:
         """Runs turn ``number`` to its result and stores it; returns the record.
 
         Claims the task for ``runner`` before sending, and never sends a turn twice:
-        a redelivered turn is marked failed (STA-9, STA-11). Stores the backend's
-        cursor on the context, or forgets the context (BCK-19), before the result,
-        so the context stays busy until the task is. Whatever backend answered, its
+        a redelivered turn is marked failed (STA-9, STA-11). The claim of a first turn
+        takes the context's cursor (BCK-19). Stores the backend's cursor on the
+        context, or forgets the context, before the result, so a turn claimed once
+        this task has ended reads the new one. Whatever backend answered, its
         ``status_message`` is stored with URL userinfo and the agent's secrets
         removed (BCK-15). Cancelled, it marks the task cancelled and re-raises.
 
@@ -1057,6 +1021,15 @@ class Hub:
         progress: Progress | None,
         cancels: AsyncIterator[object] | None,
     ) -> TaskRecord:
+        cursor: str | None = None
+        if number == 1:
+            found = await self._records.get(tenant, task_id)
+            if found is not None and await self._behind_head(found):
+                # A guard: no door or check queues such a turn (STA-18).
+                await self._turns.recheck(tenant, task_id, number)
+                return found
+            cursor = await self._cursor(found)
+
         def claim(old: TaskRecord) -> TaskRecord | None:
             if old.state in TERMINAL_STATES:
                 return _released(old, runner)  # a cancel left this runner's key
@@ -1066,13 +1039,18 @@ class Hub:
                 return None  # another runner holds it
             if old.turn >= number and old.state != TaskState.WORKING:
                 return None  # this turn is done already
-            return old.model_copy(
-                update={
-                    "runner_key": runner,
-                    "turn": number,
-                    "state": TaskState.WORKING,
-                }
-            )
+            update: dict[str, Any] = {
+                "runner_key": runner,
+                "turn": number,
+                "state": TaskState.WORKING,
+            }
+            if old.status_message == WAITING:
+                update["status_message"] = None  # its turn has started (STA-17)
+            redelivered = old.runner_key is not None or "sent_turn" in old.backend_state
+            if cursor is not None and not redelivered:
+                # A redelivery keeps the cursor its first claim took (BCK-19).
+                update["backend_state"] = {**old.backend_state, "cursor": cursor}
+            return old.model_copy(update=update)
 
         record = self._found(
             task_id,
@@ -1087,6 +1065,44 @@ class Hub:
         finally:
             if self._running.get(running) == runner:
                 del self._running[running]
+
+    def _queues(self, agent: str) -> bool:
+        """Whether a task to the configured agent ``agent`` joins its conversation's
+        queue: its backend entry's ``queue`` (BCK-31). Mail never does (MAIL-32)."""
+        namespace, name = address(agent)
+        return self._backends.resolved(name, namespace).queue
+
+    async def _behind_head(self, record: TaskRecord) -> bool:
+        """Whether ``record`` is a task that has not run, behind its queue's head
+        (STA-17). A task with ``queue`` false never reads the queue."""
+        return (
+            record.queue
+            and record.state == TaskState.SUBMITTED
+            and record.turn == 0
+            and not await self._records.is_head(record)
+        )
+
+    async def _cursor(self, record: TaskRecord | None) -> str | None:
+        """The ``backend_cursor`` of the conversation ``record`` is on, which its first
+        turn takes when claimed (BCK-19); None without a task, a context or a cursor."""
+        if record is None:
+            return None
+        ctx = await self._records.context(
+            record.tenant, record.caller, record.agent, record.context_id
+        )
+        return None if ctx is None else ctx.backend_cursor
+
+    async def requeue(self, tenant: str, task_id: str, number: int) -> None:
+        """A waiting task's fallback check (STA-18): nothing for a task that has ended
+        or has run turn ``number``; its turn queued once it is its queue's head; the
+        check armed again while it is behind one."""
+        record = await self._records.get(tenant, task_id)
+        if record is None or record.state in TERMINAL_STATES or record.turn >= number:
+            return
+        if await self._records.is_head(record):
+            await self._turns.enqueue(tenant, task_id, number)
+        else:
+            await self._turns.recheck(tenant, task_id, number)
 
     async def _interrupted(self, record: TaskRecord, runner: str) -> TaskRecord:
         """STA-11: the turn was sent by a runner that never stored its result, so
@@ -1275,8 +1291,8 @@ class Hub:
                 status_message=f"the agent's backend failed ({type(exc).__name__})",
             )
 
-        # The context first: until the result is applied the task is working, so
-        # no new task can start on the context and copy its previous cursor.
+        # The context first: until the result is applied the task is working, so a
+        # turn claimed once it has ended takes the new cursor (BCK-19).
         # Shielded: the backend answered, so its conversation moved, and a cancel
         # landing now still writes the cursor (or forgets the context). Out of time,
         # it raises: going on would apply the result over a stale cursor.
@@ -1504,12 +1520,7 @@ class Hub:
             )
             if accepted is not None:
                 accepted(a.record)
-            if not a.mail:  # mail runs no turn: a member takes it (MAIL-3)
-                try:
-                    await self.start(a.record.tenant, task_id, a.turn)
-                except Exception:
-                    await self._unqueued(tenant, task_id, message_id)
-                    raise
+            await self.enqueue(a, message_id)
         except anyio.get_cancelled_exc_class():
             what = "a hung-up send's task wasn't ended"
             with cleanup.shielded(what, task_id):
@@ -1523,6 +1534,22 @@ class Hub:
             if a.record.notice is not None:
                 with cleanup.shielded(UNNOTED, a.record.task_id):
                     await self.returned(tenant, caller, a.record.task_id, given)
+
+    async def enqueue(self, a: Accepted, message_id: str) -> None:
+        """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
+        mail, which a member takes (MAIL-3), or for a task that waits behind its
+        queue's head, whose fallback is armed (STA-18).
+
+        A turn that can't be queued would never run: the task is failed, best effort,
+        and the queue's error raised (``message_id`` is the request's message)."""
+        if a.mail or a.waits:
+            return
+        tenant, task_id = a.record.tenant, a.record.task_id
+        try:
+            await self.start(tenant, task_id, a.turn)
+        except Exception:
+            await self._unqueued(tenant, task_id, message_id)
+            raise
 
     async def returned(
         self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
@@ -1700,11 +1727,11 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait on mail, cancelled (MCP-17, MAIL-3): the mail task is
-        cancelled as ``cancel`` does, unless the hub is stopping (a stop ends the
-        wait, not the mail). Its message stays in its box. Never raises: a task
-        already ended or missing is left, and any other failure is one warning naming
-        its type."""
+        """A path A wait cancelled (MCP-17): on mail (MAIL-3), or on a task behind its
+        queue's head (MCP-12). The task is cancelled as ``cancel`` does, unless the
+        hub is stopping (a stop ends the wait, not the task); mail's message stays in
+        its box. Never raises: a task already ended or missing is left, and any other
+        failure is one warning naming its type."""
         if self._stopping:
             return
         try:
@@ -1713,7 +1740,7 @@ class Hub:
             return
         except Exception as exc:  # noqa: BLE001 - the caller's cancellation goes on
             log.warning(
-                "task %s: a cancelled wait's mail wasn't cancelled (%s)",
+                "task %s: a cancelled wait's task wasn't cancelled (%s)",
                 task_id,
                 type(exc).__name__,
             )

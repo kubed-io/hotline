@@ -26,6 +26,11 @@ async def turn(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> None
     )
 
 
+async def queued(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> None:
+    """A waiting task's ``queued:`` fallback check (STA-18): ``Hub.requeue``."""
+    await hub.requeue(tenant, task_id, number)
+
+
 async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -> None:
     """A mail's ``expire:`` timer (MAIL-5, MAIL-16): ``Mail.expire``, in its tenant."""
     await mail.expire(tenant, task_id, box)
@@ -60,4 +65,4 @@ async def stop_hub(hub: Inject[Hub]) -> None:
     await hub.stop()
 
 
-WORK = (turn, expire_mail, lapse, notify, input_lapse)
+WORK = (turn, queued, expire_mail, lapse, notify, input_lapse)

@@ -13,7 +13,6 @@ from kubed.mcp import ToolError
 from kubed.hotline.backends import BackendTask
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    ContextBusy,
     ContextNotFound,
     ContextRecord,
     InvalidRequest,
@@ -233,9 +232,9 @@ async def test_a_context_is_per_tenant(hub, records) -> None:
         ctx,
         ContextRecord(latest_task_id="tsk_p", updated_at=utc_now()),
     )
-    # work's is busy with its submitted task; personal's is free
-    with pytest.raises(ContextBusy):
-        await hub.accept(WORK, "alice", ask(context_id=ctx))
+    # each tenant takes the next message on its own conversation
+    again = await hub.accept(WORK, "alice", ask(context_id=ctx))
+    assert again.record.tenant == WORK and again.record.context_id == ctx
     follow = await hub.accept(PERSONAL, "alice", ask(context_id=ctx))
     assert follow.record.tenant == PERSONAL and follow.record.context_id == ctx
 

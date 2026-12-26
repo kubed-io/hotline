@@ -30,7 +30,7 @@ from kubed.hotline.hub import Hub, TaskRecords, turn_key
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS, UNKEYABLE
-from tests.fakes import completed, wire
+from tests.fakes import completed, docketed, wire
 
 pytestmark = pytest.mark.unit
 
@@ -673,6 +673,7 @@ async def test_the_default_endpoint(engine) -> None:
             "a2a": {"default_agent": "assistant"},
         }
     )
+    docketed(app)
     hub = await app.resolve(Hub)
     mine = await accepted(hub)
     ops = await accepted(hub, to="ops/a")
