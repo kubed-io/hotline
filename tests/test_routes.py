@@ -207,6 +207,22 @@ async def test_agents_filters_by_namespace_and_status() -> None:
         assert await listed("") == ["default/assistant", "default/reviewer", "ops/a"]
 
 
+async def test_an_http_request_with_a_name_makes_its_inbox() -> None:
+    """MAIL-23: ``GET /agents`` with ``Hotline-Agent`` makes that name's inbox, and
+    without it nothing is made."""
+    from kubed.hotline.domain import DEFAULT_TENANT
+    from kubed.hotline.hub import Inboxes
+
+    app = create_app({"backends": BACKENDS, "agents": ROSTER})
+    inboxes = await app.resolve(Inboxes)
+    async with client(app) as http:
+        assert (await http.get("/agents")).status_code == 200
+        assert await inboxes.listing(DEFAULT_TENANT) == []
+        named = await http.get("/agents", headers={"Hotline-Agent": "ops/cron"})
+        assert named.status_code == 200
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+
+
 async def test_agents_refuses_an_unknown_status(http) -> None:
     answer = await http.get("/agents?status=bogus")
     assert answer.status_code == 400

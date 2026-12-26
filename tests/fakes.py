@@ -7,6 +7,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from kubed.hotline.backends import Backend, BackendTask, Progress, TurnResult
 from kubed.hotline.domain import (
@@ -19,6 +20,22 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
+
+# The name a test's MCP client sends unless it names its own: a send needs one
+# (MCP-41).
+CALLER = "tester"
+
+
+def naming(
+    headers: Mapping[str, str | None] | None = None, url: str = ""
+) -> dict[str, str]:
+    """``headers`` with ``Hotline-Agent: tester`` unless they, or ``url``'s
+    ``?agent=``, name a caller; a header given as None isn't sent, so
+    ``{"Hotline-Agent": None}`` is a client with no name."""
+    merged = dict(headers or {})
+    if "agent" not in parse_qs(urlsplit(url).query):
+        merged.setdefault("Hotline-Agent", CALLER)
+    return {name: value for name, value in merged.items() if value is not None}
 
 
 async def seconds_left(app: Any, key: str) -> int:

@@ -12,7 +12,6 @@ from typing import Any
 
 import httpx2
 import pytest
-from fastmcp import Client
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.queue import Inbox
 
@@ -37,9 +36,11 @@ from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.conftest import covering
-from tests.fakes import FakeDocket, Scripted, seconds_left, wire
+from tests.fakes import CALLER, FakeDocket, Scripted, seconds_left, wire
 from tests.mock_backends import OpenAIMock
 from tests.served import config, serving
+from tests.test_tools import call
+from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
@@ -357,8 +358,8 @@ async def test_mcp_path_b_returns_the_submitted_task_and_how_to_poll(
     app, hub: Hub, docket, inbox, service, scripted: Scripted
 ) -> None:
     key = await join(service)
-    result = await app.server.call_tool(
-        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0.05}
+    result = await call(
+        app, "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0.05}
     )
     out = result.structured_content
     assert out["state"] == "submitted"
@@ -383,7 +384,7 @@ async def test_mcp_path_a_waits_bounded_and_runs_no_turn(
     monkeypatch.setattr(Turns, "enqueue", enqueue)
     monkeypatch.setattr(Hub, "run_turn", run_turn)
     key = await join(service)
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client,
             "send_message",
@@ -766,8 +767,8 @@ async def test_mcp_send_to_an_offline_member_posts_mail(
     app, hub: Hub, docket, inbox, service
 ) -> None:
     key = await offline(service)
-    result = await app.server.call_tool(
-        "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
+    result = await call(
+        app, "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
     )
     assert result.structured_content["state"] == "submitted"
     assert len(await waiting(inbox, key)) == 1
@@ -1886,17 +1887,17 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
     app, hub: Hub, service
 ) -> None:
     await enrol(service)
-    sent = await app.server.call_tool(
-        "send_message", {"to": "ops/x", "message": "q", "wait_seconds": 0.05}
+    sent = await call(
+        app, "send_message", {"to": "ops/x", "message": "q", "wait_seconds": 0.05}
     )
     task_id = sent.structured_content["task_id"]
     await hub.send(
         DEFAULT_TENANT,
         "ops/x",
-        SendRequest(to="anonymous", message="the answer"),
+        SendRequest(to=CALLER, message="the answer"),
         wait=0,
     )
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         read = await client.read_resource(f"a2a://tasks/{task_id}")
     result = json.loads(read[0].text)
     assert result["state"] == "completed"

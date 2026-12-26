@@ -370,6 +370,21 @@ async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> No
     assert error_of(as_a2a) == (-32001, f"Task '{record.task_id}' not found.")
 
 
+async def test_an_a2a_request_with_a_name_makes_its_inbox(app, http) -> None:
+    """MAIL-23: any request with a name; A2A's default caller has none."""
+    from kubed.hotline.hub import Inboxes
+
+    inboxes = await app.resolve(Inboxes)
+    missing = await rpc(http, "GetTask", {"id": "tsk_1"})
+    assert error_of(missing) == (-32001, "Task 'tsk_1' not found.")
+    assert await inboxes.listing(DEFAULT_TENANT) == []
+    named = await rpc(
+        http, "GetTask", {"id": "tsk_1"}, headers={"Hotline-Agent": "ops/bot"}
+    )
+    assert error_of(named) == (-32001, "Task 'tsk_1' not found.")
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/bot")
+
+
 async def test_the_answer_echoes_a_string_id(http) -> None:
     answer = await http.post(
         "/agents/assistant/a2a",

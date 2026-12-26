@@ -1,4 +1,5 @@
-"""OpenAPI parameters shared by the plain routes: the tenant a request is in (TNT-2)."""
+"""OpenAPI parameters shared by the plain routes: the tenant a request is in (TNT-2),
+and the caller's name."""
 
 from __future__ import annotations
 
@@ -35,4 +36,19 @@ A2A_TENANT_QUERY = Param(
         "The tenant, where a header can't be sent; params.tenant is used when it is "
         "absent. Defaults to default."
     ),
+)
+
+# The caller's name on a route that reads it only to make its inbox (MAIL-23).
+NAME = Param(
+    "Hotline-Agent",
+    in_="header",
+    description=(
+        "The caller's name: a name, or namespace/name; a bare name is in default. "
+        "A name makes its inbox."
+    ),
+)
+NAME_QUERY = Param(
+    "agent",
+    in_="query",
+    description="The caller's name, where a header can't be sent.",
 )

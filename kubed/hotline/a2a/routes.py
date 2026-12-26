@@ -11,10 +11,18 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import tenant_of
+from ..caller import name_of, tenant_of
 from ..config import A2ASettings
 from ..domain import AgentOffline, InvalidRequest, UnknownAgent
-from ..http.params import A2A_TENANT, A2A_TENANT_QUERY, TENANT, TENANT_QUERY
+from ..http.params import (
+    A2A_TENANT,
+    A2A_TENANT_QUERY,
+    NAME,
+    NAME_QUERY,
+    TENANT,
+    TENANT_QUERY,
+)
+from ..hub import Hub
 from . import rpc, wire
 from .rpc import NO_DEFAULT, not_found
 from .service import A2A
@@ -60,13 +68,18 @@ def base_url(request: Request, settings: A2ASettings) -> str:
 
 
 def register(mcp: QuickMCP) -> None:
-    def tenant_or_400(request: Request) -> str | Response:
-        """The request's tenant, or the 400 a bad one is (TNT-11)."""
+    async def tenant_or_400(request: Request) -> str | Response:
+        """The request's tenant, or the 400 a bad one is (TNT-11). A request with
+        a name then makes that name's inbox (MAIL-23). A card reads the name for
+        nothing else, so a bad ``Hotline-Agent`` is no touch, never a refusal."""
         try:
-            return tenant_of(request)
+            tenant = tenant_of(request)
         except InvalidRequest as refused:
             body = {"error": "invalid_request", "detail": str(refused)}
             return JSONResponse(body, status_code=400)
+        if (agent := name_of(request)) is not None:
+            await (await mcp.resolve(Hub)).touch(tenant, agent)
+        return tenant
 
     async def serve_card(request: Request, agent: str, tenant: str) -> Response:
         a2a = await mcp.resolve(A2A)
@@ -85,14 +98,14 @@ def register(mcp: QuickMCP) -> None:
         f"/agents/{{namespace}}/{{name}}{CARD}",
         response=wire.AgentCard,
         errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
-        parameters=[TENANT, TENANT_QUERY],
+        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         mcp_resource="a2a://agents/{namespace}/{name}",
         tags=["a2a"],
         public=True,
     )
     async def namespaced_agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, by namespace and name."""
-        tenant = tenant_or_400(request)
+        tenant = await tenant_or_400(request)
         if isinstance(tenant, Response):
             return tenant
         path = request.path_params
@@ -103,13 +116,13 @@ def register(mcp: QuickMCP) -> None:
         f"/agents/{{name}}{CARD}",
         response=wire.AgentCard,
         errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
-        parameters=[TENANT, TENANT_QUERY],
+        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         tags=["a2a"],
         public=True,
     )
     async def agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, in the default namespace."""
-        tenant = tenant_or_400(request)
+        tenant = await tenant_or_400(request)
         if isinstance(tenant, Response):
             return tenant
         return await serve_card(request, request.path_params["name"], tenant)
@@ -119,13 +132,13 @@ def register(mcp: QuickMCP) -> None:
         CARD,
         response=wire.AgentCard,
         errors={400: BAD_TENANT_CARD, 404: NO_DEFAULT},
-        parameters=[TENANT, TENANT_QUERY],
+        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         tags=["a2a"],
         public=True,
     )
     async def default_agent_card(request: Request) -> Response:
         """The default agent's A2A Agent Card."""
-        tenant = tenant_or_400(request)
+        tenant = await tenant_or_400(request)
         if isinstance(tenant, Response):
             return tenant
         agent = await (await mcp.resolve(A2A)).default_agent(tenant)

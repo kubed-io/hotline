@@ -22,7 +22,10 @@ tools, in every mode, and becomes ``send_message`` with ``to`` bound: a mode cha
 what is listed, never what can be called.
 
 Every middleware wraps the tasks extension, so on ``tools/call`` this runs before the
-extension reads the call's name and the client's per-request tasks setting.
+extension reads the call's name and the client's per-request tasks setting. That is
+where a send from a connection with no name is refused (MCP-41), so nothing is
+written on either path. Every request with a name makes that name's inbox
+(``on_request``, MAIL-23).
 """
 
 from __future__ import annotations
@@ -51,17 +54,18 @@ from ..caller import (
     bound_member,
     caller_of,
     member_of,
+    name_of,
     tenant_of,
 )
 from ..config import canonical
-from ..domain import AgentTool, InvalidSelection, Selection
+from ..domain import AgentTool, InvalidRequest, InvalidSelection, Selection
 from . import membership
 from .agent_tools import agent_tool
 from .membership import MEMBER_TOOLS
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
-    from ..hub import Directory, Members
+    from ..hub import Directory, Hub, Members
 
 TASKS = TasksExtension.identifier
 CAPABILITIES = types.CLIENT_CAPABILITIES_META_KEY
@@ -73,6 +77,12 @@ RESOURCE_TOOLS = ("list_resources", "read_resource")
 TASK_TOOLS = ("cancel_task",)
 # Hotline's own tools, for a call made with no server to ask (none is, over MCP).
 REGISTERED = frozenset(tool.__name__ for tool in TOOLS + membership.TOOLS)
+# MCP-41's refusal of a send, or an agent tool's, from a connection with no name.
+NOT_JOINED = (
+    "This connection has not joined Hotline. Give its server entry a Hotline-Agent "
+    "header, or the hotline plugin its agent option, with a name for this "
+    "workspace, then reconnect."
+)
 
 
 def _directory(names: tuple[str, ...], tasks_client: bool) -> tuple[str, ...]:
@@ -282,9 +292,37 @@ class HotlineVisibility(Middleware):
         self,
         directory: Callable[[], Awaitable[Directory]],
         members: Callable[[], Awaitable[Members]] | None = None,
+        hub: Callable[[], Awaitable[Hub]] | None = None,
     ) -> None:
         self._directory = directory
         self._members = members
+        self._hub = hub
+
+    async def on_request(self, context: Any, call_next: Any) -> Any:
+        await self._touch()
+        return await call_next(context)
+
+    async def _touch(self) -> None:
+        """A live request with a name makes that name's inbox (MAIL-23), whatever
+        it asks. The name and the tenant are read as the caller's are; a bad one is
+        no touch, never a refusal here: the request's own handling refuses it. A
+        path A worker, and stdio, have no live request and touch nothing."""
+        from kubed.mcp.request import get_http_request
+
+        if self._hub is None:
+            return
+        try:
+            request = get_http_request()
+        except RuntimeError:  # no live HTTP request
+            return
+        agent = name_of(request)
+        if agent is None:
+            return
+        try:
+            tenant = tenant_of(request)
+        except InvalidRequest:
+            return
+        await (await self._hub()).touch(tenant, agent)
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
@@ -356,6 +394,11 @@ class HotlineVisibility(Middleware):
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
+        # MCP-41: a send needs a name, an agent tool's included now that it is a
+        # send_message call; refused before the tasks extension, so nothing is
+        # written on either path. A proven member is named.
+        if context.message.name == SEND and not caller.named:
+            raise ToolError(NOT_JOINED)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None

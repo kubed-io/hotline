@@ -657,7 +657,12 @@ async def test_a_task_read_names_the_agent_tool_in_the_agents_mode(app) -> None:
             }
         ),
     )
-    headers = {"Hotline-Tools": "agents", "Hotline-Agents": "helper=assistant"}
+    # The task is anonymous's: the reader sends no name.
+    headers = {
+        "Hotline-Tools": "agents",
+        "Hotline-Agents": "helper=assistant",
+        "Hotline-Agent": None,
+    }
     async with over_http(app, headers) as client:
         read = await read_task(client, task_id)
     assert read["status_message"] == (

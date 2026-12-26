@@ -44,7 +44,7 @@ def headers_of(member: Any, token: str | None = None) -> dict[str, str]:
 async def mailed(
     mcp: QuickMCP, *texts: str, to: str = "ops/x"
 ) -> AsyncIterator[list[str]]:
-    """Each of ``texts`` sent to ``to`` by an anonymous client, inside a served app;
+    """Each of ``texts`` sent to ``to`` by the test client (``tester``), inside a served app;
     yields the task ids."""
     async with over_http(mcp) as sender:
         sent = []
@@ -83,16 +83,16 @@ async def test_the_folder_lists_the_mail_without_its_text(mcp) -> None:
         async with over_http(mcp, headers_of(member)) as client:
             index = await read_text(client, INDEX_MD)
             rows = json.loads(await read_text(client, INDEX_JSON))
-    assert f"a2a://inbox/{message_id}: From anonymous (task {task_id})." in index
+    assert f"a2a://inbox/{message_id}: From tester (task {task_id})." in index
     assert TEMPLATE in index  # the template line
     assert "_next" not in index
     assert "hi there" not in index and "hi there" not in json.dumps(rows)
     [row] = rows
     assert row["uri"] == f"a2a://inbox/{message_id}"
-    assert row["name"] == "anonymous"
+    assert row["name"] == "tester"
     assert row["mimeType"] == "application/json"
     meta = row["_meta"]
-    assert meta["io.kubed.hotline/from"] == "anonymous"
+    assert meta["io.kubed.hotline/from"] == "tester"
     assert meta["io.kubed.hotline/task_id"] == task_id
     assert meta["io.kubed.hotline/context_id"]
 
@@ -110,7 +110,7 @@ async def test_reading_a_message_acks_and_starts_nothing(mcp) -> None:
     assert set(first) == {"id", "from", "task_id", "context_id", "text"}
     assert (first["id"], first["from"], first["text"]) == (
         message_id,
-        "anonymous",
+        "tester",
         "hi",
     )
     assert first["task_id"] == task_id

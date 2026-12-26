@@ -30,6 +30,19 @@ paths:
         description: The tenant, where a header can't be sent. Defaults to default.
         schema:
           type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
+        schema:
+          type: string
       responses:
         '200':
           description: The default agent's A2A Agent Card.
@@ -180,6 +193,19 @@ paths:
         description: The tenant, where a header can't be sent. Defaults to default.
         schema:
           type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
+        schema:
+          type: string
       responses:
         '200':
           description: Every agent's card, filtered by selection, namespace and status.
@@ -221,6 +247,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -348,6 +387,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -492,6 +544,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       requestBody:

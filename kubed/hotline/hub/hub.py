@@ -44,6 +44,7 @@ from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
+    NO_NAMES,
     TERMINAL_STATES,
     ContextNotFound,
     ContextRecord,
@@ -72,6 +73,7 @@ from ..domain import (
 )
 from . import cleanup
 from .directory import Directory
+from .inboxes import Inboxes
 from .inputs import InputTimers
 from .mail import Mail
 from .notices import CANCELLED_BY_CALLER
@@ -357,6 +359,7 @@ class Hub:
         mail: Mail,
         inputs: InputTimers,
         notifications: Notifications,
+        inboxes: Inboxes,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -367,6 +370,7 @@ class Hub:
         self._mail = mail
         self._inputs = inputs
         self._notifications = notifications
+        self._inboxes = inboxes
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -1462,6 +1466,13 @@ class Hub:
     async def _line(self, agent: str) -> Line:
         namespace, name = address(agent)
         return await self._backends.line(name, namespace)
+
+    async def touch(self, tenant: str, agent: str) -> None:
+        """A request named ``agent``: its inbox is made when it has none (MAIL-23).
+        No name (``NO_NAMES``) has one, so a door that forgets to check is safe.
+        Never raises, cancellation aside: ``Inboxes.touch`` logs a failure by type."""
+        if canonical(agent) not in NO_NAMES:
+            await self._inboxes.touch(tenant, agent)
 
     async def unread(self, tenant: str, agent: str) -> int:
         """How many messages in the box at ``agent`` the ``a2a://inbox/_next``

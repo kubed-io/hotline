@@ -35,7 +35,7 @@ from kubed.hotline.main import build, components
 from kubed.hotline.mcp.instructions import INSTRUCTIONS, OFF, instructions
 from kubed.hotline.mcp.membership import MEMBER_TOOLS
 from kubed.hotline.mcp.visibility import LISTINGS, _strip_tasks
-from tests.fakes import Scripted, completed, docketed
+from tests.fakes import Scripted, completed, docketed, naming
 from tests.test_caller import _request
 
 pytestmark = pytest.mark.unit
@@ -51,19 +51,20 @@ ENDS = 5.0
 @asynccontextmanager
 async def over_http(
     app: QuickMCP,
-    headers: dict[str, str] | None = None,
+    headers: dict[str, str | None] | None = None,
     url: str = "http://test/mcp",
     **options: Any,
 ) -> AsyncIterator[Client]:
-    """A client of ``app`` over in-process HTTP at ``url``, sending ``headers``: it
-    binds no port, and runs the lifespan with a real Docket."""
+    """A client of ``app`` over in-process HTTP at ``url``, sending ``headers``, named
+    ``tester`` unless they say otherwise (``tests.fakes.naming``): it binds no port,
+    and runs the lifespan with a real Docket."""
     asgi = app.server.http_app()
 
     def factory(**kwargs: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
 
     transport = StreamableHttpTransport(
-        url, headers=headers or {}, httpx_client_factory=factory
+        url, headers=naming(headers, url), httpx_client_factory=factory
     )
     async with asgi.router.lifespan_context(asgi), Client(transport, **options) as c:
         yield c
@@ -771,3 +772,105 @@ async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:
             await client.call_tool("send_message", {"to": "a", "message": "hi"})
     assert str(refused.value).startswith("Hotline-Tenant must be a slug")
     assert "Work" not in str(refused.value).split("slug", 1)[1]
+
+
+# A send needs a name (MCP-41, MCP-37); any named request makes its inbox (MAIL-23).
+
+NOT_JOINED_TEXT = (
+    "This connection has not joined Hotline. Give its server entry a Hotline-Agent "
+    "header, or the hotline plugin its agent option, with a name for this "
+    "workspace, then reconnect."
+)
+# A client that sends no Hotline-Agent (``tests.fakes.naming``).
+NO_NAME: dict[str, str | None] = {"Hotline-Agent": None}
+AGENT_TOOL = ("assistant", {"message": "hi"}, AGENTS_MODE)
+SEND = ("send_message", {"to": "assistant", "message": "hi"}, {})
+
+
+@pytest.fixture
+def added(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """The key of every Docket ``add``, each going on to the real method."""
+    from docket import Docket
+
+    keys: list[str | None] = []
+    real = Docket.add
+
+    def add(self: Docket, function: Any, when: Any = None, key: Any = None) -> Any:
+        keys.append(key)
+        return real(self, function, when, key)
+
+    monkeypatch.setattr(Docket, "add", add)
+    return keys
+
+
+async def tasks_of(app: QuickMCP, caller: str) -> Any:
+    """The caller index of ``caller`` as the store holds it: None when no task was
+    made for it."""
+    from kubed.mcp.store import Store
+
+    from kubed.hotline.hub.records import caller_index_key
+
+    return await (await app.resolve(Store)).get(
+        caller_index_key(DEFAULT_TENANT, caller)
+    )
+
+
+@pytest.mark.parametrize("call", [SEND, AGENT_TOOL], ids=["send_message", "agent"])
+@pytest.mark.parametrize("mode", ["tasks", "legacy"])
+async def test_a_send_with_no_name_is_refused(
+    served, added: list[str | None], call: Any, mode: str
+) -> None:
+    name, arguments, headers = call
+    options = {"mode": "legacy"} if mode == "legacy" else {}
+    async with over_http(served, {**headers, **NO_NAME}, **options) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool(name, arguments)
+    assert str(refused.value) == NOT_JOINED_TEXT
+    assert await tasks_of(served, "default/anonymous") is None
+    assert added == []
+    # The same call with a name is written and queued: what the refusal stopped.
+    named = {**headers, "Hotline-Agent": "web/code-12"}
+    async with over_http(served, named, **options) as client:
+        await client.call_tool(name, arguments)
+    assert await tasks_of(served, "web/code-12") is not None
+    assert added != []
+
+
+async def test_anonymous_named_is_no_name(served) -> None:
+    """The two default callers are no names, by header as by default (MCP-37)."""
+    from kubed.hotline.mcp.visibility import NOT_JOINED
+
+    assert NOT_JOINED == NOT_JOINED_TEXT
+    for value in ("anonymous", "default/anonymous", "a2a"):
+        async with over_http(served, {"Hotline-Agent": value}) as client:
+            with pytest.raises(ToolError) as refused:
+                await client.call_tool(*SEND[:2])
+        assert str(refused.value) == NOT_JOINED_TEXT, value
+    assert await tasks_of(served, "default/anonymous") is None
+    assert await tasks_of(served, "default/a2a") is None
+
+
+async def test_no_name_still_reads_and_cancels(served) -> None:
+    async with over_http(served, NO_NAME, mode="legacy") as client:
+        index = await client.read_resource("a2a://agents/_index.md")
+        with pytest.raises(ToolError) as missing:
+            await client.call_tool("cancel_task", {"task_id": "tsk_1"})
+    assert "assistant" in index[0].text
+    assert str(missing.value) == "Task 'tsk_1' not found."
+
+
+async def test_the_first_request_makes_the_inbox(mcp) -> None:
+    from kubed.hotline.hub import Inboxes
+
+    inboxes = await mcp.resolve(Inboxes)
+    assert not await inboxes.exists(DEFAULT_TENANT, "web/code-12")
+    async with over_http(mcp, {"Hotline-Agent": "web/code-12"}) as client:
+        await client.list_tools()
+    assert await inboxes.exists(DEFAULT_TENANT, "web/code-12")
+    # No name, or a name refused, makes none.
+    async with over_http(mcp, {"Hotline-Agent": "anonymous"}) as client:
+        await client.list_tools()
+    async with over_http(mcp, {"Hotline-Agent": "ops/x", TENANT: "Work"}) as client:
+        with pytest.raises(MCPError):
+            await client.list_tools()
+    assert await inboxes.listing(DEFAULT_TENANT) == ["web/code-12"]

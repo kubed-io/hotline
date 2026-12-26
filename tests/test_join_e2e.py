@@ -29,6 +29,7 @@ from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
 from tests import member_setup
 from tests.conftest import covering
+from tests.fakes import CALLER
 from tests.mock_backends import OpenAIMock
 from tests.served import AGENTS, ENDS, config, serving
 
@@ -354,7 +355,7 @@ async def test_a_send_without_member_id_is_the_connection_caller(engine) -> None
             client, "send_message", to="cluster/ops", message="hi", wait_seconds=0
         )
         got = await froms(app, ops["member_key"])
-    assert got == ["anonymous"]
+    assert got == [CALLER]
 
 
 @pytest.mark.parametrize(

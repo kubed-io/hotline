@@ -31,6 +31,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import (
     Directory,
     Hub,
+    Inboxes,
     InputTimers,
     Mail,
     Members,
@@ -88,6 +89,7 @@ async def hub2(app, hub: Hub) -> Hub:
         mail=await app.resolve(Mail),
         inputs=await app.resolve(InputTimers),
         notifications=await app.resolve(Notifications),
+        inboxes=await app.resolve(Inboxes),
     )
     assert other is not hub
     return other

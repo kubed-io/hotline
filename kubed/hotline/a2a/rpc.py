@@ -33,7 +33,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from ..caller import A2A_ANONYMOUS, Caller, agent_of, tenant_of
 from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
-from ..hub import Directory
+from ..hub import Directory, Hub
 from .errors import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -228,6 +228,9 @@ async def serve(
                 agent=agent_of(request, default=A2A_ANONYMOUS),
                 tenant=tenant_of(request, params=_mapping(payload.get("params"))),
             )
+            # A request with a name makes its inbox (MAIL-23); A2A's default has none.
+            if caller.named:
+                await (await mcp.resolve(Hub)).touch(caller.tenant, caller.agent)
             params = _params(method.params, payload.get("params"))
             handler = getattr(a2a, method.handler)
             if not method.streams:

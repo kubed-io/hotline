@@ -30,7 +30,7 @@ from kubed.hotline.domain.members import SLUG
 from kubed.hotline.hub import Mail, Members, TaskRecords
 from kubed.hotline.hub.hub import SERVER_STOPPED
 from kubed.hotline.hub.turns import turn_key
-from tests.fakes import Scripted, completed, until, wire
+from tests.fakes import CALLER, Scripted, completed, until, wire
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -482,12 +482,14 @@ async def test_a_path_a_task_runs_in_the_carried_tenant(
         assert stored is not None and stored.runner_key is None
         assert stored.tenant == WORK and out["message"] == "hi"
         ours = await records.context(
-            WORK, "default/anonymous", "assistant", stored.context_id
+            WORK, f"default/{CALLER}", "assistant", stored.context_id
         )
         assert ours is not None and ours.backend_cursor == "r1"
         assert await records.get(PERSONAL, out["task_id"]) is None
         assert await records.get(DEFAULT_TENANT, out["task_id"]) is None
-    async with over_http(app, {"Hotline-Tenant": PERSONAL}) as client:
+    # No name, so this read makes no inbox in personal either.
+    unnamed = {"Hotline-Tenant": PERSONAL, "Hotline-Agent": None}
+    async with over_http(app, unnamed) as client:
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{out['task_id']}")
     keys = [k async for k in store.keys("")]

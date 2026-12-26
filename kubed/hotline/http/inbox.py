@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import tenant_of
+from ..caller import name_of, tenant_of
 from ..domain import RefuseRequest
 from ..hub import Hub
 from ..views import TaskView
 from .errors import read_body, refusals
-from .params import TENANT, TENANT_QUERY
+from .params import NAME, NAME_QUERY, TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -28,7 +28,7 @@ def register(mcp: QuickMCP) -> None:
         "/inbox/refuse",
         body=RefuseRequest,
         response=TaskView,
-        parameters=[TENANT, TENANT_QUERY],
+        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         errors={
             400: "The body isn't a refusal, its reason is missing, empty or over "
             "1,000 characters, or the tenant isn't a slug.",
@@ -46,8 +46,11 @@ def register(mcp: QuickMCP) -> None:
         """
         with refusals() as out:
             tenant = tenant_of(request)
-            ask = await read_body(request, RefuseRequest, empty_ok=False)
             hub = await mcp.resolve(Hub)
+            # A request with a name makes its inbox (MAIL-23).
+            if (agent := name_of(request)) is not None:
+                await hub.touch(tenant, agent)
+            ask = await read_body(request, RefuseRequest, empty_ok=False)
             record = await hub.refuse(tenant, ask)
             out.response = JSONResponse(
                 TaskView.of(record).model_dump(mode="json"),

@@ -82,7 +82,7 @@ sending to its `from` with `send_message(to=<from>, task_id=<its task_id>,
 message=...)`. Every message is a task of its own and nothing replaces another. A
 send without `task_id` answers only when exactly one message from that sender
 waits, so pass it. Anonymous callers share one identity; their messages are
-answered by `task_id` like any other.
+answered by `task_id` like any other, and a connection with no name can't send.
 When you are a member with mail waiting, a `send_message` result ends with a link to
 `a2a://inbox/_next` and how many messages wait.
 

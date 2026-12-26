@@ -34,12 +34,12 @@ from kubed.hotline.hub import Hub, Members, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.agent_tools import agent_tool, describe
 from tests.conftest import BACKENDS
-from tests.fakes import Scripted, agent_tools, completed, pending
+from tests.fakes import CALLER, Scripted, agent_tools, completed, naming, pending
 
 pytestmark = pytest.mark.unit
 
 ENDS = 5.0
-ANONYMOUS = "default/anonymous"
+TESTER = f"default/{CALLER}"  # every client's caller (``tests.fakes.naming``)
 SKILLS = [
     {"id": "review", "name": "Review", "description": "Reviews a change."},
     {"id": "test", "name": "Test", "description": "Tests a change."},
@@ -99,20 +99,21 @@ def queued(monkeypatch) -> list[tuple[str, int]]:
 @asynccontextmanager
 async def over_http(
     app: QuickMCP,
-    headers: dict[str, str] | None = None,
+    headers: dict[str, str | None] | None = None,
     *,
     url: str = "http://test/mcp",
     **options: Any,
 ) -> AsyncIterator[Client]:
-    """A client of ``app`` at ``url`` over in-process HTTP, sending ``headers``, with
-    the lifespan and a real Docket."""
+    """A client of ``app`` at ``url`` over in-process HTTP, sending ``headers``, named
+    ``tester`` unless they say otherwise (``tests.fakes.naming``), with the lifespan
+    and a real Docket."""
     asgi = app.server.http_app()
 
     def factory(**kwargs: Any) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **kwargs)
 
     transport = StreamableHttpTransport(
-        url, headers=headers or {}, httpx_client_factory=factory
+        url, headers=naming(headers, url), httpx_client_factory=factory
     )
     async with asgi.router.lifespan_context(asgi), Client(transport, **options) as c:
         yield c
@@ -341,9 +342,7 @@ async def test_a_call_runs_as_send_message(app, scripted, queued) -> None:
     # Path B: queued on Docket, as a plain send_message is.
     assert queued == [(out["task_id"], 1)]
     hub = await app.resolve(Hub)
-    assert (
-        await hub.get(DEFAULT_TENANT, ANONYMOUS, out["task_id"])
-    ).agent == "default/a"
+    assert (await hub.get(DEFAULT_TENANT, TESTER, out["task_id"])).agent == "default/a"
 
 
 async def test_an_agent_tool_takes_no_to(app, scripted, queued) -> None:
@@ -357,7 +356,7 @@ async def test_an_agent_tool_takes_no_to(app, scripted, queued) -> None:
     hub = await app.resolve(Hub)
     for agent in ("a", "ns/b"):
         assert (
-            await hub.list_tasks(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent=agent))
+            await hub.list_tasks(DEFAULT_TENANT, TESTER, TaskQuery(agent=agent))
         ).tasks == []
 
 

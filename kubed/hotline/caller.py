@@ -19,18 +19,17 @@ from starlette.requests import Request
 from .backends.base import SLUG
 from .config import address, canonical
 from .domain import (
+    A2A_ANONYMOUS,  # noqa: F401 - the doors read both defaults from here
+    ANONYMOUS,
     DEFAULT_TENANT,
     EVERY,
+    NO_NAMES,
     InvalidRequest,
     Selection,
     new_id,
     slug_refusal,
     tenant_slug,
 )
-
-ANONYMOUS = "anonymous"
-# The caller of an A2A request that names none (A2A-8).
-A2A_ANONYMOUS = "a2a"
 
 # MCP-1's refusal of a bad ``Hotline-Agent`` or ``?agent=``: it names the header and has
 # no place a value could have gone.
@@ -100,6 +99,13 @@ class Caller(BaseModel):
         if not _is_address(value):
             raise ValueError("a caller is an address")
         return canonical(value)
+
+    @property
+    def named(self) -> bool:
+        """Whether the caller has a name (MCP-37): the two default callers,
+        ``anonymous`` and ``a2a``, have none, whether by default or by header. On a
+        worker the agent is the carried one, so this is too."""
+        return self.agent not in NO_NAMES
 
 
 def _is_address(value: str) -> bool:
@@ -171,6 +177,17 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
         return canonical(default)
     query, headers = values
     return _agent(_read(query, headers, AGENT), default)
+
+
+def name_of(request: Request) -> str | None:
+    """The name ``request`` gives, read as ``agent_of`` reads it, or None when it
+    gives none (MCP-37's no names) or a bad one: what a door touches an inbox with
+    (MAIL-23), which never refuses."""
+    try:
+        agent = agent_of(request)
+    except InvalidRequest:
+        return None
+    return None if agent in NO_NAMES else agent
 
 
 def _process_tenant() -> str:

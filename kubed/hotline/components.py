@@ -205,7 +205,9 @@ class McpComponent(Component):
         # builds nothing at registration.
         mcp.add_middleware(
             HotlineVisibility(
-                lambda: mcp.resolve(Directory), lambda: mcp.resolve(Members)
+                lambda: mcp.resolve(Directory),
+                lambda: mcp.resolve(Members),
+                lambda: mcp.resolve(Hub),
             )
         )
         # A parked task's tasks/cancel reaches the hub only through its park index.

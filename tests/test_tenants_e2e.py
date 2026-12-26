@@ -24,7 +24,7 @@ from kubed.hotline.hub import Mail, TaskRecords
 from kubed.hotline.main import create_app
 from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, posts, serving, stored
 
@@ -79,8 +79,8 @@ async def test_a_turn_runs_in_the_tenant_that_sent_it(engine) -> None:
             task = await a2a_send(client, "three")
             seen = posts(mock)
             turns = [
-                (path_b["task_id"], "default/anonymous"),
-                (path_a["task_id"], "default/anonymous"),
+                (path_b["task_id"], f"default/{CALLER}"),
+                (path_a["task_id"], f"default/{CALLER}"),
                 (task.id, "default/a2a"),
             ]
             records = [await stored(app, i, c, tenant=WORK) for i, c in turns]
@@ -128,7 +128,7 @@ async def test_the_same_agent_in_two_tenants_keeps_two_conversations(engine) -> 
                     )
                     second[tenant] = sent.structured_content
             cursors = {
-                t: await cursor_in(app, t, "default/anonymous", first[t]["task_id"])
+                t: await cursor_in(app, t, f"default/{CALLER}", first[t]["task_id"])
                 for t in (WORK, PERSONAL)
             }
         seen = {p.json["input"]: p.json for p in posts(mock)}

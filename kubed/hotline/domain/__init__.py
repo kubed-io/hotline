@@ -53,6 +53,7 @@ from .members import (
     slug_of,
     token_matches,
 )
+from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES
 from .notifications import Notification, NotificationSeries, Sender
 from .records import ContextRecord, InboxRecord, TaskPage, TaskRecord
 from .selection import (
@@ -81,7 +82,9 @@ from .tenant import (
 )
 
 __all__ = [
+    "A2A_ANONYMOUS",
     "A2A_STATE",
+    "ANONYMOUS",
     "BAD_TENANT",
     "DEFAULT_TENANT",
     "EVERY",
@@ -89,6 +92,7 @@ __all__ = [
     "MCP_TASK_STATUS",
     "MCP_WORDS",
     "MEMBER_TOOLS",
+    "NO_NAMES",
     "TERMINAL_STATES",
     "TOOL_NAME",
     "AgentCapabilities",

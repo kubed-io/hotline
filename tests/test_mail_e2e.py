@@ -12,13 +12,13 @@ from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
+from kubed.hotline.caller import A2A_ANONYMOUS
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import create_app
 from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving, stored
 
@@ -115,7 +115,7 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
             )
             try:
                 [message] = await member_setup.take(app, joined)
-                answered = await member_setup.answer(served, joined, ANONYMOUS, "pong")
+                answered = await member_setup.answer(served, joined, CALLER, "pong")
                 assert answered["state"] == "completed"
                 await member_setup.ack(app, joined, [message["id"]])
                 sent = (await sending).structured_content
@@ -128,7 +128,7 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
 
 
 async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> None:
-    """Two sends under the anonymous caller, as two clients that share a name: each
+    """Two sends under one name (``tester``), as two clients that share it: each
     is a task of its own, and both stay open (MAIL-33)."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:

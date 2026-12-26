@@ -30,6 +30,7 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import Hub, Members
 from kubed.hotline.hub.members import LEFT
 from kubed.hotline.hub.records import box_name
+from tests.fakes import CALLER
 from tests.test_caller import _request
 from tests.test_visibility import KEY_HEADER, TOKEN_HEADER, over_http
 
@@ -68,7 +69,7 @@ async def callers(app, to: str = "ops/y") -> list[str]:
 async def every_caller(app) -> list[str]:
     store = await app.resolve(Hub)
     seen: list[str] = []
-    for who in ("ops/x", "default/anonymous", "default/someone-else"):
+    for who in ("ops/x", f"default/{CALLER}", "default/someone-else"):
         page = await store.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         seen += [t.caller for t in page.tasks]
     return seen
@@ -304,7 +305,7 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
         else:
             out = (await client.call_tool("send_message", args)).structured_content
     hub = await app.resolve(Hub)
-    for who in ("ops/x", "default/anonymous", "default/someone-else"):
+    for who in ("ops/x", f"default/{CALLER}", "default/someone-else"):
         for t in (
             await hub.list_tasks(DEFAULT_TENANT, who, TaskQuery(agent="ops/y"))
         ).tasks:
@@ -316,7 +317,7 @@ async def sent_by(app, headers: dict[str, str], *, tasked: bool = False) -> str:
 @pytest.mark.parametrize("tasked", [False, True])
 async def test_a_forged_carried_member_is_nobody(app, tasked: bool) -> None:
     await join(app, "y")
-    assert await sent_by(app, FORGED, tasked=tasked) == "default/anonymous"
+    assert await sent_by(app, FORGED, tasked=tasked) == f"default/{CALLER}"
     got = await sent_by(app, {**FORGED, "Hotline-Agent": "someone-else"}, tasked=tasked)
     assert got == "default/someone-else"
 

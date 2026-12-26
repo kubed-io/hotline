@@ -26,7 +26,7 @@ from kubed.mcp.store import Store
 
 from kubed.hotline.caller import BAD_AGENT
 from kubed.hotline.config import canonical
-from kubed.hotline.domain import DEFAULT_TENANT, Registration, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, Registration, SendRequest, TaskState
 from kubed.hotline.hub import Hub, Members, TaskRecords
 from kubed.hotline.hub.records import box_name
 from tests.a2a_client import rpc
@@ -86,7 +86,7 @@ async def read_in(client: Any, task_id: str) -> Any:
     return json.loads(got[0].text)
 
 
-async def read(app, headers: dict[str, str], task_id: str) -> Any:
+async def read(app, headers: dict[str, str | None], task_id: str) -> Any:
     async with over_http(app, headers) as client:
         return await read_in(client, task_id)
 
@@ -347,9 +347,17 @@ async def test_a2a_takes_a_namespaced_caller(http, hub, docket, scripted) -> Non
 
 
 async def test_an_unnamed_mcp_caller_reads_its_own_tasks(app) -> None:
-    await join(app, "ops", "bob")
-    task_id = await send(app, {})
-    for headers in ({}, {AGENT: "anonymous"}, {AGENT: "default/anonymous"}):
+    """MCP-37: a connection with no name reads its tasks as ``anonymous``. It can't
+    send (MCP-41), so the hub seeds one, while the app serves."""
+    async with over_http(app, {AGENT: None}):
+        hub = await app.resolve(Hub)
+        accepted = await hub.accept(
+            DEFAULT_TENANT,
+            "default/anonymous",
+            SendRequest(to="assistant", message="hi"),
+        )
+    task_id = accepted.record.task_id
+    for headers in ({AGENT: None}, {AGENT: "anonymous"}, {AGENT: "default/anonymous"}):
         assert (await read(app, headers, task_id))["task_id"] == task_id
     await unseen(app, {AGENT: "a2a"}, task_id)
 

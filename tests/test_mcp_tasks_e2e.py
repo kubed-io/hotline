@@ -32,7 +32,7 @@ from kubed.mcp.protocol import types
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
 from tests.served import ENDS, config, n8n_config, posts, serving, stored
 
@@ -498,7 +498,7 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
         ("call-2", {"approved": False}),
     ]
     assert out["state"] == "completed" and queued == []
-    assert record.caller == "default/anonymous"  # Found 4, pinned
+    assert record.caller == f"default/{CALLER}"  # Found 4, pinned
     # What the person answered, beside the agent's reply.
     assert told(result) == ["Answered: inputs={'call-1': true, 'call-2': false}."]
 
@@ -833,13 +833,13 @@ async def test_an_unanswered_input_fails_on_path_a(engine) -> None:
 
 
 async def _tasks(app: QuickMCP, agent: str = "assistant") -> list[TaskRecord]:
-    """The anonymous caller's tasks with ``agent``, newest first."""
+    """The test client's tasks with ``agent``, newest first."""
     from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery
     from kubed.hotline.hub import Hub
 
     hub = await app.resolve(Hub)
     page = await hub.list_tasks(
-        DEFAULT_TENANT, "default/anonymous", TaskQuery(agent=agent)
+        DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent=agent)
     )
     return page.tasks
 
@@ -1020,7 +1020,7 @@ async def second(app: QuickMCP, head_id: str) -> TaskRecord:
 
     async def waits() -> bool:
         page = await hub.list_tasks(
-            DEFAULT_TENANT, "default/anonymous", TaskQuery(agent="assistant")
+            DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="assistant")
         )
         found[:] = [t for t in page.tasks if t.task_id != head_id]
         return bool(found) and found[0].status_message is not None

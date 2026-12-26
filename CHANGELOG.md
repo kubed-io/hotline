@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
 - A refused message's task ends `rejected`: A2A `TASK_STATE_REJECTED`, MCP tasks `failed`, and a member's notice with `state: rejected`.
 - `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
+- An MCP connection needs a `Hotline-Agent` name to send; any request with a name makes that name's inbox.
 
 ### Removed
 

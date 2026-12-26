@@ -139,7 +139,8 @@ docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS -e ASSISTANT_TOKEN kube
 
 [MCP Registry][] · [io.kubed/hotline][registry-entry]
 
-Each one starts an MCP server on stdio. It fronts no agent until you set `HOTLINE_BACKENDS` and
+Each one starts an MCP server on stdio, which reads but can't send: sending needs a name, which
+stdio can't give yet. It fronts no agent until you set `HOTLINE_BACKENDS` and
 `HOTLINE_AGENTS`, and the token their entries read (here `ASSISTANT_TOKEN`): [Installing][wiki-installing]
 has a setup to paste. With no tag, Docker pulls the newest build of `main`. To run a release, add
 the tag from the [Releases][releases] page, as in `kubed/hotline:v<version>`.
