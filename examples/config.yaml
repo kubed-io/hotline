@@ -84,3 +84,16 @@ agents:
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.
     tools: []
+
+# Notifiers. While mail waits in an inbox nobody reads, each entry that covers its
+# name is told: who waits, and from whom, never the message. Its kind names an
+# installed notifier, as a backend's does.
+# notifiers:
+# - kind: webhook
+#   addresses: web/*          # names and globs; no alias, no label:, no configured agent
+#   url: https://ci.example.com/hooks/agent-mail
+#   auth:
+#     type: bearer
+#     token:
+#       env: NOTIFY_TOKEN
+#   timeout: 10               # seconds the POST may take

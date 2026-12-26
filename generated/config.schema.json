@@ -900,6 +900,44 @@
       },
       "title": "TelemetrySettings",
       "type": "object"
+    },
+    "WebhookConfig": {
+      "additionalProperties": false,
+      "description": "A ``webhook`` entry of ``notifiers`` (CFG-19).",
+      "properties": {
+        "kind": {
+          "const": "webhook",
+          "title": "Kind",
+          "type": "string"
+        },
+        "addresses": {
+          "description": "The names it covers (MAIL-41): a selection in Hotline-Agents' grammar, names and globs, with no alias and no label: item. An exact name of a configured agent fails the load; a glob passes over one.",
+          "title": "Addresses",
+          "type": "string"
+        },
+        "url": {
+          "description": "Where the notification is POSTed: http or https, no userinfo and no {placeholder} (CFG-3). A credential goes in auth.",
+          "title": "Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth"
+        },
+        "timeout": {
+          "default": 10,
+          "description": "Seconds the POST may take.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        }
+      },
+      "required": [
+        "kind",
+        "addresses",
+        "url"
+      ],
+      "title": "WebhookConfig",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -940,6 +978,16 @@
         "$ref": "#/$defs/AgentEntry"
       },
       "title": "Agents",
+      "type": "array"
+    },
+    "notifiers": {
+      "arg": "--notifiers",
+      "description": "Who is told that mail waits in an inbox nobody reads, as a YAML list or a JSON array. An entry's kind names an installed notifier, which adds its own fields; its addresses are the names it covers.",
+      "env": "HOTLINE_NOTIFIERS",
+      "items": {
+        "$ref": "#/$defs/WebhookConfig"
+      },
+      "title": "Notifiers",
       "type": "array"
     },
     "server": {

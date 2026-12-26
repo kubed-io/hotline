@@ -44,6 +44,8 @@ class BackendsComponent(Component):
     Takes the root section. Registers the backends' entry-point group, so the
     container builds each backend through ``Implementations[Backend]``, one HTTP
     client for all of them, and the ``BackendRegistry`` the hub reads agents through.
+    The notifiers' group and the ``NotifierRegistry`` are the root section's too, and
+    share the client.
     """
 
     section = HotlineConfig
@@ -83,6 +85,17 @@ class BackendsComponent(Component):
         mcp.singleton(
             BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
         )
+
+        # The notifiers are the root section's too (MAIL-38), and share the client.
+        from .notifiers import NOTIFIERS, Notifier, NotifierRegistry
+
+        notifiers = tuple(getattr(section, "notifiers", ()))
+        mcp.add_group(NOTIFIERS)
+
+        async def notifier(kind: str) -> Notifier:
+            return await (await mcp.resolve(Implementations[Notifier])).load(kind)
+
+        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),

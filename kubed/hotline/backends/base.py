@@ -100,6 +100,13 @@ AgentUrl = Annotated[str, AfterValidator(_http_url)]
 filled when an agent resolves (CFG-3)."""
 
 
+def _no_placeholder(value: str) -> str:
+    """No ``{placeholder}``: no agent fills one."""
+    if PLACEHOLDER.search(value):
+        raise ValueError("must not hold a placeholder")
+    return value
+
+
 class BackendConfig(BaseModel):
     """A connection: one entry of the config's ``backends``, what every kind has
     (CFG-15).

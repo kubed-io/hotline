@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -235,3 +236,32 @@ async def hub(app, scripted: Scripted, docket: FakeDocket) -> Hub:
     app.override(OpenAIResponsesBackend, scripted)
     app.override(Docket, docket)
     return await app.resolve(Hub)
+
+
+@pytest.fixture
+def debug_logging() -> Iterator[Callable[..., None]]:
+    """Sets the process's logging up at DEBUG, as ``hotline --log-level debug`` does,
+    and puts it back after. kubed-mcp applies a component's holds only at this setup,
+    which a test that never serves doesn't reach otherwise."""
+    from kubed.mcp.logs import LOGS, LoggingSettings
+
+    saved = {
+        key: value.copy() if isinstance(value, (dict, list, set)) else value
+        for key, value in vars(LOGS).items()
+    }
+    root = logging.getLogger()
+    level, handlers = root.level, list(root.handlers)
+
+    def setup(**levels: str) -> None:
+        settings = LoggingSettings(level="DEBUG", levels=levels)
+        LOGS._setup(settings, replace_root=False)
+
+    yield setup
+    for name in LOGS._touched:
+        logging.getLogger(name).setLevel(logging.NOTSET)
+    vars(LOGS).clear()
+    vars(LOGS).update(saved)
+    LOGS._apply()
+    root.setLevel(level)
+    for handler in set(root.handlers) - set(handlers):
+        root.removeHandler(handler)

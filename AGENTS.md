@@ -19,9 +19,10 @@ is the overview.
 |---|---|
 | `kubed/hotline/main.py` | The whole composition: `components()`, `build`, and `cli`, the console script: kubed-mcp's `Cli`, with `member` and `hook` commands that parse their own arguments |
 | `kubed/hotline/components.py` | Every `kubed.mcp.Component`: its config section, what it registers, its health |
-| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `members`, and the root's `backends` and `agents`) |
-| `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals |
+| `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `members`, and the root's `backends`, `agents` and `notifiers`) |
+| `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals; `notifications.py` (`Notification`, `Sender`) |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
+| `kubed/hotline/notifiers/` | The `Notifier` interface, its entry-point group, `webhook`, the registry |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
 | `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`: agents, tasks and the inbox), visibility, instructions, `hints.py` (a result's links, and Hotline's own writes of the gateway prefix) |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
@@ -97,6 +98,8 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   the container builds a backend through `Implementations[Backend]`. A test adds a backend
   with `with BACKENDS.add(name, cls):`, never by editing entry points; `discover()` isn't
   cached, so the addition is seen only inside the block.
+- **A notifier is an entry point** in `notifiers.hotline.kubed.io`, found by `NOTIFIERS`
+  (kubed-mcp's `Group`), as a backend is; a test adds one with `with NOTIFIERS.add(name, cls):`.
 - **`upstream/` is gone (#8).** A kubed-mcp feature Hotline needs before its release is
   asked for upstream, never stood in for here.
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp's

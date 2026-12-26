@@ -60,6 +60,7 @@ from .members import (
     slug_of,
     token_matches,
 )
+from .notifications import Notification, Sender
 from .records import ContextRecord, TaskPage, TaskRecord
 from .selection import (
     EVERY,
@@ -69,6 +70,7 @@ from .selection import (
     Selection,
     SelectionItem,
     accepts_of,
+    addresses_of,
 )
 from .states import (
     A2A_STATE,
@@ -128,6 +130,7 @@ __all__ = [
     "NameTaken",
     "NoScheduler",
     "NotAccepted",
+    "Notification",
     "Part",
     "PendingInput",
     "RefuseRequest",
@@ -135,6 +138,7 @@ __all__ = [
     "Selection",
     "SelectionItem",
     "SendRequest",
+    "Sender",
     "Sent",
     "TakeRequest",
     "Taken",
@@ -151,6 +155,7 @@ __all__ = [
     "WatchStopped",
     "Words",
     "accepts_of",
+    "addresses_of",
     "agent_message",
     "hash_token",
     "new_id",

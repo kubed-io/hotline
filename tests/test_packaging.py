@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+from importlib import metadata
 
 import pytest
 import yaml
@@ -161,6 +162,20 @@ def test_kubed_mcp_comes_from_the_index() -> None:
 def test_direct_imports_are_declared() -> None:
     names = {Requirement(d).name for d in _project()["dependencies"]}
     assert {"kubed-mcp", "httpx2", "pydantic", "anyio", "starlette"} <= names
+
+
+def test_the_installed_entry_points_are_the_ones_pyproject_names() -> None:
+    """PKG-11, PKG-12: the backends and the notifier are registered in their groups,
+    and the editable install is current (``pip install -e .`` after a change)."""
+    declared = _project()["entry-points"]
+    assert declared["notifiers.hotline.kubed.io"] == {
+        "webhook": "kubed.hotline.notifiers.webhook:WebhookNotifier"
+    }
+    installed = metadata.distribution("kubed-hotline").entry_points
+    for group, points in declared.items():
+        assert {p.name: p.value for p in installed if p.group == group} == points, (
+            f"{group}: run pip install -e ."
+        )
 
 
 def test_the_image_serves_http_on_every_address() -> None:

@@ -3,7 +3,8 @@
 A keyed section belongs to the component that takes it (``Component.section``), which
 is how it joins the config: nothing lists the sections in one place but ``main``.
 The root section holds ``backends``, each entry typed by the installed backend its
-``kind`` names (``backends.discover``), and ``agents``, each naming one of them.
+``kind`` names (``backends.discover``), ``agents``, each naming one of them, and
+``notifiers``, each typed by the installed notifier its ``kind`` names.
 Loading, precedence (flag > env > file > default), the schema and the boot line are
 ``kubed.mcp.load_config``'s.
 The composed config also holds kubed-mcp's own ``server``, ``transport``,
@@ -21,7 +22,8 @@ from kubed.mcp import config
 from pydantic import BaseModel, Field, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
-from .backends.base import PLACEHOLDER, SLUG
+from .backends.base import SLUG
+from .notifiers import NOTIFIERS, discover_notifiers
 
 
 def address(value: str) -> tuple[str, str]:
@@ -142,13 +144,6 @@ class A2ASettings(BaseModel):
     )
 
 
-def _no_placeholder(value: str) -> str:
-    """No ``{placeholder}``: no agent fills one."""
-    if PLACEHOLDER.search(value):
-        raise ValueError("must not hold a placeholder")
-    return value
-
-
 class NamespaceEntry(BaseModel):
     """One listed namespace of ``members.namespaces``."""
 
@@ -254,9 +249,20 @@ def _backend_entry() -> Any:
 BackendEntry = _backend_entry()
 
 
+def _notifier_entry() -> Any:
+    """What one entry of ``notifiers`` is: the ``config`` of whichever installed
+    notifier its ``kind`` names (CFG-19), as for ``backends``."""
+    discover_notifiers()
+    return NOTIFIERS.union("config", discriminator="kind")
+
+
+NotifierEntry = _notifier_entry()
+
+
 @config()
 class HotlineConfig(BaseModel):
-    """The root section: the connections and the agents this hub fronts."""
+    """The root section: the connections, the agents this hub fronts, and the
+    notifiers."""
 
     model_config = STRICT
 
@@ -273,6 +279,14 @@ class HotlineConfig(BaseModel):
         "backend, and its params fill that backend's {key} placeholders.",
         env="HOTLINE_AGENTS",
         arg="--agents",
+    )
+    notifiers: list[NotifierEntry] = Item(
+        default_factory=list,
+        doc="Who is told that mail waits in an inbox nobody reads, as a YAML list or a "
+        "JSON array. An entry's kind names an installed notifier, which adds its own "
+        "fields; its addresses are the names it covers.",
+        env="HOTLINE_NOTIFIERS",
+        arg="--notifiers",
     )
 
     @model_validator(mode="after")
@@ -300,6 +314,21 @@ class HotlineConfig(BaseModel):
                 )
         for agent in self.agents:
             resolve(agent, backends[agent.backend])
+        return self
+
+    @model_validator(mode="after")
+    def _notifiers_cover_no_configured_agent(self) -> HotlineConfig:
+        """MAIL-41: an exact item of a notifier's ``addresses`` never names a
+        configured agent, enabled or not and whatever its ``tenants``; a glob passes
+        over one. Names the entry and the item by position, never the text."""
+        agents = {f"{agent.namespace}/{agent.name}" for agent in self.agents}
+        for index, notifier in enumerate(self.notifiers):
+            for item in notifier.selection.items or ():
+                if item.exact in agents:
+                    raise ValueError(
+                        f"notifiers[{index}].addresses item {item.position} names a "
+                        "configured agent"
+                    )
         return self
 
     @model_validator(mode="after")
