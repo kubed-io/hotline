@@ -80,9 +80,7 @@ async def join(client: Client, member_id: str, name: str) -> Inbox:
 
 
 def app_for(engine: dict[str, Any]) -> Any:
-    return create_app(
-        {**config(engine), "members": {"namespaces": [{"name": "cluster"}]}}
-    )
+    return create_app(config(engine))
 
 
 async def settled(served: Served, task_id: str) -> dict[str, Any]:

@@ -27,6 +27,7 @@ from kubed.hotline.hub.member_records import presence_key
 from kubed.hotline.hub.members import BOUND
 from kubed.hotline.hub.notifications import Notifications
 from kubed.hotline.main import create_app
+from tests.conftest import covering
 from tests.mock_backends import OpenAIMock
 from tests.served import AGENTS, ENDS, config, serving
 
@@ -50,8 +51,14 @@ GRANT = re.compile(r"nxt_[0-9a-f]{32}")
 NAMES_A_MEMBER_TOOL = re.compile(r"`(join|leave)\b|\bmember_id\b")
 
 
-def build(engine: dict[str, Any], members: dict[str, Any] | None = None):
-    return create_app({**config(engine), "members": members or {}})
+def build(
+    engine: dict[str, Any],
+    members: dict[str, Any] | None = None,
+    notifiers: list[dict[str, Any]] | None = None,
+):
+    return create_app(
+        {**config(engine), "members": members or {}, "notifiers": notifiers or []}
+    )
 
 
 async def call(client: Client, tool: str, **arguments: Any) -> Any:
@@ -1005,10 +1012,10 @@ async def test_a_live_grant_reaches_no_log(
 async def test_no_selection_item_makes_an_agent_tool_of_a_member_tools_name(
     engine, name: str, item: str
 ) -> None:
-    """An alias, or an exact item naming an open box, of ``join`` or ``leave`` would
+    """An alias, or an exact item naming a covered name, of ``join`` or ``leave`` would
     list an agent tool shadowing the membership tool (MCP-4): the selection is refused
     in MCP-23's text for a bad item, with MAIL-15's reason, on every request."""
-    app = build(engine, {"namespaces": [{"name": "cluster", "mailbox": "open"}]})
+    app = build(engine, notifiers=covering("cluster"))
     headers = {"Hotline-Tools": "agents", "Hotline-Agents": item.format(name=name)}
     async with (
         serving(app, OpenAIMock()) as served,

@@ -15,14 +15,13 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
-from .backends.base import SLUG
 from .notifiers import NOTIFIERS, discover_notifiers
 
 
@@ -144,19 +143,6 @@ class A2ASettings(BaseModel):
     )
 
 
-class NamespaceEntry(BaseModel):
-    """One listed namespace of ``members.namespaces``."""
-
-    model_config = STRICT
-
-    name: str = Field(pattern=SLUG, description="The namespace's name, a slug.")
-    mailbox: Literal["registered", "open"] = Field(
-        "registered",
-        description="Whose name has a mailbox: a registered member's only, or any "
-        "well-formed name's (open).",
-    )
-
-
 @config("members")
 class MembersSettings(BaseModel):
     """How long a member's presence and records live (CFG-13)."""
@@ -203,12 +189,6 @@ class MembersSettings(BaseModel):
         env="MEMBERS_MESSAGE_TTL",
         arg="--members-message-ttl",
     )
-    namespaces: list[NamespaceEntry] = Item(
-        default_factory=list,
-        doc="The listed namespaces, as a YAML list or a JSON array.",
-        env="MEMBERS_NAMESPACES",
-        arg="--members-namespaces",
-    )
 
     @model_validator(mode="after")
     def _a_record_outlives_its_presence(self) -> MembersSettings:
@@ -222,18 +202,9 @@ class MembersSettings(BaseModel):
             raise ValueError("message_ttl must be at most record_ttl")
         return self
 
-    @model_validator(mode="after")
-    def _namespace_names_are_unique(self) -> MembersSettings:
-        seen: set[str] = set()
-        for entry in self.namespaces:
-            if entry.name in seen:
-                raise ValueError(f"two namespaces are named {entry.name}")
-            seen.add(entry.name)
-        return self
-
     @property
     def mail_ttl(self) -> int:
-        """Seconds a box and an open name's claim live: ``message_ttl``,
+        """Seconds a box and a covered name's claim live: ``message_ttl``,
         else ``record_ttl``."""
         return self.record_ttl if self.message_ttl is None else self.message_ttl
 

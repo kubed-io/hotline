@@ -551,46 +551,9 @@
           "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
           "env": "MEMBERS_MESSAGE_TTL",
           "title": "Message Ttl"
-        },
-        "namespaces": {
-          "arg": "--members-namespaces",
-          "description": "The listed namespaces, as a YAML list or a JSON array.",
-          "env": "MEMBERS_NAMESPACES",
-          "items": {
-            "$ref": "#/$defs/NamespaceEntry"
-          },
-          "title": "Namespaces",
-          "type": "array"
         }
       },
       "title": "MembersSettings",
-      "type": "object"
-    },
-    "NamespaceEntry": {
-      "additionalProperties": false,
-      "description": "One listed namespace of ``members.namespaces``.",
-      "properties": {
-        "name": {
-          "description": "The namespace's name, a slug.",
-          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
-          "title": "Name",
-          "type": "string"
-        },
-        "mailbox": {
-          "default": "registered",
-          "description": "Whose name has a mailbox: a registered member's only, or any well-formed name's (open).",
-          "enum": [
-            "registered",
-            "open"
-          ],
-          "title": "Mailbox",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "title": "NamespaceEntry",
       "type": "object"
     },
     "OpenAIResponsesConfig": {

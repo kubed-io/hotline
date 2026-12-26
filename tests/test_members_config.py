@@ -31,18 +31,10 @@ async def test_defaults() -> None:
     assert members.message_ttl is None
     assert members.mail_ttl == 604800
     assert members.answer_timeout == 3600
-    assert members.namespaces == []
 
 
 def test_env_and_flags_name_every_item() -> None:
-    config = load(
-        environ={
-            "MEMBERS_TTL": "60",
-            "MEMBERS_NAMESPACES": '[{"name": "ops"}]',
-        }
-    )
-    assert config.members.ttl == 60
-    assert [entry.name for entry in config.members.namespaces] == ["ops"]
+    assert load(environ={"MEMBERS_TTL": "60"}).members.ttl == 60
     assert load(["--members-join-ttl", "7200"]).members.join_ttl == 7200
     assert load(["--members-message-ttl", "100"]).members.message_ttl == 100
     assert load(["--members-answer-timeout", "90"]).members.answer_timeout == 90
@@ -51,18 +43,6 @@ def test_env_and_flags_name_every_item() -> None:
     assert load(["--members-ttl", "5"]).members.ttl == 5
     assert load(["--members-record-ttl", "9000"]).members.record_ttl == 9000
     assert load(environ={"MEMBERS_RECORD_TTL": "8000"}).members.record_ttl == 8000
-
-
-@pytest.mark.parametrize("name", ["Ops", "a/b"])
-def test_a_namespace_must_be_a_slug(name: str) -> None:
-    with pytest.raises(ValueError) as info:
-        load(environ={"MEMBERS_NAMESPACES": f'[{{"name": "{name}"}}]'})
-    assert name not in str(info.value)
-
-
-def test_a_namespace_name_is_unique() -> None:
-    with pytest.raises(ValueError, match="two namespaces are named ops"):
-        load(environ={"MEMBERS_NAMESPACES": '[{"name": "ops"}, {"name": "ops"}]'})
 
 
 def test_answer_timeout_must_be_under_task_ttl() -> None:
@@ -102,33 +82,18 @@ def test_ttls_must_be_positive(env: dict[str, str]) -> None:
         load(environ=env)
 
 
-def test_a_namespace_entry_forbids_unknown_keys() -> None:
-    with pytest.raises(ValueError):
-        load(environ={"MEMBERS_NAMESPACES": '[{"name": "ops", "nope": 1}]'})
-
-
 def test_the_example_config_loads_with_a_members_section(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "a")
     monkeypatch.setenv("OPENAI_API_KEY", "b")
     monkeypatch.setenv("RESEARCHER_KEY", "c")
     config = load(["--config-file", str(EXAMPLE)])
     assert config.members.ttl == 300
-    assert [entry.name for entry in config.members.namespaces] == ["ops"]
 
 
-def test_a_namespace_mailbox_defaults_to_registered_and_can_be_open() -> None:
-    config = load(
-        environ={
-            "MEMBERS_NAMESPACES": '[{"name": "n8n", "mailbox": "open"}, {"name": "ops"}]'
-        }
-    )
-    assert [entry.mailbox for entry in config.members.namespaces] == [
-        "open",
-        "registered",
-    ]
-
-
-def test_a_mailbox_mode_is_one_of_two() -> None:
+def test_a_config_with_a_removed_namespaces_key_fails_to_load(tmp_path) -> None:
+    """The key is gone (CFG-13): a leftover one is an unknown key, as any is (CFG-1)."""
+    file = tmp_path / "config.yaml"
+    file.write_text("members:\n  namespaces:\n  - name: ops\n")
     with pytest.raises(ValueError) as info:
-        load(environ={"MEMBERS_NAMESPACES": '[{"name": "ops", "mailbox": "closed"}]'})
-    assert "members.namespaces" in str(info.value)
+        load(["--config-file", str(file)])
+    assert "namespaces" in str(info.value)

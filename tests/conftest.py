@@ -118,9 +118,25 @@ def engine(request) -> Iterator[dict[str, Any]]:
             sweep(prefix)
 
 
+def covering(*namespaces: str) -> list[dict[str, Any]]:
+    """A ``notifiers`` config whose one webhook covers every name of ``namespaces``
+    (MAIL-41): such a name takes mail before anyone uses it."""
+    return [
+        {
+            "kind": "webhook",
+            "addresses": ",".join(f"{ns}/*" for ns in namespaces),
+            "url": "https://hooks.example.com/x",
+        }
+    ]
+
+
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
-    def build(members: dict[str, Any] | None = None, **hub: Any):
+    def build(
+        members: dict[str, Any] | None = None,
+        notifiers: list[dict[str, Any]] | None = None,
+        **hub: Any,
+    ):
         return create_app(
             {
                 **engine,
@@ -128,6 +144,7 @@ def state(engine) -> Callable[..., Any]:
                 "members": members or {},
                 "backends": BACKENDS,
                 "agents": AGENTS,
+                "notifiers": notifiers or [],
             }
         )
 

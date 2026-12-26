@@ -79,7 +79,7 @@ class Directory:
         )
 
     def open_card(self, namespace: str, name: str) -> AgentCard:
-        """The card of an ``open`` name nobody holds (MAIL-15): a member's, offline
+        """The card of a covered name nobody holds (MAIL-15): a member's, offline
         and with no labels, as mail to it waits for whoever joins."""
         description = "Nobody has joined this name yet; mail to it waits."
         return AgentCard(
@@ -126,9 +126,9 @@ class Directory:
         """The candidates ``scope`` selects, each with the items that select it, in
         item order (MCP-23, MCP-24). With no selection, only the configured agents,
         and no item. With items: the configured agents in config order, then the
-        members newest first, whatever their presence; then the open card of each
+        members newest first, whatever their presence; then the card of each
         exact item that is neither and takes mail (MAIL-4). A glob or a label never
-        selects an open name nobody holds."""
+        selects a covered name nobody holds."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
@@ -338,7 +338,7 @@ class Directory:
         members: bool = True,
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
-        members newest first. A ``scope`` with items selects among them (an open
+        members newest first. A ``scope`` with items selects among them (a covered
         name too, when an exact item names it); ``members=False`` leaves out the
         roster's members. Only ``namespace``'s are kept when it is
         given, and only those with every one of ``labels`` (a configured agent has

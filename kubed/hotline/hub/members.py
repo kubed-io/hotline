@@ -43,6 +43,7 @@ from ..domain import (
     utc_now,
 )
 from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
+from ..notifiers import NotifierRegistry
 from .member_records import MemberRecords
 from .notifications import Notifications
 
@@ -103,11 +104,13 @@ class Members:
         settings: MembersSettings,
         backends: BackendRegistry,
         notifications: Notifications,
+        notifiers: NotifierRegistry,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
         self._notifications = notifications
+        self._notifiers = notifiers
 
     # -- register and join --------------------------------------------------
 
@@ -276,7 +279,7 @@ class Members:
                 )
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
-        # A claim with no record is an open name's box: its key is adopted, so the
+        # A claim with no record is a covered name's box: its key is adopted, so the
         # mail waiting in it stays reachable (MAIL-6).
         adopting = holder_key is not None
         key = holder_key if holder_key is not None else new_id("mbr")
@@ -362,7 +365,8 @@ class Members:
         adopted = None
         first_name = None
         if old is None:
-            # An open name's box has a key already: the registration takes it (MAIL-6).
+            # A covered name's box has a key already: the registration takes it
+            # (MAIL-6).
             # Only the first name tried can: later derived names hang off the key.
             first_name = reg.alias or slug_of(reg.title)
             if first_name and not self._reserved(tenant, namespace, first_name):
@@ -501,8 +505,8 @@ class Members:
         retry: bool,
         by: str,
     ) -> str | None:
-        """The first name that is free; None when an alias is held by an open box a
-        new registration could adopt, so the caller looks again."""
+        """The first name that is free; None when an alias is held by a covered name's
+        box a new registration could adopt, so the caller looks again."""
         for name in names:
             if self._reserved(tenant, reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
@@ -529,8 +533,8 @@ class Members:
     ) -> None:
         """A registration that failed leaves nothing behind: no record, no id claim,
         no name claim. A record another registration adopted meanwhile (its hash is no
-        longer ours) is theirs. A name it adopted from an open box goes back to being
-        one (``revert_open``), so the mail waiting in it stays reachable."""
+        longer ours) is theirs. A name it adopted from a covered name's box goes back to
+        being one (``revert_open``), so the mail waiting in it stays reachable."""
         if await self._records.discard(tenant, key, token_hash):
             await self._records.release_member_id(tenant, member_id, key)
             if adopted_name is not None:
@@ -846,15 +850,12 @@ class Members:
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The member key whose box takes mail for ``namespace/name``, or None when
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
-        online or not. In an ``open`` namespace a well-formed name no configured
+        online or not. A name a notifier covers (MAIL-41) that no configured
         agent or membership tool holds and no member has gets a key with no record,
         living ``mail_ttl`` and renewed by each call; a later join adopts it."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return None  # no key is built from what is not a slug
-        opened = any(
-            e.name == namespace and e.mailbox == "open"
-            for e in self._settings.namespaces
-        )
+        opened = self._notifiers.covers(namespace, name)
         for _ in range(ATTEMPTS):
             key = await self._records.key_of(tenant, namespace, name)
             if key is not None:
@@ -880,10 +881,7 @@ class Members:
         key = await self._records.key_of(tenant, namespace, name)
         if key is not None and await self._records.get(tenant, key) is not None:
             return True
-        opened = any(
-            e.name == namespace and e.mailbox == "open"
-            for e in self._settings.namespaces
-        )
+        opened = self._notifiers.covers(namespace, name)
         return opened and (
             key is not None or not self._reserved(tenant, namespace, name)
         )

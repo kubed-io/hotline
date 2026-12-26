@@ -253,7 +253,7 @@ class MemberRecords:
     ) -> str:
         """Writes the claim when none exists; returns the key that holds it after.
         Another key's is returned and nothing is written: the caller reuses it or
-        refuses. A holder with no record is an open name's box (MAIL-6): it is never
+        refuses. A holder with no record is a covered name's box (MAIL-6): it is never
         taken over, a joiner adopts its key (``adoptable``). A registration marks
         its claim ``by`` its token hash, so a rename's release can tell it apart."""
         return await self._claim(
@@ -261,7 +261,7 @@ class MemberRecords:
         )
 
     async def adoptable(self, tenant: str, namespace: str, name: str) -> str | None:
-        """The key a name claim holds while no member record carries it: an open
+        """The key a name claim holds while no member record carries it: a covered
         name's box, which a join adopts (MAIL-6). None otherwise."""
         key = await self.key_of(tenant, namespace, name)
         if key is None or await self._store.get(member_key_of(tenant, key)) is not None:
@@ -287,7 +287,7 @@ class MemberRecords:
         return bool(made and made[0])
 
     async def claim_open(self, tenant: str, namespace: str, name: str, key: str) -> str:
-        """An open name's box: the claim for ``key`` with no record, living
+        """A covered name's box: the claim for ``key`` with no record, living
         ``mail_ttl``. Written only while there is no claim; returns the holder
         (``key`` when written), so two racing callers agree on one."""
         seen: list[str] = []
@@ -333,7 +333,7 @@ class MemberRecords:
     async def revert_open(
         self, tenant: str, namespace: str, name: str, key: str
     ) -> None:
-        """Puts a claim an adopting join or registration wrote back to an open
+        """Puts a claim an adopting join or registration wrote back to a covered
         name's box (record-less, ``mail_ttl``), after that adoption failed.
         Only while the claim still names ``key`` and no record carries it."""
         await self.touch_open(tenant, namespace, name, key)
