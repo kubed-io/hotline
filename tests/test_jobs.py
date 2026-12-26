@@ -423,3 +423,184 @@ async def test_a_failing_check_is_armed_again(hub, scripted, docket, caplog) -> 
     assert len(warnings) == 1
     assert "RuntimeError" in warnings[0].getMessage()
     assert "secret-host" not in caplog.text
+
+
+# --- BCK-34 and BCK-16: the job limit, and the one cancel ---
+
+
+def unjob_key(task_id: str) -> str:
+    return f"t:default:unjob:{task_id}:1"
+
+
+def unjobs_of(docket: FakeDocket, task_id: str) -> list[tuple]:
+    """The args of each ``unjob:`` the task's end queued, in order."""
+    return [args for key, args in docket.added if key == unjob_key(task_id)]
+
+
+def cut_here() -> Any:
+    """Docket's cancel of the running execution, delivered at once: the task cancels
+    itself and yields."""
+
+    async def cut() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+
+    return cut()
+
+
+@pytest.mark.parametrize("route", ["arm", "write", "abandon"])
+async def test_a_cancelled_run_after_the_pending_write_posts_one_cancel(
+    hub, records, scripted, docket, monkeypatch, route: str
+) -> None:
+    """The runner cancelled inside ``_send_and_store`` once the backend answered
+    pending: inside ``Jobs.arm``, before the write (``arm``), or once ``pending_at``
+    is written (``write``), as Docket's cancel of its execution; or path A's
+    ``abandon`` once ``run_turn`` raised past its cleanup. Every way, the end queues
+    ``unjob:``, and the backend hears one cancel, with the job's response id."""
+    scripted.results = [pending_result()]
+    record = await new_task(hub)
+    tid = record.task_id
+    cut: list[bool] = []
+    if route == "arm":
+        real_add = docket.add
+
+        def add(function: Any, when: Any = None, *, key: str) -> Callable[..., Any]:
+            call = real_add(function, when, key=key)
+            if cut or key != limit_key(tid):
+                return call
+
+            async def cutting(*args: Any) -> None:
+                await call(*args)
+                cut.append(True)
+                await cut_here()
+
+            return cutting
+
+        monkeypatch.setattr(docket, "add", add)
+    elif route == "write":
+        real = records.update
+
+        async def update(tenant: str, task_id: str, change: Any) -> Any:
+            stored = await real(tenant, task_id, change)
+            if not cut and stored is not None and stored.job is not None:
+                cut.append(True)
+                await cut_here()
+            return stored
+
+        monkeypatch.setattr(records, "update", update)
+    if route == "abandon":
+        runner = "mcp:" + tid
+        await hub.run_turn(DEFAULT_TENANT, tid, 1, runner=runner)
+        message_id = record.messages[0].message_id
+        assert await hub.abandon(DEFAULT_TENANT, tid, runner, message_id=message_id)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.ensure_future(run(hub, tid))
+        assert cut
+    ended = await records.get(DEFAULT_TENANT, tid)
+    assert ended is not None
+    assert (ended.state, ended.status_message) == (
+        TaskState.CANCELLED,
+        "cancelled by the caller",
+    )
+    assert scripted.cancelled == []
+    assert unjobs_of(docket, tid) == [(DEFAULT_TENANT, tid, 1)]
+    await hub.unjob(DEFAULT_TENANT, tid, 1)
+    assert scripted.cancelled == [tid]
+    assert scripted.cancel_handed == [{"response_id": "resp_1"}]
+
+
+async def test_a_job_past_its_limit_fails_and_is_cancelled(
+    hub, records, scripted, docket
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    # An answer's job: its inputs stay listed until its result.
+    await records.update(
+        DEFAULT_TENANT,
+        tid,
+        lambda old: old.model_copy(update={"pending_inputs": pending("call_1")}),
+    )
+    done = await hub.job_lapsed(DEFAULT_TENANT, tid, 1)
+    assert done is not None
+    assert (done.state, done.status_message, done.pending_inputs) == (
+        TaskState.FAILED,
+        "the agent did not finish within 3600 s",
+        [],
+    )
+    assert await records.get(DEFAULT_TENANT, tid) == done
+    assert docket.cancelled == [check_key(tid)]
+    assert unjobs_of(docket, tid) == [(DEFAULT_TENANT, tid, 1)]
+    assert scripted.cancelled == []
+    await hub.unjob(DEFAULT_TENANT, tid, 1)
+    assert scripted.cancel_handed == [{"response_id": "resp_1"}]
+
+
+async def test_the_limit_leaves_a_finished_task_alone(
+    hub, records, scripted, docket
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [completed("done")]
+    await check(hub, tid)
+    finished = await records.get(DEFAULT_TENANT, tid)
+    assert await hub.job_lapsed(DEFAULT_TENANT, tid, 1) is None
+    assert await hub.job_lapsed(DEFAULT_TENANT, "no-such-task", 1) is None
+    assert await records.get(DEFAULT_TENANT, tid) == finished
+    assert unjobs_of(docket, tid) == []
+    assert scripted.cancelled == []
+
+
+async def test_cancelling_a_pending_task_cancels_the_job_once(
+    hub, records, scripted, docket
+) -> None:
+    """Review Focus 5: the cancel drops both timers and leaves the backend to
+    ``unjob:``, which tells it once."""
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    cancelled = await hub.cancel(DEFAULT_TENANT, "alice", tid)
+    assert cancelled.state == TaskState.CANCELLED
+    assert sorted(docket.cancelled) == sorted([check_key(tid), limit_key(tid)])
+    assert unjobs_of(docket, tid) == [(DEFAULT_TENANT, tid, 1)]
+    assert scripted.cancelled == []
+    await hub.unjob(DEFAULT_TENANT, tid, 1)
+    assert scripted.cancelled == [tid]
+    assert scripted.cancel_handed == [{"response_id": "resp_1"}]
+
+
+async def test_a_result_posts_no_cancel(hub, scripted, docket) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    scripted.checks = [completed("done")]
+    await check(hub, tid)
+    done = await hub.get(DEFAULT_TENANT, "alice", tid)
+    assert done.state == TaskState.COMPLETED
+    assert unjobs_of(docket, tid) == []
+    assert scripted.cancelled == []
+
+
+async def test_a_lost_unjob_keeps_the_end(
+    hub, records, scripted, docket: FakeDocket, monkeypatch, caplog
+) -> None:
+    record = await pending_task(hub, scripted)
+    tid = record.task_id
+    real = docket.add
+
+    def add(function: Any, when: Any = None, *, key: str) -> Callable[..., Any]:
+        if key == unjob_key(tid):
+            raise RuntimeError("docket is down at secret-host")
+        return real(function, when, key=key)
+
+    monkeypatch.setattr(docket, "add", add)
+    with caplog.at_level(logging.WARNING):
+        cancelled = await hub.cancel(DEFAULT_TENANT, "alice", tid)
+    assert cancelled.state == TaskState.CANCELLED
+    stored = await records.get(DEFAULT_TENANT, tid)
+    assert stored is not None and stored.state == TaskState.CANCELLED
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert "secret-host" not in caplog.text
+    assert scripted.cancelled == []

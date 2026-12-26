@@ -326,11 +326,6 @@ async def test_b_hears_when_a_finishes(shared, listeners) -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="#147 Task 5: the cancel of a pending job, found by its first check (Task 4); "
-    "Redis only, not run here",
-)
 async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
     shared, ran_on
 ) -> None:
@@ -365,8 +360,8 @@ async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
 
 @pytest.mark.xfail(
     strict=False,
-    reason="#147 Task 5: the cancel of a pending job, found by its first check (Task 4); "
-    "Redis only, not run here",
+    reason="#147 Task 9: once polled, the task is pending: no runner_key, and path "
+    "A's execution waits in _waited, off the cancel topic; Redis only, not run here",
 )
 async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
     shared, ran_on, listeners

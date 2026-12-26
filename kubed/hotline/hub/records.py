@@ -624,20 +624,24 @@ class TaskRecords:
         A write that settles a member's task in a state its sender has not been told,
         once its call has returned, marks it told and mails it (MAIL-22): the one
         write that wins posts it. A write that moves a mail task out of ``submitted``
-        takes it off its box's notification series."""
+        takes it off its box's notification series. A write that ends a task still
+        waiting on a job queues the job's one cancel (``_end_job``, BCK-16)."""
         seen: list[TaskRecord] = []
+        before: list[TaskRecord] = []
         mailed: list[bool] = []
         left: list[bool] = []
         ended: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
+            before.clear()
             mailed.clear()
             left.clear()
             ended.clear()
             old = _ours(tenant, stored)
             if old is None:
                 return Store.KEEP
+            before.append(old)
             new = change(old)
             if new is None:
                 seen.append(old)
@@ -693,9 +697,20 @@ class TaskRecords:
                 )
         if new.queue and ended:
             await self._next_in_queue(new)
+        if ended:
+            await self._end_job(before[0], new)
         if mailed:
             await self._notices.post(new)
         return new
+
+    async def _end_job(self, old: TaskRecord, new: TaskRecord) -> None:
+        """The write that ended ``old`` as ``new`` while it waited on a job (BCK-32),
+        other than with its result (which clears ``job``), queues that job's one
+        cancel (``unjob:``, BCK-16). Best effort: ``Jobs.unjob`` logs a failure by
+        type, and the ending write stands."""
+        if old.job is None or new.job is None:
+            return
+        await self._jobs.unjob(new.tenant, new.task_id, new.turn)
 
     async def _next_in_queue(self, record: TaskRecord) -> None:
         """The write that ended ``record`` takes it out of its queue and starts the
