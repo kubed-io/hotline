@@ -166,6 +166,27 @@ def test_queue_false_loads_with_conversation_continuity() -> None:
     assert config.backends[0].queue is False
 
 
+def test_metadata_past_16_pairs_fails_the_load_naming_the_agent() -> None:
+    """Hotline's three keys count, but a key the agent shares with them counts once
+    (BCK-3)."""
+    own = {f"k{i}": "v" for i in range(13)}
+    clash = {**own, "hotline_task_id": "x"}
+    assert agents({**AGENT, "body": {"metadata": clash}}).agents[0].name == "assistant"
+    with pytest.raises(
+        ValueError,
+        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's",
+    ):
+        agents({**AGENT, "body": {"metadata": {**own, "k13": "v"}}})
+
+
+def test_metadata_that_is_no_object_fails_the_load() -> None:
+    backend = {**BACKEND, "body": {"metadata": "ops"}}
+    with pytest.raises(
+        ValueError, match=r"backends\[0\].*body\.metadata must be an object"
+    ):
+        agents(AGENT, backends=[backend])
+
+
 def test_an_agent_takes_the_spec_defaults() -> None:
     agent = agents(AGENT).agents[0]
     assert (agent.title, agent.enabled, agent.skills) == ("assistant", True, [])

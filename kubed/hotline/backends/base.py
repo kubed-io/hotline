@@ -351,6 +351,8 @@ class BackendTask(Protocol):
     """The part of ``domain.TaskRecord`` a backend reads."""
 
     task_id: str
+    context_id: str
+    caller: str
     backend_state: Mapping[str, Any]
     pending_inputs: Sequence[PendingInput]
 

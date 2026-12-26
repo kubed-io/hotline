@@ -125,6 +125,11 @@ class _Seen:
         return kept
 
 
+# Hotline's keys in a request's ``metadata``, and the field's limit on its keys (BCK-3).
+METADATA_KEYS = ("hotline_context_id", "hotline_task_id", "hotline_sender")
+METADATA_MAX = 16
+
+
 class OpenAIResponsesConfig(HttpBackendConfig):
     """A connection to a Responses endpoint. An agent may set its own ``model`` and
     ``body``."""
@@ -148,12 +153,31 @@ class OpenAIResponsesConfig(HttpBackendConfig):
         default_factory=dict, description="Merged into every request body (BCK-3)."
     )
     stream: bool = Field(False, description="Consume the endpoint's SSE (BCK-5).")
+    metadata: bool = Field(
+        True,
+        description="Send Hotline's context id, task id and sender in each "
+        "request's metadata (BCK-3).",
+    )
 
     url_fields: ClassVar[tuple[str, ...]] = (
         "url",
         "approvals_url",
         "conversations_url",
     )
+
+    @model_validator(mode="after")
+    def _metadata_fits(self) -> Any:
+        """BCK-3: ``body.metadata`` is an object, and its distinct keys, Hotline's
+        three included unless ``metadata`` is false, are at most 16. Checked on the
+        entry and on each resolved agent, whose ``body`` is its own."""
+        own = self.body.get("metadata", {})
+        if not isinstance(own, dict):
+            raise ValueError("body.metadata must be an object")
+        keys = set(own) | (set(METADATA_KEYS) if self.metadata else set())
+        if len(keys) > METADATA_MAX:
+            ours = " with Hotline's three" if self.metadata else ""
+            raise ValueError(f"body.metadata has more than {METADATA_MAX} keys{ours}")
+        return self
 
     @model_validator(mode="after")
     def _queue_false_needs_conversation(self, info: ValidationInfo) -> Any:
@@ -203,11 +227,19 @@ def request_body(
     agent: OpenAIResponsesConfig,
     input: str | list[dict[str, Any]],
     cursor: str | None,
+    task: BackendTask,
 ) -> dict[str, Any]:
-    """BCK-3: the agent's ``body``, then Hotline's keys over it. The body is a deep
-    copy: the resolved config shares its nested values with the backends entry."""
+    """BCK-3: the agent's ``body``, then Hotline's keys over it, ``metadata``'s
+    included unless the entry turns them off. The body is a deep copy: the resolved
+    config shares its nested values with the backends entry."""
     body: dict[str, Any] = copy.deepcopy(agent.body)
     body["input"] = input
+    if agent.metadata:
+        ours = (task.context_id, task.task_id, task.caller)
+        body["metadata"] = {
+            **body.get("metadata", {}),
+            **dict(zip(METADATA_KEYS, ours, strict=True)),
+        }
     if cursor is not None:
         body[agent.continuity] = cursor  # BCK-4: the setting is the key's name
     if agent.model is not None:
@@ -295,7 +327,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 return made
             cursor = made
             state = {**state, "cursor": made, "conversation_id": made}
-        body = request_body(agent, text, cursor)
+        body = request_body(agent, text, cursor, task)
         return await self._exchange(agent, task, agent.url, body, progress, prior=state)
 
     async def answer(
@@ -412,7 +444,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     f"the task has no {agent.continuity} to answer the approval with",
                 ),
             )
-        body = request_body(agent, items, cursor)  # BCK-4: exactly one key
+        body = request_body(agent, items, cursor, task)  # BCK-4: exactly one key
         return await self._exchange(agent, task, agent.url, body, progress, prior=state)
 
     async def cancel(self, agent: OpenAIResponsesConfig, task: BackendTask) -> None:
