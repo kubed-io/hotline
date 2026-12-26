@@ -1,5 +1,4 @@
-"""Members in the directory, ``a2a://agents`` and ``GET /agents`` (MBR-1, MBR-18,
-HTTP-2)."""
+"""Members in the directory, ``a2a://agents`` and ``GET /agents`` (MBR-1, HTTP-2)."""
 
 from __future__ import annotations
 
@@ -31,8 +30,6 @@ from tests.conftest import AGENTS, BACKENDS, covering
 
 pytestmark = pytest.mark.unit
 
-LABELS = {"role": "code", "a": "b=c"}
-
 
 @pytest.fixture
 async def directory(app) -> Directory:
@@ -49,7 +46,7 @@ async def join(
 ) -> Joined:
     return await service.register(
         DEFAULT_TENANT,
-        Registration(namespace=namespace, name=name, labels=LABELS, **kw),
+        Registration(namespace=namespace, name=name, **kw),
     )
 
 
@@ -57,20 +54,16 @@ def names(cards) -> list[str]:
     return [f"{c.namespace}/{c.name}" for c in cards]
 
 
-async def test_a_member_is_listed_with_its_labels_and_status(
-    directory, service
-) -> None:
+async def test_a_member_is_listed_with_its_status(directory, service) -> None:
     joined = await join(service)
     cards = await directory.cards(DEFAULT_TENANT, status="all")
     assert names(cards) == ["default/assistant", "default/reviewer", "ops/x"]
     member = cards[-1]
     assert member.kind == "member"
     assert member.status == "online"
-    assert member.labels == LABELS
     assert member.title == "x"
     assert [s.id for s in member.skills] == ["mail"]
     assert member.capabilities.streaming is False
-    assert cards[0].labels == {}
     await service.leave(DEFAULT_TENANT, joined.member_key, joined.member_token)
     assert (await directory.cards(DEFAULT_TENANT, status="all"))[-1].status == "offline"
     assert names(await directory.cards(DEFAULT_TENANT)) == ["default/assistant"]
@@ -162,14 +155,23 @@ async def client(app) -> httpx2.AsyncClient:
         yield c
 
 
-async def test_get_agents_shows_labels_and_kind(client, service) -> None:
+async def test_get_agents_shows_kind(client, service) -> None:
     await join(service)
     agents = (await client.get("/agents")).json()["agents"]
     by_name = {a["name"]: a for a in agents}
     assert by_name["x"]["kind"] == "member"
-    assert by_name["x"]["labels"] == LABELS
-    assert by_name["assistant"]["labels"] == {}
-    assert "metadata" not in by_name["x"]
+    fields = {
+        "namespace",
+        "name",
+        "title",
+        "description",
+        "kind",
+        "status",
+        "skills",
+        "capabilities",
+    }
+    assert set(by_name["x"]) == fields
+    assert set(by_name["assistant"]) == fields
 
 
 async def test_card_and_require_find_a_member_without_listing(
@@ -214,7 +216,7 @@ async def test_a_covered_name_nobody_holds_has_a_synthesized_card(state) -> None
     app = state(notifiers=covering("open"))
     directory = await app.resolve(Directory)
     card = await directory.require(DEFAULT_TENANT, "open/ghost")
-    assert (card.kind, card.status, card.labels) == ("member", "offline", {})
+    assert (card.kind, card.status) == ("member", "offline")
     assert (card.namespace, card.name) == ("open", "ghost")
     assert [s.id for s in card.skills] == ["mail"]
     # Nothing lists it: it is not a member.
@@ -387,8 +389,11 @@ async def test_a2a_agents_shows_a_member(app, service) -> None:
             (await client.read_resource("a2a://agents/_index.json"))[0].text
         )
     member = next(r for r in rows if r["uri"].endswith("/x"))
-    assert member["_meta"]["io.kubed.hotline/kind"] == "member"
-    assert member["_meta"]["io.kubed.hotline/labels"] == LABELS
+    assert member["_meta"] == {
+        "io.kubed.hotline/status": "online",
+        "io.kubed.hotline/kind": "member",
+        "io.kubed.hotline/title": "",
+    }
 
 
 # --- Tenants (TNT-4) ---

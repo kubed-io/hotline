@@ -728,12 +728,6 @@ components:
           type: array
         capabilities:
           $ref: '#/components/schemas/kubed__hotline__domain__cards__AgentCapabilities'
-        labels:
-          additionalProperties:
-            type: string
-          description: 'A member''s labels: shown, never a credential. Empty for a configured agent.'
-          title: Labels
-          type: object
       required:
       - namespace
       - name
@@ -743,7 +737,6 @@ components:
       - status
       - skills
       - capabilities
-      - labels
       title: AgentView
       type: object
     Artifact:

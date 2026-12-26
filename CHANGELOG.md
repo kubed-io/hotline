@@ -39,11 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
 - The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
 - `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
+- Labels: `join`'s `labels`, and the `labels` of cards, `a2a://agents` rows and A2A cards.
 
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
-- A member's send that answers a task another answer just ended is a 409, not a 500.
 
 ## [0.7.3] - 2026-12-19
 

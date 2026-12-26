@@ -44,8 +44,8 @@ class Directory:
         self._members = members
 
     def member_card(self, member: Member) -> AgentCard:
-        """A member's card (MBR-1): its labels shown, and a ``mail`` skill, as mail is
-        all a member takes."""
+        """A member's card (MBR-1): a ``mail`` skill, as mail is all a member
+        takes."""
         record = member.record
         if not member.online or record.left:
             status: AgentStatus = "offline"
@@ -72,14 +72,13 @@ class Directory:
             capabilities=AgentCapabilities(
                 streaming=False, multi_turn=True, approvals=False
             ),
-            labels=dict(record.labels),
             accepts=record.accepts,
             given_title=record.title,
         )
 
     def open_card(self, namespace: str, name: str) -> AgentCard:
-        """The card of a covered name nobody holds (MAIL-15): a member's, offline
-        and with no labels, as mail to it waits for whoever joins."""
+        """The card of a covered name nobody holds (MAIL-15): a member's, offline,
+        as mail to it waits for whoever joins."""
         description = "Nobody has joined this name yet; mail to it waits."
         return AgentCard(
             namespace=namespace,
@@ -134,8 +133,8 @@ class Directory:
             return [(card, []) for card in cards]
         held = {(a.namespace, a.name) for a in configured}
         roster: list[Member] = await self._members.roster(tenant) if members else []
-        # A configured agent holds its address: a member record under it (written by
-        # a direct-mode join that did not load the server's config) is hidden.
+        # A configured agent holds its address: a member record under it (one
+        # from before the agent was configured) is hidden.
         cards += [
             self.member_card(m)
             for m in roster
@@ -311,8 +310,8 @@ class Directory:
         roster's members. Only ``namespace``'s are kept when it is given."""
         cards = await self._candidates(tenant, scope, members=members)
         if members and scope.items is None and kind in (None, "member"):
-            # A configured agent holds its address: a member record under it (written
-            # by a direct-mode join that did not load the server's config) is hidden.
+            # A configured agent holds its address: a member record under it (one
+            # from before the agent was configured) is hidden.
             held = {(a.namespace, a.name) for a in self._backends.agents_in(tenant)}
             roster = await self._members.roster(tenant)
             cards += [

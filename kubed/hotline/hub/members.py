@@ -243,7 +243,7 @@ class Members:
 
         def replace(old: MemberRecord) -> MemberRecord:
             # The holder's key stays (mail waiting for it stays reachable, MAIL-6);
-            # its labels are replaced, its binding is the replaced session's.
+            # its binding is the replaced session's.
             return old.model_copy(
                 update={
                     "harness": reg.harness,
@@ -252,7 +252,6 @@ class Members:
                     "left": False,
                     "title": reg.title,
                     "status": reg.status,
-                    "labels": reg.labels,
                     "accepts": reg.accepts,
                     "token_hash": token_hash,
                 }
@@ -293,7 +292,6 @@ class Members:
             joined=True,
             title=reg.title,
             status=reg.status,
-            labels=reg.labels,
             accepts=reg.accepts,
             token_hash=token_hash,
             created_at=now,
@@ -399,7 +397,6 @@ class Members:
                 harness=reg.harness,
                 title=reg.title,
                 status=reg.status,
-                labels=reg.labels,
                 accepts=reg.accepts,
                 token_hash=token_hash,
                 created_at=now,
@@ -444,7 +441,6 @@ class Members:
                         "left": False,
                         "title": reg.title,
                         "status": reg.status,
-                        "labels": reg.labels,
                         "accepts": reg.accepts,
                         "token_hash": token_hash,
                     }

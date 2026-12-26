@@ -106,10 +106,6 @@ async def join(
         ),
     ] = None,
     title: Annotated[str, Field(description="What the session is working on.")] = "",
-    labels: Annotated[
-        dict[str, str] | None,
-        Field(description="Labels shown in the directory; public."),
-    ] = None,
     accepts: Annotated[
         list[str] | None,
         Field(
@@ -130,7 +126,6 @@ async def join(
                 namespace=namespace,
                 alias=name,
                 title=title,
-                labels=labels or {},
                 accepts=None if accepts is None else ",".join(accepts),
             )
         except ValidationError as refused:

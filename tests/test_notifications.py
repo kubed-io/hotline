@@ -97,9 +97,7 @@ async def mail(app) -> Mail:
 async def join(
     service: Members, name: str = "x", namespace: str = "ops", tenant: str = "default"
 ) -> Any:
-    return await service.register(
-        tenant, Registration(namespace=namespace, name=name, labels={"team": "a"})
-    )
+    return await service.register(tenant, Registration(namespace=namespace, name=name))
 
 
 async def leave(service: Members, joined: Any, tenant: str = "default") -> None:

@@ -304,7 +304,7 @@ async def test_shared_names_become_namespace_name() -> None:
     assert await tools(d, "r=x/a, y/a") == [("r", "x/a"), ("a", "y/a")]
 
 
-async def test_a_shared_name_renames_only_the_agents_a_glob_or_label_gives() -> None:
+async def test_a_shared_name_renames_only_the_agents_a_glob_gives() -> None:
     d = await directory([agent("reviewer"), agent("reviewer", "ops")])
     assert await tools(d, "reviewer, ops/*") == [
         ("reviewer", "default/reviewer"),

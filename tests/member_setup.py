@@ -22,11 +22,11 @@ async def join(
     *,
     tenant: str = DEFAULT_TENANT,
     accepts: str | None = None,
-    labels: dict[str, str] | None = None,
+    title: str = "",
 ) -> dict[str, str]:
     """A join by name (MBR-24): ``member_key``, ``member_token`` and ``address``."""
     registration = Registration(
-        namespace=namespace, name=name, accepts=accepts, labels=labels or {}
+        namespace=namespace, name=name, accepts=accepts, title=title
     )
     joined = await (await app.resolve(Members)).register(tenant, registration)
     return joined.model_dump()
@@ -57,7 +57,7 @@ async def ack(
 async def leave(
     app: Any, joined: dict[str, str], *, tenant: str = DEFAULT_TENANT
 ) -> None:
-    """The member leaves (MBR-5)."""
+    """The member leaves (MBR-25)."""
     members = await app.resolve(Members)
     await members.leave(tenant, joined["member_key"], joined["member_token"])
 

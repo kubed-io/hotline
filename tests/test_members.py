@@ -70,11 +70,6 @@ BAD: list[dict[str, Any]] = [
     {"namespace": "ops", "member_id": "claude:" + "x" * 201, "harness": "claude"},
     {"namespace": "ops", "member_id": "claude:s"},
     {"namespace": "ops", "name": "a", "harness": "Claude" + SECRET},
-    {"namespace": "ops", "name": "a", "labels": {f"k{i}": SECRET for i in range(33)}},
-    {"namespace": "ops", "name": "a", "labels": {"-x" + SECRET: "v"}},
-    {"namespace": "ops", "name": "a", "labels": {"k": SECRET * 100}},
-    {"namespace": "ops", "name": "a", "labels": {"k" + SECRET: 5}},
-    {"namespace": "ops", "name": "a", "labels": {"k": "a\n" + SECRET}},
     {"namespace": "ops", "name": "a", "status": "offline"},
     {"namespace": "ops", "name": "a", SECRET: 1},
     {"namespace": "ops", "name": "a", "title": "a\x07" + SECRET},
@@ -103,10 +98,8 @@ def test_slug_of() -> None:
 
 
 async def test_join_holds_a_name_and_returns_credentials(service: Members) -> None:
-    labels = {"role": "code", "number": "245"}
     got = await service.register(
-        DEFAULT_TENANT,
-        Registration(namespace="selenium-flow", name="code-245", labels=labels),
+        DEFAULT_TENANT, Registration(namespace="selenium-flow", name="code-245")
     )
     assert isinstance(got, Joined)
     assert got.address == "selenium-flow/code-245"
@@ -116,7 +109,6 @@ async def test_join_holds_a_name_and_returns_credentials(service: Members) -> No
     assert found is not None
     assert found.online
     assert found.record.status == "online"
-    assert found.record.labels == labels
     assert found.record.joined is True
     assert got.member_token not in found.record.model_dump_json()
 
@@ -181,9 +173,7 @@ async def test_a_join_first_ttl_is_join_ttl_then_ttl(state) -> None:
 
 
 async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
-    first = await service.register(
-        DEFAULT_TENANT, join(labels={"a": "1"}, member_id=None)
-    )
+    first = await service.register(DEFAULT_TENANT, join(title="first"))
     await service.heartbeat(
         DEFAULT_TENANT, first.member_key, first.member_token, Heartbeat()
     )
@@ -194,12 +184,12 @@ async def test_a_join_to_a_held_name_takes_it_over(service, members) -> None:
         first.member_token,
         Heartbeat(member_id="claude:s1"),
     )
-    second = await service.register(DEFAULT_TENANT, join(labels={"b": "2"}))
+    second = await service.register(DEFAULT_TENANT, join(title="second"))
     assert second.member_key == first.member_key
     assert second.member_token != first.member_token
     found = await service.find(DEFAULT_TENANT, "ops", "code-1")
     assert found is not None
-    assert found.record.labels == {"b": "2"}
+    assert found.record.title == "second"
     assert found.record.member_id is None
     assert await members.key_of_member_id(DEFAULT_TENANT, "claude:s1") is None
     with pytest.raises(MemberForbidden):

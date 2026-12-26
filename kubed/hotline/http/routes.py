@@ -1,7 +1,6 @@
 """The plain HTTP routes, for callers that speak neither MCP nor A2A (HTTP-2).
 
-``/health`` is kubed-mcp's, from what the components report. Epic 2's ``/peers/*``
-and ``/hooks/*`` join this package.
+``/health`` is kubed-mcp's, from what the components report.
 """
 
 from __future__ import annotations

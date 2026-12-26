@@ -295,7 +295,7 @@ def inbox_entry(message: dict[str, Any]) -> Entry:
 
 def agent_entry(card: AgentCard) -> Entry:
     """One ``a2a://agents`` row (Decided 8): named by the address ``to`` takes, its
-    status, kind, labels and title (``""`` when none) in ``_meta``."""
+    status, kind and title (``""`` when none) in ``_meta``."""
     words = " ".join(card.description.split())
     return Entry(
         f"agents/{card.namespace}/{card.name}",
@@ -305,7 +305,6 @@ def agent_entry(card: AgentCard) -> Entry:
         meta={
             f"{META}/status": card.status,
             f"{META}/kind": card.kind,
-            f"{META}/labels": dict(card.labels),
             f"{META}/title": card.given_title,
         },
     )

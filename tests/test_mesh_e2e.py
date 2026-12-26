@@ -61,14 +61,14 @@ async def join(
     tenant: str,
     address: str,
     *,
-    labels: dict[str, str] | None = None,
+    title: str = "",
     accepts: str | None = None,
 ) -> dict[str, str]:
     """Joins ``address`` in ``tenant``: its key, token and tenant, as the headers a
-    member's MCP connection and routes send."""
+    member's MCP connection sends."""
     namespace, name = address.split("/")
     joined = await member_setup.join(
-        served.app, namespace, name, tenant=tenant, labels=labels, accepts=accepts
+        served.app, namespace, name, tenant=tenant, title=title, accepts=accepts
     )
     assert joined["address"] == address
     return {KEY: joined["member_key"], TOKEN: joined["member_token"], TENANT: tenant}
@@ -119,15 +119,6 @@ async def refusal(served: Served, headers: dict[str, str], tool: str, args: Any)
     return str(refused.value)
 
 
-def labels_on(card: dict[str, Any]) -> list[dict[str, str]]:
-    """The labels a member's card carries in its Mail extension's params."""
-    return [
-        e["params"]["labels"]
-        for e in card["capabilities"].get("extensions", [])
-        if "labels" in (e.get("params") or {})
-    ]
-
-
 # The boundary (TNT-4, MCP-29, A2A-7).
 
 
@@ -138,7 +129,7 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             peers = {
-                t: await join(served, t, "repo/peer", labels={"home": t})
+                t: await join(served, t, "repo/peer", title=f"{t} peer")
                 for t in TENANTS
             }
             seen: dict[str, dict[str, Any]] = {}
@@ -165,16 +156,16 @@ async def test_two_tenants_share_names_and_never_see_each_others_directory(
         rows = seen[tenant]["http"]
         assert {r["name"] for r in rows} == CONFIGURED | {"peer"}
         [peer] = [r for r in rows if r["name"] == "peer"]
-        assert (peer["namespace"], peer["labels"]) == ("repo", {"home": tenant})
-        # a2a://agents' rows: named by the address, the labels in _meta.
+        assert (peer["namespace"], peer["title"]) == ("repo", f"{tenant} peer")
+        # a2a://agents' rows: named by the address, the title in _meta.
         rows = seen[tenant]["mcp"]
         assert {r["uri"].rsplit("/", 1)[1] for r in rows} == CONFIGURED | {"peer"}
         [peer] = [r for r in rows if r["name"] == "repo/peer"]
-        assert peer["_meta"]["io.kubed.hotline/labels"] == {"home": tenant}
+        assert peer["_meta"]["io.kubed.hotline/title"] == f"{tenant} peer"
         for door in ("card", "a2a://"):
             card = seen[tenant][door]
             assert [i["tenant"] for i in card["supportedInterfaces"]] == [tenant]
-            assert labels_on(card) == [{"home": tenant}], door
+            assert card["name"] == f"{tenant} peer", door
 
 
 async def test_mail_sent_in_a_tenant_reaches_only_its_own_member(engine) -> None:

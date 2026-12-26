@@ -27,14 +27,9 @@ MemberStatus = Literal["online", "busy"]
 # ``backends.base.SLUG``: this package imports no backend.
 SLUG = r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
 HARNESS = r"^[a-z][a-z0-9-]{0,31}$"
-LABEL_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$")
-MAX_LABELS = 32
-MAX_LABEL_VALUE = 256
 MAX_TITLE = 200
 MAX_MEMBER_ID = 200
 NAME_MAX = 64
-# MBR-24: a label never holds the registering session's id.
-SESSION_LABEL = "a label value is never the session id"
 # The membership tools, listed beside the agent tools in the ``agents`` mode (MCP-4):
 # no agent or member takes either name, or its tool would be shadowed (MAIL-15).
 MEMBER_TOOLS = ("join", "leave")
@@ -98,7 +93,6 @@ class MemberRecord(BaseModel):
     left: bool = False
     title: str = ""
     status: MemberStatus = "online"
-    labels: dict[str, str] = Field(default_factory=dict)
     accepts: str | None = None
     token_hash: str
     created_at: str
@@ -147,7 +141,6 @@ class Registration(BaseModel):
     alias: str | None = Field(None, pattern=SLUG)
     title: str = ""
     status: MemberStatus = "online"
-    labels: dict[str, str] = Field(default_factory=dict)
     accepts: str | None = Field(
         None,
         description="Who may send to this member: a selection of senders (TNT-12).",
@@ -155,32 +148,6 @@ class Registration(BaseModel):
 
     _member_id = field_validator("member_id")(staticmethod(_check_member_id))
     _title = field_validator("title")(staticmethod(_check_title))
-
-    @field_validator("labels", mode="before")
-    @classmethod
-    def _label_types(cls, value: Any) -> Any:
-        """Pydantic's own text for a non-string names the client's key."""
-        if isinstance(value, dict) and not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in value.items()
-        ):
-            raise ValueError("a label key and its value are strings")
-        return value
-
-    @field_validator("labels")
-    @classmethod
-    def _labels(cls, value: dict[str, str]) -> dict[str, str]:
-        if len(value) > MAX_LABELS:
-            raise ValueError("labels hold at most 32 keys")
-        for key, text in value.items():
-            if not LABEL_KEY.fullmatch(key):
-                raise ValueError(
-                    "a label key is 1 to 63 of A-Za-z0-9._/- from a letter or digit"
-                )
-            if len(text) > MAX_LABEL_VALUE:
-                raise ValueError("a label value is at most 256 characters")
-            if has_control(text):
-                raise ValueError("a label value holds no control character")
-        return value
 
     @field_validator("accepts")
     @classmethod
@@ -214,12 +181,6 @@ class Registration(BaseModel):
             raise ValueError("name is for a join; a registering session takes alias")
         if not self.member_id.startswith(f"{self.harness}:"):
             raise ValueError("member_id starts with the harness and a colon")
-        # The session id is the session's credential, and labels are public (MBR-18):
-        # a label that holds it, in any case, would publish it (MBR-24). The whole
-        # ``member_id`` holds it too.
-        session = self.member_id.partition(":")[2].casefold()
-        if session and any(session in v.casefold() for v in self.labels.values()):
-            raise ValueError(SESSION_LABEL)
         return self
 
 

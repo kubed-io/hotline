@@ -240,9 +240,7 @@ async def test_update_is_a_compare_and_set(members) -> None:
     await members.write(m)
 
     def add(i: int):
-        return lambda old: old.model_copy(
-            update={"labels": {**old.labels, f"k{i}": "v"}}
-        )
+        return lambda old: old.model_copy(update={"title": old.title + str(i)})
 
     async with asyncio.timeout(ENDS):
         await asyncio.gather(
@@ -250,7 +248,7 @@ async def test_update_is_a_compare_and_set(members) -> None:
         )
     got = await members.get(DEFAULT_TENANT, m.member_key)
     assert got is not None
-    assert len(got.labels) == 8
+    assert "".join(sorted(got.title)) == "01234567"
     assert got.updated_at >= m.updated_at
 
 

@@ -170,42 +170,8 @@ async def test_a_member_id_without_a_harness_is_refused(engine, bad: str) -> Non
     )
 
 
-@pytest.mark.parametrize(
-    "value", ["s-1", "claude:s-1", "https://example.com/chats/s-1", "S-1"]
-)
-async def test_a_label_holding_the_session_id_is_refused(engine, value: str) -> None:
-    """Labels are public, and the session id is the session's credential (MBR-24): a
-    value that is it, the whole ``member_id``, or holds it in any case is refused."""
+async def test_a_bad_accepts_is_refused_with_its_fixed_text(engine) -> None:
     async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        with pytest.raises(ToolError) as refused:
-            await join(
-                client,
-                namespace="cluster",
-                member_id="claude:s-1",
-                labels={"session": value},
-            )
-        rows = await read(client, "a2a://agents/_index.json")
-        # Another value, the harness's included, is a label like any other.
-        got = await join(
-            client,
-            namespace="cluster",
-            member_id="claude:s-1",
-            labels={"by": "claude", "of": "s-2"},
-        )
-    assert str(refused.value) == "Value error, a label value is never the session id"
-    assert "s-1" not in json.dumps(rows)
-    assert got["presence"] == "online"
-
-
-async def test_a_bad_label_or_accepts_is_refused_with_its_fixed_text(engine) -> None:
-    async with serving(build(engine), OpenAIMock()) as served, served.mcp() as client:
-        with pytest.raises(ToolError) as label:
-            await join(
-                client,
-                namespace="cluster",
-                member_id="claude:s-1",
-                labels={"-bad": "x"},
-            )
         with pytest.raises(ToolError) as accepts:
             await join(
                 client,
@@ -213,10 +179,6 @@ async def test_a_bad_label_or_accepts_is_refused_with_its_fixed_text(engine) -> 
                 member_id="claude:s-1",
                 accepts=["cluster/*", "a b"],
             )
-    assert str(label.value) == (
-        "labels: Value error, a label key is 1 to 63 of A-Za-z0-9._/- from a letter "
-        "or digit"
-    )
     assert str(accepts.value).startswith("accepts: Value error, accepts item 2 ")
     assert "a b" not in str(accepts.value)
 
