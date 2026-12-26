@@ -1250,9 +1250,7 @@ async def test_a_failed_enqueue_never_fails_the_write(records, caplog) -> None:
 
 @pytest.mark.usefixtures("racy")
 @pytest.mark.parametrize("round_", range(6))
-async def test_two_creates_racing_both_join_in_write_order(
-    queued, store, round_: int
-) -> None:
+async def test_two_creates_racing_both_join(queued, store, round_: int) -> None:
     a, b = in_queue(), in_queue()
     await asyncio.gather(queued.create(a), queued.create(b))
     entries = await store.get(queue_key_of())

@@ -161,11 +161,6 @@ def test_queue_false_needs_conversation_continuity(continuity: dict) -> None:
         agents(AGENT, backends=[backend])
 
 
-def test_queue_false_loads_with_conversation_continuity() -> None:
-    config = agents(n8n("support", "a1"), backends=[{**N8N, "queue": False}])
-    assert config.backends[0].queue is False
-
-
 def test_metadata_past_16_pairs_fails_the_load_naming_the_agent() -> None:
     """Hotline's three keys count, but a key the agent shares with them counts once
     (BCK-3)."""

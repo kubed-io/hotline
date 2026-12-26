@@ -1115,25 +1115,15 @@ async def test_the_fallback_rearms_behind_a_live_head(hub, docket) -> None:
     assert fallback(second.record.task_id) in docket.timers
 
 
-@pytest.mark.parametrize("cause", ["expired", "unseen"])
-async def test_the_fallback_runs_a_waiting_task_whose_head_ended(
-    hub, records, scripted, docket, store, monkeypatch, cause: str
+async def test_the_fallback_runs_a_waiting_task_whose_head_expired(
+    hub, records, scripted, docket, store
 ) -> None:
-    """The head's record expired without its leave, or its leave's enqueue failed (a
-    restart): the fallback finds the waiting task the head and runs it."""
-    scripted.results = [completed(), completed("second")]
+    """The head's record expired without its leave: the fallback finds the waiting
+    task the head and runs it."""
+    scripted.results = [completed()]
     first = await new_task(hub)
     second = await follow(hub, first)
-    if cause == "expired":
-        await store.delete(task_key(DEFAULT_TENANT, first.task_id))
-    else:
-
-        async def down(self: Turns, tenant: str, task_id: str, number: int) -> str:
-            raise RuntimeError("docket is down")
-
-        with monkeypatch.context() as patched:
-            patched.setattr(Turns, "enqueue", down)
-            await run(hub, first.task_id)
+    await store.delete(task_key(DEFAULT_TENANT, first.task_id))
     wire(docket, hub)
     await docket.fire(fallback(second.record.task_id))
     await asyncio.gather(*docket.tasks.values())

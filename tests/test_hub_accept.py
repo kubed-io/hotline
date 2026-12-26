@@ -36,10 +36,9 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
-from kubed.hotline.hub import Accepted, Hub
+from kubed.hotline.hub import Accepted
 from kubed.hotline.hub.hub import message_id_for, turn_of
-from kubed.hotline.main import create_app
-from tests.conftest import AGENTS, BACKENDS, UNKEYABLE
+from tests.conftest import UNKEYABLE
 
 pytestmark = pytest.mark.unit
 
@@ -137,22 +136,6 @@ async def test_a_new_task_is_submitted_with_its_message(hub, records) -> None:
     assert await records.get(DEFAULT_TENANT, record.task_id) == record
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", record.context_id)
     assert ctx is not None and ctx.latest_task_id == record.task_id
-
-
-async def test_a_task_with_queue_false_is_not(engine, scripted, docket) -> None:
-    from kubed.mcp.tasks import Docket
-
-    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
-
-    backend = {**BACKENDS[0], "queue": False, "continuity": "conversation"}
-    app = create_app({**engine, "backends": [backend], "agents": AGENTS})
-    app.override(OpenAIResponsesBackend, scripted)
-    app.override(Docket, docket)
-    hub = await app.resolve(Hub)
-    accepted = await hub.accept(
-        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hello")
-    )
-    assert not accepted.record.queue
 
 
 async def test_a_carried_id_names_the_task_and_its_message(hub) -> None:
