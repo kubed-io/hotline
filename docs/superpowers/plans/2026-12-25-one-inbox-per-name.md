@@ -1,158 +1,107 @@
 # One inbox per name (epic plan)
 
 > **History.** Written on 2026-12-25 for [epic #142](https://github.com/kubed-io/hotline/issues/142),
-> from [the design](2026-12-24-one-inbox-per-name-design.md) and [the handoff](2026-12-25-one-inbox-per-name-handoff.md).
-> The spec carries no history. Its rows for this epic are *(proposed)*, and the rows the epic removes are
-> *(to go)*, in the wiki's `superpowers/specs/` (Auth is a new area). This plan holds the order and the
-> decisions. Each sub-issue writes its own steps. Where this plan and the design differ, the design wins,
-> except where a decision below says otherwise and why.
+> from [the design](2026-12-24-one-inbox-per-name-design.md) and [the handoff](2026-12-25-one-inbox-per-name-handoff.md),
+> and brought up to the filed sub-issues on 2026-12-26. The spec carries no history. Its rows for this epic
+> are *(proposed)*, and the rows the epic removes are *(to go)*, in the wiki's `superpowers/specs/` (Auth is a
+> new area). This plan holds the order and the decisions. Each sub-issue writes its own steps. Where this
+> plan and the design differ, a decision below says why.
 
 ## Where we are
 
-- The design is approved, and its requirements are in the spec. Nothing is built.
-- The work is cut into ten sub-issues here and two in
-  [talent-show](https://github.com/kubed-io/talent-show/tree/main/plugins/hotline), in six waves.
-- Seven questions wait for Dr K (below). None of them blocks wave 1.
+- The design is approved and its requirements are in the spec. Nothing is built.
+- Thirteen sub-issues are filed here and two in talent-show. Their order is below.
+- The epic's agent stands in for Dr K on each: its spec, its plan and its pull request into `issue-142`.
+  The two in talent-show merge there, by Dr K.
+- One question waits for Dr K: whether `label:` leaves the selection grammar (MCP-23).
 - What starts jobs is another agent's work. The notification (MAIL-37) is the contract with it.
 
 ## Decisions
 
-- **The design's issue 5 is cut in two.** "A name is its inbox" removes members and makes the
-  inbox, liveness and the model's reads. "Programs, labels and who am I" adds the program's take and
-  ack, the roster's inboxes and `_me`. As one issue it would be well over ten tasks and fifteen
-  turns. Presence and liveness change in the same sub-issue, so the notifiers never lose their
-  trigger.
-- **The answer to an empty waiting room (MAIL-34) goes with the MCP task's hold (MCP-44).**
-  "Nobody waits any more" is the hold's other side, and both change `deliver` and the hub's wait.
-  So the notices of MAIL-22 go with members and come back as MAIL-34 two waves later. Nothing is
-  deployed in between.
-- **Subject and client come after the inbox, not with it.** "Two inboxes of one name" needs the
-  inbox, and changes the roster's display, so it follows "Programs, labels and who am I", which
-  changes that display too.
-- **The talent-show issues gate no wave here.** That repository's pull requests merge on their own,
-  so nothing here waits for them. The design's "issue 5 waits on issue 1 released" becomes a
-  rule for deploying: release the quiet plugin before this epic's Hotline is deployed. The plugin's
-  `_me` block needs this epic released, so it comes last.
-- **The end-to-end test covers Hotline only.** R15 and R16's block are tested in talent-show.
-- **The design's rollout notes apply to the deploy of the epic,** not to its sub-issues. Before
-  it is deployed, whoever receives the wake today has to understand a notification (MAIL-37), and
-  jobs that run `hotline member` have to use the header.
-- **Sign-in is selenium-flow's.** `oidc` needs `auth.token`, and the issuer, audience and JWKS
-  address are set together (CFG-17), as selenium-flow's `oidc_problem` rules.
-- **Old Redis keys are dropped** at the upgrade, as the design allows: nothing reads them (STA-1).
+- **Dr K's rulings of 2026-12-26.** Sign-in is `kubed-mcp`'s, from kubed-io/quick-mcp#258, and the
+  token and OIDC each work alone (AUTH-1, CFG-17). The `redis` notifier (MAIL-40), `POST /inbox/take`
+  and `/inbox/ack` (HTTP-5) and `Hotline-Labels` (MAIL-31) are *(not planned)*: a runner that must
+  get its message is a backend (#147). The listen address is no longer optional (MCP-43). #101,
+  #146 and #147 join the epic.
+- **The plan's recommendations stand** on the questions Dr K left open: a `mail` section
+  (CFG-20), one notification series per inbox that pauses while the name is live (MAIL-36), only
+  requests on the inbox keep a name live (MAIL-30), an A2A caller's client is `a2a` (AUTH-4), and a
+  full address's user part is the user name, else the `sub`, and `admin` for the admin (MAIL-24).
+- **The design's issue 5 is three sub-issues.** "A name is its inbox" (#150) removes members and
+  makes the inbox, liveness and the model's reads. "Who am I" (#151) adds `_me` and the roster's
+  inboxes. "Two inboxes of one name" (#154) adds the person and the client.
+- **The answer to an empty waiting room (MAIL-34) goes with the MCP task's hold (MCP-44, #152).**
+  The notices of MAIL-22 go with members in #150 and come back as MAIL-34. Nothing is deployed in
+  between.
+- **Notifiers come before sign-in.** Without sign-in every caller is the listener, so `listener`
+  (CFG-19, MAIL-26) arrives with #154.
+- **Labels go with members.** With `Hotline-Labels` dropped nothing carries a label, so #150 takes
+  `label:` out of the grammar, `accepts`, `GET /agents` and the card (MCP-23, CFG-18, HTTP-2, DOM-1),
+  unless Dr K keeps it.
+- **The talent-show issues gate nothing here.** Release kubed-io/talent-show#68 before this epic's
+  Hotline is deployed. kubed-io/talent-show#69 needs this epic released, so it comes last.
+- **The design's rollout notes apply to the deploy of the epic.** Before it is deployed, whoever
+  receives the wake today has to understand a notification (MAIL-37), jobs that run `hotline member`
+  have to use the header, and a gateway in front has to pass the bearer on (AUTH-2).
+- **Old Redis keys are dropped** at the upgrade, as the design allows (STA-1).
 
-## The waves
+## The order
 
-Tick a wave when the one before it has merged into `issue-142`. Each sub-issue leaves that branch
-working, with its tests, its spec rows built (their *(proposed)* marks dropped, the *(to go)* rows
-it removes deleted), the wiki pages it changes, `generated/` and `AGENTS.md`'s invariants up to
-date, and takes out what it replaces.
+Each sub-issue leaves `issue-142` working, with its tests, its spec rows built (their *(proposed)*
+marks dropped, the *(to go)* rows it removes deleted), the wiki pages it changes, `generated/` and
+`AGENTS.md` up to date, and takes out what it replaces. Two that touch the same files never run
+side by side. The epic's pull request is marked ready when all thirteen here have ended.
 
-### Wave 1
+| # | Sub-issue | Spec | Starts after |
+|---|---|---|---|
+| 1 | #148 Each send is a task of its own, and an answer names it | MAIL-32 and MAIL-33 for mail, MCP-9's answer; supersede and `pair:` go | nothing |
+| 2 | kubed-io/talent-show#68 A quiet Hotline plugin | design R15, R16 | nothing |
+| 3 | #149 Notifiers in place of wakes | MAIL-35 to MAIL-39, MAIL-41, HTTP-6, CFG-19 without `listener`, PKG-12, MAIL-9, MAIL-19, MAIL-20; the wake goes. On today's members: not live is no live presence, and a covered name has a box before use, as an `open` mailbox has | #148 (both change the mail) |
+| 4 | #146 A second message in a busy conversation | MAIL-32 and MCP-9 for a configured agent | #148 (both change MCP-9) |
+| 5 | #150 A name is its inbox: joining and members go | MAIL-23, MAIL-27 to MAIL-30, MCP-37 to MCP-39, MCP-41, A2A-18, CFG-18, CFG-20, MCP-23 without members or labels; every MBR row goes, and labels with them (MCP-7's labels key, HTTP-2's `label=`, DOM-1's `labels`); the notifiers switch from presence to liveness, and a covered name's box becomes its inbox | #148, #149 |
+| 6 | #147 Long-running answers: background mode for `openai_responses` | its own BCK rows, written in its spec | #146 (both change `openai_responses`; its task id in `metadata` helps) |
+| 7 | #160 Know who is calling | AUTH-1, AUTH-2, AUTH-6, AUTH-7, CFG-17, DOM-8's `sender` | #150, and a release of quick-mcp with #258 |
+| 8 | #151 Who am I, and the roster's inboxes | MCP-40, the inbox and its liveness in MCP-7, HTTP-2, DOM-1 and the card | #150 |
+| 9 | #153 The inbox prompt and the instructions' sentence | MCP-42, MCP-20's sentence, MCP-21 | #150 |
+| 10 | #152 `send_message` as an MCP task holds until the answer | MCP-44, MAIL-34 | #148, #150; its slow configured agent part after #147 |
+| 11 | #101 A follow-up message on a working task | MCP-9's follow-up | #146, #150, #152 (a queue from #146; #152 changes the same wait) |
+| 12 | #154 Two inboxes of one name | AUTH-3 to AUTH-5 (an A2A caller's client is `a2a`), MAIL-24 to MAIL-26, CFG-19's `listener`, `Hotline-Client` | #151, #160 |
+| 13 | #155 Listening on request | MCP-43 | #154, so the address is one client's inbox |
+| 14 | #156 End to end | design R14 and R18 | every other sub-issue here |
+| 15 | kubed-io/talent-show#69 The block reads `a2a://agents/_me` | design R15 | kubed-io/talent-show#68, and a Hotline release with #151 |
 
-**A quiet Hotline plugin** (talent-show). Only the `ListAgents` block, on the workspace's own
-`hotline` server. No hooks on other tools, no server of its own, no options, no background task. It
-finds the name in `.mcp.json`, shows the no-name line, and hides `join` and `leave` from the model
-while a Hotline still lists them. It also brings the kubed-harness skill's
-`providers/claude/references/mcp.md` up to the MCP task rules the design quotes. Design R15, R16.
-It and the `_me` block of wave 6 together overtake #83 and #19: close them when both have merged.
+#160 is the one that can wait on something outside: if quick-mcp's release comes early, it can run
+before #150 instead, as long as the two never run side by side (both rework `caller.py`).
 
-**Sign in with the server token and OIDC JWTs.** AUTH-1, AUTH-2, AUTH-6 (its sending and
-reading), CFG-17. Every door, `/health` open, stdio unauthenticated. The caller gains a subject;
-the scoping by it is "Two inboxes of one name". Overtakes #50.
+## The open issues
 
-**Each send is a task, and an answer names it.** MAIL-32, MAIL-33, MCP-9's mail note, TNT-14's
-answer, MAIL-16 without supersede. On today's boxes, whose messages already carry their `task_id`.
-`supersede` and the `pair:` index go (MAIL-3's and MBR-5's parts, STA-1's key). #101 stays open,
-and gets a task to name.
-
-### Wave 2
-
-**Notifiers in place of wakes.** Needs sign-in (a `listener` is a subject). MAIL-35 to MAIL-41,
-MAIL-9, MAIL-19, MAIL-20, HTTP-6, CFG-19, PKG-12. The `Notifier` interface and its entry-point
-group, `webhook` and `redis`, repeats, `POST /inbox/refuse`. Built on today's members: "not live"
-is "no live presence", noticed as now by a join, a leave and the `lapse:` timer, and a covered name
-takes the place of a `mailbox: open` namespace. It removes the wake: MAIL-8, MAIL-10, MAIL-17,
-MAIL-18, the wake half of MAIL-7, MAIL-21's `stuck:` and `hook:` timers, MAIL-4's `open`, the
-namespaces' `wake` and `mailbox` (CFG-13), CFG-3's wake `url`, the wake keys and topics (STA-1), and
-the wake in `GET /agents`, in `a2a://agents` and in the card's proposed `params` (HTTP-2, MCP-7,
-A2A-19). Presence, `lapse:` and `registered` boxes stay until the next wave.
-
-### Wave 3
-
-**A name is its inbox: joining and members go.** Needs "Each send is a task" and the notifiers.
-MAIL-23, MAIL-27, MAIL-28's model half, MAIL-29, MAIL-30, MCP-37 (the name), MCP-38, MCP-39,
-MCP-41, CFG-18, CFG-20, MCP-4, MCP-6, MCP-23's inboxes, MCP-20 and MCP-21 without the member's
-lines, MAIL-14. The notifiers switch from presence to liveness. It removes every MBR row, MAIL-3,
-the rest of MAIL-4 and MAIL-7, MAIL-5, MAIL-6, MAIL-21's `lapse:`, MAIL-22, the member parts of
-MAIL-1 and MAIL-15, MCP-1's member headers, MCP-2, MCP-3, MCP-32, MCP-34, MCP-36, MCP-33's inbox
-link, the member parts of MCP-19, MCP-23, MCP-29 and TNT-4, CFG-9's `join`/`leave` rule, CFG-13,
-TNT-7, TNT-12's member and label parts, A2A-19, DOM-8's `notice` and `told`, HTTP-3's `/members`,
-and every member, presence, grant and name key of STA-1. Out go `join`, `leave`, `member_id`,
-`/members`, `hotline member`, `hotline hook claude`, `workspace.py` and their rows in `AGENTS.md`'s
-layout and invariants, and the wiki's Members-and-Mail page, which becomes the page on inboxes.
-Overtakes #80 and #122. #109 and #20 close as not planned.
-
-### Wave 4
-
-**Programs, labels and who am I.** Needs "A name is its inbox". HTTP-5, MAIL-28's program half,
-MAIL-31, MCP-40, the inbox in MCP-7, HTTP-2, DOM-1 and A2A-5's card (A2A-18's note).
-
-**An MCP task that sends mail holds until its outcome.** Needs "Each send is a task" and "A name is
-its inbox". MCP-44 and MAIL-34. The wait holds no Docket worker, and a test proves that twenty such
-waits don't delay a send to a configured agent. How it waits is the sub-issue's to find: parking it
-as an input is ruled out.
-
-**The `inbox` prompt and the instructions' sentence.** Needs "A name is its inbox". MCP-42,
-MCP-20's sentence, MCP-21's answering by `task_id`.
-
-### Wave 5
-
-**Two inboxes of one name: the subject and the client.** Needs sign-in and "Programs, labels and
-who am I". AUTH-3, AUTH-4, AUTH-5, MAIL-24, MAIL-25, MAIL-26 (the listener's ownership), MCP-37's
-subject and client, `Hotline-Client`.
-
-### Wave 6
-
-**End to end: a shared name, a cold start, an answer after ten minutes.** Needs every Hotline
-sub-issue above. Design R18 and all: one name shared by two people and by two clients, a cold start
-through a notifier, and an answer that takes ten minutes reaching the chat that asked. It also
-holds R14: nothing of the design's two tables of what goes is left in the code, the config schema,
-the spec or the wiki.
-
-**Listening on request** (optional). Needs "Two inboxes of one name". MCP-43. Whether WebSockets
-pass the gateway is the sub-issue's to try.
-
-**The `ListAgents` block reads `_me`** (talent-show). Needs this epic released. Design R15: the
-block shows the caller's name, its full address when it is shared, and how many messages wait.
-
-## Other epics' issues
-
-- #112 (Epic 10): #21 is to be rewritten as the early return to an inbox that is not live
-  (A2A-18's note) and a card for each inbox. #22 is untouched. Neither is in this epic.
-- #10, #24, #25 and #26 are untouched.
+- **Closed already,** on 2026-12-26: #50 and #157 (by #160), #80, #122, #109, #20 and #21 (by #150),
+  #83 and #19 (by the two talent-show issues). Each stays as it is on `main` until this epic merges.
+- **#22** is untouched (its epic, #112, is closed).
+- **#10, #24, #25 and #26** are untouched.
 
 ## Questions for Dr K
 
-Each is an "Unsettled:" note in the spec, with a recommendation.
-
 | Question | Recommendation | Needed by |
 |---|---|---|
-| Where `answer_timeout` and the inbox's week live (CFG-20) | a new `mail` section | A name is its inbox |
-| One notification series per inbox or per message (MAIL-36) | per inbox | Notifiers |
-| A repeat while the name is live (MAIL-36) | pause, and resume with the same id | Notifiers |
-| What the `redis` notifier connects to (MAIL-40) | its own required `url` | Notifiers |
-| What keeps a name live for 90 seconds (MAIL-30) | only requests on its inbox | A name is its inbox |
-| The user part of a full address with no `preferred_username`, and the admin's (MAIL-24) | the subject; `admin` | Two inboxes of one name |
-| An A2A caller's client (AUTH-4) | always `a2a`: A2A reads no other header | Two inboxes of one name |
+| Does `label:` leave the selection grammar now that nothing carries labels (MCP-23)? | yes: refuse it as a bad item | #150 |
 
 ## Left to the sub-issues
 
-The design leaves these to the builder, and so does this plan: how the MCP task waits without a
-worker, the exact pauses between repeats and where the repeat timer lives, whether the verifier
-moves into `kubed-mcp` (ask Dr K first), what signs a listen address on a server with no token, and
-whether WebSockets pass the gateway.
+Settled in each sub-issue's spec, with the epic's agent:
+
+- #149: the exact pauses between repeats, and where the repeat timer lives.
+- #146: what a queued task shows while it waits, what the queue does when the task ahead asks or
+  fails, how "send at once" works with `previous_response_id`, and whether `metadata` is a setting.
+- #147: how an event finds its task, a poll and an event that both bring the result, progress for
+  a background job, and what proves an event genuine.
+- #152: how the MCP task waits without a worker, parking it as an input being ruled out.
+- #155: what signs a listen address on a server with no token, and whether WebSockets pass the
+  gateway.
 
 ## Log
 
 - 2026-12-25: the spec rows and this plan, from the approved design.
+- 2026-12-26: brought up to the filed sub-issues and Dr K's rulings: sign-in from `kubed-mcp`,
+  `redis`, take and ack and labels dropped, listening required, #101, #146 and #147 added, and the
+  open questions settled by the plan's recommendations.
