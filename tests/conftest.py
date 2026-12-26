@@ -16,7 +16,7 @@ from kubed.mcp.store import Store
 from kubed.hotline.hub import Hub, MemberRecords, TaskRecords
 from kubed.hotline.main import create_app
 from tests.fakes import FakeDocket, Scripted
-from tests.served import fast_polls  # noqa: F401 - a fixture every module takes by name
+from tests.served import fast_checks, slow_checks  # noqa: F401 - a fixture every module takes by name
 
 BACKENDS: list[dict[str, Any]] = [
     {
@@ -130,12 +130,17 @@ def covering(*namespaces: str) -> list[dict[str, Any]]:
     ]
 
 
+# For a test whose short task_ttl must stay over every job_timeout (CFG-15).
+SHORT_JOBS: list[dict[str, Any]] = [{**BACKENDS[0], "job_timeout": 1}]
+
+
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
     def build(
         members: dict[str, Any] | None = None,
         notifiers: list[dict[str, Any]] | None = None,
         mail: dict[str, Any] | None = None,
+        backends: list[dict[str, Any]] | None = None,
         **hub: Any,
     ):
         return create_app(
@@ -144,7 +149,7 @@ def state(engine) -> Callable[..., Any]:
                 "hub": hub,
                 "members": members or {},
                 "mail": mail or {},
-                "backends": BACKENDS,
+                "backends": BACKENDS if backends is None else backends,
                 "agents": AGENTS,
                 "notifiers": notifiers or [],
             }

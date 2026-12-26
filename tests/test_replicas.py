@@ -47,7 +47,7 @@ from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
-from kubed.hotline.hub import Hub
+from kubed.hotline.hub import Hub, turn_key
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, status_of
@@ -327,61 +327,65 @@ async def test_b_hears_when_a_finishes(shared, listeners) -> None:
 
 
 async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
-    shared, ran_on, fast_polls
+    shared, ran_on
 ) -> None:
-    mock = OpenAIMock(stuck=True)
+    """A running path B turn hears a cancel sent to the other replica through
+    ``docket.cancel(runner_key)``: its request is cut while the backend still holds
+    it, and its runner's cleanup clears its key."""
+    mock = OpenAIMock()
     async with replicas(shared, mock) as pair:
         async with asyncio.timeout(ENDS):
-            _, on_a = await a2a_client(pair[0].http, "worker", polling=True)
-            task = await a2a_send(on_a, "hi")
-            await until(lambda: ran_on and polled(mock), timeout=ENDS)
+            _, on_a = await a2a_client(pair[0].http, "assistant", polling=True)
+            task = await a2a_send(on_a, "gated")
+            await until(lambda: ran_on and mock.waiting == 1, timeout=ENDS)
             _, other = split(pair, ran_on[0])
-            _, there = await a2a_client(other.http, "worker")
+            running = await stored(other.app, task.id, CALLER)
+            _, there = await a2a_client(other.http, "assistant")
             cancelled = await there.cancel_task(CancelTaskRequest(id=task.id))
 
             async def released() -> bool:
                 return (await stored(other.app, task.id, CALLER)).runner_key is None
 
-            # The runner's cleanup, on the replica that ran it, clears its key.
+            # Cut, not answered: the gate never opens before both hold.
+            await until(lambda: mock.waiting == 0, timeout=ENDS)
             await until(released, timeout=ENDS)
-            await until(lambda: mock.cancelled, timeout=ENDS)
             record = await stored(other.app, task.id, CALLER)
-        told, seen = list(mock.cancelled), posts(mock)
-    assert cancelled.id == task.id
+        seen = posts(mock)
+    assert running.runner_key == turn_key(DEFAULT_TENANT, task.id, 1)
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
     assert (record.state, record.status_message) == (
         TaskState.CANCELLED,
         "cancelled by the caller",
     )
-    assert told == ["resp_1"]
     assert len(seen) == 1
     assert len(ran_on) == 1
 
 
 async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
-    shared, ran_on, fast_polls, listeners
+    shared, ran_on, listeners
 ) -> None:
-    mock = OpenAIMock(stuck=True)
+    """A running path A turn hears a cancel sent to the other replica over the bus
+    topic ``t:<tenant>:cancel:task:<id>``, on which its execution listens."""
+    mock = OpenAIMock()
     async with replicas(shared, mock) as pair, pair[0].mcp() as on_a:
         async with asyncio.timeout(ENDS):
             task = await call_tool_task(
-                on_a, "send_message", {"to": "worker", "message": "hi"}
+                on_a, "send_message", {"to": "assistant", "message": "gated"}
             )
-            await until(lambda: ran_on and polled(mock), timeout=ENDS)
+            await until(lambda: ran_on and mock.waiting == 1, timeout=ENDS)
             _, other = split(pair, ran_on[0])
             page = await other.hub.list_tasks(
-                DEFAULT_TENANT, CALLER, TaskQuery(agent="worker")
+                DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
             )
             [running] = page.tasks
-            # The runner, path A's execution, listens on the task's cancel topic.
             heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
-            _, there = await a2a_client(other.http, "worker")
+            _, there = await a2a_client(other.http, "assistant")
             cancelled = await there.cancel_task(CancelTaskRequest(id=running.task_id))
-            # It ends only if its runner heard: its stuck poll never would.
+            # It ends only if its runner heard: the gate never opens before then.
             out = (await task.result()).structured_content
-            await until(lambda: mock.cancelled, timeout=ENDS)
+            await until(lambda: mock.waiting == 0, timeout=ENDS)
             record = await stored(other.app, running.task_id, CALLER)
-        told, seen = list(mock.cancelled), posts(mock)
+        seen = posts(mock)
     assert running.runner_key == f"mcp:{running.task_id}"
     assert heard == 1
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
@@ -391,7 +395,6 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
         "cancelled by the caller",
         None,
     )
-    assert told == ["resp_1"]
     assert len(seen) == 1
     assert len(ran_on) == 1
 
@@ -471,6 +474,53 @@ async def test_a_stopped_replica_fails_its_turn_and_the_other_reads_it(
     assert (draining, held) == (True, 1), "the drain waits for the held turn"
     assert (after["state"], after["status_message"]) == ("failed", STOPPED)
     assert len(seen) == 1
+    assert len(ran_on) == 1
+
+
+async def test_a_job_started_on_a_stopped_replica_is_finished_by_the_other(
+    shared, ran_on, fast_checks
+) -> None:
+    """STA-14, STA-19: the replica that sent a background turn stops while its job
+    runs. Its stop leaves the pending task alone, and the other replica's checks,
+    from the timers on the shared Docket, bring the result: nothing is sent again."""
+    mock = OpenAIMock()
+    async with replicas(shared, mock) as pair:
+        async with asyncio.timeout(ENDS):
+            async with pair[0].mcp(mode="legacy") as on_a:
+                sent = await on_a.call_tool(
+                    "send_message",
+                    {"to": "worker", "message": "work", "wait_seconds": 0},
+                )
+            task_id = sent.structured_content["task_id"]
+
+            async def pending() -> bool:
+                return (await stored(pair[0].app, task_id, CALLER)).job is not None
+
+            await until(lambda: ran_on, timeout=ENDS)
+            await until(pending, timeout=ENDS)
+            runs, other = split(pair, ran_on[0])
+            await runs.stop()
+            left = await stored(other.app, task_id, CALLER)
+            checked = sum(r.method == "GET" for r in mock.requests)
+            mock.finish("resp_1")
+
+            async def completed() -> bool:
+                record = await stored(other.app, task_id, CALLER)
+                return record.state == TaskState.COMPLETED
+
+            await until(completed, timeout=ENDS)
+            async with other.mcp(mode="legacy") as there:
+                got = await there.read_resource(f"a2a://tasks/{task_id}")
+        seen = list(mock.requests)
+    read = json.loads(got[0].text)
+    assert (left.state, left.job, left.runner_key) == (
+        TaskState.WORKING,
+        "resp_1",
+        None,
+    )
+    assert (read["state"], read["message"]) == ("completed", "done")
+    assert [r.path for r in seen if r.method == "POST"] == ["/v1/responses"]
+    assert sum(r.method == "GET" for r in seen) > checked, "the other one checked"
     assert len(ran_on) == 1
 
 

@@ -317,3 +317,17 @@ class HotlineConfig(BaseModel):
         if mail is not None and hub is not None and hub.task_ttl <= mail.answer_timeout:
             raise ValueError("hub.task_ttl must be greater than mail.answer_timeout")
         return self
+
+    @model_validator(mode="after")
+    def _job_timeout_is_under_task_ttl(self) -> HotlineConfig:
+        """CFG-15: ``hub`` is a field only on the composed config. A task must outlive
+        every agent's job, its own limit or its backend's; the text names the settings,
+        never a value."""
+        hub = getattr(self, "hub", None)
+        if hub is None:
+            return self
+        backends = {backend.name: backend for backend in self.backends}
+        for agent in self.agents:
+            if hub.task_ttl <= resolve(agent, backends[agent.backend]).job_timeout:
+                raise ValueError("hub.task_ttl must be greater than every job_timeout")
+        return self

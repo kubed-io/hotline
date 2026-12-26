@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
 import time
 from datetime import datetime
@@ -32,6 +33,7 @@ from kubed.hotline.hub.records import (
     task_key,
 )
 from kubed.hotline.hub.turns import turn_key
+from tests.conftest import SHORT_JOBS
 from tests.fakes import closed
 
 pytestmark = pytest.mark.unit
@@ -151,7 +153,11 @@ async def test_records_expire(state) -> None:
     from kubed.hotline.hub import TaskRecords
 
     records = await state(
-        task_ttl=2, context_ttl=1, input_timeout=1, mail={"answer_timeout": 1}
+        task_ttl=2,
+        context_ttl=1,
+        input_timeout=1,
+        mail={"answer_timeout": 1},
+        backends=SHORT_JOBS,
     ).resolve(TaskRecords)
     t = task()
     await records.create(t)
@@ -169,7 +175,13 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
 
     from kubed.hotline.hub import TaskRecords
 
-    app = state(task_ttl=2, context_ttl=1, input_timeout=1, mail={"answer_timeout": 1})
+    app = state(
+        task_ttl=2,
+        context_ttl=1,
+        input_timeout=1,
+        mail={"answer_timeout": 1},
+        backends=SHORT_JOBS,
+    )
     records = await app.resolve(TaskRecords)
     store = await app.resolve(Store)
     t = task()
@@ -693,8 +705,8 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.entrypoints import Implementations
     from kubed.mcp.store import Engine
 
-    from kubed.hotline.config import HubSettings, MembersSettings
-    from kubed.hotline.hub import TaskRecords, Turns
+    from kubed.hotline.config import HubSettings, MailSettings
+    from kubed.hotline.hub import Jobs, TaskRecords, Turns
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
@@ -704,8 +716,9 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         store,
         bus,
         await app.resolve(HubSettings),
-        await app.resolve(MembersSettings),
+        await app.resolve(MailSettings),
         await app.resolve(Turns),
+        await app.resolve(Jobs),
     )
     t = task()
     await records.create(t)
@@ -878,10 +891,36 @@ async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) 
         await members.claim_member_id(tenant, "id1", m.member_key)
         await members.set_presence(tenant, m.member_key, "h", 60)
         await members.index(tenant, m.member_key)
+        await records.index_job("main", f"resp_{tenant}", tenant, "t1")
+    await records.first_delivery("main", "msg_1")
     keys = await keys_of(store)
     assert len(keys) > 10
     assert "t:work:open:default/alice:default/assistant" in keys
-    assert all(k.startswith(("t:work:", "t:personal:", "inbox:t:")) for k in keys), keys
+    # A backend's event keys alone carry no tenant (STA-1, TNT-4): the response index
+    # and the delivery note, and nothing else.
+    tenantless = [
+        k for k in keys if not k.startswith(("t:work:", "t:personal:", "inbox:t:"))
+    ]
+    assert sorted(tenantless) == [
+        "b:main:evt:" + hashlib.sha256(b"msg_1").hexdigest(),
+        "b:main:resp:resp_personal",
+        "b:main:resp:resp_work",
+    ]
+
+
+async def test_the_response_index_round_trips(records, store) -> None:
+    await records.index_job("main", "resp_1", "work", "tsk_1")
+    assert await store.get("b:main:resp:resp_1") == {
+        "tenant": "work",
+        "task_id": "tsk_1",
+    }
+    assert await records.job_task("main", "resp_1") == ("work", "tsk_1")
+    assert await records.job_task("other", "resp_1") is None
+    assert await records.job_task("main", "resp_2") is None
+    assert await records.job_task("main", "resp 1") is None
+    for backend, rest in (("main", "resp:a b"), ("main", "resp:\x00"), ("Main", "x")):
+        with pytest.raises(ValueError):
+            records_module.backend_key(backend, rest)
 
 
 @pytest.mark.usefixtures("racy")

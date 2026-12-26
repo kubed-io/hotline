@@ -19,8 +19,10 @@ second queued task (path A, STA-7).
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import re
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
@@ -30,15 +32,19 @@ from typing import Any
 
 import anyio
 from kubed.mcp.bus import Bus
-from kubed.mcp.store import StoreConflict
+from kubed.mcp.store import StoreConflict, StoreUnavailable
+from pydantic import SecretStr
 
 from ..backends import (
     Answer,
+    Backend,
     BackendRegistry,
+    JobEvent,
     Line,
     Progress,
     TurnResult,
     UnknownInputError,
+    webhooks,
 )
 from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
@@ -49,6 +55,8 @@ from ..domain import (
     ContextNotFound,
     ContextRecord,
     DataPart,
+    Delivery,
+    EventsOff,
     Given,
     InvalidRequest,
     Message,
@@ -71,13 +79,22 @@ from ..domain import (
     new_id,
     utc_now,
 )
-from . import cleanup
+from ..domain.members import SLUG
+from . import cleanup, jobs
 from .directory import Directory
 from .inboxes import Inboxes
 from .inputs import InputTimers
+from .jobs import Jobs
 from .mail import Mail
 from .notifications import Notifications
-from .records import SETTLED, TaskRecords, cancel_topic, finished, is_key_safe
+from .records import (
+    SETTLED,
+    TaskRecords,
+    cancel_topic,
+    finished,
+    is_key_safe,
+    pending_at,
+)
 from .turns import Turns
 
 log = logging.getLogger(__name__)
@@ -98,9 +115,20 @@ NOT_QUEUED = "the turn couldn't be queued; send again"
 WAITING = "waiting for the tasks before it in this conversation"
 NOT_POSTED = "the mail couldn't be posted; send again"
 NO_INPUT_ANSWER = "no answer to its input in time; send again"
+# A pending task's status while its job runs on (BCK-32).
+BACKGROUND = "the agent is working in the background"
+# A pending task's job outlived the agent's ``job_timeout`` (BCK-34).
+JOB_LATE = "the agent did not finish within {seconds} s"
+# A pending task whose agent left the config: a turn's text for the same KeyError.
+AGENT_GONE = "the agent's backend failed (KeyError)"
+
+# The refusal of an event to a backend that takes none (BCK-35): it names nothing.
+EVENTS_OFF = "no such backend takes events"
 
 # What a cleanup's warning says was left undone.
 UNFREED = "its claimed conversation wasn't freed"
+UNPENDED = "its pending result wasn't written"
+UNFORGOTTEN = "an event's delivery note wasn't forgotten"
 
 # The runner key of a turn an MCP task runs inline (path A): this and the carried id.
 # Its cancel reaches it over the bus, on ``cancel_topic`` (Branch 2).
@@ -235,6 +263,15 @@ def _answers(record: TaskRecord, request: SendRequest) -> dict[str, Answer]:
     return answers
 
 
+def _json_object(body: bytes) -> dict[str, Any] | None:
+    """``body`` as a JSON object, or None when it is not one."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
     and its entry's (a ``params`` value given as ``{env: NAME}``)."""
@@ -311,12 +348,25 @@ def _released(record: TaskRecord, runner: str) -> TaskRecord | None:
     return None
 
 
+def _waits_on(record: TaskRecord, turn: int, job: str | None) -> bool:
+    """The task is pending at ``turn`` on ``job``: ``working`` there, waiting on it
+    (BCK-32). Only then may a check's result or the job limit end it."""
+    return (
+        job is not None
+        and record.state == TaskState.WORKING
+        and record.turn == turn
+        and record.job == job
+    )
+
+
 def _unsent(old: TaskRecord, message_id: str, runner: str | None) -> bool:
     """The task's turn never ran, and the request whose user message is
     ``message_id`` may end it: it is submitted or working, unclaimed or under
     ``runner``, its latest user message is ``message_id`` (a turn another request
     started is never ended), and that message's turn isn't marked sent (a sent turn's
-    outcome is unknown: it stays STA-11's, or the caller's cancel)."""
+    outcome is unknown: it stays STA-11's, or the caller's cancel). A pending task
+    (BCK-32) passes, as its write drops the mark: the write that ends it queues its
+    job's cancel (``unjob:``, BCK-16)."""
     users = [m.message_id for m in old.messages if m.role == "user"]
     return (
         old.state in (TaskState.SUBMITTED, TaskState.WORKING)
@@ -359,6 +409,7 @@ class Hub:
         inputs: InputTimers,
         notifications: Notifications,
         inboxes: Inboxes,
+        jobs: Jobs,
     ) -> None:
         self.settings = settings
         self.directory = directory
@@ -370,6 +421,7 @@ class Hub:
         self._inputs = inputs
         self._notifications = notifications
         self._inboxes = inboxes
+        self._jobs = jobs
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -1000,6 +1052,8 @@ class Hub:
                 return _released(old, runner)  # a cancel left this runner's key
             if sum(m.role == "user" for m in old.messages) > number:
                 return None  # this turn was answered: a later turn is the task's
+            if old.job is not None and old.turn >= number:
+                return None  # sent, and pending: its timers carry it (STA-11)
             if old.runner_key not in (None, runner):
                 return None  # another runner holds it
             if old.turn >= number and old.state != TaskState.WORKING:
@@ -1239,6 +1293,7 @@ class Hub:
             line = await self._line(marked.agent)
             secrets = _secrets_of(line)
             text, inputs = _turn_input(marked, number)
+            sent_at = datetime.now(UTC)
             if inputs is not None:
                 result = await line.answer(
                     marked, inputs, text or None, progress=report
@@ -1256,6 +1311,42 @@ class Hub:
                 status_message=f"the agent's backend failed ({type(exc).__name__})",
             )
 
+        if line is not None and result.job is not None:
+            return await self._store_pending(
+                marked, _redacted(result, secrets), line, secrets, runner, sent_at
+            )
+        return await self._store_result(
+            marked, result, line, secrets, lambda old: _holds(old, runner)
+        )
+
+    async def _store_result(
+        self,
+        record: TaskRecord,
+        result: TurnResult,
+        line: Line | None,
+        secrets: list[str],
+        guard: Callable[[TaskRecord], bool],
+    ) -> TaskRecord:
+        """Stores a backend's result on ``record``'s task: the context, then the
+        result, redacted (BCK-15), by compare-and-set only while ``guard(old)`` holds,
+        then the #32 cancel of a failed result that left a background response.
+
+        ``guard`` says whether the result may still apply: held by this runner, for a
+        turn; ``working`` at that turn with that ``job``, for a check. ``record`` is
+        the task as its writer read it; when it names a runner, a result the guard
+        refuses releases that runner's key from a task a cancel ended; when it names
+        none (a check or an event), a task the guard refuses is returned as read,
+        with no context written. Returns the task as stored."""
+        task_id = record.task_id
+        runner = record.runner_key
+
+        if runner is None:
+            # A check or an event holds no claim on the conversation: one that lost
+            # to another write moves no cursor (BCK-33).
+            current = await self._records.get(record.tenant, task_id)
+            if current is None or not guard(current):
+                return self._found(task_id, current)
+
         # The context first: until the result is applied the task is working, so a
         # turn claimed once it has ended takes the new cursor (BCK-19).
         # Shielded: the backend answered, so its conversation moved, and a cancel
@@ -1265,16 +1356,16 @@ class Hub:
             if result.forget_context:
                 await self._records.forget_context(
                     record.tenant,
-                    marked.caller,
-                    marked.agent,
-                    marked.context_id,
+                    record.caller,
+                    record.agent,
+                    record.context_id,
                 )
             elif result.cursor is not None:
                 await self._records.set_cursor(
                     record.tenant,
-                    marked.caller,
-                    marked.agent,
-                    marked.context_id,
+                    record.caller,
+                    record.agent,
+                    record.context_id,
                     result.cursor,
                     task_id=task_id,
                 )
@@ -1284,11 +1375,16 @@ class Hub:
 
         if result.state == TaskState.INPUT_REQUIRED:
             # Armed before the write, so a crash after it still ends the wait (STA-16).
-            await self._arm_input(record.tenant, task_id, number)
+            await self._arm_input(record.tenant, task_id, record.turn)
+
+        wrote = False
 
         def apply(old: TaskRecord) -> TaskRecord | None:
-            if not _holds(old, runner):
-                return _released(old, runner)  # a cancel won
+            nonlocal wrote
+            wrote = guard(old)
+            if not wrote:
+                # A cancel won, or the task moved on.
+                return None if runner is None else _released(old, runner)
             return finished(old, result, status)
 
         applied = self._found(
@@ -1300,9 +1396,12 @@ class Hub:
             ),
         )
 
-        # #32: a failed turn may have left a background response running.
+        # #32: a failed turn may have left a background response running. A check
+        # that lost tells nothing: whoever ended the task tells the backend (BCK-16),
+        # and a task that moved on may wait on another job.
         if (
             line is not None
+            and (wrote or runner is not None)
             and result.state == TaskState.FAILED
             and "response_id" in result.backend_state
         ):
@@ -1317,6 +1416,94 @@ class Hub:
                     secrets,
                 )
         return applied
+
+    async def _store_pending(
+        self,
+        record: TaskRecord,
+        result: TurnResult,
+        line: Line,
+        secrets: list[str],
+        runner: str,
+        sent_at: datetime,
+    ) -> TaskRecord:
+        """Stores a pending result, already redacted, on the task ``runner`` holds
+        (BCK-32): the ``job:`` timer at ``sent_at`` plus the agent's ``job_timeout``
+        and the first ``check:``, then the response index, then the write, which lets
+        go of the worker. A task a cancel ended first keeps its end, and the backend
+        is told to cancel the job nobody waits on (BCK-16).
+
+        The backend has answered, so its job runs on: a cancel of this run that lands
+        before the write lands is held while all three are done again, shielded, and
+        then goes on. The end it writes then finds the task pending, and queues the
+        job's one cancel (``unjob:``). Out of time there, the shield logs and the
+        cancel goes on, and the job is told here, as for a task ended first."""
+        tenant, task_id, turn = record.tenant, record.task_id, record.turn
+        deadline = sent_at + timedelta(seconds=line.agent.job_timeout)
+        wrote = False
+
+        def apply(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            if old.runner_key is None and _waits_on(old, turn, result.job):
+                wrote = True
+                return None  # its own write, landed before a cancel cut this run
+            wrote = _holds(old, runner)
+            if not wrote:
+                return _released(old, runner)  # a cancel won
+            return pending_at(old, result, BACKGROUND)
+
+        async def pend() -> TaskRecord:
+            try:
+                await self._jobs.arm(tenant, task_id, turn, deadline)
+            except Exception as exc:  # noqa: BLE001 - arming is best effort (BCK-32)
+                log.warning(
+                    "task %s: its job's timers weren't armed (%s)",
+                    task_id,
+                    type(exc).__name__,
+                )
+            try:
+                await self._records.index_job(
+                    line.agent.backend or "", result.job or "", tenant, task_id
+                )
+            except Exception as exc:  # noqa: BLE001 - its checks find the result anyway
+                log.warning(
+                    "task %s: its job wasn't indexed (%s)", task_id, type(exc).__name__
+                )
+            return self._found(
+                task_id, await self._records.update(tenant, task_id, apply)
+            )
+
+        try:
+            applied = await pend()
+        except anyio.get_cancelled_exc_class():
+            with cleanup.shielded(UNPENDED, task_id):
+                try:
+                    await pend()
+                except Exception as exc:  # noqa: BLE001 - the cancellation goes on
+                    _log_failure(logging.WARNING, task_id, UNPENDED, exc, secrets)
+            if not wrote:
+                with cleanup.shielded("its job's cancel failed", task_id):
+                    await self._cancel_job(record, result, line, secrets)
+            raise
+        if not wrote:
+            await self._cancel_job(applied, result, line, secrets)
+        return applied
+
+    async def _cancel_job(
+        self, record: TaskRecord, result: TurnResult, line: Line, secrets: list[str]
+    ) -> None:
+        """A pending result no task will carry: its timers go, and the backend is
+        told to cancel its job, best effort (BCK-16)."""
+        tenant, task_id, turn = record.tenant, record.task_id, record.turn
+        await self._jobs.drop(tenant, task_id, turn, check=True, limit=True)
+        try:
+            # The job's own id is in the result's state, never in the ended task's.
+            await line.cancel(
+                record.model_copy(update={"backend_state": result.backend_state})
+            )
+        except Exception as exc:  # noqa: BLE001 - cancel is best effort (BCK-16)
+            _log_failure(
+                logging.WARNING, task_id, "its backend's cancel failed", exc, secrets
+            )
 
     async def _arm_input(self, tenant: str, task_id: str, turn: int) -> None:
         """Arms the input timeout of ``turn``'s wait, best effort (STA-16): a failure
@@ -1362,6 +1549,256 @@ class Hub:
         await self._cancel_backend(stored, "its backend's cancel failed")
         return stored
 
+    async def check_job(
+        self, tenant: str, task_id: str, turn: int, attempt: int
+    ) -> None:
+        """``check:<task_id>:<turn>`` fired: check ``attempt`` of a pending job
+        (BCK-33). Only a task ``working`` at ``turn`` with its ``job`` is checked. A
+        result is stored as a turn's is (``_store_result``), only while the task is
+        still at that turn with that job, and then the ``job:`` timer is dropped,
+        never this ``check:``: cancelling it would cut this run (BCK-32). An
+        unfinished job, or a check that failed, arms check ``attempt + 1`` under the
+        same key. A task still under its runner, its pending write not landed yet, is
+        armed again without a call while ``attempt < EARLY_CHECKS``. A task whose
+        agent left the config is failed with ``AGENT_GONE`` and its job limit
+        dropped. Anything else ends the chain."""
+        after: float | None = None
+        try:
+            record = await self._records.get(tenant, task_id)
+            if (
+                record is None
+                or record.state != TaskState.WORKING
+                or record.turn != turn
+            ):
+                return  # ended, missing or moved on: the chain ends
+            if record.job is None:
+                if record.runner_key is None or attempt >= jobs.EARLY_CHECKS:
+                    return
+            else:
+                try:
+                    line = await self._line(record.agent)
+                except KeyError:
+                    await self._fail_job(record, AGENT_GONE, limit=True)
+                    return
+                result = await line.check(record)
+                if result.job is None:
+                    await self._store_checked(record, result, line)
+                    return
+                after = result.check_after
+        except Exception as exc:  # noqa: BLE001 - checked again; the job limit bounds it (BCK-34)
+            log.warning(
+                "task %s: its job's check failed (%s)", task_id, type(exc).__name__
+            )
+        await self._jobs.recheck(
+            tenant, task_id, turn, attempt + 1, jobs.pause(attempt, after)
+        )
+
+    async def _store_checked(
+        self,
+        record: TaskRecord,
+        result: TurnResult,
+        line: Line,
+        *,
+        event: bool = False,
+    ) -> None:
+        """Stores a check's result, or an ``event``'s, on ``record``'s pending task,
+        while it is still ``working`` at that turn with that ``job``: the first write
+        to land wins, and the other writes nothing (BCK-35). When it applied, the job
+        limit goes (BCK-33), and for an event the ``check:`` timer too, as an event
+        runs under neither (BCK-32)."""
+        job = record.job
+        won = False
+
+        def pending(old: TaskRecord) -> bool:
+            nonlocal won
+            won = _waits_on(old, record.turn, job)
+            return won
+
+        await self._store_result(record, result, line, _secrets_of(line), pending)
+        if won:
+            await self._jobs.drop(
+                record.tenant, record.task_id, record.turn, check=event, limit=True
+            )
+
+    async def job_lapsed(
+        self, tenant: str, task_id: str, turn: int
+    ) -> TaskRecord | None:
+        """``job:<task_id>:<turn>`` fired: a pending job outlived the agent's
+        ``job_timeout`` (BCK-34). A task still ``working`` at ``turn`` on the job it
+        was read with is failed (``_fail_job``) with ``JOB_LATE``, or ``AGENT_GONE``
+        when its agent left the config. Then its ``check:`` timer is dropped, never
+        this ``job:``: cancelling it would cut this run (BCK-32). A task that moved
+        on, or is missing, is left as it is. Returns the task as written, or None
+        when nothing was."""
+        record = await self._records.get(tenant, task_id)
+        if record is None or not _waits_on(record, turn, record.job):
+            return None
+        try:
+            line = await self._line(record.agent)
+        except KeyError:
+            late = AGENT_GONE
+        else:
+            late = JOB_LATE.format(seconds=f"{line.agent.job_timeout:g}")
+        return await self._fail_job(record, late, check=True)
+
+    async def _fail_job(
+        self, record: TaskRecord, text: str, *, check: bool = False, limit: bool = False
+    ) -> TaskRecord | None:
+        """Fails ``record``'s pending task with ``text`` and no pending inputs, by
+        compare-and-set while it still waits on the job it was read with; its
+        ``job`` stays, so the write queues the backend's cancel (``unjob:``, BCK-16).
+        Then drops the timers named, never the caller's own (BCK-32). Returns the
+        task as written, or None when nothing was."""
+        turn, job = record.turn, record.job
+        wrote = False
+
+        def fail(old: TaskRecord) -> TaskRecord | None:
+            nonlocal wrote
+            wrote = _waits_on(old, turn, job)
+            if not wrote:
+                return None
+            return old.model_copy(
+                update={
+                    "state": TaskState.FAILED,
+                    "status_message": text,
+                    "pending_inputs": [],
+                }
+            )
+
+        stored = await self._records.update(record.tenant, record.task_id, fail)
+        if not (wrote and stored is not None):
+            return None
+        await self._jobs.drop(
+            record.tenant, record.task_id, turn, check=check, limit=limit
+        )
+        return stored
+
+    async def unjob(self, tenant: str, task_id: str, turn: int) -> None:
+        """``unjob:<task_id>:<turn>`` fired: the one cancel of a job whose task ended
+        other than with its result (BCK-16). The ended task's ``backend_state`` names
+        the job (``response_id``); its backend is told, best effort. A task missing,
+        not ended, at another turn or with no job is left as it is."""
+        record = await self._records.get(tenant, task_id)
+        if (
+            record is None
+            or record.job is None
+            or record.turn != turn
+            or record.state not in TERMINAL_STATES
+        ):
+            return
+        await self._tell_backend(record, "its job's cancel failed")
+
+    async def job_event(self, backend: str, delivery: Delivery, *, now: float) -> None:
+        """A signed event to the backends entry ``backend`` (BCK-35), in order: the
+        entry and its secret, the signature (``webhooks.verify``), the delivery note,
+        made before anything is acted on (a repeat stops here), the backend's reading
+        of the body (a body that is not a JSON object, or that it reads nothing from,
+        stops here), then the task it names and what it does to it (``_on_event``).
+
+        Only a note this delivery wrote is forgotten: a note write that failed may
+        have failed on another delivery's.
+
+        Raises:
+            EventsOff: no entry ``backend``, one without ``events_secret``, or a kind
+                whose ``event`` is ``Backend``'s, which reads nothing.
+            BadSignature: a header is missing, the signature wrong or stale.
+            StoreUnavailable: the store failed, or the check couldn't be armed. The
+                note, when this delivery wrote it, is forgotten, best effort, so the
+                sender's retry is read. Any other failure after the note, a
+                cancellation too, forgets it as well, and is raised as it is.
+        """
+        try:
+            entry, kind = self._backends.entry(backend)
+        except KeyError:
+            raise EventsOff(EVENTS_OFF) from None
+        secret = entry.events_secret
+        if not isinstance(secret, SecretStr) or kind.event is Backend.event:
+            raise EventsOff(EVENTS_OFF)
+        webhooks.verify(secret, delivery, now)
+        noted = False
+        try:
+            noted = await self._records.first_delivery(backend, delivery.webhook_id)
+            if not noted:
+                return
+            body = _json_object(delivery.body)
+            if body is None:
+                return
+            built = await self._backends.built(entry.kind)
+            found = built.event(entry, body)
+            if found is not None:
+                await self._on_event(backend, found)
+        except BaseException as exc:
+            if noted:
+                # Shielded: a hang-up may leave the event unacted on too, and its
+                # retry must then be read.
+                with cleanup.shielded(UNFORGOTTEN, None):
+                    await self._forget_delivery(backend, delivery.webhook_id)
+            if isinstance(exc, StoreConflict | StoreUnavailable):
+                raise StoreUnavailable("an event's store write failed") from exc
+            raise
+
+    async def _on_event(self, backend: str, found: JobEvent) -> None:
+        """What an event does to the task it names (BCK-35), when it is one
+        (``_event_task``): a whole response that is the job's result is applied as a
+        check's would be (``_store_checked``), with no request. An event with only
+        the job's id, or whose response is still unfinished, arms the task's
+        ``check:`` now (``Jobs.check_now``), and the check brings the result.
+
+        Raises:
+            StoreUnavailable: the check couldn't be armed.
+        """
+        record = await self._event_task(backend, found)
+        if record is None:
+            return
+        payload = found.payload
+        # ``check`` takes the job's id from the payload's: only the task's own job's.
+        if payload is not None and payload.get("id") == record.job:
+            line = await self._line(record.agent)
+            result = await line.check(record, payload)
+            if result.job is None:
+                await self._store_checked(record, result, line, event=True)
+                return
+        try:
+            await self._jobs.check_now(record.tenant, record.task_id, record.turn)
+        except Exception as exc:
+            raise StoreUnavailable("an event's check wasn't armed") from exc
+
+    async def _event_task(self, backend: str, found: JobEvent) -> TaskRecord | None:
+        """The task an event names (BCK-35): the response index's under
+        ``found.job``, else, for a whole response, the one its metadata names
+        (``found.tenant`` and ``found.task_id``, read from a body signed with the
+        backend's secret). None unless it is an agent's on ``backend``, and
+        ``working`` waiting on ``found.job``: anything else changes nothing."""
+        named = await self._records.job_task(backend, found.job)
+        whole = found.payload is not None
+        if named is None and whole and found.tenant and found.task_id:
+            named = (found.tenant, found.task_id)
+        if named is None:
+            return None
+        tenant, task_id = named
+        if not (re.fullmatch(SLUG, tenant) and is_key_safe(task_id)):
+            return None
+        record = await self._records.get(tenant, task_id)
+        if record is None or not _waits_on(record, record.turn, found.job):
+            return None
+        return record if self._on_backend(record.agent, backend) else None
+
+    def _on_backend(self, agent: str, backend: str) -> bool:
+        """Whether the configured agent at ``agent`` is on the backends entry
+        ``backend``; never for an agent the config no longer has."""
+        namespace, name = address(agent)
+        try:
+            return self._backends.resolved(name, namespace).backend == backend
+        except KeyError:
+            return False
+
+    async def _forget_delivery(self, backend: str, webhook_id: str) -> None:
+        """Best effort: drops a delivery's note, logging a failure by type."""
+        try:
+            await self._records.forget_delivery(backend, webhook_id)
+        except Exception as exc:  # noqa: BLE001 - best effort (BCK-35)
+            log.warning("%s (%s)", UNFORGOTTEN, type(exc).__name__)
+
     def _ended(self) -> dict[str, object]:
         """How a turn this replica stops ends: failed with STA-14's reason while the
         server stops, else cancelled by its caller (STA-13). Either way it keeps no
@@ -1381,9 +1818,10 @@ class Hub:
     async def _cancelled(self, record: TaskRecord, runner: str) -> TaskRecord:
         """A cancelled turn's cleanup, shielded: the task ended with its reason
         (``_ended``) unless it is terminal, the runner's claim released, then the
-        backend told, best effort. A cancel that wrote first keeps its own text.
-        Returns the task as stored, or ``record`` when it couldn't be written, in
-        time or at all."""
+        backend told, best effort. A cancel that wrote first keeps its own text. A
+        task waiting on a job (BCK-32) has its backend told by the ``unjob:`` its
+        ending write queued (BCK-16), never here as well. Returns the task as stored,
+        or ``record`` when it couldn't be written, in time or at all."""
 
         def stop(old: TaskRecord) -> TaskRecord | None:
             update: dict = {}
@@ -1404,19 +1842,27 @@ class Hub:
                     task_id,
                     stop,
                 )
-                line = await self._line(record.agent)
-                secrets = _secrets_of(line)
-                await line.cancel(stored or record)
+                ended = stored or record
+                if ended.job is None:
+                    line = await self._line(record.agent)
+                    secrets = _secrets_of(line)
+                    await line.cancel(ended)
             except Exception as exc:  # noqa: BLE001 - cleanup is best effort (STA-13)
                 _log_failure(logging.WARNING, task_id, what, exc, secrets)
         return stored or record
 
     async def _cancel_backend(self, record: TaskRecord, what: str) -> None:
-        """Tells the task's backend to stop, best effort: a failure is logged,
-        redacted, and never raised."""
+        """Tells the task's backend to stop, best effort (``_tell_backend``). Mail has
+        no backend to tell, and a task waiting on a job (BCK-32) is told by the
+        ``unjob:`` the write that ended it queued (BCK-16)."""
+        if record.box is not None or record.job is not None:
+            return
+        await self._tell_backend(record, what)
+
+    async def _tell_backend(self, record: TaskRecord, what: str) -> None:
+        """Calls the task's backend's ``cancel``: a failure is logged, redacted, and
+        never raised."""
         secrets: list[str] = []
-        if record.box is not None:
-            return  # mail has no backend to tell
         try:
             line = await self._line(record.agent)
             secrets = _secrets_of(line)
@@ -1661,7 +2107,9 @@ class Hub:
         The task is marked cancelled first, so its result is never applied and a
         queued turn's claim finds it cancelled. Then the runner is reached: a path A
         turn over the bus, a Docket turn through Docket, and with no runner the
-        backend itself, best effort. The runner's cleanup releases its claim.
+        backend itself, best effort. The runner's cleanup releases its claim. A
+        pending task (BCK-32) has no runner: its timers are dropped, and the
+        ``unjob:`` its write queued tells the backend, once (BCK-16).
 
         Raises:
             TaskNotFound: as ``get``.
@@ -1695,11 +2143,11 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait cancelled (MCP-17): on mail (MAIL-23), or on a task behind its
-        queue's head (MCP-12). The task is cancelled as ``cancel`` does, unless the
-        hub is stopping (a stop ends the wait, not the task); mail's message stays in
-        its box. Never raises: a task already ended or missing is left, and any other
-        failure is one warning naming its type."""
+        """A path A wait cancelled (MCP-17): on mail (MAIL-23), on a task behind its
+        queue's head (MCP-12), or on a pending task (BCK-32). The task is cancelled
+        as ``cancel`` does, unless the hub is stopping (a stop ends the wait, not the
+        task); mail's message stays in its box. Never raises: a task already ended or
+        missing is left, and any other failure is one warning naming its type."""
         if self._stopping:
             return
         try:
@@ -1743,16 +2191,22 @@ class Hub:
                 }
             )
 
-        record = self._found(
-            task_id,
-            await self._records.update(tenant, task_id, cancel),
-        )
+        # Shielded with its hooks: a request cut once its write landed still queues
+        # a pending job's cancel (``unjob:``, BCK-16), which nothing else would. Out
+        # of time, it fails as a store error does.
+        with anyio.fail_after(cleanup.CLEANUP_TIMEOUT, shield=True):
+            stored = await self._records.update(tenant, task_id, cancel)
+        record = self._found(task_id, stored)
         if not wrote:
             if record.state not in TERMINAL_STATES:
                 return record  # dismissed: it still waits on its input
             raise TaskNotCancelable(f"Task '{task_id}' is already {record.state}.")
         if record.box is not None:
             await self._mail.disarm(tenant, task_id)  # MAIL-16, as ``_complete``
+        if record.job is not None:
+            # Nobody will check or end the job now (BCK-32); ``unjob:`` tells its
+            # backend (BCK-16).
+            await self._jobs.drop(tenant, task_id, record.turn, check=True, limit=True)
         await self._reach_runner(record)
         return record
 
@@ -1761,7 +2215,8 @@ class Hub:
     ) -> TaskRecord | None:
         """Ends a task a path A execution was cancelled on before its turn ran (its
         claim may be written): as ``_cancelled`` does, cancelled by the caller, or
-        failed while the server stops. Nothing was sent, so no backend is told.
+        failed while the server stops. Nothing was sent, so no backend is told; a
+        pending task's (BCK-32) job is cancelled by the ``unjob:`` its end queues.
 
         Only while the task is submitted or working, unclaimed or under ``runner``,
         its latest user message is ``message_id``, the execution's own (an abandoned

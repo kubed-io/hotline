@@ -60,9 +60,36 @@ async def input_lapse(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) ->
     await hub.input_lapsed(tenant, task_id, turn)
 
 
+async def check_job(
+    tenant: str, task_id: str, turn: int, attempt: int, hub: Inject[Hub]
+) -> None:
+    """A pending task's ``check:`` timer (BCK-33): ``Hub.check_job``, in its tenant."""
+    await hub.check_job(tenant, task_id, turn, attempt)
+
+
+async def job_lapse(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:
+    """A pending task's ``job:`` timer (BCK-34): ``Hub.job_lapsed``, in its tenant."""
+    await hub.job_lapsed(tenant, task_id, turn)
+
+
+async def unjob(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:
+    """A job's one cancel (BCK-16): ``Hub.unjob``, in its tenant."""
+    await hub.unjob(tenant, task_id, turn)
+
+
 async def stop_hub(hub: Inject[Hub]) -> None:
     """Before kubed-mcp drains the worker: the hub's last word (STA-14)."""
     await hub.stop()
 
 
-WORK = (turn, queued, expire_mail, lapse, notify, input_lapse)
+WORK = (
+    turn,
+    queued,
+    expire_mail,
+    lapse,
+    notify,
+    input_lapse,
+    check_job,
+    job_lapse,
+    unjob,
+)

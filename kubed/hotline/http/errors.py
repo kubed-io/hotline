@@ -21,7 +21,10 @@ from starlette.responses import JSONResponse, Response
 
 from ..domain import (
     AgentOffline,
+    BadSignature,
+    BodyTooLarge,
     ContextNotFound,
+    EventsOff,
     HotlineError,
     InvalidRequest,
     MemberForbidden,
@@ -55,6 +58,9 @@ FIXED: tuple[tuple[type[Exception], str], ...] = (
 # fixed), except the store's, which is the fixed ``BUSY``.
 REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
     (MemberNotFound, 404, "not_found"),
+    (EventsOff, 404, "not_found"),
+    (BadSignature, 401, "unauthorized"),
+    (BodyTooLarge, 413, "too_large"),
     (MemberForbidden, 403, "forbidden"),
     (NameTaken, 409, "conflict"),
     (UnknownAgent, 404, "unknown_agent"),

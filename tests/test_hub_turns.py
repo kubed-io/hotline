@@ -221,6 +221,35 @@ async def test_a_completed_turn_is_not_cancelled(hub, scripted) -> None:
     assert scripted.cancelled == []
 
 
+async def test_stop_leaves_a_pending_task_alone(
+    hub, records, scripted, docket: FakeDocket
+) -> None:
+    """A pending task runs nothing here (STA-14): the stop neither fails it nor tells
+    its backend, and its timers stay armed for any replica (STA-19)."""
+    scripted.results = [
+        TurnResult(
+            state=TaskState.WORKING,
+            job="resp_1",
+            backend_state={"response_id": "resp_1"},
+        )
+    ]
+    record = await new_task(hub)
+    pending_task = await run(hub, record.task_id)
+    await hub.stop()
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert stored == pending_task
+    assert (stored.state, stored.job, stored.runner_key) == (
+        TaskState.WORKING,
+        "resp_1",
+        None,
+    )
+    assert scripted.cancelled == []
+    assert {
+        f"t:default:check:{record.task_id}:1",
+        f"t:default:job:{record.task_id}:1",
+    } <= set(docket.timers)
+
+
 # Redelivery (STA-9, STA-11).
 
 

@@ -29,6 +29,7 @@ from .base import (
     Backend,
     BackendTask,
     HttpBackendConfig,
+    JobEvent,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -45,10 +46,21 @@ _FINAL = frozenset({"response.completed", "response.incomplete", "response.faile
 # type, and any keepalive line, is skipped.
 _STARTED = frozenset({"response.created", "response.queued", "response.in_progress"})
 
-# The states a polled response is still in (BCK-18).
+# The states of a response still running (BCK-18): a pending result.
 _UNFINISHED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 # The results after which the next answer is sent (BCK-11): any other stops them.
 _ANSWERED = frozenset({TaskState.COMPLETED, TaskState.INPUT_REQUIRED})
+
+# The event types a background response's end is told by (BCK-35); any other is
+# read as nothing.
+EVENT_TYPES = frozenset(
+    {
+        "response.completed",
+        "response.failed",
+        "response.incomplete",
+        "response.cancelled",
+    }
+)
 
 # The statuses of a response that runs no more: nothing is left to cancel (BCK-16).
 _TERMINAL = frozenset({"completed", "incomplete", "failed", "cancelled"})
@@ -59,20 +71,23 @@ log = logging.getLogger(__name__)
 # module constant, so a test can shorten it.
 CANCEL_TIMEOUT: float = 2.0
 
-# Seconds between two polls of a background response (BCK-18).
-POLL_INTERVAL: float = 2.0
+# The status of a response whose id no URL can name: nothing could check it.
+UNCHECKABLE = "the agent's response id cannot be checked"
+# The status of an unfinished response that nothing could check (BCK-18).
+UNFOLLOWED = "the agent's response is unfinished and has no id to follow"
 
 
-def _retry_after(value: str | None) -> float:
-    """BCK-18: the seconds a 429's ``Retry-After`` asks for: whole seconds, or an
-    HTTP date from now (a past one waits nothing). Else the poll interval."""
+def _retry_after(value: str | None) -> float | None:
+    """BCK-33: the seconds a 429's ``Retry-After`` asks for: whole seconds, or an
+    HTTP date from now (a past one waits nothing). Else None: the hub's own pause.
+    Too many digits is inf, which the hub clamps."""
     value = (value or "").strip()
     if value.isascii() and value.isdigit():
-        return float(value)  # too many digits is inf, which fail_after cuts
+        return float(value)
     try:
         when = parsedate_to_datetime(value)
     except (TypeError, ValueError, IndexError, OverflowError):
-        return POLL_INTERVAL  # 3.11 raises OverflowError for a huge year
+        return None  # 3.11 raises OverflowError for a huge year
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)  # "-0000": a date in UTC
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
@@ -80,7 +95,7 @@ def _retry_after(value: str | None) -> float:
 
 def _join(base: str, tail: str) -> str:
     """``tail``'s path appended to ``base``'s, before both queries (BCK-9, BCK-16,
-    BCK-18): ``…/responses?api-version=X`` keeps its query at the end. The tail is
+    BCK-33): ``…/responses?api-version=X`` keeps its query at the end. The tail is
     split by hand: ``urlsplit`` would read ``run:1/c`` as a scheme. No fragment."""
     url = urlsplit(base)
     path, _, query = tail.partition("#")[0].partition("?")
@@ -106,8 +121,6 @@ class _Seen:
     finished: bool = False
     # The last stream event's sequence_number (BCK-5).
     sequence_number: int | None = None
-    # Seconds a poll answered 429 asks to wait (BCK-18).
-    retry_after: float | None = None
 
     def read(self, body: Any) -> None:
         """Note a response body's status: a terminal one finishes the response."""
@@ -126,7 +139,12 @@ class _Seen:
 
 
 # Hotline's keys in a request's ``metadata``, and the field's limit on its keys (BCK-3).
-METADATA_KEYS = ("hotline_context_id", "hotline_task_id", "hotline_sender")
+METADATA_KEYS = (
+    "hotline_context_id",
+    "hotline_task_id",
+    "hotline_sender",
+    "hotline_tenant",
+)
 METADATA_MAX = 16
 
 
@@ -155,7 +173,7 @@ class OpenAIResponsesConfig(HttpBackendConfig):
     stream: bool = Field(False, description="Consume the endpoint's SSE (BCK-5).")
     metadata: bool = Field(
         True,
-        description="Send Hotline's context id, task id and sender in each "
+        description="Send Hotline's context id, task id, sender and tenant in each "
         "request's metadata (BCK-3).",
     )
 
@@ -168,14 +186,14 @@ class OpenAIResponsesConfig(HttpBackendConfig):
     @model_validator(mode="after")
     def _metadata_fits(self) -> Any:
         """BCK-3: ``body.metadata`` is an object, and its distinct keys, Hotline's
-        three included unless ``metadata`` is false, are at most 16. Checked on the
+        four included unless ``metadata`` is false, are at most 16. Checked on the
         entry and on each resolved agent, whose ``body`` is its own."""
         own = self.body.get("metadata", {})
         if not isinstance(own, dict):
             raise ValueError("body.metadata must be an object")
         keys = set(own) | (set(METADATA_KEYS) if self.metadata else set())
         if len(keys) > METADATA_MAX:
-            ours = " with Hotline's three" if self.metadata else ""
+            ours = " with Hotline's four" if self.metadata else ""
             raise ValueError(f"body.metadata has more than {METADATA_MAX} keys{ours}")
         return self
 
@@ -235,7 +253,7 @@ def request_body(
     body: dict[str, Any] = copy.deepcopy(agent.body)
     body["input"] = input
     if agent.metadata:
-        ours = (task.context_id, task.task_id, task.caller)
+        ours = (task.context_id, task.task_id, task.caller, task.tenant)
         body["metadata"] = {
             **body.get("metadata", {}),
             **dict(zip(METADATA_KEYS, ours, strict=True)),
@@ -277,6 +295,15 @@ def _transport_failure(exc: httpx2.TransportError) -> str:
     return f"lost the connection to the agent: {exc}"
 
 
+def _working(prior: Mapping[str, Any]) -> TurnResult:
+    """A check that learned nothing new: the job runs on, its state as it was."""
+    return TurnResult(
+        state=TaskState.WORKING,
+        backend_state=dict(prior),
+        cursor=prior.get("cursor"),
+    )
+
+
 async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
     """Each SSE event's JSON. The type is the JSON's own ``type``: an ``event:``
     line is ignored. ``[DONE]`` ends the stream."""
@@ -301,7 +328,12 @@ async def _events(response: httpx2.Response) -> AsyncIterator[dict[str, Any]]:
 class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
     kind: ClassVar[str] = "openai_responses"
     config = OpenAIResponsesConfig
-    agent_fields: ClassVar[tuple[str, ...]] = ("model", "body")
+    agent_fields: ClassVar[tuple[str, ...]] = (
+        "model",
+        "body",
+        "timeout",
+        "job_timeout",
+    )
 
     def __init__(self, client: httpx2.AsyncClient) -> None:
         self._client = client
@@ -452,6 +484,94 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         if agent.body.get("background") is True and response_id:
             await self._post_cancel(agent, response_id)
 
+    async def check(
+        self,
+        agent: OpenAIResponsesConfig,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """BCK-33: one ``GET <url>/<response_id>`` within ``timeout``, or, given
+        ``payload``, that response mapped with no request (BCK-35).
+
+        Still ``queued`` or ``in_progress``, a ``429``, a ``5xx``, a transport error
+        or a timeout is pending again: ``job`` kept, with a ``429``'s wait as
+        ``check_after``. Anything else is the turn's result. A failed one is not
+        cancelled here: the hub tells ``cancel`` (BCK-33)."""
+        prior = task.backend_state
+        known = prior.get("response_id")
+        response_id = known if isinstance(known, str) and known else None
+        if payload is not None:
+            seen = _Seen(response_id=response_id)
+            result = map_response(agent, payload, prior)
+            if isinstance(payload.get("id"), str) and payload["id"]:
+                seen.response_id = payload["id"]
+            return _scrub(agent, self._pending(agent, result, seen, streamed=False))
+        url = None if response_id is None else _response_url(agent, response_id)
+        if url is None:
+            return _scrub(agent, failed(prior, UNCHECKABLE))
+        seen = _Seen(response_id=response_id)
+        try:
+            with anyio.fail_after(agent.timeout):
+                result = await self._request(agent, "GET", url, None, prior, None, seen)
+        except (TimeoutError, httpx2.TransportError) as exc:
+            # Checked again later, as if unfinished; the job limit bounds it.
+            log.info("a check of task %s failed: %s", task.task_id, type(exc).__name__)
+            result = _working(prior)
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+            # Only the type: the text may quote the URL or the body.
+            unread = f"the agent's response could not be read: {type(exc).__name__}"
+            result = failed(prior, unread)
+        return _scrub(agent, self._pending(agent, result, seen, streamed=False))
+
+    def event(
+        self, entry: OpenAIResponsesConfig, body: Mapping[str, Any]
+    ) -> JobEvent | None:
+        """BCK-35: an event of ``EVENT_TYPES`` names its response by ``data.id``.
+        When ``data`` is a whole response (it has ``status`` and ``output``), it is
+        the payload, and its ``metadata``'s ``hotline_tenant`` and
+        ``hotline_task_id`` name the task (BCK-3). Anything else reads as None."""
+        if body.get("type") not in EVENT_TYPES:
+            return None
+        data = body.get("data")
+        if not isinstance(data, Mapping):
+            return None
+        job = data.get("id")
+        if not isinstance(job, str) or not job:
+            return None
+        if "status" not in data or "output" not in data:
+            return JobEvent(job=job)
+        metadata = data.get("metadata")
+        named = metadata if isinstance(metadata, Mapping) else {}
+        tenant, task_id = named.get("hotline_tenant"), named.get("hotline_task_id")
+        return JobEvent(
+            job=job,
+            tenant=tenant if isinstance(tenant, str) and tenant else None,
+            task_id=task_id if isinstance(task_id, str) and task_id else None,
+            payload=dict(data),
+        )
+
+    def _pending(
+        self,
+        agent: OpenAIResponsesConfig,
+        result: TurnResult,
+        seen: _Seen,
+        *,
+        streamed: bool,
+    ) -> TurnResult:
+        """BCK-18: an unfinished ``result`` as a pending one, its ``job`` the id the
+        response gave; failed when nothing could check it (no id, an id no URL can
+        name, or a streamed response). Any other result as it is."""
+        if result.state not in _UNFINISHED:
+            return result
+        if streamed or not seen.response_id:
+            return failed(seen.kept(result.backend_state), UNFOLLOWED)
+        if _response_url(agent, seen.response_id) is None:
+            return failed(seen.kept(result.backend_state), UNCHECKABLE)
+        state = seen.kept(result.backend_state)
+        return result.model_copy(
+            update={"job": seen.response_id, "backend_state": state}
+        )
+
     async def _exchange(
         self,
         agent: OpenAIResponsesConfig,
@@ -462,59 +582,34 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         *,
         prior: Mapping[str, Any] | None = None,
     ) -> TurnResult:
-        """One request and what follows it, as a result with no secret in it.
+        """One request, as a result with no secret in it. A response still running
+        is a pending result at once (BCK-18): nothing waits for it here.
 
-        ``agent.timeout`` covers the whole exchange. httpx2's own timeouts don't
-        apply on an ASGI transport, so ``fail_after`` is the limit, and httpx2 is
-        given the same number for real sockets.
+        ``agent.timeout`` covers this one request (BCK-14). httpx2's own timeouts
+        don't apply on an ASGI transport, so ``fail_after`` is the limit, and httpx2
+        is given the same number for real sockets.
         """
         if prior is None:
             prior = task.backend_state
         seen = _Seen()
-        # The latest result's state: a failure keeps a response id it learned.
-        latest: Mapping[str, Any] = prior
         try:
             with anyio.fail_after(agent.timeout):
                 result = await self._request(
                     agent, "POST", url, body, prior, progress, seen
                 )
-                latest = result.backend_state
-                # BCK-18: a response still running is polled until it finishes.
-                # Only the response this turn started is followed.
-                polled = body.get("stream") is not True and seen.response_id
-                while polled and result.state in _UNFINISHED:
-                    poll = _response_url(agent, seen.response_id)
-                    if poll is None:
-                        result = failed(
-                            seen.kept(latest),
-                            "the agent's response id cannot be polled",
-                        )
-                        break
-                    # A poll answered 429 waits as asked; fail_after cuts a wait
-                    # past the deadline.
-                    wait, seen.retry_after = seen.retry_after, None
-                    await anyio.sleep(POLL_INTERVAL if wait is None else wait)
-                    result = await self._request(
-                        agent, "GET", poll, None, latest, None, seen
-                    )
-                    latest = result.backend_state
-                if result.state in _UNFINISHED:
-                    # Nothing will follow it: no id, or a streamed response.
-                    result = failed(
-                        seen.kept(latest),
-                        "the agent's response is unfinished and has no id to follow",
-                    )
+            streamed = body.get("stream") is True
+            result = self._pending(agent, result, seen, streamed=streamed)
         except TimeoutError:
             result = failed(
-                seen.kept(latest),
+                seen.kept(prior),
                 f"the agent did not answer within {agent.timeout:g} s",
             )
         except httpx2.TransportError as exc:
-            result = failed(seen.kept(latest), _transport_failure(exc))
+            result = failed(seen.kept(prior), _transport_failure(exc))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             # Only the type: the text may quote the URL or the body.
             result = failed(
-                seen.kept(latest),
+                seen.kept(prior),
                 f"the agent's response could not be read: {type(exc).__name__}",
             )
         except anyio.get_cancelled_exc_class():
@@ -523,7 +618,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 with anyio.CancelScope(shield=True):
                     await self._post_cancel(agent, seen.response_id)
             raise
-        # BCK-16, BCK-18: a failed turn leaves no background response running.
+        # BCK-16: a failed turn leaves no background response running.
         if (
             result.state is TaskState.FAILED
             and agent.body.get("background") is True
@@ -596,15 +691,16 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 # BCK-14: never followed, so no credential goes to another host.
                 why = f"the agent answered HTTP {response.status_code}"
                 return failed(seen.kept(prior), f"{why}; redirects are not followed")
-            if method == "GET" and response.status_code == 429:
-                # BCK-18: a busy agent is no failure. The response is unfinished
-                # still, and the poll waits as asked.
-                seen.retry_after = _retry_after(response.headers.get("retry-after"))
-                return TurnResult(
-                    state=TaskState.WORKING,
-                    backend_state=dict(prior),
-                    cursor=prior.get("cursor"),
-                )
+            if method == "GET" and (
+                response.status_code == 429 or response.status_code >= 500
+            ):
+                # BCK-33: a busy or failing agent is no failure of a check. The job
+                # is checked again; a 429's wait is the agent's.
+                log.info("a check answered HTTP %s", response.status_code)
+                if response.status_code != 429:
+                    return _working(prior)
+                wait = _retry_after(response.headers.get("retry-after"))
+                return _working(prior).model_copy(update={"check_after": wait})
             if response.status_code >= 400:
                 return map_error(
                     response.status_code, await response.aread(), seen.kept(prior)

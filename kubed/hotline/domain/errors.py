@@ -146,3 +146,17 @@ class NoScheduler(HotlineError):
     """Docket isn't there: it resolves only while a server serves, so a turn or an
     expiry can't be scheduled. A send that needs one is refused before anything is
     written."""
+
+
+class EventsOff(HotlineError):
+    """The backend takes no events: no backends entry of that name, one without an
+    ``events_secret``, or a kind that reads no event (BCK-35)."""
+
+
+class BodyTooLarge(HotlineError):
+    """An event's body is over the route's limit, 1 MiB (HTTP-7): refused before
+    its signature is checked or anything is stored."""
+
+
+class BadSignature(HotlineError):
+    """An event's Standard Webhooks signature is missing, wrong or stale (BCK-35)."""
