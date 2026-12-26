@@ -168,6 +168,12 @@ NO_INPUT = (
 )
 # An answer by task_id to a mail task already answered, or ended (MCP-9).
 ANSWERED = "Task '{task}' is {state} and takes no answer."
+# A send with no task_id to a sender with several open tasks, whom the lookup
+# refuses: a new message could only be an unknown agent (MAIL-33).
+SEVERAL_OPEN = (
+    "Several messages from '{agent}' wait for your answer: {ids}. "
+    "Answer one with {task_id}=<its id>."
+)
 # MCP-35's refusals: a key that isn't pending, a value its input doesn't take.
 NOT_THOSE_INPUTS = (
     "Task '{task}' has pending inputs {pending}: pass {inputs} with those keys."
@@ -479,7 +485,12 @@ class Hub:
         except UnknownAgent:
             if answers:
                 answered = await self._answered(
-                    tenant, caller, request.to, request.message or "", message_id
+                    tenant,
+                    caller,
+                    request.to,
+                    request.message or "",
+                    message_id,
+                    refuse_several=True,
                 )
                 if answered is not None:
                     return answered
@@ -620,13 +631,21 @@ class Hub:
         raise TaskTerminal.worded(ANSWERED, task=task_id, state=f"{record.state}")
 
     async def _answered(
-        self, tenant: str, caller: str, to: str, text: str, message_id: str
+        self,
+        tenant: str,
+        caller: str,
+        to: str,
+        text: str,
+        message_id: str,
+        refuse_several: bool = False,
     ) -> Accepted | None:
         """The one open mail task from ``to`` to ``caller``, completed with ``text``
-        as its answer, or None when there is none, or several (MAIL-33). Of two
-        answers one wins and the other finds nothing open (``_complete``). Nothing is
-        posted and no task is made. Only mail is ever answered: a backend's task is
-        left as it is."""
+        as its answer, or None when there is none, or several (MAIL-33). With
+        ``refuse_several``, which is for a ``to`` the lookup refuses, several open
+        are ``InvalidRequest`` naming their ids, oldest first: a new message could
+        only be an unknown agent. Of two answers one wins and the other finds nothing
+        open (``_complete``). Nothing is posted and no task is made. Only mail is ever
+        answered: a backend's task is left as it is."""
         asker = canonical(to)
         done = await self._records.answered(tenant, message_id)
         if done is not None and is_key_safe(done):
@@ -634,6 +653,12 @@ class Hub:
             if again is not None and canonical(again.caller) == asker:
                 return Accepted(again, 1)  # a redelivery of an answer made
         open_ = await self._records.open_tasks(tenant, to, caller)
+        if len(open_) > 1 and refuse_several:
+            raise InvalidRequest.worded(
+                SEVERAL_OPEN,
+                agent=display(*address(to)),
+                ids=", ".join(r.task_id for r in open_),
+            )
         if len(open_) != 1:
             return None
         record = await self._complete(

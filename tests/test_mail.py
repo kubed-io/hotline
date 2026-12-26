@@ -1660,6 +1660,49 @@ async def test_a_send_without_task_id_with_two_open_is_a_new_message(
     assert [m["text"] for m in await waiting(inbox, x)] == ["one", "two"]
 
 
+async def test_several_open_from_an_unknown_asker_is_refused_naming_them(
+    hub: Hub, service
+) -> None:
+    await enrol(service)
+    one = await sent(hub, "anonymous", "one")
+    two = await sent(hub, "anonymous", "two")
+    with pytest.raises(InvalidRequest) as refused:
+        await hub.send(
+            DEFAULT_TENANT,
+            "ops/x",
+            SendRequest(to="anonymous", message="which?"),
+            wait=0,
+        )
+    assert str(refused.value) == (
+        f"Several messages from 'anonymous' wait for your answer: "
+        f"{one.task_id}, {two.task_id}. Answer one with task_id=<its id>."
+    )
+
+
+async def test_several_open_from_an_asker_whose_accepts_refuse_you_is_refused_naming_them(
+    hub: Hub, service
+) -> None:
+    # NotAccepted is an UnknownAgent: the catch must not be narrowed.
+    await enrol(service)
+    await service.register(
+        DEFAULT_TENANT,
+        Registration(namespace="default", name="alice2", accepts="ops/y"),
+    )
+    one = await sent(hub, "alice2", "one")
+    two = await sent(hub, "alice2", "two")
+    with pytest.raises(InvalidRequest) as refused:
+        await hub.send(
+            DEFAULT_TENANT,
+            "ops/x",
+            SendRequest(to="alice2", message="which?"),
+            wait=0,
+        )
+    assert str(refused.value) == (
+        f"Several messages from 'alice2' wait for your answer: "
+        f"{one.task_id}, {two.task_id}. Answer one with task_id=<its id>."
+    )
+
+
 async def test_a_cancel_takes_the_task_off_the_open_list(
     hub: Hub, records, service
 ) -> None:
