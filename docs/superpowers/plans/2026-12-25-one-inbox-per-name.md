@@ -54,7 +54,7 @@ side by side. The epic's pull request is marked ready when all thirteen here hav
 
 | # | Sub-issue | Spec | Starts after |
 |---|---|---|---|
-| 1 | #148 Each send is a task of its own, and an answer names it | MAIL-32 and MAIL-33 for mail, MCP-9's answer; supersede and `pair:` go | nothing |
+| 1 | #148 Each send is a task of its own, and an answer names it | MAIL-32 and MAIL-33 for mail, MCP-9's answer, STA-1's `open:` list in place of `pair:`; supersede goes; the instructions' Mail line and the inbox read's description say to answer with the `task_id` | nothing |
 | 2 | kubed-io/talent-show#68 A quiet Hotline plugin | design R15, R16 | nothing |
 | 3 | #149 Notifiers in place of wakes | MAIL-35 to MAIL-39, MAIL-41, HTTP-6, CFG-19 without `listener`, PKG-12, MAIL-9, MAIL-19, MAIL-20; the wake goes. On today's members: not live is no live presence, and a covered name has a box before use, as an `open` mailbox has | #148 (both change the mail) |
 | 4 | #146 A second message in a busy conversation | MAIL-32 and MCP-9 for a configured agent | #148 (both change MCP-9) |
@@ -105,3 +105,4 @@ Settled in each sub-issue's spec, with the epic's agent:
 - 2026-12-26: brought up to the filed sub-issues and Dr K's rulings: sign-in from `kubed-mcp`,
   `redis`, take and ack and labels dropped, listening required, #101, #146 and #147 added, and the
   open questions settled by the plan's recommendations.
+- 2026-12-26: #148's questions settled: the pair's open tasks are a list, `open:<A>:<B>` (STA-1); the answer texts name `task_id` in #148; a send to a `to` that can take no new message, with several tasks open from it, is refused naming them (MAIL-33).
