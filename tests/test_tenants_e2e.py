@@ -209,7 +209,7 @@ async def take(served: Served, joined: dict[str, str], wait: int) -> list[Any]:
     return list(reply.json()["messages"])
 
 
-async def test_mail_in_a_tenant_wakes_nobody_else_and_expires_in_its_tenant(
+async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
     engine,
 ) -> None:
     app = build(engine, {"answer_timeout": 1, "message_ttl": 30})

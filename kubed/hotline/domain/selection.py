@@ -36,6 +36,10 @@ NO_ALIAS = "can't give an alias."
 ACCEPTS = "accepts"
 MAX_ACCEPTS = 4096
 
+# A notifier entry's names (MAIL-41): this grammar too, without aliases or labels.
+ADDRESSES = "addresses"
+NO_LABEL = "can't name a label."
+
 _ALIAS = re.compile(rf"^(?P<alias>{SLUG_PART})=(?P<rest>.*)$", re.DOTALL)
 _SLUG = re.compile(SLUG_PART)
 # A glob part: 1 to 64 of a slug's characters and ``*``, with at least one ``*``.
@@ -221,15 +225,20 @@ class Selection(BaseModel):
 EVERY = Selection(items=None)
 
 
-@lru_cache(maxsize=1024)
-def _accepts(text: str) -> Selection:
+def _unaliased(text: str, source: str) -> Selection:
+    """``text`` in this grammar without aliases, named by position only."""
     if len(text) > MAX_ACCEPTS:
-        raise InvalidSelection(f"{ACCEPTS} is at most {MAX_ACCEPTS} characters.")
-    parsed = Selection.parse(text, source=ACCEPTS, quoted=False, tools=False)
+        raise InvalidSelection(f"{source} is at most {MAX_ACCEPTS} characters.")
+    parsed = Selection.parse(text, source=source, quoted=False, tools=False)
     for item in parsed.items or ():
         if item.alias is not None:
-            raise InvalidSelection(f"{ACCEPTS} {item.named(quoted=False)} {NO_ALIAS}")
+            raise InvalidSelection(f"{source} {item.named(quoted=False)} {NO_ALIAS}")
     return parsed
+
+
+@lru_cache(maxsize=1024)
+def _accepts(text: str) -> Selection:
+    return _unaliased(text, ACCEPTS)
 
 
 def accepts_of(text: str | None) -> Selection:
@@ -239,6 +248,18 @@ def accepts_of(text: str | None) -> Selection:
     if text is None:
         return EVERY
     return _accepts(text)
+
+
+@lru_cache(maxsize=256)
+def addresses_of(text: str) -> Selection:
+    """The names a notifier entry covers (MAIL-41): ``text`` in this grammar, with no
+    alias and no ``label:`` item, matched against a name alone. Cached, as
+    ``accepts_of`` is. A refusal names an item by position only, never its text."""
+    parsed = _unaliased(text, ADDRESSES)
+    for item in parsed.items or ():
+        if any(isinstance(c, LabelCondition) for c in item.conditions):
+            raise InvalidSelection(f"{ADDRESSES} {item.named(quoted=False)} {NO_LABEL}")
+    return parsed
 
 
 class AgentTool(BaseModel):

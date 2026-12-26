@@ -20,7 +20,6 @@ from .domain import (
     TaskRecord,
     TaskState,
     TextPart,
-    WakeView,
 )
 
 STRICT = ConfigDict(extra="forbid")
@@ -41,11 +40,6 @@ class AgentView(BaseModel):
     capabilities: AgentCapabilities
     labels: dict[str, str] = Field(
         description="A member's labels: shown, never a credential. Empty for a "
-        "configured agent."
-    )
-    wake: WakeView | None = Field(
-        description="The box's wake state (MAIL-8), with the member_key a waker "
-        "claims and redrives with; null when it has none. Always null for a "
         "configured agent."
     )
 

@@ -9,9 +9,9 @@ from .mail import Mail, MailTimers
 from .member_records import MemberRecords
 from .members import Member, Members
 from .notices import Notices
+from .notifications import Notifications, NotificationTimers
 from .records import TaskRecords
 from .turns import Turns, turn_key
-from .wakes import Wakes, WakeTimers
 
 __all__ = [
     "Accepted",
@@ -24,10 +24,10 @@ __all__ = [
     "MemberRecords",
     "Members",
     "Notices",
+    "NotificationTimers",
+    "Notifications",
     "TaskRecords",
     "Turns",
-    "WakeTimers",
-    "Wakes",
     "input_key",
     "turn_key",
 ]

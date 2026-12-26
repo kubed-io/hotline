@@ -270,7 +270,7 @@ async def test_forget_context_drops_the_record_and_its_index(records, store) -> 
     assert await store.get(key) is None
 
 
-async def test_a_write_wakes_a_waiter_through_the_bus(records) -> None:
+async def test_a_write_reaches_a_waiter_through_the_bus(records) -> None:
     t = task()
     await records.create(t)
     start = time.monotonic()
@@ -910,7 +910,7 @@ async def test_cancel_and_changed_topics_carry_the_tenant(app, records) -> None:
     from kubed.hotline.hub import records as r
 
     assert r.cancel_topic("work", "tsk_1") == "t:work:cancel:task:tsk_1"
-    assert r.topic("work", "wake") == "t:work:wake"
+    assert r.topic("work", "news") == "t:work:news"
     assert r.changed_topic("work", "tsk_1") == "changed:t:work:task:tsk_1"
     bus = await app.resolve(Bus)
     t = task(tenant="work")

@@ -438,7 +438,7 @@ async def test_stop_fails_each_tenants_running_turn(hub, records, scripted) -> N
 
 
 async def touch(records: TaskRecords, tenant: str, task_id: str) -> None:
-    """Any write to a task, which wakes a wait on it."""
+    """Any write to a task, which ends a wait on it."""
     stored = await records.update(
         tenant,
         task_id,

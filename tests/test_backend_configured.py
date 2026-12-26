@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
 
 import httpx2
 import pytest
@@ -53,35 +52,6 @@ async def test_a_configured_agent_takes_a_turn_and_an_answer() -> None:
     assert asked.pending_inputs[0].prompt.startswith("assistant asks to run")
     assert (one.state, text(one)) == (TaskState.INPUT_REQUIRED, "call-1 approved")
     assert all(r.headers["authorization"] == "Bearer n8n-token" for r in mock.requests)
-
-
-@pytest.fixture
-def debug_logging() -> Iterator[Callable[..., None]]:
-    """Sets the process's logging up at DEBUG, as ``hotline --log-level debug`` does,
-    and puts it back after. kubed-mcp applies a component's holds only at this setup,
-    which a test that never serves doesn't reach otherwise."""
-    from kubed.mcp.logs import LOGS, LoggingSettings
-
-    saved = {
-        key: value.copy() if isinstance(value, (dict, list, set)) else value
-        for key, value in vars(LOGS).items()
-    }
-    root = logging.getLogger()
-    level, handlers = root.level, list(root.handlers)
-
-    def setup(**levels: str) -> None:
-        settings = LoggingSettings(level="DEBUG", levels=levels)
-        LOGS._setup(settings, replace_root=False)
-
-    yield setup
-    for name in LOGS._touched:
-        logging.getLogger(name).setLevel(logging.NOTSET)
-    vars(LOGS).clear()
-    vars(LOGS).update(saved)
-    LOGS._apply()
-    root.setLevel(level)
-    for handler in set(root.handlers) - set(handlers):
-        root.removeHandler(handler)
 
 
 @pytest.mark.parametrize(

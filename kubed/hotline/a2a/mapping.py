@@ -38,9 +38,8 @@ def card_of(
     endpoint under ``base_url``, and the domain card's ``metadata`` never reaches the
     wire. A member's card declares the Mail extension with its labels and presence
     (A2A-19), and ``waiting``, the mail in its box now, when given; a configured
-    agent's declares none. The card's ``wake`` is not declared: an offline member's
-    card is a 404, and a presence clears the wake. Outside ``default`` every interface
-    declares ``tenant``, so an A2A client sends it by itself (TNT-10)."""
+    agent's declares none. Outside ``default`` every interface declares ``tenant``,
+    so an A2A client sends it by itself (TNT-10)."""
     extensions = None
     if card.kind == "member":
         params: dict[str, object] = {

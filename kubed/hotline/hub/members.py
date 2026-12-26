@@ -35,7 +35,6 @@ from ..domain import (
     MemberRecord,
     NameTaken,
     Registration,
-    WakeRecord,
     hash_token,
     new_id,
     new_token,
@@ -44,8 +43,9 @@ from ..domain import (
     utc_now,
 )
 from ..domain.members import HARNESS, MAX_MEMBER_ID, NAME_MAX, SLUG, has_control
+from ..notifiers import NotifierRegistry
 from .member_records import MemberRecords
-from .wakes import Wakes
+from .notifications import Notifications
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +87,6 @@ MEMBER_ID_SHAPE = "member_id is <harness>:<session id>, the harness a lowercase 
 class Member:
     record: MemberRecord
     online: bool
-    wake: WakeRecord | None = None
 
 
 def _joined_of(record: MemberRecord, token: str) -> Joined:
@@ -104,12 +103,14 @@ class Members:
         records: MemberRecords,
         settings: MembersSettings,
         backends: BackendRegistry,
-        wakes: Wakes,
+        notifications: Notifications,
+        notifiers: NotifierRegistry,
     ) -> None:
         self._records = records
         self._settings = settings
         self._backends = backends
-        self._wakes = wakes
+        self._notifications = notifications
+        self._notifiers = notifiers
 
     # -- register and join --------------------------------------------------
 
@@ -188,8 +189,8 @@ class Members:
         )
 
     async def _begin(self, record: MemberRecord, ttl: int) -> None:
-        """Where a presence starts: its wake is cleared and its ``lapse:`` timer set
-        (MAIL-7, MAIL-16). The record is written, so a visible presence has one."""
+        """Where a presence starts: its ``lapse:`` timer is set (MAIL-7, MAIL-16).
+        The record is written, so a visible presence has one."""
         await self._records.set_presence(
             record.tenant, record.member_key, record.token_hash, ttl, takeover=True
         )
@@ -203,7 +204,7 @@ class Members:
             return
         await self._records.index(record.tenant, record.member_key)
         await self._records.refresh(record)
-        await self._wakes.present(record.tenant, record.member_key, ttl)
+        await self._notifications.present(record.tenant, record.member_key, ttl)
 
     async def _update_if(
         self,
@@ -278,7 +279,7 @@ class Members:
                 )
             await self._begin(updated, self._settings.join_ttl)
             return _joined_of(updated, token)
-        # A claim with no record is an open name's box: its key is adopted, so the
+        # A claim with no record is a covered name's box: its key is adopted, so the
         # mail waiting in it stays reachable (MAIL-6).
         adopting = holder_key is not None
         key = holder_key if holder_key is not None else new_id("mbr")
@@ -364,7 +365,8 @@ class Members:
         adopted = None
         first_name = None
         if old is None:
-            # An open name's box has a key already: the registration takes it (MAIL-6).
+            # A covered name's box has a key already: the registration takes it
+            # (MAIL-6).
             # Only the first name tried can: later derived names hang off the key.
             first_name = reg.alias or slug_of(reg.title)
             if first_name and not self._reserved(tenant, namespace, first_name):
@@ -503,8 +505,8 @@ class Members:
         retry: bool,
         by: str,
     ) -> str | None:
-        """The first name that is free; None when an alias is held by an open box a
-        new registration could adopt, so the caller looks again."""
+        """The first name that is free; None when an alias is held by a covered name's
+        box a new registration could adopt, so the caller looks again."""
         for name in names:
             if self._reserved(tenant, reg.namespace, name):
                 continue  # a derived name; an alias was refused before any write
@@ -531,8 +533,8 @@ class Members:
     ) -> None:
         """A registration that failed leaves nothing behind: no record, no id claim,
         no name claim. A record another registration adopted meanwhile (its hash is no
-        longer ours) is theirs. A name it adopted from an open box goes back to being
-        one (``revert_open``), so the mail waiting in it stays reachable."""
+        longer ours) is theirs. A name it adopted from a covered name's box goes back to
+        being one (``revert_open``), so the mail waiting in it stays reachable."""
         if await self._records.discard(tenant, key, token_hash):
             await self._records.release_member_id(tenant, member_id, key)
             if adopted_name is not None:
@@ -609,8 +611,9 @@ class Members:
     async def renew(self, record: MemberRecord) -> None:
         """Renews the presence of a member a request just proved (MBR-26): written
         only when it is gone (a lapse) or ``RENEW_EVERY`` seconds old and held by the
-        record's token, and the lapse timer moved only then (``Wakes.present``). The
-        record is never written, so it lives ``record_ttl`` from its last join.
+        record's token, and the lapse timer moved only then
+        (``Notifications.present``). The record is never written, so it lives
+        ``record_ttl`` from its last join.
 
         It never raises, cancellation aside: a failure is one WARNING naming its
         type, and the call that proved the member goes on."""
@@ -633,7 +636,7 @@ class Members:
         except Exception as exc:  # noqa: BLE001 - the proven call goes on
             log.warning("a member's presence wasn't renewed (%s)", type(exc).__name__)
             return
-        await self._wakes.present(tenant, key, ttl)
+        await self._notifications.present(tenant, key, ttl)
 
     async def heartbeat(
         self, tenant: str, key: str, token: str | None, change: Heartbeat
@@ -702,7 +705,7 @@ class Members:
             await self._records.drop_presence(tenant, key, record.token_hash)
             return
         await self._records.refresh(updated)
-        await self._wakes.present(tenant, key, ttl)
+        await self._notifications.present(tenant, key, ttl)
 
     async def _retitle(self, record: MemberRecord) -> MemberRecord:
         """A heartbeat's title renames a session it no longer names (MBR-1), as a
@@ -823,8 +826,9 @@ class Members:
             tenant, key, record.token_hash, stale=seen if still else None
         )
         await self._records.refresh(updated)
-        # Where a presence ends: mail still in the box wakes (MAIL-7, MAIL-16).
-        await self._wakes.absent(tenant, key)
+        # Where a presence ends: its lapse goes, and what ``_next`` gave is
+        # acknowledged (MAIL-16, MCP-32).
+        await self._notifications.absent(tenant, key)
         return updated
 
     # -- read ---------------------------------------------------------------
@@ -837,40 +841,21 @@ class Members:
         if record is None:
             return None
         (online,) = await self._records.present(tenant, [key])
-        (wake,) = await self._records.wakes(tenant, [key])
-        return Member(record, online, wake)
+        return Member(record, online)
 
     async def key_of(self, tenant: str, namespace: str, name: str) -> str | None:
         """The key of the box at the address, or None: reads only, it mints none."""
         return await self._records.key_of(tenant, namespace, name)
 
-    async def wake_of(
-        self, tenant: str, namespace: str, name: str
-    ) -> WakeRecord | None:
-        """The wake of the box at the address, or None; reads only."""
-        key = await self._records.key_of(tenant, namespace, name)
-        return None if key is None else await self._records.wake(tenant, key)
-
-    async def wake_boxes(self, tenant: str, *, known: set[str]) -> list[WakeRecord]:
-        """The wake records of the tenant's boxes in ``idx:wakes``, newest first,
-        except the keys in ``known`` (the members the roster lists): the boxes of
-        names nobody holds (MAIL-8). A dead entry reads as nothing."""
-        keys = [k for k in await self._records.wake_listing(tenant) if k not in known]
-        found = await self._records.wakes(tenant, keys)
-        return [w for w in found if w is not None]
-
     async def box_for(self, tenant: str, namespace: str, name: str) -> str | None:
         """The member key whose box takes mail for ``namespace/name``, or None when
         the name has none (MAIL-4, MAIL-6, MAIL-15). A member's record gives its key,
-        online or not. In an ``open`` namespace a well-formed name no configured
+        online or not. A name a notifier covers (MAIL-41) that no configured
         agent or membership tool holds and no member has gets a key with no record,
         living ``mail_ttl`` and renewed by each call; a later join adopts it."""
         if not (re.fullmatch(SLUG, name) and re.fullmatch(SLUG, namespace)):
             return None  # no key is built from what is not a slug
-        opened = any(
-            e.name == namespace and e.mailbox == "open"
-            for e in self._settings.namespaces
-        )
+        opened = self._notifiers.covers(namespace, name)
         for _ in range(ATTEMPTS):
             key = await self._records.key_of(tenant, namespace, name)
             if key is not None:
@@ -896,10 +881,7 @@ class Members:
         key = await self._records.key_of(tenant, namespace, name)
         if key is not None and await self._records.get(tenant, key) is not None:
             return True
-        opened = any(
-            e.name == namespace and e.mailbox == "open"
-            for e in self._settings.namespaces
-        )
+        opened = self._notifiers.covers(namespace, name)
         return opened and (
             key is not None or not self._reserved(tenant, namespace, name)
         )
@@ -910,8 +892,7 @@ class Members:
         found = await self._records.get_many(tenant, keys)
         live = [r for r in found if r is not None]
         present = await self._records.present(tenant, [r.member_key for r in live])
-        wakes = await self._records.wakes(tenant, [r.member_key for r in live])
-        return [Member(r, p, w) for r, p, w in zip(live, present, wakes, strict=True)]
+        return [Member(r, p) for r, p in zip(live, present, strict=True)]
 
 
 def _a_member_id(member_id: str) -> bool:

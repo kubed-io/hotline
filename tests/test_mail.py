@@ -32,10 +32,10 @@ from kubed.hotline.hub import Hub, Mail, Members
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import expire_key, no_answer
 from kubed.hotline.hub.member_records import box_name
-from kubed.hotline.hub.wakes import Wakes
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.tools import STILL_WORKING
 from tests.a2a_client import rpc
+from tests.conftest import covering
 from tests.fakes import FakeDocket, Scripted, wire
 from tests.mock_backends import OpenAIMock
 from tests.served import config, serving
@@ -49,13 +49,10 @@ ENDS = 5.0
 
 @pytest.fixture
 def app(state):
-    """Mail to ``ops`` needs a joined member; ``open`` is an open namespace."""
+    """Mail to ``ops`` needs a joined member; a notifier covers ``open``."""
     return state(
-        members={
-            "message_ttl": TTL,
-            "answer_timeout": ANSWER,
-            "namespaces": [{"name": "open", "mailbox": "open"}],
-        }
+        members={"message_ttl": TTL, "answer_timeout": ANSWER},
+        notifiers=covering("open"),
     )
 
 
@@ -218,7 +215,7 @@ async def test_a_send_to_an_offline_member_is_mail(
     assert mail_ids(docket) == [expire_key(DEFAULT_TENANT, record.task_id)]
 
 
-async def test_a_send_to_an_open_name_nobody_holds_is_mail(
+async def test_a_covered_name_takes_mail_before_anyone_uses_it(
     hub: Hub, docket, inbox, service
 ) -> None:
     record = await hub.send(
@@ -235,6 +232,8 @@ async def test_a_send_to_an_open_name_nobody_holds_is_mail(
         }
     ]
     assert mail_ids(docket) == [expire_key(DEFAULT_TENANT, record.task_id)]
+    # Its notification series started under the box's key (STA-1).
+    assert [k for k in docket.timers if k.startswith(f"t:default:notify:{record.box}:")]
     # The later join of that name takes the box (MAIL-6).
     assert await join(service, "ghost", "open") == record.box
 
@@ -344,19 +343,6 @@ async def test_a_send_to_a_member_has_no_member_mail_refusal() -> None:
 
     assert not hasattr(hub_module, "MEMBER_MAIL")
     assert not hasattr(hub_module.Hub, "_refuse_member")
-
-
-async def test_an_open_namespace_never_boxes_a_configured_name(
-    hub: Hub, docket, scripted: Scripted
-) -> None:
-    from tests.fakes import completed
-
-    wire(docket, hub)
-    scripted.results = [completed("hi")]
-    record = await hub.send(
-        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=5
-    )
-    assert record.box is None
 
 
 # --- The doors ---
@@ -709,10 +695,38 @@ async def test_a_send_refused_for_its_context_leaves_no_expiry(
     assert docket.cancelled == [armed]
 
 
+async def test_an_uncovered_unknown_name_is_an_unknown_agent(hub: Hub, docket) -> None:
+    with pytest.raises(UnknownAgent):
+        await hub.send(
+            DEFAULT_TENANT, "alice", SendRequest(to="other/ghost", message="hi"), wait=0
+        )
+    assert docket.added == [] and docket.timers == {}
+
+
+async def test_a_glob_over_a_configured_agent_leaves_it_to_its_backend(
+    state, scripted: Scripted, docket: FakeDocket
+) -> None:
+    from kubed.mcp.tasks import Docket
+
+    from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
+
+    app = state(notifiers=covering("default"))
+    app.override(OpenAIResponsesBackend, scripted)
+    app.override(Docket, docket)
+    hub = await app.resolve(Hub)
+    service = await app.resolve(Members)
+    record = await hub.send(
+        DEFAULT_TENANT, "alice", SendRequest(to="assistant", message="hi"), wait=0
+    )
+    assert record.box is None  # a turn for its backend, not mail
+    assert await service.box_for(DEFAULT_TENANT, "default", "assistant") is None
+    assert not [k for k in docket.timers if ":notify:" in k]
+
+
 # --- Reads write nothing ---
 
 
-async def test_reading_an_open_name_claims_nothing_and_a_send_claims_it(
+async def test_a_card_read_of_a_covered_name_mints_no_key_and_a_send_claims_it(
     app, hub: Hub, store, service, asked
 ) -> None:
     from kubed.hotline.hub import Directory
@@ -1301,27 +1315,6 @@ async def test_next_counts_what_remains_held_elsewhere(hub: Hub, mail, service) 
     given, remaining = await mail.next(DEFAULT_TENANT, key)
     assert given is not None and given["text"] == "b"
     assert remaining == 1  # the hook's take of a, not acked yet
-
-
-async def test_an_ack_by_next_clears_the_wake(
-    app, hub: Hub, docket, mail, members, service
-) -> None:
-    """The real wake: it holds while ``_next``'s message is unacknowledged, and the
-    read that acknowledges it and finds the box empty clears it."""
-    from kubed.hotline.domain import hash_token
-    from kubed.hotline.hub.wakes import lapse_key
-
-    docket.provided["wakes"] = await app.resolve(Wakes)
-    key, token = await enrol(service)
-    await sent(hub, "alice", "a")
-    await members.drop_presence(DEFAULT_TENANT, key, hash_token(token))
-    await docket.fire(lapse_key(DEFAULT_TENANT, key))
-    assert await members.wake(DEFAULT_TENANT, key) is not None
-    given, _ = await mail.next(DEFAULT_TENANT, key)
-    assert given is not None
-    assert await members.wake(DEFAULT_TENANT, key) is not None  # nothing acked yet
-    assert await mail.next(DEFAULT_TENANT, key) == (None, 0)
-    assert await members.wake(DEFAULT_TENANT, key) is None
 
 
 # --- The count a send's inbox link shows: what _next has not given yet (#66) ---
@@ -1922,7 +1915,7 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
     assert "a2a answer" in str(task)
 
 
-async def test_an_answer_wakes_a_waiting_sender(hub: Hub, records, service) -> None:
+async def test_an_answer_ends_a_senders_wait(hub: Hub, records, service) -> None:
     await enrol(service)
     waiter = asyncio.ensure_future(
         hub.send(

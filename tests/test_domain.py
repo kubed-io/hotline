@@ -6,7 +6,6 @@ import re
 from datetime import datetime
 
 import pytest
-from pydantic import ValidationError
 
 from kubed.hotline.a2a.errors import WORDS
 from kubed.hotline.domain import (
@@ -14,10 +13,9 @@ from kubed.hotline.domain import (
     Given,
     InvalidRequest,
     TaskNotFound,
+    TaskRecord,
+    TaskState,
     TextPart,
-    WakeClaim,
-    WakeRecord,
-    WakeView,
     agent_message,
     new_id,
     utc_now,
@@ -100,50 +98,24 @@ def test_a_value_is_never_a_placeholder(value: str) -> None:
     assert e.text_for(WORDS) == f"{value}; message.contextId '{value}'."
 
 
-def test_a_failed_claim_needs_a_note() -> None:
-    with pytest.raises(ValidationError, match="a failed claim needs a note"):
-        WakeClaim(by="waker", failed=True)
-    assert WakeClaim(by="waker", failed=True, note="no runner").failed
-    assert not WakeClaim(by="waker").failed
+def test_rejected_is_a_terminal_state_with_its_wire_names() -> None:
+    from kubed.hotline.a2a.mapping import state_of, task_status_of
+    from kubed.hotline.domain import TERMINAL_STATES
+    from kubed.hotline.domain.states import MCP_TASK_STATUS
 
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"by": ""},
-        {"by": "b" * 129},
-        {"by": "w", "ref": "r" * 513},
-        {"by": "w", "note": "n" * 1025},
-        {"by": "w", "attempt": 0},
-        {"by": "w", "bogus": "secret-value"},
-        {"by": "w", "attempt": "2"},
-    ],
-)
-def test_a_claim_refuses_unknown_fields_and_long_values(fields) -> None:
-    with pytest.raises(ValidationError) as caught:
-        WakeClaim(**fields)
-    assert "secret-value" not in str(caught.value)
-    ok = WakeClaim(by="b" * 128, ref="r" * 512, note="n" * 1024, attempt=1)
-    assert ok.attempt == 1
-
-
-def test_a_view_shows_a_record_without_its_tenant() -> None:
-    record = WakeRecord(
-        tenant="work",
-        member_key="mbr_a",
-        agent="ops/a",
-        state="claimed",
-        since="2026-01-01T00:00:00Z",
-        attempt=2,
-        waiting=3,
-        by="waker",
+    assert TaskState.REJECTED == "rejected"
+    assert TaskState.REJECTED in TERMINAL_STATES
+    assert MCP_TASK_STATUS[TaskState.REJECTED] == "failed"
+    assert state_of("TASK_STATE_REJECTED") == TaskState.REJECTED
+    record = TaskRecord(
+        task_id="tsk_1",
+        context_id="ctx_1",
+        tenant="default",
+        caller="alice",
+        agent="ops/x",
+        state=TaskState.REJECTED,
+        status_message="not for me",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
     )
-    view = WakeView.of(record)
-    assert view.model_dump(exclude_none=True) == {
-        "member_key": "mbr_a",
-        "state": "claimed",
-        "since": "2026-01-01T00:00:00Z",
-        "attempt": 2,
-        "waiting": 3,
-        "by": "waker",
-    }
+    assert task_status_of(record).state == "TASK_STATE_REJECTED"

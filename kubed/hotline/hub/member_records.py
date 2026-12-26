@@ -15,7 +15,7 @@ from typing import Any
 from kubed.mcp.store import Store
 
 from ..config import MembersSettings
-from ..domain import MemberRecord, WakeRecord, tenant_key, utc_now
+from ..domain import MemberRecord, tenant_key, utc_now
 
 # How many keys the roster keeps (MBR-2).
 MEMBER_INDEX_MAX = 1000
@@ -51,16 +51,6 @@ def member_index_key(tenant: str) -> str:
     return tenant_key(tenant, "idx:members")
 
 
-def wake_key(tenant: str, member_key: str) -> str:
-    """A box's wake record."""
-    return tenant_key(tenant, f"wake:{member_key}")
-
-
-def wake_index_key(tenant: str) -> str:
-    """The tenant's boxes that have been given a wake record."""
-    return tenant_key(tenant, "idx:wakes")
-
-
 # A box's cap: a send keeps at most this many messages, so a peek of this many reads
 # a whole box, which is how ``Mail.message`` finds one by its id.
 BOX_MAX = 10_000
@@ -93,15 +83,6 @@ def _ours(tenant: str, value: Any) -> MemberRecord | None:
     record = MemberRecord.model_validate(value)
     if record.tenant != tenant:
         log.warning("a member record's tenant differs from its key's; read as missing")
-        return None
-    return record
-
-
-def _wake_ours(tenant: str, value: Any) -> WakeRecord | None:
-    """``_ours`` for a wake record."""
-    record = WakeRecord.model_validate(value)
-    if record.tenant != tenant:
-        log.warning("a wake record's tenant differs from its key's; read as missing")
         return None
     return record
 
@@ -272,7 +253,7 @@ class MemberRecords:
     ) -> str:
         """Writes the claim when none exists; returns the key that holds it after.
         Another key's is returned and nothing is written: the caller reuses it or
-        refuses. A holder with no record is an open name's box (MAIL-6): it is never
+        refuses. A holder with no record is a covered name's box (MAIL-6): it is never
         taken over, a joiner adopts its key (``adoptable``). A registration marks
         its claim ``by`` its token hash, so a rename's release can tell it apart."""
         return await self._claim(
@@ -280,7 +261,7 @@ class MemberRecords:
         )
 
     async def adoptable(self, tenant: str, namespace: str, name: str) -> str | None:
-        """The key a name claim holds while no member record carries it: an open
+        """The key a name claim holds while no member record carries it: a covered
         name's box, which a join adopts (MAIL-6). None otherwise."""
         key = await self.key_of(tenant, namespace, name)
         if key is None or await self._store.get(member_key_of(tenant, key)) is not None:
@@ -306,7 +287,7 @@ class MemberRecords:
         return bool(made and made[0])
 
     async def claim_open(self, tenant: str, namespace: str, name: str, key: str) -> str:
-        """An open name's box: the claim for ``key`` with no record, living
+        """A covered name's box: the claim for ``key`` with no record, living
         ``mail_ttl``. Written only while there is no claim; returns the holder
         (``key`` when written), so two racing callers agree on one."""
         seen: list[str] = []
@@ -352,7 +333,7 @@ class MemberRecords:
     async def revert_open(
         self, tenant: str, namespace: str, name: str, key: str
     ) -> None:
-        """Puts a claim an adopting join or registration wrote back to an open
+        """Puts a claim an adopting join or registration wrote back to a covered
         name's box (record-less, ``mail_ttl``), after that adoption failed.
         Only while the claim still names ``key`` and no record carries it."""
         await self.touch_open(tenant, namespace, name, key)
@@ -500,69 +481,3 @@ class MemberRecords:
     async def listing(self, tenant: str) -> list[str]:
         """The tenant's roster keys, newest first."""
         return await self._store.get(member_index_key(tenant)) or []
-
-    async def wake(self, tenant: str, key: str) -> WakeRecord | None:
-        value = await self._store.get(wake_key(tenant, key))
-        return None if value is None else _wake_ours(tenant, value)
-
-    async def wakes(self, tenant: str, keys: list[str]) -> list[WakeRecord | None]:
-        found = await self._store.get_many(wake_key(tenant, k) for k in keys)
-        return [None if v is None else _wake_ours(tenant, v) for v in found]
-
-    async def update_wake(
-        self,
-        tenant: str,
-        key: str,
-        change: Callable[[WakeRecord | None], WakeRecord | None],
-    ) -> WakeRecord | None:
-        """A compare-and-set on a box's wake, the only way one is written. ``change``
-        gets the stored record (None when there is none) and returns the new one, or
-        None to keep what is stored. It may run more than once. Returns what is
-        stored after. A write lives ``mail_ttl`` from now and puts the box first
-        in ``idx:wakes``."""
-        seen: list[WakeRecord | None] = []
-        wrote: list[bool] = []
-
-        def write(stored: Any) -> Any:
-            seen.clear()
-            wrote.clear()
-            old = None if stored is None else _wake_ours(tenant, stored)
-            new = change(old)
-            wrote.append(new is not None)
-            if new is None:
-                seen.append(old)
-                return Store.KEEP
-            seen.append(new)
-            return new.model_dump(mode="json")
-
-        await self._store.update(
-            wake_key(tenant, key), write, create=True, ttl=self._settings.mail_ttl
-        )
-        if wrote and wrote[0]:
-            await self._index_wake(tenant, key)
-        return seen[0] if seen else None
-
-    async def clear_wake(self, tenant: str, key: str) -> None:
-        """Deletes the box's wake. Its ``idx:wakes`` entry goes with the next write."""
-        await self._store.delete(wake_key(tenant, key))
-
-    async def _index_wake(self, tenant: str, key: str) -> None:
-        current = await self._store.get(wake_index_key(tenant)) or []
-        found = await self._store.get_many(wake_key(tenant, k) for k in current)
-        dead = {k for k, v in zip(current, found, strict=True) if v is None}
-        drop = dead | {key}
-
-        def write(index: Any) -> list[str]:
-            kept = [k for k in index or [] if k not in drop]
-            return [key, *kept][:MEMBER_INDEX_MAX]
-
-        await self._store.update(
-            wake_index_key(tenant),
-            write,
-            create=True,
-            ttl=self._settings.mail_ttl,
-        )
-
-    async def wake_listing(self, tenant: str) -> list[str]:
-        """The keys of the tenant's boxes with a wake record, newest first."""
-        return await self._store.get(wake_index_key(tenant)) or []
