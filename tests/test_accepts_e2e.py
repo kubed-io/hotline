@@ -1,9 +1,8 @@
 """Accept lists on every door, end to end (A2A-7, MBR-5, MCP-30): the real composition,
 its lifespan and Docket worker. A caller an agent's ``accepts`` refuse reads exactly
-what it reads for an agent that isn't there, on the MCP tools and
-A2A; an answer always lands; and only a member bound by its key and token lends its
-labels. The module takes ``engine``, so it runs on the memory engine and, with a Redis
-at hand, on Redis too."""
+what it reads for an agent that isn't there, on the MCP tools and A2A; and an answer
+always lands. The module takes ``engine``, so it runs on the memory engine and, with a
+Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ pytestmark = pytest.mark.unit
 CLUSTER = "*/cluster-*"
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
-PARTY = {"team": "party"}
 
 
 def build(engine: dict[str, Any]) -> QuickMCP:
@@ -35,13 +33,10 @@ async def join(
     address: str,
     *,
     accepts: str | None = None,
-    labels: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Joins ``address`` through the hub: its key, token and address."""
     namespace, name = address.split("/")
-    return await member_setup.join(
-        served.app, namespace, name, accepts=accepts, labels=labels
-    )
+    return await member_setup.join(served.app, namespace, name, accepts=accepts)
 
 
 def sent(to: str, text: str = "hi") -> dict[str, Any]:
@@ -211,26 +206,3 @@ async def test_an_accepted_caller_still_sends_through_every_door(engine) -> None
     assert over_a2a.json()["result"]["task"]["status"]["state"] == (
         "TASK_STATE_SUBMITTED"
     )
-
-
-async def test_only_a_bound_member_lends_its_labels(engine) -> None:
-    """R2 end to end: the labels of ``ops/p`` count over its key and token on MCP,
-    and not for a bare ``Hotline-Agent`` address."""
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts="label:team=party")
-            party = await join(served, "ops/p", labels=PARTY)
-            async with served.mcp(
-                member_setup.member_headers(party), mode="legacy"
-            ) as client:
-                bound = (
-                    await client.call_tool("send_message", sent("ops/x"))
-                ).structured_content
-            asserted = await refused_mcp(
-                served, {"Hotline-Agent": "ops/p"}, "send_message", sent("ops/x")
-            )
-            over_a2a = await a2a(served, "/agents/ops/x/a2a", "SendMessage", "ops/p")
-    assert bound["state"] == "submitted"
-    assert "Unknown agent 'ops/x'" in asserted
-    assert (over_a2a.status_code, over_a2a.json()) == (404, NO_AGENT)

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Mapping
 from typing import Literal
 
 from ..backends import AgentEntry, BackendRegistry
@@ -127,8 +126,8 @@ class Directory:
         item order (MCP-23, MCP-24). With no selection, only the configured agents,
         and no item. With items: the configured agents in config order, then the
         members newest first, whatever their presence; then the card of each
-        exact item that is neither and takes mail (MAIL-4). A glob or a label never
-        selects a covered name nobody holds."""
+        exact item that is neither and takes mail (MAIL-4). A glob never selects a
+        covered name nobody holds."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
@@ -145,9 +144,7 @@ class Directory:
         chosen = []
         for card in cards:
             given = [
-                item
-                for item in scope.items
-                if item.matches(card.namespace, card.name, card.labels)
+                item for item in scope.items if item.matches(card.namespace, card.name)
             ]
             if given:
                 chosen.append((card, given))
@@ -182,8 +179,8 @@ class Directory:
         configured agents only; any item reaches the members too.
 
         A tool is its alias, else its name. A non-aliased tool another shares a name
-        with, or that an alias takes, is ``<namespace>__<name>`` when a glob or label
-        gives it, so a member joining never breaks a selection.
+        with, or that an alias takes, is ``<namespace>__<name>`` when a glob gives it,
+        so a member joining never breaks a selection.
 
         Raises:
             InvalidSelection: two items name one agent's tool differently, or two
@@ -261,43 +258,16 @@ class Directory:
                 given_by.setdefault(tool, giver)
         return tools
 
-    async def _labels_of(self, tenant: str, caller: str) -> dict[str, str]:
-        """The labels of the member at ``caller``'s address: none for an address a
-        configured agent holds, a member that has left, or no member (TNT-13)."""
+    @staticmethod
+    def _accepting(cards: list[AgentCard], caller: str) -> list[AgentCard]:
+        """The cards whose ``accepts`` take ``caller``, by its address alone
+        (TNT-12, TNT-13)."""
         namespace, name = address(caller)
-        if any(
-            (a.namespace, a.name) == (namespace, name)
-            for a in self._backends.agents_in(tenant)
-        ):
-            return {}
-        found = await self._members.find(tenant, namespace, name)
-        if found is None or found.record.left:
-            return {}
-        return dict(found.record.labels)
-
-    async def _accepting(
-        self,
-        tenant: str,
-        cards: list[AgentCard],
-        caller: str,
-        *,
-        bound: bool = False,
-    ) -> list[AgentCard]:
-        """The cards whose ``accepts`` take ``caller`` (TNT-13): by its address, and
-        by its labels only when ``bound`` says a key and token proved the member. The
-        labels are read once, and only when a card has an ``accepts``."""
-        namespace, name = address(caller)
-        labels: dict[str, str] | None = None
-        kept = []
-        for card in cards:
-            if card.accepts is None:
-                kept.append(card)
-                continue
-            if labels is None:
-                labels = await self._labels_of(tenant, caller) if bound else {}
-            if accepts_of(card.accepts).matches(namespace, name, labels):
-                kept.append(card)
-        return kept
+        return [
+            card
+            for card in cards
+            if card.accepts is None or accepts_of(card.accepts).matches(namespace, name)
+        ]
 
     async def unknown(
         self,
@@ -306,7 +276,6 @@ class Directory:
         scope: Selection,
         *,
         caller: str | None = None,
-        bound: bool = False,
         error: type[UnknownAgent] = UnknownAgent,
     ) -> UnknownAgent:
         """The refusal for an address outside the directory, or outside ``scope``
@@ -317,7 +286,7 @@ class Directory:
         # Under a selection, the selected members are agents too (MCP-24).
         cards = await self.cards(tenant, scope=scope, members=scope.items is not None)
         if caller is not None:
-            cards = await self._accepting(tenant, cards, caller, bound=bound)
+            cards = self._accepting(cards, caller)
         online = [display(card.namespace, card.name) for card in cards]
         listed = ", ".join(online) or "none"
         if scope.items is None:
@@ -334,15 +303,12 @@ class Directory:
         kind: str | None = None,
         scope: Selection = EVERY,
         namespace: str | None = None,
-        labels: Mapping[str, str] | None = None,
         members: bool = True,
     ) -> list[AgentCard]:
         """The cards that match: the configured agents in config order, then the
         members newest first. A ``scope`` with items selects among them (a covered
         name too, when an exact item names it); ``members=False`` leaves out the
-        roster's members. Only ``namespace``'s are kept when it is
-        given, and only those with every one of ``labels`` (a configured agent has
-        none)."""
+        roster's members. Only ``namespace``'s are kept when it is given."""
         cards = await self._candidates(tenant, scope, members=members)
         if members and scope.items is None and kind in (None, "member"):
             # A configured agent holds its address: a member record under it (written
@@ -354,14 +320,12 @@ class Directory:
                 for m in roster
                 if (m.record.namespace, m.record.name) not in held
             ]
-        wanted = labels or {}
         return [
             card
             for card in cards
             if status in ("all", card.status)
             and kind in (None, card.kind)
             and namespace in (None, card.namespace)
-            and wanted.items() <= card.labels.items()
         ]
 
     async def card(
@@ -371,7 +335,6 @@ class Directory:
         *,
         scope: Selection = EVERY,
         caller: str | None = None,
-        bound: bool = False,
     ) -> AgentCard:
         """The card of the agent at the address ``agent``; a bare name is in
         ``default``. ``caller`` only words the refusal (``unknown``): the card is
@@ -394,7 +357,7 @@ class Directory:
                 return self.member_card(found)
             if found is None and await self._members.would_box(tenant, namespace, name):
                 return self.open_card(namespace, name)
-        raise await self.unknown(tenant, agent, scope, caller=caller, bound=bound)
+        raise await self.unknown(tenant, agent, scope, caller=caller)
 
     async def require(
         self,
@@ -403,7 +366,6 @@ class Directory:
         *,
         scope: Selection = EVERY,
         caller: str | None = None,
-        bound: bool = False,
     ) -> AgentCard:
         """``card(agent)``, for an agent that must take a message now (MCP-9). A
         member takes mail whether or not it is online (MAIL-3), so only a configured
@@ -418,12 +380,10 @@ class Directory:
             NotAccepted: the agent's ``accepts`` refuse ``caller``.
             AgentOffline: a configured agent is disabled.
         """
-        card = await self.card(tenant, agent, scope=scope, caller=caller, bound=bound)
-        if caller is not None and not await self._accepting(
-            tenant, [card], caller, bound=bound
-        ):
+        card = await self.card(tenant, agent, scope=scope, caller=caller)
+        if caller is not None and not self._accepting([card], caller):
             raise await self.unknown(
-                tenant, agent, scope, caller=caller, bound=bound, error=NotAccepted
+                tenant, agent, scope, caller=caller, error=NotAccepted
             )
         if card.status == "offline" and card.kind != "member":
             raise AgentOffline(

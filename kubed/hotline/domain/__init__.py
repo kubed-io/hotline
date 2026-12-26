@@ -58,7 +58,6 @@ from .records import ContextRecord, TaskPage, TaskRecord
 from .selection import (
     EVERY,
     AgentTool,
-    LabelCondition,
     NameCondition,
     Selection,
     SelectionItem,
@@ -108,7 +107,6 @@ __all__ = [
     "InvalidRequest",
     "InvalidSelection",
     "Joined",
-    "LabelCondition",
     "MailMessage",
     "MemberForbidden",
     "MemberNotFound",

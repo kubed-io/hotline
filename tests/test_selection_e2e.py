@@ -35,11 +35,10 @@ def app(state):
     return state()
 
 
-async def join(app, namespace: str, name: str, **labels: str) -> Any:
+async def join(app, namespace: str, name: str) -> Any:
     members = await app.resolve(Members)
     return await members.register(
-        DEFAULT_TENANT,
-        Registration(namespace=namespace, name=name, labels=labels),
+        DEFAULT_TENANT, Registration(namespace=namespace, name=name)
     )
 
 
@@ -64,9 +63,9 @@ async def refusal(client, tool: str, arguments: dict[str, Any]) -> str:
 async def test_the_agents_mode_lists_a_tool_per_selected_member(app) -> None:
     await join(app, "ops", "x")
     await join(app, "cluster", "cluster-15")
-    await join(app, "ops", "p", team="party")
+    await join(app, "ops", "p")
     await join(app, "cluster", "cluster-16")
-    headers = {MODE: "agents", AGENTS: "*/cluster-*,label:team=party"}
+    headers = {MODE: "agents", AGENTS: "*/cluster-*,ops/p"}
     async with over_http(app, headers, mode="legacy") as client:
         names = [tool.name for tool in agent_tools(await client.list_tools())]
     # Newest first; the configured agents are not selected. A client without tasks
@@ -87,8 +86,8 @@ async def test_the_agents_mode_lists_members_only_under_a_selection(app) -> None
 
 async def test_a2a_agents_is_the_selection(app) -> None:
     await join(app, "ops", "x")
-    await join(app, "ops", "p", team="party")
-    url = "http://test/mcp?agents=assistant&agents=label:team=party"
+    await join(app, "ops", "p")
+    url = "http://test/mcp?agents=assistant&agents=ops/p"
     async with over_http(app, url=url, mode="legacy") as client:
         result = await client.read_resource("a2a://agents/_index.json")
     names = [row["name"] for row in json.loads(result[0].text)]
@@ -151,8 +150,8 @@ async def test_a_card_outside_the_selection_is_the_plain_miss(app) -> None:
 
 @pytest.mark.parametrize("mode", ["directory", "agents"])
 async def test_a_bad_item_is_invalid_params_on_every_request(app, mode: str) -> None:
-    headers = {MODE: mode, AGENTS: "label:k=%zz"}
-    text = f"Hotline-Agents item 1 'label:k=%zz' {SHAPE}"
+    headers = {MODE: mode, AGENTS: "label:k=v"}
+    text = f"Hotline-Agents item 1 'label:k=v' {SHAPE}"
     async with over_http(app, headers, mode="legacy") as client:
         with pytest.raises(MCPError) as listing:
             await client.list_tools()
@@ -230,24 +229,3 @@ async def test_a_member_joining_leaves_an_exact_tool_as_it_is(app) -> None:
     assert before == ["reviewer", "cancel_task"]
     assert after == ["reviewer", "ops__reviewer", "cancel_task"]
     assert text == "Agent 'reviewer' is currently offline."
-
-
-async def test_a_label_value_outside_latin_1_works_on_both_paths(app) -> None:
-    target = await join(app, "ops", "euro", team="\u20ac")
-    await join(app, "ops", "other", team="x")
-    url = "http://test/mcp?agents=label:team=%E2%82%AC"
-    async with over_http(app, {MODE: "agents"}, url=url, mode="legacy") as client:
-        names = [tool.name for tool in agent_tools(await client.list_tools())]
-        listed = await client.read_resource("a2a://agents/_index.json")
-        sent = await client.call_tool("euro", {"message": "hi", "wait_seconds": 0})
-    assert names == ["euro", "cancel_task"]
-    assert [row["name"] for row in json.loads(listed[0].text)] == ["ops/euro"]
-    assert sent.structured_content["agent"] == "ops/euro"
-    # Path A: the worker rebuilds the selection from the carry.
-    async with over_http(app, {MODE: "agents"}, url=url) as client:
-        task = await call_tool_task(
-            client, "euro", {"message": "yo", "wait_seconds": 0}
-        )
-        result = await asyncio.wait_for(task.result(), ENDS)
-    assert result.structured_content["agent"] == "ops/euro"
-    assert len(await mail_of(app, target)) == 2

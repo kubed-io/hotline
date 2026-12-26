@@ -140,10 +140,10 @@ async def test_a_join_keeps_its_accepts_and_a_rejoin_replaces_them(
 
 
 async def test_a_registration_keeps_its_accepts(service: Members) -> None:
-    got = await service.register(DEFAULT_TENANT, session(accepts="label:team=party"))
+    got = await service.register(DEFAULT_TENANT, session(accepts="ops/a"))
     ns, name = got.address.split("/")
     found = await service.find(DEFAULT_TENANT, ns, name)
-    assert found is not None and found.record.accepts == "label:team=party"
+    assert found is not None and found.record.accepts == "ops/a"
     again = await service.register(DEFAULT_TENANT, session())
     found = await service.find(DEFAULT_TENANT, *again.address.split("/"))
     assert found is not None and found.record.accepts is None

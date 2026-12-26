@@ -95,7 +95,7 @@ tenant has its own directory, mail and tasks, and nothing crosses between them. 
 selection narrows what one caller sees, and an accept list says who may reach an agent:
 
 ```text
-Hotline-Agents: */cluster-*;label:team=docs
+Hotline-Agents: */cluster-*
 ```
 
 A deployment that never names a tenant works in one called `default`.

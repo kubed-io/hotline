@@ -5,10 +5,9 @@ Docket worker, and the real ``openai_responses`` backend speaking to ``OpenAIMoc
 ``repo/peer``) and never see each other's directory, mail or tasks on MCP, HTTP and
 A2A (TNT-4, MCP-29, A2A-7, A2A-8). An A2A client copies its card's ``tenant`` onto
 every request (TNT-10, A2A-5). Inside a tenant the mesh is a glob that follows a
-renamed member (MCP-23), a ``label:`` group whose members reach each other (TNT-12),
-and an accept list that refuses an outsider as it refuses a ghost but lets an answer
-through (TNT-13, TNT-14, MCP-30). The module takes ``engine``, so it runs on the
-memory engine and, with a Redis at hand, on Redis too."""
+renamed member (MCP-23), and an accept list that refuses an outsider as it refuses a
+ghost but lets an answer through (TNT-13, TNT-14, MCP-30). The module takes
+``engine``, so it runs on the memory engine and, with a Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
@@ -46,7 +45,6 @@ TOOLS = "Hotline-Tools"
 SELECT = "Hotline-Agents"
 CONFIGURED = {"assistant", "deployer", "worker", "streamer"}
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
-PARTY = "label:team=party"
 
 
 def build(engine: dict[str, Any]) -> QuickMCP:
@@ -395,57 +393,6 @@ async def test_a_glob_selection_follows_a_renamed_member(engine) -> None:
         ("ops/watcher", "after"),
     ]
     assert elsewhere == ["cancel_task"]
-
-
-async def test_a_label_group_reaches_each_other(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            party = {
-                address: await join(
-                    served, WORK, address, labels={"team": "party"}, accepts=PARTY
-                )
-                for address in ("ops/a", "cluster/b", "actions/c")
-            }
-            outsider = await join(served, WORK, "ops/d")
-
-            def in_party(member: dict[str, str]) -> dict[str, str]:
-                return {**member, TOOLS: "agents", SELECT: PARTY}
-
-            async with served.mcp(in_party(party["ops/a"]), mode="legacy") as client:
-                a_sees = sorted(t.name for t in agent_tools(await client.list_tools()))
-                a_to_b = await client.call_tool(
-                    "b", {"message": "a to b", "wait_seconds": 0}
-                )
-            b_to_c = await send_as(served, party["cluster/b"], "actions/c", "b to c")
-            # c's send runs on the worker (MCP's task path).
-            async with served.mcp(in_party(party["actions/c"])) as client:
-                running = await call_tool_task(
-                    client, "a", {"message": "c to a", "wait_seconds": 0}
-                )
-                c_to_a = (await running.result()).structured_content
-            mail = {a: await take(served, m) for a, m in party.items()}
-            # The outsider still sees the group (discovery is the selection's), and
-            # its send reads as a send to a ghost.
-            async with served.mcp(in_party(outsider), mode="legacy") as client:
-                d_sees = sorted(t.name for t in agent_tools(await client.list_tools()))
-            refused = await refusal(served, in_party(outsider), "a", {"message": "x"})
-            ghost = await refusal(served, in_party(outsider), "z", {"message": "x"})
-    # Each sees itself too.
-    assert a_sees == ["a", "b", "c", "cancel_task"]
-    assert d_sees == a_sees
-    assert a_to_b.structured_content["agent"] == "cluster/b"
-    assert b_to_c["agent"] == "actions/c"
-    assert c_to_a["agent"] == "ops/a"
-    assert {a: [(m["from"], m["text"]) for m in got] for a, got in mail.items()} == {
-        "ops/a": [("actions/c", "c to a")],
-        "cluster/b": [("ops/a", "a to b")],
-        "actions/c": [("cluster/b", "b to c")],
-    }
-    # The agents mode names the tool's agent by its address, as for a stale tool;
-    # the list of agents the outsider may reach is empty: the group refuses it.
-    assert refused.replace("'ops/a'", "'z'") == ghost
-    assert "selection: none." in refused
 
 
 async def test_an_accept_list_refuses_an_outsider_but_passes_an_answer(engine) -> None:

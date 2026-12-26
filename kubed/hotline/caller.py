@@ -85,7 +85,8 @@ class Caller(BaseModel):
     agents: Selection = EVERY
     tenant: str
     # The agent is a member proven by its key and token on this request, not an
-    # address the client wrote: only then do its labels count for an ``accepts``.
+    # address the client wrote: only then are its task's states mailed to it
+    # (MAIL-22), and does a send's result link its inbox (MCP-33).
     bound: bool = False
     # The member key that proved ``agent``, when ``bound``: an identifier, never the
     # token. A sender's own box, whatever its address becomes (MAIL-22).
@@ -133,7 +134,8 @@ def _read_all(
 
 def _ascii(text: str | None) -> str | None:
     """``text`` with each non-ASCII character percent-encoded: the carry holds latin-1
-    only. Only a label value can hold one, and the grammar decodes it back."""
+    only. A valid selection is ASCII, but the carry copies the raw text, so this
+    keeps the carry latin-1 whatever reaches it."""
     if text is None:
         return None
     return "".join(c if c.isascii() else quote(c, safe="") for c in text)
