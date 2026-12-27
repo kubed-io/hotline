@@ -94,6 +94,14 @@ class HubSettings(BaseModel):
         env="HUB_INPUT_TIMEOUT",
         arg="--hub-input-timeout",
     )
+    max_running_turns: int = Item(
+        20,
+        gt=0,
+        doc="The most backend exchanges a replica runs at once: a turn's send or "
+        "answer, or a job's check.",
+        env="HUB_MAX_RUNNING_TURNS",
+        arg="--hub-max-running-turns",
+    )
 
     @model_validator(mode="after")
     def _max_wait_covers_default_wait(self) -> HubSettings:

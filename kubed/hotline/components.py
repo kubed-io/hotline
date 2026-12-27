@@ -37,6 +37,10 @@ from .config import (
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
 
+# The MCP task workers (CFG-5): a path A send held on mail, a queue or a job keeps one
+# until it settles, so twenty such holds must leave room for another send's turn.
+TASK_WORKERS = 256
+
 
 class BackendsComponent(Component):
     """The configured connections and agents, and the installed backends that reach
@@ -229,7 +233,7 @@ class TasksComponent(Component):
         hub = getattr(mcp.config, "hub")  # noqa: B009 - a section key
         mail = getattr(mcp.config, "mail")  # noqa: B009 - a section key
         tasks.TasksComponent(
-            concurrency=20,
+            concurrency=TASK_WORKERS,
             execution_ttl=execution_ttl(hub, mail, job_timeouts(mcp.config)),
             work=WORK,
             before_drain=(stop_hub,),

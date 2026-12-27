@@ -424,6 +424,8 @@ class Hub:
         self._notifications = notifications
         self._inboxes = inboxes
         self._jobs = jobs
+        # The backend exchanges this replica runs at once (CFG-6, STA-12).
+        self._slots = anyio.Semaphore(settings.max_running_turns)
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
@@ -1265,75 +1267,86 @@ class Hub:
                 update={"backend_state": {**old.backend_state, "sent_turn": number}}
             )
 
-        marked = self._found(
-            task_id,
-            await self._records.update(
-                record.tenant,
+        # The place is taken before the mark, so a turn that waits for one is not yet
+        # sent; it is given back once the backend has answered, before anything is
+        # stored.
+        await self._slots.acquire()
+        try:
+            marked = self._found(
                 task_id,
-                mark,
-            ),
-        )
-        if not (wrote and _holds(marked, runner)):
-            return marked
-
-        line: Line | None = None
-        secrets: list[str] = []
-        interval = self.settings.poll_interval
-        reported_at = -math.inf
-
-        async def report(text: str) -> None:
-            # A streaming backend reports every delta: store at most one text per
-            # poll_interval, the latest, and drop the rest. Apply overwrites the
-            # status at the end. The caller's hook follows the same throttle.
-            nonlocal reported_at
-            now = monotonic()
-            if now - reported_at < interval:
-                return
-            reported_at = now
-            shown = redact(text, secrets)
-            try:
-                await self._records.progress(
+                await self._records.update(
                     record.tenant,
                     task_id,
-                    shown,
-                )
-            except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
-                _log_failure(
-                    logging.WARNING, task_id, "its progress wasn't stored", exc, secrets
-                )
-            if progress is not None:
+                    mark,
+                ),
+            )
+            if not (wrote and _holds(marked, runner)):
+                return marked
+
+            line: Line | None = None
+            secrets: list[str] = []
+            interval = self.settings.poll_interval
+            reported_at = -math.inf
+
+            async def report(text: str) -> None:
+                # A streaming backend reports every delta: store at most one text per
+                # poll_interval, the latest, and drop the rest. Apply overwrites the
+                # status at the end. The caller's hook follows the same throttle.
+                nonlocal reported_at
+                now = monotonic()
+                if now - reported_at < interval:
+                    return
+                reported_at = now
+                shown = redact(text, secrets)
                 try:
-                    await progress(shown)
+                    await self._records.progress(
+                        record.tenant,
+                        task_id,
+                        shown,
+                    )
                 except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
                     _log_failure(
                         logging.WARNING,
                         task_id,
-                        "a progress callback failed",
+                        "its progress wasn't stored",
                         exc,
                         secrets,
                     )
+                if progress is not None:
+                    try:
+                        await progress(shown)
+                    except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
+                        _log_failure(
+                            logging.WARNING,
+                            task_id,
+                            "a progress callback failed",
+                            exc,
+                            secrets,
+                        )
 
-        try:
-            line = await self._line(marked.agent)
-            secrets = _secrets_of(line)
-            text, inputs = _turn_input(marked, number)
-            sent_at = datetime.now(UTC)
-            if inputs is not None:
-                result = await line.answer(
-                    marked, inputs, text or None, progress=report
+            try:
+                line = await self._line(marked.agent)
+                secrets = _secrets_of(line)
+                text, inputs = _turn_input(marked, number)
+                sent_at = datetime.now(UTC)
+                if inputs is not None:
+                    result = await line.answer(
+                        marked, inputs, text or None, progress=report
+                    )
+                else:
+                    result = await line.send(marked, text, progress=report)
+            except UnknownInputError:
+                result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
+            except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
+                _log_failure(
+                    logging.ERROR, task_id, "the agent's backend failed", exc, secrets
                 )
-            else:
-                result = await line.send(marked, text, progress=report)
-        except UnknownInputError:
-            result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
-        except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
-            _log_failure(
-                logging.ERROR, task_id, "the agent's backend failed", exc, secrets
-            )
-            result = TurnResult(
-                state=TaskState.FAILED,
-                status_message=f"the agent's backend failed ({type(exc).__name__})",
-            )
+                result = TurnResult(
+                    state=TaskState.FAILED,
+                    status_message=f"the agent's backend failed ({type(exc).__name__})",
+                )
+        finally:
+            self._slots.release()
 
         if line is not None and result.job is not None:
             return await self._store_pending(
@@ -1604,7 +1617,8 @@ class Hub:
                 except KeyError:
                     await self._fail_job(record, AGENT_GONE, limit=True)
                     return
-                result = await line.check(record)
+                async with self._slots:
+                    result = await line.check(record)
                 if result.job is None:
                     await self._store_checked(record, result, line)
                     return

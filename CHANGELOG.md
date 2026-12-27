@@ -32,12 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A task records who sent it: the signed-in subject and user name.
 - An inbox message and a notification show the sender's signed-in user name.
 - `a2a://agents/_me` tells a connection its name, who signed in and how many messages wait for it.
+- `hub.max_running_turns` caps the backend turns a replica runs at once (20).
 
 ### Changed
 
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.17.
+- The task workers rise to 256, so waiting sends never delay a turn.
 - A connection's name is its inbox: any request with a `Hotline-Agent` name makes it, and mail to the name waits there. An MCP connection needs a name to send.
 - Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.

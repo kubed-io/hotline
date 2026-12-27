@@ -13,6 +13,7 @@ from a2a.types import CancelTaskRequest, Message, Part, Role, SendMessageRequest
 from fastmcp import Client
 from kubed.mcp import QuickMCP
 
+from kubed.hotline import components
 from kubed.hotline.domain import TaskState
 from kubed.hotline.hub import Turns
 from kubed.hotline.hub import turns as turns_module
@@ -124,11 +125,14 @@ async def test_cancelling_the_queued_one_leaves_the_head_alone(app) -> None:
     assert [p.json["input"] for p in seen] == ["gated"]
 
 
-async def test_queued_turns_past_concurrency_never_delay_another_agent(app) -> None:
+async def test_queued_turns_past_concurrency_never_delay_another_agent(
+    engine, monkeypatch
+) -> None:
     """25 messages on one conversation, each held at the mock once it runs, behind a
-    head that holds one of the worker's 20 slots: the 24 waiting hold none, so a send
-    to another agent completes in its wait (STA-18)."""
-    mock = OpenAIMock()
+    head that holds one of the worker's 20 slots (``TASK_WORKERS`` lowered to 20): the
+    24 waiting hold none, so a send to another agent completes in its wait (STA-18)."""
+    monkeypatch.setattr(components, "TASK_WORKERS", 20)
+    app, mock = create_app(config(engine)), OpenAIMock()
     async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
             first = await send(client, "gated")

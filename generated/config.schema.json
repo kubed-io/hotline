@@ -457,6 +457,15 @@
           "maximum": 3000,
           "title": "Input Timeout",
           "type": "integer"
+        },
+        "max_running_turns": {
+          "arg": "--hub-max-running-turns",
+          "default": 20,
+          "description": "The most backend exchanges a replica runs at once: a turn's send or answer, or a job's check.",
+          "env": "HUB_MAX_RUNNING_TURNS",
+          "exclusiveMinimum": 0,
+          "title": "Max Running Turns",
+          "type": "integer"
         }
       },
       "title": "HubSettings",

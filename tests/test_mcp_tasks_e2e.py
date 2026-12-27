@@ -30,7 +30,7 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
-from kubed.hotline.hub import Hub, Turns
+from kubed.hotline.hub import Hub, Inboxes, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
@@ -1206,3 +1206,68 @@ async def test_cancelling_a_held_background_job_cancels_once(
             told = list(mock.cancelled)
     assert ended.state == TaskState.CANCELLED
     assert told == ["resp_1"]
+
+
+# The cap on running turns and the task workers (CFG-5, CFG-6, STA-12, MCP-44).
+
+
+async def test_twenty_held_sends_leave_room_for_a_turn(engine) -> None:
+    """Twenty path A sends held on mail keep twenty workers; the default workers
+    leave room for another send's turn (MCP-44)."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/docs")
+        hub = await app.resolve(Hub)
+        async with asyncio.timeout(ENDS):
+            held = [
+                await call_tool_task(client, "send_message", sent) for _ in range(20)
+            ]
+
+            async def all_sent() -> bool:
+                page = await hub.list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                )
+                return len(page.tasks) == 20
+
+            await until(all_sent, timeout=ENDS)
+            before = [(await task.status()).status for task in held]
+            # A real-time contract: the send completes within 5 s of the holds.
+            async with asyncio.timeout(5):
+                out = (
+                    await plain.call_tool(
+                        "send_message", {"to": "assistant", "message": "hi"}
+                    )
+                ).structured_content
+            states = [(await task.status()).status for task in held]
+            for task in held:
+                await task.cancel()
+    assert out["state"] == "completed"
+    assert before == ["working"] * 20
+    assert states == ["working"] * 20
+
+
+async def test_a_turn_past_the_cap_waits_for_a_place(engine) -> None:
+    """With one place, a second turn's send waits for the first's: its request
+    reaches the backend only once the first has returned (CFG-6)."""
+    app, mock = create_app(config(engine, max_running_turns=1)), OpenAIMock()
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            first = await held_head(client, mock)
+            other = await client.call_tool(
+                "send_message",
+                {"to": "assistant", "message": "other", "wait_seconds": 0},
+            )
+            # A real-time contract: a turn that took no place would have posted by now.
+            await asyncio.sleep(0.3)
+            before = len(posts(mock))
+            mock.gate.set()
+            ids = [first["task_id"], other.structured_content["task_id"]]
+            for task_id in ids:
+                await settles(app, task_id, TaskState.COMPLETED)
+            after = len(posts(mock))
+    assert (before, after) == (1, 2)

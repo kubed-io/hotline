@@ -446,6 +446,14 @@ ITEMS = [
     ("HUB_DEFAULT_WAIT", "--hub-default-wait", "hub", "default_wait", "0", 0.0),
     ("HUB_MAX_WAIT", "--hub-max-wait", "hub", "max_wait", "45", 45.0),
     ("HUB_INPUT_TIMEOUT", "--hub-input-timeout", "hub", "input_timeout", "30", 30),
+    (
+        "HUB_MAX_RUNNING_TURNS",
+        "--hub-max-running-turns",
+        "hub",
+        "max_running_turns",
+        "5",
+        5,
+    ),
     ("A2A_ENABLED", "--a2a-enabled", "a2a", "enabled", "false", False),
     (
         "A2A_PUBLIC_URL",
@@ -476,6 +484,7 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
         "default_wait": 30.0,
         "max_wait": 90.0,
         "input_timeout": 1800,
+        "max_running_turns": 20,
     }
     assert config.a2a.model_dump() == {
         "enabled": True,
@@ -528,6 +537,7 @@ def test_an_unknown_key_fails_naming_it_and_no_value_is_echoed(tmp_path) -> None
         ("HUB_CONTEXT_TTL", "context_ttl", "-1"),
         ("HUB_POLL_INTERVAL", "poll_interval", "0"),
         ("HUB_DEFAULT_WAIT", "default_wait", "-0.5"),
+        ("HUB_MAX_RUNNING_TURNS", "max_running_turns", "0"),
     ],
 )
 def test_an_out_of_range_hub_value_fails_naming_its_item(
