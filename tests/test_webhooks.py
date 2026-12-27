@@ -6,13 +6,14 @@ from __future__ import annotations
 import pytest
 from pydantic import SecretStr
 
-from kubed.hotline.backends.webhooks import verify
+from kubed.hotline.backends.webhooks import key_of, verify
 from kubed.hotline.domain import BadSignature, Delivery
 
 pytestmark = pytest.mark.unit
 
 # The Standard Webhooks libraries' test vector.
 SECRET = SecretStr("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+KEY = key_of(SECRET)
 WEBHOOK_ID = "msg_p5jXN8AQM9LWM0D4loKWxJek"
 TIMESTAMP = 1614265330
 BODY = b'{"test": 2432232314}'
@@ -32,27 +33,27 @@ def delivery(
 
 
 def test_the_standard_vector_verifies() -> None:
-    verify(SECRET, delivery(), TIMESTAMP)
+    verify(KEY, delivery(), TIMESTAMP)
 
 
 def test_one_of_several_signatures_is_enough() -> None:
     several = f"v1,Zm9vYmFy v2,{SIGNATURE[3:]} {SIGNATURE} v1,YmF6"
-    verify(SECRET, delivery(signature=several), TIMESTAMP)
+    verify(KEY, delivery(signature=several), TIMESTAMP)
 
 
 def test_a_changed_body_is_refused() -> None:
     flipped = bytes([BODY[0] ^ 1]) + BODY[1:]
     with pytest.raises(BadSignature):
-        verify(SECRET, delivery(body=flipped), TIMESTAMP)
+        verify(KEY, delivery(body=flipped), TIMESTAMP)
 
 
 def test_a_stale_or_future_timestamp_is_refused() -> None:
     """Within 300 s either way is accepted; 301 s off is not."""
-    verify(SECRET, delivery(), TIMESTAMP + 300)
-    verify(SECRET, delivery(), TIMESTAMP - 300)
+    verify(KEY, delivery(), TIMESTAMP + 300)
+    verify(KEY, delivery(), TIMESTAMP - 300)
     for now in (TIMESTAMP + 301, TIMESTAMP - 301):
         with pytest.raises(BadSignature):
-            verify(SECRET, delivery(), now)
+            verify(KEY, delivery(), now)
 
 
 def test_a_missing_header_is_refused() -> None:
@@ -62,4 +63,4 @@ def test_a_missing_header_is_refused() -> None:
         delivery(signature=""),
     ):
         with pytest.raises(BadSignature):
-            verify(SECRET, missing, TIMESTAMP)
+            verify(KEY, missing, TIMESTAMP)

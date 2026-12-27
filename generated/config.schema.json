@@ -677,14 +677,11 @@
               "writeOnly": true
             },
             {
-              "$ref": "#/$defs/EnvRef"
-            },
-            {
               "type": "null"
             }
           ],
-          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
-          "references": true,
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_, as written or a reference (env://NAME, file://PATH) read for each event.",
+          "references": "optional",
           "sensitive": true,
           "title": "Events Secret"
         },

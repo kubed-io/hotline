@@ -152,10 +152,12 @@ class BackendConfig(BaseModel):
         "result (BCK-34); it matters only for a turn the agent goes on with in the "
         "background.",
     )
-    events_secret: SecretStr | EnvRef | None = Field(
+    events_secret: SecretStr | None = Item(
         None,
-        description="Set, the entry takes signed events (BCK-35): a Standard "
-        "Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+        doc="Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, "
+        "base64 after an optional whsec_, as written or a reference (env://NAME, "
+        "file://PATH) read for each event.",
+        references="optional",
     )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
@@ -171,18 +173,17 @@ class BackendConfig(BaseModel):
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
 
-    @field_validator("events_secret")
+    @field_validator("events_secret", mode="before")
     @classmethod
-    def _resolve_events_secret(
-        cls, secret: SecretStr | EnvRef | None
-    ) -> SecretStr | None:
-        """CFG-2 and CFG-15: an ``EnvRef`` becomes the variable's value, which, after
-        an optional ``whsec_``, must be base64. The text quotes nothing."""
-        if isinstance(secret, EnvRef):
-            secret = read_env(secret)
-        if secret is not None:
-            value = secret.get_secret_value().strip()
-            value = value.removeprefix("whsec_")
+    def _check_events_secret(cls, secret: Any) -> Any:
+        """CFG-15, CFG-22: ``{env: NAME}`` is refused. Only a literal is checked, as
+        written: after an optional ``whsec_`` it is base64 and not empty. A reference
+        arrives as a ``SecretStr`` and is never read here (CFG-21). The text quotes
+        nothing."""
+        if isinstance(secret, Mapping):
+            raise ValueError(ENV_GONE)
+        if isinstance(secret, str):
+            value = secret.removeprefix("whsec_")
             try:
                 binascii.a2b_base64(value, strict_mode=True)
             except (binascii.Error, ValueError):

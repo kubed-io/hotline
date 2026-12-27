@@ -12,6 +12,7 @@ import hmac
 import json
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,9 +28,10 @@ from kubed.hotline.domain import (
     TextPart,
 )
 from kubed.hotline.hub import Hub, turn_key
-from kubed.hotline.main import create_app
+from kubed.hotline.hub.hub import EVENTS_OFF
+from kubed.hotline.main import build, create_app
 from tests import conftest
-from tests.fakes import FakeDocket, Scripted, completed, new_task, until
+from tests.fakes import FakeDocket, Scripted, completed, load_file, new_task, until
 from tests.mock_backends import OpenAIMock
 from tests.served import BACKENDS, config, serving, stored
 
@@ -110,6 +112,62 @@ async def test_a_backend_without_a_secret_has_no_event_route(engine) -> None:
             assert reply.status_code == 404, name
             assert reply.json()["error"] == "not_found"
             assert name not in reply.text
+
+
+def referenced_app(
+    tmp_path: Path, engine: dict[str, Any], reference: str, **environ: str
+) -> Any:
+    """``signed_config``'s app, loaded from a file whose ``openai`` backend takes
+    events under the ``events_secret`` reference ``reference`` (CFG-21)."""
+    text = json.dumps(signed_config(engine)).replace(
+        f'"{SECRET}"', json.dumps(reference)
+    )
+    return build(load_file(tmp_path, text, **environ))
+
+
+async def test_events_follow_a_referenced_secret(engine, tmp_path) -> None:
+    (tmp_path / "events").write_text(SECRET + "\n")
+    app = referenced_app(tmp_path, engine, f"file://{tmp_path}/events")
+    body = event("response.created")
+    async with serving(app, OpenAIMock()) as served:
+        reply = await served.http.post(
+            "/backends/openai/events", content=body, headers=signed(body)
+        )
+        assert (reply.status_code, reply.json()) == (200, OK)
+
+
+@pytest.mark.parametrize(
+    ("reference", "environ", "text", "error"),
+    [
+        ("file://{dir}/missing", {}, None, "ConfigError"),
+        ("file://{dir}/bad", {}, "not*base64-s3cr3t!", "ValueError"),
+        ("env://EVENTS", {"EVENTS": "whsec_"}, None, "ValueError"),
+    ],
+    ids=["missing-file", "not-base64", "empty-key"],
+)
+async def test_an_unread_events_secret_refuses_as_none(
+    engine, tmp_path, caplog, reference, environ, text, error
+) -> None:
+    """CFG-23: the load succeeds, and a delivery, signed or not, is the 404 of a
+    backend that takes no events, with one WARNING naming the setting and the type."""
+    if text is not None:
+        (tmp_path / "bad").write_text(text)
+    app = referenced_app(tmp_path, engine, reference.format(dir=tmp_path), **environ)
+    body = event()
+    expected = f"backend openai: its events_secret can't be read ({error})"
+    async with serving(app, OpenAIMock()) as served:
+        for headers in (signed(body), {"content-type": "application/json"}):
+            caplog.clear()
+            reply = await served.http.post(
+                "/backends/openai/events", content=body, headers=headers
+            )
+            assert reply.status_code == 404
+            assert reply.json()["detail"] == EVENTS_OFF
+            warned = [
+                r.getMessage() for r in caplog.records if r.levelname == "WARNING"
+            ]
+            assert warned == [expected]
+            assert "s3cr3t" not in caplog.text and str(tmp_path) not in caplog.text
 
 
 async def test_an_unsigned_event_is_401_and_quotes_nothing(engine) -> None:

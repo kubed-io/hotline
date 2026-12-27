@@ -721,19 +721,25 @@ def test_an_env_token_in_hotline_backends_is_followed(tmp_path) -> None:
 
 ENV_FORM = {"type": "bearer", "token": {"env": "SECRET_NAME_ABC"}}
 WEBHOOK = {"kind": "webhook", "addresses": "web/*", "url": "https://ci.example.com/"}
+EVENTS_ENV_FORM = {**BACKEND, "events_secret": {"env": "SECRET_NAME_ABC"}}
 
 
 @pytest.mark.parametrize(
-    ("config", "environ"),
+    ("config", "environ", "field"),
     [
-        ({"backends": [with_auth(ENV_FORM)], "agents": [AGENT]}, {}),
-        ({"notifiers": [{**WEBHOOK, "auth": ENV_FORM}]}, {}),
-        ({"agents": [AGENT]}, {"HOTLINE_BACKENDS": json.dumps([with_auth(ENV_FORM)])}),
+        ({"backends": [with_auth(ENV_FORM)], "agents": [AGENT]}, {}, "auth.token"),
+        ({"notifiers": [{**WEBHOOK, "auth": ENV_FORM}]}, {}, "auth.token"),
+        (
+            {"agents": [AGENT]},
+            {"HOTLINE_BACKENDS": json.dumps([with_auth(ENV_FORM)])},
+            "auth.token",
+        ),
+        ({"backends": [EVENTS_ENV_FORM], "agents": [AGENT]}, {}, "events_secret"),
     ],
-    ids=["backend", "notifier", "hotline-backends"],
+    ids=["backend", "notifier", "hotline-backends", "events-secret"],
 )
 def test_env_form_is_refused(
-    tmp_path, config: dict[str, Any], environ: dict[str, str]
+    tmp_path, config: dict[str, Any], environ: dict[str, str], field: str
 ) -> None:
     """CFG-22: ``{env: NAME}`` is no longer read, and the refusal quotes nothing."""
     with pytest.raises(ConfigError) as refused:
@@ -741,7 +747,7 @@ def test_env_form_is_refused(
             tmp_path, json.dumps(config), SECRET_NAME_ABC="sk-live-VALUE", **environ
         )
     assert ENV_GONE in str(refused.value)
-    assert "auth.token" in str(refused.value)
+    assert field in str(refused.value)
     assert "SECRET_NAME_ABC" not in str(refused.value)
     assert "sk-live-VALUE" not in str(refused.value)
 
@@ -1043,16 +1049,6 @@ def test_an_agents_job_timeout_must_be_under_the_default_task_ttl() -> None:
         ValueError, match=r"hub\.task_ttl must be greater than every job_timeout"
     ):
         agents(n8n("a", "a", job_timeout=90000), backends=[N8N])
-
-
-def test_an_events_secret_is_read_from_the_environment(monkeypatch) -> None:
-    monkeypatch.setenv("EVENTS_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
-    config = agents(
-        n8n("a", "a"), backends=[{**N8N, "events_secret": {"env": "EVENTS_SECRET"}}]
-    )
-    secret = config.backends[0].events_secret
-    assert isinstance(secret, SecretStr)
-    assert secret.get_secret_value() == "whsec_dGVzdC1zZWNyZXQ="
 
 
 def test_an_events_secret_that_is_not_base64_fails_without_quoting_it() -> None:

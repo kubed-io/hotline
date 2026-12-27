@@ -34,7 +34,6 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreConflict, StoreUnavailable
-from pydantic import SecretStr
 
 from ..backends import (
     NO_CREDENTIAL,
@@ -1825,8 +1824,9 @@ class Hub:
         have failed on another delivery's.
 
         Raises:
-            EventsOff: no entry ``backend``, one without ``events_secret``, or a kind
-                whose ``event`` is ``Backend``'s, which reads nothing.
+            EventsOff: no entry ``backend``, one without ``events_secret`` or whose
+                secret can't be read, or a kind whose ``event`` is ``Backend``'s, which
+                reads nothing.
             BadSignature: a header is missing, the signature wrong or stale.
             StoreUnavailable: the store failed, or the check couldn't be armed. The
                 note, when this delivery wrote it, is forgotten, best effort, so the
@@ -1838,9 +1838,19 @@ class Hub:
         except KeyError:
             raise EventsOff(EVENTS_OFF) from None
         secret = entry.events_secret
-        if not isinstance(secret, SecretStr) or kind.event is Backend.event:
+        if secret is None or kind.event is Backend.event:
             raise EventsOff(EVENTS_OFF)
-        webhooks.verify(secret, delivery, now)
+        try:
+            key = webhooks.key_of(secret)
+        except ValueError as exc:
+            # A ConfigError's text names the reference: only the type is logged.
+            log.warning(
+                "backend %s: its events_secret can't be read (%s)",
+                backend,
+                type(exc).__name__,
+            )
+            raise EventsOff(EVENTS_OFF) from None
+        webhooks.verify(key, delivery, now)
         noted = False
         try:
             noted = await self._records.first_delivery(backend, delivery.webhook_id)
