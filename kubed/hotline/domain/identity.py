@@ -46,6 +46,12 @@ def subject_part(kind: str | None, subject: str | None) -> str:
 ADMIN_SUBJECT = subject_part("token", "admin")  # the token's admin's (AUTH-6)
 
 
+def listener_part(listener: str) -> str:
+    """The subject part a notifier's ``listener`` names (CFG-19, MAIL-26): ``admin``
+    the token's admin's, anything else a JWT's ``sub``. A user name never matches."""
+    return ADMIN_SUBJECT if listener == "admin" else subject_part("oidc", listener)
+
+
 def client_slug(name: str | None) -> str:
     """A client's name as a slug (AUTH-4): ``OTHER`` when there is none."""
     slug = (name or "").lower().replace(".", "-").replace("_", "-").strip("-")

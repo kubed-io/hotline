@@ -29,13 +29,12 @@ from ..domain import (
     InvalidSelection,
     NotAccepted,
     NotListener,
-    Person,
     Selection,
     SelectionItem,
     UnknownAgent,
     accepts_of,
 )
-from ..domain.identity import parts, plain
+from ..domain.identity import listener_part, parts, plain
 from ..notifiers.registry import NotifierRegistry
 from .inboxes import Inboxes
 
@@ -129,29 +128,31 @@ class Directory:
         called once per door.
 
         Raises:
-            NotListener: with OIDC on, a signed-in caller's subject or user name is
-                no covering entry's ``listener``; the admin is refused as anyone
-                else.
+            NotListener: with OIDC on, a signed-in caller's subject is no covering
+                entry's ``listener``; the admin is refused as anyone else, unless
+                ``listener`` is ``admin``.
         """
         if not caller.named:
             return caller
         where = address(caller.name)
         if not self._notifiers.covers(*where):
             return caller
-        if not self.listens(caller.name, caller.sender):
+        if not self.listens(caller.name, caller.subject):
             raise NotListener(NOT_LISTENER)
         return caller.model_copy(update={"agent": caller.name})
 
-    def listens(self, name: str, sender: Person | None) -> bool:
-        """Whether ``sender`` is the listener of the plain ``name`` (MAIL-26,
-        CFG-19): its subject or user name is a covering entry's ``listener``. The
-        one listener test, of ``own`` and a refusal (MAIL-35)."""
-        # Without OIDC, or with no sign-in (stdio, AUTH-1), every caller is the
-        # listener: over HTTP with OIDC on, an unsigned request is a 401 first.
-        if not self._oidc or sender is None:
+    def listens(self, name: str, subject: str) -> bool:
+        """Whether the subject part ``subject`` (STA-1) is the listener of the plain
+        ``name`` (MAIL-26, CFG-19): a covering entry's ``listener`` names it
+        (``listener_part``), never by user name. The one listener test, of ``own``
+        and a refusal (MAIL-35)."""
+        # Without OIDC, or with no sign-in (stdio, AUTH-1, an empty subject part),
+        # every caller is the listener: over HTTP with OIDC on, an unsigned request
+        # is a 401 first.
+        if not self._oidc or not subject:
             return True
-        signed = {sender.subject, sender.username}
-        return bool(signed & self._notifiers.listeners(*address(name)))
+        listeners = self._notifiers.listeners(*address(name))
+        return subject in {listener_part(listener) for listener in listeners}
 
     async def resolve(
         self,

@@ -795,12 +795,11 @@ class Hub:
         request: RefuseRequest,
         *,
         subject: str,
-        sender: Person | None,
     ) -> TaskRecord:
         """Refuses the mail task ``request.task_id`` (MAIL-35) for who signed in, by
-        its subject part ``subject`` and its ``sender`` (``_may_refuse``): its
-        message leaves its box, taken or not, and it ends ``rejected`` with the
-        reason as its status message, by compare-and-set. Its expiry is disarmed.
+        its subject part ``subject`` (``_may_refuse``): its message leaves its box,
+        taken or not, and it ends ``rejected`` with the reason as its status message,
+        by compare-and-set. Its expiry is disarmed.
 
         The message goes first, so no take after the refusal gets it. A crash before
         the write leaves a task with no message, which ``expire:`` fails.
@@ -817,7 +816,7 @@ class Hub:
         if (
             record is None
             or record.box is None
-            or not self._may_refuse(record.box, subject, sender)
+            or not self._may_refuse(record.box, subject)
         ):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         if record.state not in _UNANSWERED:
@@ -846,7 +845,7 @@ class Hub:
         await self._mail.disarm(tenant, task_id)
         return written
 
-    def _may_refuse(self, box: str, subject: str, sender: Person | None) -> bool:
+    def _may_refuse(self, box: str, subject: str) -> bool:
         """Who may refuse mail in ``box`` (MAIL-35, AUTH-5, AUTH-6): the admin; else
         the box's own subject, from any client; a covered name's plain box
         (MAIL-26), its listener. Judged by who signed in alone: no name."""
@@ -856,7 +855,7 @@ class Hub:
         if owner is None:
             # One no notifier covers any more has no listener: with OIDC, only the
             # admin refuses it, and its mail still ends at ``mail.answer_timeout``.
-            return self.directory.listens(box, sender)
+            return self.directory.listens(box, subject)
         return owner == subject
 
     async def _answer(

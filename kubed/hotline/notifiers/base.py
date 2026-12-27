@@ -43,9 +43,10 @@ class NotifierConfig(BaseModel):
 
     listener: str | None = Field(
         None,
-        description="The subject or user name that reads the names it covers "
-        "(MAIL-26). Required when oidc.issuer is set, and left out without it: "
-        "without OIDC every caller is the listener.",
+        description="The subject (a JWT's sub, never its user name) that reads the "
+        "names it covers (MAIL-26); admin is the server token's admin, never a JWT. "
+        "Required when oidc.issuer is set, and left out without it: without OIDC "
+        "every caller is the listener.",
     )
 
     @field_validator("addresses")
@@ -61,7 +62,7 @@ class NotifierConfig(BaseModel):
     @field_validator("listener")
     @classmethod
     def _listener_is_not_blank(cls, listener: str | None) -> str | None:
-        """A subject or user name, never blank (CFG-19); quotes no value."""
+        """A subject, never blank (CFG-19); quotes no value."""
         if listener is not None and not listener.strip():
             raise ValueError("must not be blank")
         return listener

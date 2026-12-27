@@ -1010,7 +1010,7 @@
             }
           ],
           "default": null,
-          "description": "The subject or user name that reads the names it covers (MAIL-26). Required when oidc.issuer is set, and left out without it: without OIDC every caller is the listener.",
+          "description": "The subject (a JWT's sub, never its user name) that reads the names it covers (MAIL-26); admin is the server token's admin, never a JWT. Required when oidc.issuer is set, and left out without it: without OIDC every caller is the listener.",
           "title": "Listener"
         },
         "url": {

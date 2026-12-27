@@ -23,5 +23,6 @@ NOT_JOINED = (
 NOT_LISTENER = (
     "This name belongs to the listener of a notifier that covers it. Give this "
     "connection a name of its own in its Hotline-Agent header (HOTLINE_AGENT over "
-    "stdio), then reconnect."
+    "stdio), then reconnect. A listener is named by its subject: a2a://agents/_me "
+    "shows yours in sender."
 )

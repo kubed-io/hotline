@@ -550,11 +550,16 @@ async def test_a_caller_with_no_sign_in_is_the_listener_beside_oidc() -> None:
         "audience": "hotline",
         "jwks_uri": "https://id.example.com/jwks",
     }
-    notifiers = [{**covering("jobs")[0], "listener": "dana"}]
+    notifiers = [{**covering("jobs")[0], "listener": "6b0f"}]
     app = create_app({"oidc": oidc, "notifiers": notifiers})
     d = await app.resolve(Directory)
     stdio = Caller(agent="jobs/x@.other", tenant=DEFAULT_TENANT)
-    erin = stdio.model_copy(update={"sender": Person(subject="7c1e", username="erin")})
+    # erin's subject part: sha256("oidc:7c1e")[:16] (STA-1).
+    erin = Caller(
+        agent="jobs/x@57f63da8450456fd.other",
+        tenant=DEFAULT_TENANT,
+        sender=Person(subject="7c1e", username="erin"),
+    )
     assert (await d.own(stdio)).agent == "jobs/x"
     with pytest.raises(NotListener):
         await d.own(erin)

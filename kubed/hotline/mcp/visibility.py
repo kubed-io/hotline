@@ -51,6 +51,7 @@ from ..domain import (
     NotListener,
     Selection,
 )
+from . import hints
 from .agent_tools import agent_tool
 from .tools import TOOLS, refusals
 
@@ -310,7 +311,7 @@ class HotlineVisibility(Middleware):
         if context.message.name == SEND and not caller.named:
             raise ToolError(NOT_JOINED)
         if context.message.name == SEND and unheard is not None:
-            raise ToolError(unheard)
+            raise ToolError(hints.written(unheard))  # names _me (GW-11)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None

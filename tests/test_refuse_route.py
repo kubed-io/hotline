@@ -138,13 +138,17 @@ async def signed_in(
     engine: dict[str, Any], issuer: Issuer | None
 ) -> AsyncIterator[tuple[httpx2.AsyncClient, Hub]]:
     """An app behind the token and the issuer, where ``jobs/*`` is covered with dana
-    its listener (MAIL-26); behind the token alone with no issuer. Its web client and
-    its hub, Docket faked."""
+    (``6b0f``) its listener and ``boss/*`` with the server token's admin (MAIL-26);
+    behind the token alone with no issuer. Its web client and its hub, Docket
+    faked."""
     signs: dict[str, Any] = {"auth": {"token": TOKEN}}
     if issuer is not None:
         signs |= {
             "oidc": issuer.oidc(),
-            "notifiers": [{**covering("jobs")[0], "listener": "dana"}],
+            "notifiers": [
+                {**covering("jobs")[0], "listener": "6b0f"},
+                {**covering("boss")[0], "listener": "admin"},
+            ],
         }
     app = create_app({**engine, "backends": BACKENDS, "agents": AGENTS, **signs})
     docketed(app)
@@ -231,11 +235,28 @@ async def test_the_admin_refuses_any_message(engine, issuer: Issuer) -> None:
 async def test_a_covered_box_is_refused_by_its_listener_or_the_admin(
     engine, issuer: Issuer
 ) -> None:
+    """A listener is its ``sub`` (CFG-19): a JWT named ``6b0f``, dana's listener, with
+    another ``sub``, and one named ``admin`` under the token's admin's names, are
+    anyone else; one whose ``sub`` is ``admin`` never signs in (kubed-mcp reserves
+    it)."""
+    impostor = bearer(
+        issuer.mint(subject="9d2a", claims={"preferred_username": "6b0f"})
+    )
+    named_admin = {"preferred_username": "admin"}
+    jwt_admin = bearer(issuer.mint(subject="5e1d", claims=named_admin))
+    sub_admin = bearer(issuer.mint(subject="admin", claims=named_admin))
     async with signed_in(engine, issuer) as (web, hub):
         tasks = [await sent(hub, "jobs/x") for _ in range(2)]
-        other = await refuse(web, tasks[0], erin(issuer))
+        boss = await sent(hub, "boss/x")
+        others = [
+            await refuse(web, tasks[0], erin(issuer)),
+            await refuse(web, tasks[0], impostor),
+            await refuse(web, boss, jwt_admin),
+        ]
+        unsigned = await refuse(web, boss, sub_admin)
         listener = await refuse(web, tasks[0], dana(issuer))
         admin = await refuse(web, tasks[1], ADMIN)
-    assert (other.status_code, other.json()) == (404, NOT_FOUND)
+    assert [(o.status_code, o.json()) for o in others] == [(404, NOT_FOUND)] * 3
+    assert unsigned.status_code == 401
     assert (listener.status_code, listener.json()["state"]) == (200, "rejected")
     assert (admin.status_code, admin.json()["state"]) == (200, "rejected")

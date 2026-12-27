@@ -376,7 +376,6 @@ async def refused(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
         T,
         RefuseRequest(task_id=task.task_id, reason="not for me"),
         subject="",
-        sender=None,
     )
 
 

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import sender_of, subject_of, tenant_of
+from ..caller import subject_of, tenant_of
 from ..domain import RefuseRequest
 from ..hub import Hub
 from ..views import TaskView
@@ -49,9 +49,7 @@ def register(mcp: QuickMCP) -> None:
             tenant = tenant_of(request)
             hub = await mcp.resolve(Hub)
             ask = await read_body(request, RefuseRequest, empty_ok=False)
-            record = await hub.refuse(
-                tenant, ask, subject=subject_of(), sender=sender_of()
-            )
+            record = await hub.refuse(tenant, ask, subject=subject_of())
             shown = await hub.shown(tenant, record.agent, soft=True)
             out.response = JSONResponse(
                 TaskView.of(record, agent=shown[record.agent]).model_dump(mode="json"),

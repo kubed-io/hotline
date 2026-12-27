@@ -31,14 +31,15 @@ ME = "a2a://agents/_me"
 NOT_LISTENER = (
     "This name belongs to the listener of a notifier that covers it. Give this "
     "connection a name of its own in its Hotline-Agent header (HOTLINE_AGENT over "
-    "stdio), then reconnect."
+    "stdio), then reconnect. A listener is named by its subject: a2a://agents/_me "
+    "shows yours in sender."
 )
 
 
 def app_of(engine: dict[str, Any], issuer: Issuer) -> Any:
-    """``jobs/*`` is dana's by user name, ``jobs/shared`` erin's too, by subject
-    (``7c1e``): a listener of any covering entry passes; ``jobs/boss`` the admin's
-    too."""
+    """``jobs/*`` is dana's (``6b0f``), ``jobs/shared`` erin's too (``7c1e``): a
+    listener of any covering entry passes; ``jobs/boss`` the server token's admin's
+    too. A listener is a ``sub``, never a user name (CFG-19)."""
     hook = {"kind": "webhook", "url": "https://hooks.example.com/notify"}
     return create_app(
         {
@@ -46,7 +47,7 @@ def app_of(engine: dict[str, Any], issuer: Issuer) -> Any:
             "auth": {"token": TOKEN},
             "oidc": issuer.oidc(),
             "notifiers": [
-                {**hook, "addresses": "jobs/*", "listener": "dana"},
+                {**hook, "addresses": "jobs/*", "listener": "6b0f"},
                 {**hook, "addresses": "jobs/shared", "listener": "7c1e"},
                 {**hook, "addresses": "jobs/boss", "listener": "admin"},
             ],
@@ -59,6 +60,29 @@ def under(name: str, client: str, who: dict[str, str]) -> dict[str, str]:
 
 
 ADMIN = bearer(TOKEN)
+
+
+def impostors(issuer: Issuer) -> list[tuple[str, dict[str, str]]]:
+    """Who passes a listener by user name and no more (MAIL-26): a JWT whose user name
+    is dana's listener, ``6b0f``, with another ``sub``; one named ``admin``, under the
+    server token's admin's. A JWT whose ``sub`` is ``admin`` never signs in: kubed-mcp
+    reserves it."""
+    dana = {"preferred_username": "6b0f"}
+    admin = {"preferred_username": "admin"}
+    return [
+        ("jobs/x", bearer(issuer.mint(subject="9d2a", claims=dana))),
+        ("jobs/boss", bearer(issuer.mint(subject="5e1d", claims=admin))),
+    ]
+
+
+def strangers(issuer: Issuer) -> list[tuple[str, dict[str, str]]]:
+    """Every subject that isn't the listener of the name it asks under: erin, the
+    admin, and the impostors."""
+    return [
+        ("jobs/x", jwt(issuer, "erin")),
+        ("jobs/x", ADMIN),
+        *impostors(issuer),
+    ]
 
 
 async def me(client: Any) -> dict[str, Any]:
@@ -119,12 +143,13 @@ async def test_the_listener_sends_under_its_covered_name_from_two_clients(
 async def test_another_subject_cannot_send_under_a_covered_name(
     engine, issuer: Issuer
 ) -> None:
-    """MCP-41: erin and the admin, on ``send_message`` and ``cancel_task``."""
+    """MCP-41: erin, the admin and the impostors, on ``send_message`` and
+    ``cancel_task``."""
     app = app_of(engine, issuer)
     refused: list[str] = []
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        for who in (jwt(issuer, "erin"), ADMIN):
-            async with served.mcp(under("jobs/x", "claude", who), mode="legacy") as c:
+        for name, who in strangers(issuer):
+            async with served.mcp(under(name, "claude", who), mode="legacy") as c:
                 for tool, arguments in (
                     ("send_message", {"to": "assistant", "message": "hi"}),
                     ("cancel_task", {"task_id": "tsk_1"}),
@@ -132,26 +157,30 @@ async def test_another_subject_cannot_send_under_a_covered_name(
                     with pytest.raises(ToolError) as error:
                         await c.call_tool(tool, arguments)
                     refused.append(str(error.value))
-    assert refused == [NOT_LISTENER] * 4
+    assert refused == [NOT_LISTENER] * 8
 
 
 async def test_the_admin_cannot_read_a_covered_name(engine, issuer: Issuer) -> None:
-    """The plain miss, and the message stays for the listener."""
+    """The plain miss for the admin and dana's impostor, and the message stays for
+    the listener."""
     app = app_of(engine, issuer)
+    impostor = impostors(issuer)[0][1]
     async with (
         serving(app, OpenAIMock()) as served,
         asyncio.timeout(ENDS),
         served.mcp({"Hotline-Agent": "ci", **ADMIN}, mode="legacy") as ci,
         served.mcp(under("jobs/x", "claude", ADMIN), mode="legacy") as admin,
+        served.mcp(under("jobs/x", "claude", impostor), mode="legacy") as named,
         served.mcp(under("jobs/x", "claude", jwt(issuer, "dana"))) as dana,
     ):
         sent = await mail(ci, "jobs/x", "hi")
         missed = [
-            (await miss(admin, uri)).message
+            (await miss(client, uri)).message
+            for client in (admin, named)
             for uri in ("a2a://inbox/_index.json", f"a2a://inbox/{sent}")
         ]
         kept = await inbox(dana)
-    assert missed == [
+    assert missed == 2 * [
         "Resource not found: 'a2a://inbox/_index.json'",
         f"Resource not found: 'a2a://inbox/{sent}'",
     ]
@@ -180,24 +209,24 @@ async def test_me_under_a_covered_name_of_another_subject(
 
 
 async def test_a_refused_caller_touches_no_inbox(engine, issuer: Issuer) -> None:
-    """MAIL-23 and MAIL-26: erin's and the admin's MCP and A2A requests under
-    ``jobs/y``, a name nobody has used, make no inbox."""
+    """MAIL-23 and MAIL-26: every stranger's MCP and A2A requests under a covered
+    name nobody has used make no inbox."""
     app = app_of(engine, issuer)
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        for who in (jwt(issuer, "erin"), ADMIN):
-            async with served.mcp(under("jobs/y", "claude", who)) as client:
+        for name, who in strangers(issuer):
+            async with served.mcp(under(name, "claude", who)) as client:
                 await client.list_tools()
                 await me(client)
                 await miss(client, "a2a://inbox/_index.json")
             await served.http.get(
-                f"/agents/assistant{CARD}", headers={"Hotline-Agent": "jobs/y", **who}
+                f"/agents/assistant{CARD}", headers={"Hotline-Agent": name, **who}
             )
             await a2a(
                 served,
                 "/agents/assistant/a2a",
                 "ListTasks",
                 {},
-                **{"Hotline-Agent": "jobs/y", **who},
+                **{"Hotline-Agent": name, **who},
             )
         listed = await (await app.resolve(Inboxes)).listing(T)
     assert listed == []
@@ -206,14 +235,20 @@ async def test_a_refused_caller_touches_no_inbox(engine, issuer: Issuer) -> None
 async def test_a2a_under_a_covered_name_is_invalid_params(
     engine, issuer: Issuer
 ) -> None:
-    """MCP-41 on A2A: ``-32602`` with the same words; a card fetch reads the name
-    for nothing, so it is served."""
+    """MCP-41 on A2A: ``-32602`` with the same words, for erin and the impostors; a
+    card fetch reads the name for nothing, so it is served."""
     app = app_of(engine, issuer)
-    erin = {"Hotline-Agent": "jobs/x", **jwt(issuer, "erin")}
+    asking = [("jobs/x", jwt(issuer, "erin")), *impostors(issuer)]
+    errors = []
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        sent = await a2a(
-            served, "/agents/assistant/a2a", "SendMessage", message("hi"), **erin
+        for name, who in asking:
+            headers = {"Hotline-Agent": name, **who}
+            sent = await a2a(
+                served, "/agents/assistant/a2a", "SendMessage", message("hi"), **headers
+            )
+            errors.append(sent.json()["error"])
+        card = await served.http.get(
+            f"/agents/assistant{CARD}", headers={"Hotline-Agent": "jobs/x", **who}
         )
-        card = await served.http.get(f"/agents/assistant{CARD}", headers=erin)
-    assert sent.json()["error"] == {"code": -32602, "message": NOT_LISTENER}
+    assert errors == [{"code": -32602, "message": NOT_LISTENER}] * 3
     assert card.status_code == 200
