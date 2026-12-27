@@ -27,12 +27,13 @@ from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
-    MembersSettings,
+    MailSettings,
     address,
     canonical,
     display,
     execution_ttl,
 )
+from kubed.hotline.domain import Selection
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
@@ -199,15 +200,22 @@ def test_a_name_off_the_slug_rule_fails(name: str) -> None:
         agents({**AGENT, "name": name})
 
 
-@pytest.mark.parametrize("name", ["join", "leave"])
-def test_an_agent_named_as_a_member_tool_fails(name: str) -> None:
-    """``join`` and ``leave`` are listed beside the agent tools (MCP-4), so an agent
-    of either name could never be called by its tool."""
-    with pytest.raises(
-        ValueError,
-        match="an agent is never named join or leave: those are Hotline's tools",
-    ):
-        agents({**AGENT, "name": name})
+def test_join_and_leave_are_names() -> None:
+    """No Hotline tool is named ``join`` or ``leave`` any more: an agent may be, and a
+    selection may name one."""
+    config = agents({**AGENT, "name": "join"}, {**AGENT, "name": "leave"})
+    assert [agent.name for agent in config.agents] == ["join", "leave"]
+    [item] = Selection.parse("join").items or ()
+    assert item.exact == "default/join"
+
+
+def test_a_members_section_fails_the_load(tmp_path) -> None:
+    """The section is gone: kubed-mcp refuses it as any unknown section (CFG-4)."""
+    file = tmp_path / "config.yaml"
+    file.write_text("members:\n  ttl: 300\n")
+    with pytest.raises(ValueError) as info:
+        load(["--config-file", str(file)])
+    assert "members" in str(info.value)
 
 
 def test_an_agent_must_name_a_configured_backend() -> None:
@@ -416,6 +424,15 @@ ITEMS = [
         "https://hotline.example.com",
         "https://hotline.example.com",
     ),
+    (
+        "MAIL_ANSWER_TIMEOUT",
+        "--mail-answer-timeout",
+        "mail",
+        "answer_timeout",
+        "90",
+        90,
+    ),
+    ("MAIL_INBOX_TTL", "--mail-inbox-ttl", "mail", "inbox_ttl", "60", 60),
 ]
 
 
@@ -440,10 +457,10 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
 def test_each_item_reads_its_env_var_and_its_flag(
     env: str, arg: str, section: str, field: str, raw: str, value: Any
 ) -> None:
-    # hub.task_ttl must stay over members.answer_timeout (CFG-13) and
+    # hub.task_ttl must stay over mail.answer_timeout (CFG-20) and
     # hub.input_timeout (CFG-6), so a small task_ttl is loaded with smaller ones
     # beside it.
-    beside = {"MEMBERS_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
+    beside = {"MAIL_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
     assert getattr(getattr(load(environ={**beside, env: raw}), section), field) == value
     assert getattr(getattr(load([arg, raw], beside), section), field) == value
 
@@ -459,7 +476,7 @@ def test_a_flag_beats_env_beats_the_file(tmp_path) -> None:
 
 
 def test_every_section_forbids_unknown_keys_and_hides_input() -> None:
-    for model in (HotlineConfig, HubSettings, A2ASettings):
+    for model in (HotlineConfig, HubSettings, A2ASettings, MailSettings):
         assert model.model_config["extra"] == "forbid", model
         assert model.model_config["hide_input_in_errors"] is True, model
 
@@ -518,6 +535,40 @@ def test_input_timeout_is_under_task_ttl() -> None:
         ValidationError, match="task_ttl must be greater than input_timeout"
     ):
         HubSettings(task_ttl=600, input_timeout=600)
+
+
+def test_mail_section_defaults() -> None:
+    assert load().mail.model_dump() == {"answer_timeout": 3600, "inbox_ttl": 604800}
+
+
+def test_task_ttl_must_exceed_mail_answer_timeout() -> None:
+    text = "hub.task_ttl must be greater than mail.answer_timeout"
+    with pytest.raises(ValueError, match=text):
+        load(environ={"HUB_TASK_TTL": "3600"})
+    with pytest.raises(ValueError, match=text):
+        load(environ={"MAIL_ANSWER_TIMEOUT": "86400"})
+    config = load(environ={"MAIL_ANSWER_TIMEOUT": "86400", "HUB_TASK_TTL": "90000"})
+    assert config.mail.answer_timeout == 86400
+
+
+def test_inbox_ttl_is_independent_of_task_ttl() -> None:
+    """An inbox outlives its tasks: no check ties the two (CFG-20)."""
+    assert load(environ={"MAIL_INBOX_TTL": "900000"}).mail.inbox_ttl == 900000
+
+
+def test_inbox_ttl_must_cover_answer_timeout() -> None:
+    """A box outlives the wait for its message's answer (CFG-20)."""
+    with pytest.raises(
+        ValueError, match=r"mail\.inbox_ttl must be at least mail\.answer_timeout"
+    ):
+        load(environ={"MAIL_INBOX_TTL": "3599"})
+    assert load(environ={"MAIL_INBOX_TTL": "3600"}).mail.inbox_ttl == 3600
+
+
+def test_mail_lifetimes_must_be_positive() -> None:
+    for env in ("MAIL_ANSWER_TIMEOUT", "MAIL_INBOX_TTL"):
+        with pytest.raises(ValueError, match=rf"mail\.\w+ \(env {env}\)"):
+            load(environ={env: "0"})
 
 
 def test_execution_ttl_covers_a_parked_task() -> None:
@@ -847,27 +898,6 @@ def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
     assert len(listed) == 1 and listed[0].tenants
 
 
-def test_record_ttl_defaults_to_a_week() -> None:
-    assert MembersSettings().record_ttl == 604800
-
-
-def test_mail_follows_the_record_unless_set() -> None:
-    assert MembersSettings(record_ttl=86400).mail_ttl == 86400
-    assert MembersSettings(record_ttl=86400, message_ttl=3600).mail_ttl == 3600
-
-
-def test_a_record_outlives_its_presence() -> None:
-    with pytest.raises(
-        ValidationError, match="record_ttl must be at least ttl and join_ttl"
-    ):
-        MembersSettings(record_ttl=600, join_ttl=3600)
-
-
-def test_mail_never_outlives_the_record() -> None:
-    with pytest.raises(ValidationError, match="message_ttl must be at most record_ttl"):
-        MembersSettings(record_ttl=3600, message_ttl=7200)
-
-
 def test_an_agent_sets_its_own_job_timeout_over_its_backends() -> None:
     config = agents(
         n8n("slow", "a", job_timeout=7200),
@@ -888,7 +918,7 @@ def test_task_ttl_must_outlast_the_default_job_timeout() -> None:
             n8n("a", "a"),
             backends=[N8N],
             hub={"task_ttl": 3600},
-            members={"answer_timeout": 60},
+            mail={"answer_timeout": 60},
         )
     assert str(info.value).endswith(
         "hub.task_ttl must be greater than every job_timeout"

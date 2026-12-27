@@ -41,7 +41,7 @@ class AgentCard(BaseModel):
     name: str
     title: str
     description: str
-    kind: str = Field(description="The backend's kind, or member for a live session.")
+    kind: str = Field(description="The backend's kind, or inbox for an inbox.")
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)

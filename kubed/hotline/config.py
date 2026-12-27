@@ -143,70 +143,35 @@ class A2ASettings(BaseModel):
     )
 
 
-@config("members")
-class MembersSettings(BaseModel):
-    """How long a member's presence and records live (CFG-13)."""
-
-    # The rest of CFG-13 (bus_ingress) lands in #17, when it reads it.
+@config("mail")
+class MailSettings(BaseModel):
+    """How long a mail task waits for its answer, and an inbox for a reader (CFG-20)."""
 
     model_config = STRICT
 
-    ttl: int = Item(
-        300,
-        gt=0,
-        doc="Seconds a member's presence lasts after a join or a proven MCP call.",
-        env="MEMBERS_TTL",
-        arg="--members-ttl",
-    )
-    join_ttl: int = Item(
-        3600,
-        gt=0,
-        doc="Seconds a joined member stays present after joining, until a proven call.",
-        env="MEMBERS_JOIN_TTL",
-        arg="--members-join-ttl",
-    )
     answer_timeout: int = Item(
         3600,
         gt=0,
-        doc="Seconds a mail task waits for an answer before it fails; less than "
-        "hub.task_ttl.",
-        env="MEMBERS_ANSWER_TIMEOUT",
-        arg="--members-answer-timeout",
+        doc="Seconds a mail task waits for an answer before it fails, and its message "
+        "for a reader; less than hub.task_ttl.",
+        env="MAIL_ANSWER_TIMEOUT",
+        arg="--mail-answer-timeout",
     )
-    record_ttl: int = Item(
+    inbox_ttl: int = Item(
         604800,
         gt=0,
-        doc="Seconds a member's record lives after its last write: an idle open chat "
-        "stays addressable this long.",
-        env="MEMBERS_RECORD_TTL",
-        arg="--members-record-ttl",
-    )
-    message_ttl: int | None = Item(
-        None,
-        gt=0,
-        doc="Seconds a message waits in a member's inbox, whatever became of its task; "
-        "unset, record_ttl.",
-        env="MEMBERS_MESSAGE_TTL",
-        arg="--members-message-ttl",
+        doc="Seconds an inbox is kept after its last read or mail, with what it holds; "
+        "at least answer_timeout.",
+        env="MAIL_INBOX_TTL",
+        arg="--mail-inbox-ttl",
     )
 
     @model_validator(mode="after")
-    def _a_record_outlives_its_presence(self) -> MembersSettings:
-        if self.record_ttl < max(self.ttl, self.join_ttl):
-            raise ValueError("record_ttl must be at least ttl and join_ttl")
+    def _inbox_ttl_covers_answer_timeout(self) -> MailSettings:
+        """CFG-20: a box outlives the wait for its message's answer."""
+        if self.inbox_ttl < self.answer_timeout:
+            raise ValueError("mail.inbox_ttl must be at least mail.answer_timeout")
         return self
-
-    @model_validator(mode="after")
-    def _mail_never_outlives_the_record(self) -> MembersSettings:
-        if self.message_ttl is not None and self.message_ttl > self.record_ttl:
-            raise ValueError("message_ttl must be at most record_ttl")
-        return self
-
-    @property
-    def mail_ttl(self) -> int:
-        """Seconds a box and a covered name's claim live: ``message_ttl``,
-        else ``record_ttl``."""
-        return self.record_ttl if self.message_ttl is None else self.message_ttl
 
 
 def _backend_entry() -> Any:
@@ -315,16 +280,12 @@ class HotlineConfig(BaseModel):
 
     @model_validator(mode="after")
     def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
-        """CFG-13: both sections are fields only on the composed config. A task must
+        """CFG-20: both sections are fields only on the composed config. A task must
         outlive the wait for its answer."""
-        members = getattr(self, "members", None)
+        mail = getattr(self, "mail", None)
         hub = getattr(self, "hub", None)
-        if (
-            members is not None
-            and hub is not None
-            and hub.task_ttl <= members.answer_timeout
-        ):
-            raise ValueError("hub.task_ttl must be greater than members.answer_timeout")
+        if mail is not None and hub is not None and hub.task_ttl <= mail.answer_timeout:
+            raise ValueError("hub.task_ttl must be greater than mail.answer_timeout")
         return self
 
     @model_validator(mode="after")

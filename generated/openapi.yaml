@@ -20,7 +20,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -28,6 +28,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -129,9 +142,9 @@ paths:
       summary: Every agent's card, filtered by selection, namespace and status.
       description: 'Whatever its status, unless `status` says otherwise: the rows of `a2a://agents`.
 
-        Members follow the configured agents. A selection (`Hotline-Agents`, else
+        Inboxes follow the configured agents. A selection (`Hotline-Agents`, else
 
-        `agents`) lists the agents it names, members included; `namespace` and
+        `agents`) lists the agents it names, inboxes included; `namespace` and
 
         `status` filter them further.'
       tags:
@@ -170,7 +183,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -178,6 +191,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -213,7 +239,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -221,6 +247,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -340,7 +379,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -348,6 +387,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       responses:
@@ -555,7 +607,7 @@ paths:
       - name: Hotline-Tenant
         in: header
         required: false
-        description: 'The tenant the call is in: a slug. Defaults to default. Members, mail and the directory
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
           are each tenant''s own.'
         schema:
           type: string
@@ -563,6 +615,19 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       requestBody:
@@ -1023,6 +1088,14 @@ components:
           - type: 'null'
           default: null
           title: Agents
+        mail:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Mail
         hub:
           anyOf:
           - additionalProperties: true
@@ -1055,14 +1128,6 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
-        members:
-          anyOf:
-          - additionalProperties: true
-            type: object
-          - $ref: '#/components/schemas/ComponentFailed'
-          - type: 'null'
-          default: null
-          title: Members
         TasksComponent:
           anyOf:
           - additionalProperties: true

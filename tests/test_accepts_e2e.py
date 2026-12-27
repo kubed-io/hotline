@@ -1,8 +1,8 @@
-"""Accept lists on every door, end to end (A2A-7, MBR-5, MCP-30): the real composition,
-its lifespan and Docket worker. A caller an agent's ``accepts`` refuse reads exactly
-what it reads for an agent that isn't there, on the MCP tools and A2A; and an answer
-always lands. The module takes ``engine``, so it runs on the memory engine and, with a
-Redis at hand, on Redis too."""
+"""Accept lists on every door, end to end (A2A-7, TNT-12, MCP-30): the real
+composition, its lifespan and Docket worker. A caller an agent's ``accepts`` refuse
+reads exactly what it reads for an agent that isn't there, on the MCP tools and A2A.
+The module takes ``engine``, so it runs on the memory engine and, with a Redis at hand,
+on Redis too."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 from kubed.mcp import QuickMCP, ToolError
 
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, serving
 
@@ -24,19 +23,17 @@ NO_AGENT = {"error": "not_found", "detail": "No such agent."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
 
 
-def build(engine: dict[str, Any]) -> QuickMCP:
-    return create_app({**config(engine), "members": {}})
-
-
-async def join(
-    served: Served,
-    address: str,
-    *,
-    accepts: str | None = None,
-) -> dict[str, str]:
-    """Joins ``address`` through the hub: its key, token and address."""
-    namespace, name = address.split("/")
-    return await member_setup.join(served.app, namespace, name, accepts=accepts)
+def guarded(engine: dict[str, Any]) -> QuickMCP:
+    """The app with a configured agent ``guarded`` that takes only the cluster."""
+    agents = config(engine)["agents"]
+    entry = {
+        "name": "guarded",
+        "description": "Takes only the cluster.",
+        "backend": "openai",
+        "model": "gpt-5",
+        "accepts": CLUSTER,
+    }
+    return create_app({**config(engine), "agents": [*agents, entry]})
 
 
 def sent(to: str, text: str = "hi") -> dict[str, Any]:
@@ -78,21 +75,7 @@ async def refused_mcp(
 
 
 async def test_mcp_send_reads_as_a_ghost(engine) -> None:
-    app = create_app(
-        {
-            **config(engine),
-            "agents": [
-                *config(engine)["agents"],
-                {
-                    "name": "guarded",
-                    "description": "Takes only the cluster.",
-                    "backend": "openai",
-                    "model": "gpt-5",
-                    "accepts": CLUSTER,
-                },
-            ],
-        }
-    )
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
             headers = {"Hotline-Agent": "ops/y"}
@@ -105,30 +88,28 @@ async def test_mcp_send_reads_as_a_ghost(engine) -> None:
 
 
 async def test_the_agents_mode_tool_reads_as_a_ghost(engine) -> None:
-    app = build(engine)
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
             headers = {
                 "Hotline-Tools": "agents",
                 "Hotline-Agents": "*/*",
                 "Hotline-Agent": "ops/y",
             }
-            refused = await refused_mcp(served, headers, "x", {"message": "hi"})
+            refused = await refused_mcp(served, headers, "guarded", {"message": "hi"})
             ghost = await refused_mcp(served, headers, "ghost", {"message": "hi"})
-    assert "Unknown agent 'ops/x'" in refused
-    assert refused.replace("'ops/x'", "'ghost'") == ghost
+    assert "Unknown agent 'guarded'" in refused
+    assert refused.replace("'guarded'", "'ghost'") == ghost
 
 
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 async def test_a2a_send_reads_as_a_ghost(engine, method: str) -> None:
-    app = build(engine)
+    app = guarded(engine)
     async with serving(app, OpenAIMock()) as served:
         async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            refused = await a2a(served, "/agents/ops/x/a2a", method, "ops/y")
+            refused = await a2a(served, "/agents/guarded/a2a", method, "ops/y")
             ghost = await a2a(served, "/agents/ops/ghost/a2a", method, "ops/y")
-            card = await served.http.get("/agents/ops/x/.well-known/agent-card.json")
+            card = await served.http.get("/agents/guarded/.well-known/agent-card.json")
     assert (refused.status_code, refused.json()) == (404, NO_AGENT)
     assert (ghost.status_code, ghost.json()) == (404, NO_AGENT)
     assert card.status_code == 200
@@ -156,53 +137,3 @@ async def test_a2a_default_endpoint_refusal_is_no_default(engine) -> None:
     assert (refused.status_code, refused.json()) == (404, NO_DEFAULT)
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["result"]["task"]["id"]
-
-
-@pytest.mark.parametrize("door", ["mcp", "a2a"])
-async def test_an_answer_lands_through_every_door(engine, door: str) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            asker = await join(served, "ops/x", accepts=CLUSTER)
-            answerer = await join(served, "ops/y")
-            asked = await member_setup.answer(served, asker, "ops/y", "question")
-            task_id = asked["task_id"]
-            if door == "mcp":
-                async with served.mcp(
-                    member_setup.member_headers(answerer), mode="legacy"
-                ) as client:
-                    done = (
-                        await client.call_tool("send_message", sent("ops/x", "answer"))
-                    ).structured_content
-                state = done["state"]
-                landed = done["task_id"]
-            else:
-                reply = await a2a(
-                    served, "/agents/ops/x/a2a", "SendMessage", "ops/y", text="answer"
-                )
-                assert reply.status_code == 200, reply.text
-                task = reply.json()["result"]["task"]
-                state, landed = task["status"]["state"], task["id"]
-    assert landed == task_id
-    assert state in ("completed", "TASK_STATE_COMPLETED")
-
-
-async def test_an_accepted_caller_still_sends_through_every_door(engine) -> None:
-    app = build(engine)
-    async with serving(app, OpenAIMock()) as served:
-        async with asyncio.timeout(ENDS):
-            await join(served, "ops/x", accepts=CLUSTER)
-            async with served.mcp(
-                {"Hotline-Agent": "cluster/cluster-15"}, mode="legacy"
-            ) as client:
-                over_mcp = (
-                    await client.call_tool("send_message", sent("ops/x"))
-                ).structured_content
-            over_a2a = await a2a(
-                served, "/agents/ops/x/a2a", "SendMessage", "cluster/cluster-15"
-            )
-    assert over_mcp["state"] == "submitted"
-    assert over_a2a.status_code == 200, over_a2a.text
-    assert over_a2a.json()["result"]["task"]["status"]["state"] == (
-        "TASK_STATE_SUBMITTED"
-    )

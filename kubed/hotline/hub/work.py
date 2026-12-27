@@ -32,27 +32,25 @@ async def queued(tenant: str, task_id: str, number: int, hub: Inject[Hub]) -> No
 
 
 async def expire_mail(tenant: str, task_id: str, box: str, mail: Inject[Mail]) -> None:
-    """A mail's ``expire:`` timer (MAIL-5, MAIL-16): ``Mail.expire``, in its tenant."""
+    """A mail's ``expire:`` timer (MAIL-27, MAIL-16): ``Mail.expire``, in its tenant."""
     await mail.expire(tenant, task_id, box)
 
 
-async def lapse(
-    tenant: str, member_key: str, notifications: Inject[Notifications]
-) -> None:
-    """A member's ``lapse:`` timer (MAIL-21, MAIL-16): ``Notifications.lapsed``."""
-    await notifications.lapsed(tenant, member_key)
+async def lapse(tenant: str, inbox: str, notifications: Inject[Notifications]) -> None:
+    """An inbox's ``lapse:`` timer (MAIL-30, STA-1): ``Notifications.lapsed``."""
+    await notifications.lapsed(tenant, inbox)
 
 
 async def notify(
     tenant: str,
-    member_key: str,
+    inbox: str,
     notification_id: str,
     n: int,
     notifications: Inject[Notifications],
 ) -> None:
-    """Repeat ``n`` of a box's notification series (MAIL-36, MAIL-38):
+    """Repeat ``n`` of an inbox's notification series (MAIL-36, MAIL-38):
     ``Notifications.repeat``, in its tenant."""
-    await notifications.repeat(tenant, member_key, notification_id, n)
+    await notifications.repeat(tenant, inbox, notification_id, n)
 
 
 async def input_lapse(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:

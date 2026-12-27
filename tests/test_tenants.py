@@ -16,7 +16,6 @@ from kubed.hotline.domain import (
     ContextNotFound,
     ContextRecord,
     InvalidRequest,
-    Registration,
     SendRequest,
     TaskNotFound,
     TaskQuery,
@@ -26,11 +25,11 @@ from kubed.hotline.domain import (
     tenant_slug,
     utc_now,
 )
-from kubed.hotline.domain.members import SLUG
-from kubed.hotline.hub import Mail, Members, TaskRecords
+from kubed.hotline.domain.tenant import SLUG
+from kubed.hotline.hub import Inboxes, Mail, TaskRecords
 from kubed.hotline.hub.hub import SERVER_STOPPED
 from kubed.hotline.hub.turns import turn_key
-from tests.fakes import Scripted, completed, until, wire
+from tests.fakes import CALLER, Scripted, completed, until, wire
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -69,7 +68,7 @@ def test_the_tenant_pattern_is_the_slug_pattern() -> None:
 
 def test_tenant_key_is_the_only_formatter() -> None:
     assert tenant_key("work", "task:x") == "t:work:task:x"
-    assert tenant_key(DEFAULT_TENANT, "idx:members") == "t:default:idx:members"
+    assert tenant_key(DEFAULT_TENANT, "idx:inboxes") == "t:default:idx:inboxes"
     for bad in ["", "a:b", "A", "a" * 65]:
         with pytest.raises(ValueError):
             tenant_key(bad, "task:x")
@@ -115,12 +114,37 @@ def test_a_request_never_reads_the_processs_tenant(monkeypatch) -> None:
     from tests.test_caller import _request
 
     monkeypatch.setenv("HOTLINE_TENANT", "work")
+    monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
     assert caller_of(_request()).tenant == DEFAULT_TENANT
     assert caller_of(_request({"Hotline-Tenant": "acme"})).tenant == "acme"
+    assert caller_of(_request()).agent == "default/anonymous"
+    assert caller_of(_request({"Hotline-Agent": "bob"})).agent == "default/bob"
+
+
+def test_the_processs_name_is_the_caller_off_http(monkeypatch) -> None:
+    from kubed.hotline.caller import caller_of
+
+    monkeypatch.delenv("HOTLINE_AGENT", raising=False)
+    assert caller_of().agent == "default/anonymous"
+    assert not caller_of().named
+    for unset in ("", "  "):
+        monkeypatch.setenv("HOTLINE_AGENT", unset)
+        assert caller_of().agent == "default/anonymous"
+        assert not caller_of().named
+    monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
+    assert caller_of().agent == "ops/cron"
+    assert caller_of().named
+    monkeypatch.setenv("HOTLINE_AGENT", "cron")
+    assert caller_of().agent == "default/cron"
+    for bad in ("Bad Name", "a:b"):
+        monkeypatch.setenv("HOTLINE_AGENT", bad)
+        with pytest.raises(InvalidRequest, match="HOTLINE_AGENT") as refused:
+            caller_of()
+        assert bad not in str(refused.value)
 
 
 def test_nothing_below_the_doors_reads_every_agent_but_the_registry() -> None:
-    """The directory, the members and A2A ask ``agents_in(tenant)`` (TNT-5)."""
+    """The directory and A2A ask ``agents_in(tenant)`` (TNT-5)."""
     from pathlib import Path
 
     import kubed.hotline.domain.tenant as tenant_module
@@ -134,7 +158,7 @@ def test_nothing_below_the_doors_reads_every_agent_but_the_registry() -> None:
     assert hits == []
 
 
-# Tasks, contexts, mail and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-3).
+# Tasks, contexts, mail and the worker live in a tenant (TNT-4, TNT-15, MCP-29, MAIL-23).
 
 ENDS = 5.0
 WORK, PERSONAL = "work", "personal"
@@ -167,13 +191,14 @@ async def mail(app) -> Mail:
 
 
 @pytest.fixture
-async def service(app) -> Members:
-    return await app.resolve(Members)
+async def service(app) -> Inboxes:
+    return await app.resolve(Inboxes)
 
 
-async def join(service: Members, tenant: str, name: str = "bob") -> str:
-    joined = await service.register(tenant, Registration(namespace="ops", name=name))
-    return joined.member_key
+async def inboxed(service: Inboxes, tenant: str, name: str = "bob") -> str:
+    """``ops/<name>``'s inbox in ``tenant``, made; its address."""
+    await service.touch(tenant, f"ops/{name}")
+    return f"ops/{name}"
 
 
 # Tasks.
@@ -267,13 +292,13 @@ async def test_the_backend_cursor_is_per_tenant(hub, records, docket, scripted) 
 async def test_the_unknown_agent_text_lists_only_the_tenants_agents(
     hub, service
 ) -> None:
-    """Another tenant's member is never listed. (A configured agent that lives in
+    """Another tenant's inbox is never listed. (A configured agent that lives in
     some tenants only is Task 6's.)"""
-    await join(service, WORK, "wmember")
+    await inboxed(service, WORK, "winbox")
     for tenant in (PERSONAL, WORK):
         with pytest.raises(UnknownAgent) as refused:
             await hub.accept(tenant, "alice", ask("ghost"))
-        assert "wmember" not in str(refused.value)
+        assert "winbox" not in str(refused.value)
         assert "Available agents: assistant." in str(refused.value)
 
 
@@ -293,8 +318,8 @@ async def opened(records, tenant: str) -> list[str]:
 
 
 async def test_open_lists_are_per_tenant(hub, records, service) -> None:
-    await join(service, WORK)
-    await join(service, PERSONAL)
+    await inboxed(service, WORK)
+    await inboxed(service, PERSONAL)
     request = ask("ops/bob")
     w1 = await hub.accept(WORK, "alice", request)
     p1 = await hub.accept(PERSONAL, "alice", request)
@@ -307,7 +332,7 @@ async def test_open_lists_are_per_tenant(hub, records, service) -> None:
 
 
 async def test_an_answer_never_crosses(hub, records, service) -> None:
-    await join(service, WORK)
+    await inboxed(service, WORK)
     mail = await hub.accept(WORK, "alice", ask("ops/bob"))
     answer = ask("alice", "the answer")
     with pytest.raises(UnknownAgent):
@@ -327,7 +352,7 @@ async def test_an_answer_never_crosses(hub, records, service) -> None:
 
 
 async def test_the_expire_timer_carries_the_tasks_tenant(hub, docket, service) -> None:
-    await join(service, WORK)
+    await inboxed(service, WORK)
     record = await hub.send(WORK, "alice", ask("ops/bob"), wait=0)
     key = f"t:work:expire:{record.task_id}"
     assert [k for k, _ in docket.added] == [key]
@@ -482,12 +507,14 @@ async def test_a_path_a_task_runs_in_the_carried_tenant(
         assert stored is not None and stored.runner_key is None
         assert stored.tenant == WORK and out["message"] == "hi"
         ours = await records.context(
-            WORK, "default/anonymous", "assistant", stored.context_id
+            WORK, f"default/{CALLER}", "assistant", stored.context_id
         )
         assert ours is not None and ours.backend_cursor == "r1"
         assert await records.get(PERSONAL, out["task_id"]) is None
         assert await records.get(DEFAULT_TENANT, out["task_id"]) is None
-    async with over_http(app, {"Hotline-Tenant": PERSONAL}) as client:
+    # No name, so this read makes no inbox in personal either.
+    unnamed = {"Hotline-Tenant": PERSONAL, "Hotline-Agent": None}
+    async with over_http(app, unnamed) as client:
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{out['task_id']}")
     keys = [k async for k in store.keys("")]
@@ -498,7 +525,7 @@ async def test_tools_act_in_the_callers_tenant(
     app, hub, scripted, records, service
 ) -> None:
     """Path B on the real Docket: the worker runs the turn in the queued tenant."""
-    await join(service, WORK, "wmember")
+    await inboxed(service, WORK, "winbox")
     scripted.results = [completed("hi back")]
     async with over_http(app, {"Hotline-Tenant": WORK}) as client:
         sent = await client.call_tool(
@@ -507,7 +534,7 @@ async def test_tools_act_in_the_callers_tenant(
         task_id = sent.structured_content["task_id"]
         names = await client.read_resource("a2a://agents/_index.md")
         read = await client.read_resource(f"a2a://tasks/{task_id}")
-    assert "a2a://agents/ops/wmember" in names[0].text
+    assert "a2a://agents/ops/winbox" in names[0].text
     assert task_id in read[0].text
     assert sent.structured_content["message"] == "hi back"
     stored = await records.get(WORK, task_id)
@@ -519,7 +546,7 @@ async def test_tools_act_in_the_callers_tenant(
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
         names = await client.read_resource("a2a://agents/_index.md")
-    assert "wmember" not in names[0].text
+    assert "winbox" not in names[0].text
     async with over_http(app) as client:
         with pytest.raises(Exception, match="not found"):
             await client.read_resource(f"a2a://tasks/{task_id}")
@@ -552,14 +579,14 @@ async def test_an_agent_tool_sends_in_the_callers_tenant(
     assert await records.get(DEFAULT_TENANT, task_id) is None
 
 
-# The races hold inside a tenant (MAIL-3, MAIL-4).
+# The races hold inside a tenant (MAIL-23).
 
 
 async def test_racing_sends_in_a_tenant_all_stay_open_and_touch_no_other(
     hub, records, service, racy
 ) -> None:
-    await join(service, WORK)
-    await join(service, PERSONAL)
+    await inboxed(service, WORK)
+    await inboxed(service, PERSONAL)
     other = await hub.accept(PERSONAL, "alice", ask("ops/bob"))
     sent = await asyncio.gather(
         *(hub.accept(WORK, "alice", ask("ops/bob", f"m{i}")) for i in range(4))
@@ -575,7 +602,7 @@ async def test_racing_sends_in_a_tenant_all_stay_open_and_touch_no_other(
 async def test_racing_answers_in_a_tenant_complete_the_task_once(
     hub, records, service, racy
 ) -> None:
-    await join(service, WORK)
+    await inboxed(service, WORK)
     mail = await hub.accept(WORK, "alice", ask("ops/bob"))
     results = await asyncio.gather(
         *(
@@ -594,7 +621,7 @@ async def test_racing_answers_in_a_tenant_complete_the_task_once(
 async def test_an_expiry_racing_an_answer_in_a_tenant_ends_it_once(
     hub, records, service, mail, racy
 ) -> None:
-    key = await join(service, WORK)
+    key = await inboxed(service, WORK)
     sent = await hub.accept(WORK, "alice", ask("ops/bob"))
     task_id = sent.record.task_id
     other = await hub.accept(PERSONAL, "alice", ask("assistant"))
@@ -738,34 +765,6 @@ async def test_the_same_agent_has_its_own_tasks_and_contexts_in_each_tenant(
         assert [t.task_id for t in page.tasks] == [mine.task_id]
         with pytest.raises(TaskNotFound):
             await thub.get(other, "alice", mine.task_id)
-
-
-async def test_a_name_a_configured_agent_holds_can_be_joined_in_a_tenant_it_isnt_in(
-    tapp, thub
-) -> None:
-    from kubed.hotline.domain import NameTaken
-    from kubed.hotline.hub import Directory
-
-    members = await tapp.resolve(Members)
-    directory = await tapp.resolve(Directory)
-    with pytest.raises(NameTaken):
-        await members.register(WORK, Registration(namespace="default", name="wk"))
-    joined = await members.register(
-        PERSONAL, Registration(namespace="default", name="wk")
-    )
-    assert joined.member_key
-    personal = await directory.cards(PERSONAL, status="all")
-    assert [(c.name, c.kind) for c in personal if c.name == "wk"] == [("wk", "member")]
-    work = await directory.cards(WORK, status="all")
-    assert [(c.name, c.kind) for c in work if c.name == "wk"] == [
-        ("wk", "openai_responses")
-    ]
-    # MAIL-15 holds inside the tenant that has the agent: assistant is in both.
-    for tenant in (WORK, PERSONAL):
-        with pytest.raises(NameTaken):
-            await members.register(
-                tenant, Registration(namespace="default", name="assistant")
-            )
 
 
 async def test_the_default_agent_is_per_tenant(engine) -> None:

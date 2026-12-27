@@ -1,6 +1,6 @@
-"""The whole mail path end to end (MAIL-3 to MAIL-6, MBR-24): the real composition, its
-lifespan and Docket worker, and members speaking through the hub and MCP. Nothing inside
-Hotline is faked, and no backend is reached: mail runs no turn."""
+"""The whole mail path end to end (MAIL-23, MAIL-27, MAIL-33): the real composition, its
+lifespan and Docket worker, and named callers speaking through the hub and MCP. Nothing
+inside Hotline is faked, and no backend is reached: mail runs no turn."""
 
 from __future__ import annotations
 
@@ -12,32 +12,58 @@ from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.caller import A2A_ANONYMOUS, ANONYMOUS
-from kubed.hotline.domain import TaskState
+from kubed.hotline.caller import A2A_ANONYMOUS
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import Inboxes, Mail
 from kubed.hotline.main import create_app
-from tests import member_setup
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import OpenAIMock
-from tests.served import BACKENDS, ENDS, config, serving, stored
+from tests.served import BACKENDS, ENDS, Served, config, serving, stored
 
 pytestmark = pytest.mark.unit
 
 
 def build(
     engine: dict[str, Any],
-    members: dict[str, Any] | None = None,
+    mail: dict[str, Any] | None = None,
     notifiers: list[dict[str, Any]] | None = None,
     **hub: Any,
 ):
     return create_app(
         {
             **config(engine, **hub),
-            "members": members or {},
+            "mail": mail or {},
             "notifiers": notifiers or [],
         }
     )
+
+
+async def opened(app: QuickMCP, address: str) -> str:
+    """``address``'s inbox, made as a request with its name makes it (MAIL-23)."""
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
+    return address
+
+
+async def take(app: QuickMCP, address: str) -> list[dict[str, Any]]:
+    """The next message in ``address``'s inbox, as ``a2a://inbox/next`` gives it,
+    taken again until it gives one."""
+    mail = await app.resolve(Mail)
+    async with asyncio.timeout(ENDS):
+        while True:
+            message, _ = await mail.next(DEFAULT_TENANT, address)
+            if message is not None:
+                return [message.model_dump(mode="json", by_alias=True)]
+            await asyncio.sleep(0.05)
+
+
+async def answer(served: Served, address: str, to: str, text: str) -> dict[str, Any]:
+    """``address``'s ``send_message`` to ``to`` over MCP, which answers its open
+    mail (MAIL-33): its structured content."""
+    sent = {"to": to, "message": text, "wait_seconds": 0}
+    async with served.mcp({"Hotline-Agent": address}, mode="legacy") as client:
+        return (await client.call_tool("send_message", sent)).structured_content
 
 
 async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
@@ -45,12 +71,12 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
         {
             **config(engine, task_ttl=60, input_timeout=30),
             "backends": [{**b, "job_timeout": 1} for b in BACKENDS],  # CFG-15
-            "members": {"answer_timeout": 1, "message_ttl": 30},
+            "mail": {"answer_timeout": 1},
             "notifiers": [],
         }
     )
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "idle")
+        await opened(app, "default/idle")
         async with asyncio.timeout(ENDS):
             sent = await c.call_tool(
                 "send_message", {"to": "idle", "message": "hi", "wait_seconds": 0}
@@ -63,14 +89,10 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
 
             await until(failed, timeout=ENDS)
             record = await stored(app, task_id)
-            [message] = await member_setup.take(
-                app, joined
-            )  # the message outlives its task
     assert record.status_message == "no answer from idle"
-    assert message["text"] == "hi"
 
 
-async def test_mail_to_a_covered_name_is_taken_after_the_join(engine) -> None:
+async def test_mail_to_a_covered_name_is_taken_once_it_is_used(engine) -> None:
     app = build(engine, notifiers=covering("open"))
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
         async with asyncio.timeout(ENDS):
@@ -80,27 +102,25 @@ async def test_mail_to_a_covered_name_is_taken_after_the_join(engine) -> None:
             )
             task_id = sent.structured_content["task_id"]
             assert sent.structured_content["state"] == "submitted"
-            joined = await member_setup.join(app, "open", "late")
-            [message] = await member_setup.take(app, joined)
+            [message] = await take(app, await opened(app, "open/late"))
             record = await stored(app, task_id)
     assert (message["task_id"], message["text"]) == (task_id, "early")
     assert record.state == TaskState.WORKING
 
 
-async def test_an_a2a_sender_gets_the_members_answer(engine) -> None:
+async def test_an_a2a_sender_gets_the_inboxs_answer(engine) -> None:
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served:
-        joined = await member_setup.join(app, "default", "helper")
+        helper = await opened(app, "default/helper")
+        # A live inbox, so the blocking send waits for the answer (A2A-18).
+        await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "helper")
         async with asyncio.timeout(ENDS):
             _, client = await a2a_client(served.http, "helper")
             sending = asyncio.create_task(a2a_send(client, "ping"))
             try:
-                [message] = await member_setup.take(app, joined)
-                answered = await member_setup.answer(
-                    served, joined, A2A_ANONYMOUS, "pong"
-                )
+                [message] = await take(app, helper)
+                answered = await answer(served, helper, A2A_ANONYMOUS, "pong")
                 assert answered["state"] == "completed"
-                await member_setup.ack(app, joined, [message["id"]])
                 task = await sending
             finally:
                 sending.cancel()
@@ -111,19 +131,18 @@ async def test_an_a2a_sender_gets_the_members_answer(engine) -> None:
     assert record.state == TaskState.COMPLETED
 
 
-async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
+async def test_an_mcp_sender_gets_the_inboxs_answer(engine) -> None:
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "helper")
+        helper = await opened(app, "default/helper")
         async with asyncio.timeout(ENDS):
             sending = asyncio.create_task(
                 c.call_tool("send_message", {"to": "helper", "message": "ping"})
             )
             try:
-                [message] = await member_setup.take(app, joined)
-                answered = await member_setup.answer(served, joined, ANONYMOUS, "pong")
+                [message] = await take(app, helper)
+                answered = await answer(served, helper, CALLER, "pong")
                 assert answered["state"] == "completed"
-                await member_setup.ack(app, joined, [message["id"]])
                 sent = (await sending).structured_content
             finally:
                 sending.cancel()
@@ -134,11 +153,11 @@ async def test_an_mcp_sender_gets_the_members_answer(engine) -> None:
 
 
 async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> None:
-    """Two sends under the anonymous caller, as two clients that share a name: each
+    """Two sends under one name (``tester``), as two clients that share it: each
     is a task of its own, and both stay open (MAIL-33)."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "helper")
+        helper = await opened(app, "default/helper")
         async with asyncio.timeout(ENDS):
             first, second = [
                 (
@@ -153,19 +172,19 @@ async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> No
             new = await stored(app, second)
             taken: list[dict[str, Any]] = []
             while len(taken) < 2:
-                taken += await member_setup.take(app, joined)
+                taken += await take(app, helper)
     assert first != second
     assert (old.state, new.state) == (TaskState.SUBMITTED, TaskState.SUBMITTED)
     assert [m["text"] for m in taken] == ["one", "two"]
 
 
-async def test_a_member_answers_each_message_by_its_task_id(engine) -> None:
-    """Two messages wait in a member's box; it answers each by the ``task_id`` its
+async def test_a_name_answers_each_message_by_its_task_id(engine) -> None:
+    """Two messages wait in a name's inbox; it answers each by the ``task_id`` its
     mail names, over MCP as a model would, and each sender's task gets its own."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "helper")
-        member = member_setup.member_headers(joined)
+        helper = await opened(app, "default/helper")
+        named = {"Hotline-Agent": helper}
         async with asyncio.timeout(ENDS):
             asked = [
                 (
@@ -178,10 +197,10 @@ async def test_a_member_answers_each_message_by_its_task_id(engine) -> None:
             ]
             taken: list[dict[str, Any]] = []
             while len(taken) < 2:
-                taken += await member_setup.take(app, joined)
-            async with served.mcp(member, mode="legacy") as helper:
+                taken += await take(app, helper)
+            async with served.mcp(named, mode="legacy") as answering:
                 for message in reversed(taken):
-                    done = await helper.call_tool(
+                    done = await answering.call_tool(
                         "send_message",
                         {
                             "to": message["from"],
@@ -204,8 +223,8 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
     completed."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        joined = await member_setup.join(app, "default", "helper")
-        member = member_setup.member_headers(joined)
+        helper = await opened(app, "default/helper")
+        named = {"Hotline-Agent": helper}
         async with asyncio.timeout(ENDS):
             for text in ("one", "two"):
                 await c.call_tool(
@@ -213,11 +232,11 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
                 )
             taken: list[dict[str, Any]] = []
             while len(taken) < 2:
-                taken += await member_setup.take(app, joined)
+                taken += await take(app, helper)
             first = taken[0]
-            async with served.mcp(member) as helper:
+            async with served.mcp(named) as answering:
                 task = await call_tool_task(
-                    helper,
+                    answering,
                     "send_message",
                     {"to": first["from"], "task_id": first["task_id"], "message": "ok"},
                 )

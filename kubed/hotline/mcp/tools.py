@@ -1,11 +1,11 @@
 """The tools: ``send_message`` and ``cancel_task``. Each is its arguments, a call on
 the hub, and a view of the answer: no rule lives here. The agents are read at
-``a2a://agents``, a task at ``a2a://tasks/{task_id}`` and a member's mail at
+``a2a://agents``, a task at ``a2a://tasks/{task_id}`` and the caller's mail at
 ``a2a://inbox`` (``library.py``). A task waiting on input is answered with
 ``send_message(..., task_id, inputs)`` (MCP-35), and cancelled with ``cancel_task``
 or, by a tasks client, MCP ``tasks/cancel`` (MCP-17).
 
-A tool has no identity argument: the caller is the request's (MCP-2), read with
+A tool has no identity argument: the caller is the request's (MCP-37), read with
 ``caller_of()`` in the body. In ``send_message`` that is required: as an MCP task, its
 body runs on the Docket worker, outside any call, where kubed-mcp resolves only what
 lives until shutdown, and ``Caller`` is built per call. ``caller_of()`` there reads the
@@ -32,7 +32,6 @@ import logging
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, cast
 
@@ -59,7 +58,7 @@ from ..domain import (
 )
 from ..hub import Hub
 from ..hub.cleanup import shielded
-from ..hub.hub import MCP_RUNNER, UNNOTED, message_id_for, turn_of
+from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
@@ -160,14 +159,6 @@ def in_task(ctx: Context) -> bool:
     return ctx.is_background_task
 
 
-@dataclass
-class _Returned:
-    """What a path A call returned: its task, and the record it gave, if any."""
-
-    task_id: str | None = None
-    record: TaskRecord | None = None
-
-
 async def deliver(
     hub: Hub,
     caller: Caller,
@@ -178,52 +169,13 @@ async def deliver(
     via: str,
     told: Callable[[dict[str, Answer]], None] | None = None,
 ) -> TaskView | types.InputRequiredResult:
-    """``_deliver``, and on path A what its call returned, however it ended, so a
-    member's task's later states are mailed to it (``Hub.returned``, MAIL-22): any
-    caller, as an answer to its inputs by its address alone waits on it too. Path B's
-    ``Hub.send`` notes its own."""
-    if not in_task(ctx):
-        return await _deliver(
-            hub, caller, ctx, request, wait_seconds=wait_seconds, via=via, told=told
-        )
-    returned = _Returned()
-    try:
-        return await _deliver(
-            hub,
-            caller,
-            ctx,
-            request,
-            wait_seconds=wait_seconds,
-            via=via,
-            told=told,
-            returned=returned,
-        )
-    finally:
-        if returned.task_id is not None:
-            with shielded(UNNOTED, returned.task_id):
-                await hub.returned(
-                    caller.tenant, caller.agent, returned.task_id, returned.record
-                )
-
-
-async def _deliver(
-    hub: Hub,
-    caller: Caller,
-    ctx: Context,
-    request: SendRequest,
-    *,
-    wait_seconds: float | None,
-    via: str,
-    told: Callable[[dict[str, Answer]], None] | None = None,
-    returned: _Returned | None = None,
-) -> TaskView | types.InputRequiredResult:
     """``send_message``'s whole body, for any tool that sends: ``via`` is the tool's
     name, which the view tells the caller to answer an input with.
 
     As an MCP task (path A) it accepts under the carried id and runs the turn inline
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
     the bus closes under the wait (the server stopping); it never queues one. Mail to
-    a member runs no turn, a task behind its queue's head runs on Docket, and a turn
+    an inbox runs no turn, a task behind its queue's head runs on Docket, and a turn
     gone to the background (BCK-32) runs nowhere: each is waited on up to
     ``wait_seconds``, as path B does, and a cancel of that wait cancels the task
     (``_settled``, MCP-12). Called
@@ -257,11 +209,9 @@ async def _deliver(
     def beat() -> str:
         return f"{shown} ({seen or '…'}) working..."
 
-    returned = returned or _Returned()
-
     def accepted(record: TaskRecord) -> None:
         nonlocal seen, taken
-        seen = taken = returned.task_id = record.task_id
+        seen = taken = record.task_id
 
     with refusals(lambda: taken):
         if in_task(ctx):
@@ -275,9 +225,6 @@ async def _deliver(
             # message is the record's, never the MCP task's status, and adds no report.
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 if parked_on is not None:
-                    # Named before the resume, so a resume that raises still notes
-                    # what its call returned: nothing (MAIL-22).
-                    returned.task_id = parked_on[0]
                     record = await _resume(hub, caller, ctx, *parked_on, runner)
                     accepted(record)
                 else:
@@ -288,8 +235,6 @@ async def _deliver(
                             request,
                             task_id=request_id,
                             scope=caller.agents,
-                            bound=caller.bound,
-                            member_key=caller.member_key,
                         )
                         accepted(a.record)
                         if not (a.mail or a.waits):
@@ -313,10 +258,12 @@ async def _deliver(
                         raise
                     if a.mail or a.waits:
                         # Mail runs no turn, and a task behind its queue's head
-                        # runs on Docket once it is the head (STA-18): mail's
-                        # message stays in its box (MAIL-3).
+                        # runs on Docket once it is the head (STA-18): a worker is
+                        # never held for either, so the wait is bounded, as path
+                        # B's is (MCP-12). A cancel of the wait (``tasks/cancel``)
+                        # cancels the task, shielded; mail's message stays in its
+                        # box (MAIL-23).
                         settled = await _settled(hub, caller, a.record, wait_seconds)
-                        returned.record = settled
                         if a.mail or settled.state in RUNNING:
                             return _answer(settled, via)
                         record = settled  # settled: ``_waited`` returns it as it is
@@ -328,7 +275,6 @@ async def _deliver(
                     # as MCP-13 returns it.
                     record = await _settled(hub, caller, record, wait_seconds)
                     stopped = record.state in RUNNING
-                returned.record = record
                 if stopped:
                     return _answer(record, via)
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):
@@ -346,8 +292,6 @@ async def _deliver(
                 wait=wait_seconds,
                 accepted=accepted,
                 scope=caller.agents,
-                bound=caller.bound,
-                member_key=caller.member_key,
             )
     return _answer(record, via)
 
@@ -387,7 +331,6 @@ async def _resume(
             answer,
             task_id=request_id,
             scope=caller.agents,
-            bound=caller.bound,
         )
     except (InvalidRequest, TaskNotAcceptingInput):
         now = await hub.get(caller.tenant, caller.agent, task_id)
@@ -581,7 +524,7 @@ async def send_message(
     if isinstance(view, types.InputRequiredResult):
         return view  # path A parked: fastmcp-tasks asks the form (MCP-15)
     said = [types.TextContent(type="text", text=forms.said(a)) for a in answered]
-    return hints.result(view, [*said, *await hints.links(hub, caller, view)])
+    return hints.result(view, [*said, *await hints.links(view)])
 
 
 async def cancel_task(
@@ -598,7 +541,7 @@ async def cancel_task(
         # ``Task '<id>' not found.`` or one already ended, pass to ``refusals``.
         record = await hub.cancel(caller.tenant, caller.agent, task_id)
         view = TaskView.of(record)
-    return hints.result(view, await hints.links(hub, caller, view))
+    return hints.result(view, await hints.links(view))
 
 
 TOOLS = (send_message, cancel_task)

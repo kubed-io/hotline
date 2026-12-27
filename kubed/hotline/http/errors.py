@@ -27,9 +27,6 @@ from ..domain import (
     EventsOff,
     HotlineError,
     InvalidRequest,
-    MemberForbidden,
-    MemberNotFound,
-    NameTaken,
     NoScheduler,
     RefuseRequest,
     TaskNotFound,
@@ -57,12 +54,9 @@ FIXED: tuple[tuple[type[Exception], str], ...] = (
 # a subclass goes before its parent. A refusal keeps its own text (the hub's are
 # fixed), except the store's, which is the fixed ``BUSY``.
 REFUSALS: tuple[tuple[type[Exception], int, str], ...] = (
-    (MemberNotFound, 404, "not_found"),
     (EventsOff, 404, "not_found"),
     (BadSignature, 401, "unauthorized"),
     (BodyTooLarge, 413, "too_large"),
-    (MemberForbidden, 403, "forbidden"),
-    (NameTaken, 409, "conflict"),
     (UnknownAgent, 404, "unknown_agent"),
     (ContextNotFound, 404, "context_not_found"),
     (AgentOffline, 409, "agent_offline"),

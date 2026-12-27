@@ -36,11 +36,23 @@ from kubed.hotline.hub import Hub, TaskRecords, Turns
 from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import Scripted, closed, completed, docketed, pending, until, wire
+from tests.fakes import (
+    CALLER,
+    Scripted,
+    closed,
+    completed,
+    docketed,
+    pending,
+    until,
+    wire,
+)
+from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
-ANONYMOUS = "default/anonymous"  # every in-process call's caller
+TESTER = f"default/{CALLER}"  # every client's caller (``tests.fakes.naming``)
+# A direct server call's caller: it has no request, so no name (MCP-37).
+ANONYMOUS = "default/anonymous"
 ENDS = 5.0
 
 
@@ -60,6 +72,18 @@ def record(**overrides: Any) -> TaskRecord:
         "updated_at": now,
     }
     return TaskRecord(**{**fields, **overrides})
+
+
+async def call(app: Any, name: str, arguments: dict[str, Any]) -> Any:
+    """``name`` called by a named client without tasks (path B), over in-process
+    HTTP: a send needs a name (MCP-41)."""
+    async with over_http(app, mode="legacy") as client:
+        try:
+            return await client.call_tool(name, arguments)
+        except ToolError as error:
+            # Raised outside the client, whose task groups would wrap it.
+            refused = error
+    raise refused
 
 
 def message(role: str, *parts: Any) -> Message:
@@ -135,9 +159,7 @@ async def test_send_message_path_b_returns_the_message(
     app, hub = mcp_hub
     wire(docket, hub)
     scripted.results = [completed("hi back")]
-    result = await app.server.call_tool(
-        "send_message", {"to": "assistant", "message": "hi"}
-    )
+    result = await call(app, "send_message", {"to": "assistant", "message": "hi"})
     out = result.structured_content
     assert out["message"] == "hi back"
     assert out["state"] == "completed"
@@ -153,7 +175,8 @@ async def test_send_message_path_b_still_working(mcp_hub, scripted, docket) -> N
     wire(docket, hub)
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
-    result = await app.server.call_tool(
+    result = await call(
+        app,
         "send_message",
         {"to": "assistant", "message": "hi", "wait_seconds": 0.05},
     )
@@ -175,9 +198,7 @@ async def test_send_message_path_b_input_required(mcp_hub, scripted, docket) -> 
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
     ]
-    result = await app.server.call_tool(
-        "send_message", {"to": "assistant", "message": "deploy"}
-    )
+    result = await call(app, "send_message", {"to": "assistant", "message": "deploy"})
     out = result.structured_content
     assert out["state"] == "input_required"
     assert [p["input_id"] for p in out["pending_inputs"]] == ["in_1"]
@@ -185,9 +206,23 @@ async def test_send_message_path_b_input_required(mcp_hub, scripted, docket) -> 
 
 
 async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
-    app, _ = mcp_hub
+    """The tool's own raise, chained to nothing: what FastMCP logs of it."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    class Plain(Beats):
+        is_background_task = False
+
+    _, hub = mcp_hub
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
+        await deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Plain(),  # type: ignore[arg-type]
+            SendRequest(to="nobody", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        )
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
         "Read a2a://agents/_index.md to inspect."
@@ -204,13 +239,13 @@ async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
 
     app, hub = mcp_hub
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "nobody", "message": "hi"})
+        await call(app, "send_message", {"to": "nobody", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
         "Read a2a://agents/_index.md to inspect."
     )
     unknown = await hub.directory.unknown(
-        DEFAULT_TENANT, "nobody", Selection(items=None), caller=ANONYMOUS
+        DEFAULT_TENANT, "nobody", Selection(items=None), caller=TESTER
     )
     assert unknown.text_for(WORDS) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
@@ -230,10 +265,29 @@ async def test_a_busy_store_is_a_tool_error_naming_no_value(
 
     monkeypatch.setattr(records, "create", conflict)
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+        await call(app, "send_message", {"to": "assistant", "message": "hi"})
     assert str(refused.value) == "Hotline's store is busy; try again."
-    assert refused.value.__cause__ is None
     assert "tsk_secretkey" not in caplog.text
+
+
+def test_a_store_error_is_raised_chained_to_nothing() -> None:
+    """MCP-22: ``refusals`` raises each fixed text ``from None``, before a task
+    exists and after, so what FastMCP logs of the tool error carries nothing of the
+    store's own (a key, a host)."""
+    from kubed.hotline.mcp.tools import refusals
+
+    failures = [
+        StoreConflict("hotline:task:tsk_secretkey"),
+        StoreUnavailable("the store at store.example.com:6379 can't be reached"),
+        RuntimeError("store.example.com went away"),
+    ]
+    for failed in failures:
+        for taken in (None, lambda: "tsk_1"):
+            with pytest.raises(ToolError) as refused, refusals(taken):
+                raise failed
+            error = refused.value
+            assert error.__cause__ is None, (failed, taken)
+            assert error.__suppress_context__, (failed, taken)
 
 
 @pytest.mark.parametrize(
@@ -265,7 +319,7 @@ async def test_a_turn_that_cant_be_queued_is_a_tool_error_naming_no_value(
 
     monkeypatch.setattr(docket, "add", add)
     with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+        await call(app, "send_message", {"to": "assistant", "message": "hi"})
     stored = await only_task(app)
     assert str(refused.value) == text.format(id=stored.task_id)
     assert "example.com" not in str(refused.value)
@@ -301,14 +355,13 @@ async def test_a_store_error_after_the_start_names_the_task_to_poll(
 
     monkeypatch.setattr(records, "wait", wait)
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "assistant", "message": "hi"})
+        await call(app, "send_message", {"to": "assistant", "message": "hi"})
     stored = await only_task(app)
     assert stored.state == TaskState.SUBMITTED, "the turn is queued, still to run"
     assert str(refused.value) == text.format(id=stored.task_id)
     assert "send again" not in str(refused.value)
     assert "example.com" not in str(refused.value)
     assert "tsk_secretkey" not in caplog.text
-    assert refused.value.__cause__ is None
 
 
 async def test_a_store_error_after_a_path_a_accept_names_the_task_to_poll(
@@ -347,23 +400,24 @@ async def test_a_store_error_before_a_task_exists_reads_try_again(
     ``accept`` wrote one."""
     app, hub = mcp_hub
     accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+        DEFAULT_TENANT, TESTER, SendRequest(to="assistant", message="hi")
     )
 
     async def get(tenant: str, task_id: str) -> Any:
         raise StoreUnavailable("the store at store.example.com:6379 can't be reached")
 
-    monkeypatch.setattr(records, "get", get)
-    with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("cancel_task", {"task_id": accepted.record.task_id})
-    assert str(refused.value) == "Hotline's store can't be reached; try again."
-
     async def select(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionError("Error connecting to store.example.com:6379.")
 
+    monkeypatch.setattr(records, "get", get)
     monkeypatch.setattr(hub.directory, "require", select)
-    with pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", {"to": "assistant", "message": "x"})
+    # One client: a lifespan's end builds the app's parts anew.
+    async with over_http(app, mode="legacy") as client:
+        with pytest.raises(ToolError) as cancelled:
+            await client.call_tool("cancel_task", {"task_id": accepted.record.task_id})
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool("send_message", {"to": "assistant", "message": "x"})
+    assert str(cancelled.value) == "Hotline's store can't be reached; try again."
     assert str(refused.value) == (
         "Hotline couldn't take the call (ConnectionError); try again."
     )
@@ -376,9 +430,7 @@ async def test_a_raising_backend_is_a_failed_task_not_a_tool_error(
     app, hub = mcp_hub
     wire(docket, hub)
     scripted.raises = RuntimeError("token=sk-secret")
-    result = await app.server.call_tool(
-        "send_message", {"to": "assistant", "message": "hi"}
-    )
+    result = await call(app, "send_message", {"to": "assistant", "message": "hi"})
     out = result.structured_content
     assert out["state"] == "failed"
     assert out["status_message"] == "the agent's backend failed (RuntimeError)"
@@ -413,7 +465,7 @@ def served(app, scripted: Scripted, monkeypatch):
 
 async def only_task(app) -> TaskRecord:
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent="assistant"))
+    page = await hub.list_tasks(DEFAULT_TENANT, TESTER, TaskQuery(agent="assistant"))
     assert len(page.tasks) == 1
     return page.tasks[0]
 
@@ -423,7 +475,7 @@ async def test_send_message_path_a_returns_a_task_and_its_result(
 ) -> None:
     app, enqueued = served
     scripted.results = [completed("hi back")]
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
@@ -512,7 +564,7 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
     app, enqueued = served
     streaming = Streaming()
     app.override(OpenAIResponsesBackend, streaming)
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
@@ -536,7 +588,7 @@ async def test_path_a_input_required_parks_the_leg(served, scripted) -> None:
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))
     ]
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
@@ -559,7 +611,7 @@ async def test_path_a_answers_an_approval_inline(served, scripted) -> None:
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1")),
         completed("deployed"),
     ]
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         first = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "deploy"}
         )
@@ -588,7 +640,7 @@ async def test_tasks_cancel_cancels_a_path_a_turn(served, scripted) -> None:
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
     records = await app.resolve(TaskRecords)
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
@@ -621,7 +673,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
         DEFAULT_TENANT,
-        ANONYMOUS,
+        TESTER,
         SendRequest(to="assistant", message="hi"),
         task_id="tsk_" + "a" * 32,
     )
@@ -655,7 +707,7 @@ async def test_path_a_waits_on_a_turn_another_runner_holds(
         return await real_wait(self, *args, **kwargs)
 
     monkeypatch.setattr(Hub, "wait", wait)
-    async with Client(app.server) as client:
+    async with over_http(app) as client:
         task = await call_tool_task(
             client, "send_message", {"to": "assistant", "message": "hi"}
         )
@@ -683,7 +735,7 @@ async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
     records = await app.resolve(TaskRecords)
     accepted = await hub.accept(
         DEFAULT_TENANT,
-        ANONYMOUS,
+        TESTER,
         SendRequest(to="assistant", message="hi"),
         task_id="tsk_" + "b" * 32,
     )
@@ -701,7 +753,7 @@ async def test_a_redelivered_turn_on_a_closed_bus_is_still_working(
     monkeypatch.setattr(tools, "carried_task", lambda: task_id)
     monkeypatch.setattr(Bus, "wait_for", closed)
     with caplog.at_level(logging.WARNING, logger="kubed.hotline.mcp.tools"):
-        async with Client(app.server) as client:
+        async with over_http(app) as client:
             task = await call_tool_task(
                 client, "send_message", {"to": "assistant", "message": "hi"}
             )
@@ -787,12 +839,11 @@ async def test_cancel_refuses_another_callers_task(mcp_hub) -> None:
 
 async def test_cancel_task_cancels_in_the_agents_mode(served_tools, scripted) -> None:
     """Callable by name in every mode, listed or not (MCP-4)."""
-    from tests.test_visibility import over_http
 
     app, hub = served_tools
     docketed(app)
     accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+        DEFAULT_TENANT, TESTER, SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
     headers = {"Hotline-Tools": "agents", "Hotline-Agents": "assistant"}
@@ -805,12 +856,11 @@ async def test_cancel_task_cancels_in_the_agents_mode(served_tools, scripted) ->
 async def test_a_tasks_client_cancels_by_name(served_tools, scripted) -> None:
     """A tasks client isn't listed ``cancel_task``, but its call by name cancels at
     once: no turn is accepted."""
-    from tests.test_visibility import over_http
 
     app, hub = served_tools
     docketed(app)
     accepted = await hub.accept(
-        DEFAULT_TENANT, ANONYMOUS, SendRequest(to="assistant", message="hi")
+        DEFAULT_TENANT, TESTER, SendRequest(to="assistant", message="hi")
     )
     task_id = accepted.record.task_id
     async with over_http(app) as client:
@@ -928,7 +978,7 @@ async def test_an_answer_to_an_id_no_key_can_hold_is_not_found(
     app, _ = mcp_hub
     arguments = {"to": "assistant", "task_id": task_id, "inputs": {"in_1": True}}
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", arguments)
+        await call(app, "send_message", arguments)
     assert str(refused.value) == f"Task '{task_id}' not found."
     assert errors_logged(caplog) == []
 
@@ -940,7 +990,7 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
     app, _ = mcp_hub
     arguments = {"to": "assistant", "message": "hi", "context_id": context_id}
     with caplog.at_level(logging.DEBUG), pytest.raises(ToolError) as refused:
-        await app.server.call_tool("send_message", arguments)
+        await call(app, "send_message", arguments)
     assert str(refused.value) == (
         f"Context '{context_id}' not found for agent 'assistant'; "
         "omit context_id to start a new conversation."
@@ -1036,7 +1086,6 @@ async def test_send_message_outside_the_selection_is_unknown(
     scoped, scripted, records
 ) -> None:
     """MCP-24: the text names the selection, and no task is created."""
-    from tests.test_visibility import over_http
 
     headers = {"Hotline-Agents": "assistant", "Hotline-Tasks": "off"}
     async with over_http(scoped, headers) as client:
@@ -1048,7 +1097,7 @@ async def test_send_message_outside_the_selection_is_unknown(
     )
     assert scripted.sent == []
     assert (
-        await records.list(DEFAULT_TENANT, ANONYMOUS, TaskQuery(agent="assistant"))
+        await records.list(DEFAULT_TENANT, TESTER, TaskQuery(agent="assistant"))
     ).tasks == []
 
 
@@ -1082,7 +1131,6 @@ async def test_send_message_by_name_in_the_agents_mode_names_the_agent_tool(
 ) -> None:
     """tools/call of send_message works in every mode; the answer tells the model to
     call the tool it sees."""
-    from tests.test_visibility import over_http
 
     scripted.results = [
         TurnResult(state=TaskState.INPUT_REQUIRED, pending_inputs=pending("in_1"))

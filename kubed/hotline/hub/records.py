@@ -1,5 +1,5 @@
-"""Tasks and contexts in kubed-mcp's ``Store``, and waiting on its ``Bus`` (STA-1 to
-STA-5). The only module that knows a key or a TTL.
+"""Tasks, contexts and inboxes in kubed-mcp's ``Store``, and waiting on its ``Bus``
+(STA-1 to STA-5). The only module that knows a key or a TTL.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
@@ -20,11 +20,12 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
 
 from ..backends.base import SLUG, TurnResult
-from ..config import PARK_MARGIN, HubSettings, MembersSettings, canonical
+from ..config import PARK_MARGIN, HubSettings, MailSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     TERMINAL_STATES,
     ContextRecord,
+    InboxRecord,
     InvalidRequest,
     NotificationSeries,
     TaskPage,
@@ -38,7 +39,6 @@ from ..domain import (
     utc_now,
 )
 from .jobs import Jobs
-from .notices import Notices, due, mark, owed
 from .turns import Turns
 
 log = logging.getLogger(__name__)
@@ -50,11 +50,13 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds the open list and a notification series outlive ``members.answer_timeout``,
+# Seconds the open list and a notification series outlive ``mail.answer_timeout``,
 # so a crash can't leave them for good while the timer, which ends the task and drops
 # it, has room to fire.
 OPEN_MARGIN = 60
 OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
+INBOX_INDEX_MAX = 1000  # most addresses a tenant's inbox index keeps, newest first
+INBOX_MAIL_MAX = 1000  # most ids an inbox's open mail list keeps, the oldest dropped
 # Seconds a delivered event's note lives, so its repeat is ignored (BCK-35, STA-1).
 DELIVERY_TTL = 24 * 60 * 60
 
@@ -127,14 +129,14 @@ def open_key(tenant: str, caller: str, agent: str) -> str:
     return tenant_key(tenant, f"open:{canonical(caller)}:{canonical(agent)}")
 
 
-def series_key(tenant: str, member_key: str) -> str:
-    """The key of the notification series of ``member_key``'s box (STA-1)."""
-    return tenant_key(tenant, f"notify:{member_key}")
+def series_key(tenant: str, inbox: str) -> str:
+    """The key of the notification series of ``inbox``, an address (STA-1)."""
+    return tenant_key(tenant, f"notify:{canonical(inbox)}")
 
 
-def repeat_key(tenant: str, member_key: str, notification_id: str, n: int) -> str:
+def repeat_key(tenant: str, inbox: str, notification_id: str, n: int) -> str:
     """The Docket key of the series ``notification_id``'s repeat ``n`` (STA-1)."""
-    return tenant_key(tenant, f"notify:{member_key}:{notification_id}:{n}")
+    return tenant_key(tenant, f"notify:{canonical(inbox)}:{notification_id}:{n}")
 
 
 def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
@@ -143,6 +145,37 @@ def queue_key(tenant: str, caller: str, agent: str, context_id: str) -> str:
     return tenant_key(
         tenant, f"queue:{canonical(caller)}:{canonical(agent)}:{context_id}"
     )
+
+
+def inbox_record_key(tenant: str, inbox: str) -> str:
+    """The key of the inbox record of ``inbox``, an address (STA-1)."""
+    return tenant_key(tenant, f"inbox:{inbox}")
+
+
+def inbox_index_key(tenant: str) -> str:
+    """The key of the tenant's inbox index, its addresses newest first (STA-1)."""
+    return tenant_key(tenant, "idx:inboxes")
+
+
+def inbox_mail_key(tenant: str, inbox: str) -> str:
+    """The key of the ids of ``inbox``'s open mail tasks, oldest first (STA-1)."""
+    return tenant_key(tenant, f"mail:{inbox}")
+
+
+def live_key(tenant: str, inbox: str) -> str:
+    """The key that is present while ``inbox`` is live; its value is its expiry
+    (STA-1, MAIL-30)."""
+    return tenant_key(tenant, f"live:{inbox}")
+
+
+def box_name(tenant: str, inbox: str) -> str:
+    """The Inbox box of ``inbox``: the store adds its own ``inbox:`` prefix."""
+    return tenant_key(tenant, inbox)
+
+
+def landed_topic(tenant: str, inbox: str) -> str:
+    """The bus topic a message that lands in ``inbox`` is published on."""
+    return topic(tenant, f"landed:{inbox}")
 
 
 def answer_key(tenant: str, message_id: str) -> str:
@@ -269,16 +302,14 @@ class TaskRecords:
         store: Store,
         bus: Bus,
         settings: HubSettings,
-        members: MembersSettings,
-        notices: Notices,
+        mail: MailSettings,
         turns: Turns,
         jobs: Jobs,
     ) -> None:
         self._store = store
         self._bus = bus
         self._settings = settings
-        self._members = members
-        self._notices = notices
+        self._mail = mail
         self._turns = turns
         self._jobs = jobs
 
@@ -329,6 +360,14 @@ class TaskRecords:
                     stored.task_id,
                     type(exc).__name__,
                 )
+            try:
+                await self._join_inbox(stored)
+            except Exception as exc:  # noqa: BLE001 - the task is stored; its list is a hint
+                log.warning(
+                    "task %s: it wasn't put on its inbox's list (%s)",
+                    stored.task_id,
+                    type(exc).__name__,
+                )
         # A redelivered create joins only when its first join failed (STA-17).
         if stored.queue and stored.state == TaskState.SUBMITTED and stored.turn == 0:
             try:
@@ -359,7 +398,7 @@ class TaskRecords:
             return [*kept, record.task_id][-OPEN_MAX:]
 
         await self._store.update(
-            key, write, create=True, ttl=self._members.answer_timeout + OPEN_MARGIN
+            key, write, create=True, ttl=self._mail.answer_timeout + OPEN_MARGIN
         )
 
     async def _drop_open(self, record: TaskRecord) -> None:
@@ -374,8 +413,56 @@ class TaskRecords:
         await self._store.update(
             open_key(record.tenant, record.caller, record.agent),
             write,
-            ttl=self._members.answer_timeout + OPEN_MARGIN,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
         )
+
+    async def _join_inbox(self, record: TaskRecord) -> None:
+        """Appends ``record`` to its inbox's open mail list, once (STA-1); the oldest
+        ids are dropped past ``INBOX_MAIL_MAX``."""
+
+        def write(ids: Any) -> list[str]:
+            kept = [i for i in ids or [] if i != record.task_id]
+            return [*kept, record.task_id][-INBOX_MAIL_MAX:]
+
+        assert record.box is not None  # only mail joins
+        await self._store.update(
+            inbox_mail_key(record.tenant, record.box),
+            write,
+            create=True,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def _leave_inbox(self, record: TaskRecord) -> None:
+        """Takes ``record`` off its inbox's open mail list; an emptied list is
+        deleted."""
+
+        def write(ids: Any) -> Any:
+            kept = [i for i in ids or [] if i != record.task_id]
+            if len(kept) == len(ids or []):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        assert record.box is not None  # only mail leaves
+        await self._store.update(
+            inbox_mail_key(record.tenant, record.box),
+            write,
+            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+        )
+
+    async def inbox_mail(self, tenant: str, inbox: str) -> list[TaskRecord]:
+        """The mail tasks of ``inbox``, an address, that are still submitted or
+        working, oldest first."""
+        inbox = canonical(inbox)
+        ids = await self._store.get(inbox_mail_key(tenant, inbox)) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
+        records = (None if value is None else _ours(tenant, value) for value in found)
+        return [
+            r
+            for r in records
+            if r is not None
+            and r.box == inbox
+            and r.state in (TaskState.SUBMITTED, TaskState.WORKING)
+        ]
 
     async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
         """The queue at ``key`` as stored, and the ids in it whose task has ended or
@@ -479,7 +566,7 @@ class TaskRecords:
         ]
 
     def _series_ttl(self) -> int:
-        return self._members.answer_timeout + OPEN_MARGIN
+        return self._mail.answer_timeout + OPEN_MARGIN
 
     async def join_series(
         self, record: TaskRecord
@@ -522,8 +609,7 @@ class TaskRecords:
             if old is None or not kept:
                 series = NotificationSeries(
                     tenant=tenant,
-                    member_key=key,
-                    address=canonical(record.agent),
+                    address=key,
                     notification_id=new_id("ntf"),
                     repeat=0,
                     waiting=[record.task_id],
@@ -560,7 +646,7 @@ class TaskRecords:
         )
 
     async def series(self, tenant: str, key: str) -> NotificationSeries | None:
-        """The notification series of the member ``key``'s box, if any."""
+        """The notification series of the inbox ``key``, if any."""
         return _series_of(tenant, await self._store.get(series_key(tenant, key)))
 
     async def waiting(self, series: NotificationSeries) -> list[TaskRecord]:
@@ -572,14 +658,14 @@ class TaskRecords:
             r
             for r in records
             if r is not None
-            and r.box == series.member_key
+            and r.box == series.address
             and r.state == TaskState.SUBMITTED
         ]
 
     async def advance(
         self, tenant: str, key: str, notification_id: str, n: int
     ) -> NotificationSeries | None:
-        """Moves the series ``notification_id`` of the member ``key``'s box to repeat
+        """Moves the series ``notification_id`` of the inbox ``key`` to repeat
         ``n + 1``, by compare-and-set, while its ``repeat`` is at most ``n``. The
         series written, else None: there is none, it is another series, or repeat
         ``n`` went out already."""
@@ -631,21 +717,17 @@ class TaskRecords:
         """A compare-and-set on one task. ``change`` returns the new record, or None
         to leave it as it is. It may run more than once. None when there is no task.
 
-        A write that settles a member's task in a state its sender has not been told,
-        once its call has returned, marks it told and mails it (MAIL-22): the one
-        write that wins posts it. A write that moves a mail task out of ``submitted``
-        takes it off its box's notification series. A write that ends a task still
-        waiting on a job queues the job's one cancel (``_end_job``, BCK-16)."""
+        A write that moves a mail task out of ``submitted`` takes it off its box's
+        notification series. A write that ends a task still waiting on a job queues
+        the job's one cancel (``_end_job``, BCK-16)."""
         seen: list[TaskRecord] = []
         before: list[TaskRecord] = []
-        mailed: list[bool] = []
         left: list[bool] = []
         ended: list[bool] = []
 
         def write(stored: Any) -> Any:
             seen.clear()
             before.clear()
-            mailed.clear()
             left.clear()
             ended.clear()
             old = _ours(tenant, stored)
@@ -664,14 +746,9 @@ class TaskRecords:
                 left.append(True)
             if old.state not in TERMINAL_STATES and new.state in TERMINAL_STATES:
                 ended.append(True)
-            update: dict[str, Any] = {
-                "version": old.version + 1,
-                "updated_at": utc_now(),
-            }
-            if due(new):
-                update["told"] = mark(new)
-                mailed.append(True)
-            new = new.model_copy(update=update)
+            new = new.model_copy(
+                update={"version": old.version + 1, "updated_at": utc_now()}
+            )
             seen.append(new)
             return new.model_dump(mode="json")
 
@@ -695,6 +772,14 @@ class TaskRecords:
                     new.task_id,
                     type(exc).__name__,
                 )
+            try:
+                await self._leave_inbox(new)
+            except Exception as exc:  # noqa: BLE001 - readers skip an ended id
+                log.warning(
+                    "task %s: it wasn't taken off its inbox's list (%s)",
+                    new.task_id,
+                    type(exc).__name__,
+                )
         # It stopped waiting: taken, answered, refused, cancelled or expired.
         if left:
             try:
@@ -709,8 +794,6 @@ class TaskRecords:
             await self._next_in_queue(new)
         if ended:
             await self._end_job(before[0], new)
-        if mailed:
-            await self._notices.post(new)
         return new
 
     async def _end_job(self, old: TaskRecord, new: TaskRecord) -> None:
@@ -736,39 +819,6 @@ class TaskRecords:
                 record.task_id,
                 type(exc).__name__,
             )
-
-    async def returned(
-        self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
-    ) -> None:
-        """The sender's call on its task has returned ``given``, or nothing (it
-        failed, or hung up) (MAIL-22). On a member's task whose call was waiting, the
-        state it holds now is told: by the call, when ``given`` was it, else by mail
-        when it is one the sender must see. Another caller's task (an answer returns
-        the task it completed) is left alone. Never raises, cancellation aside."""
-        if not is_key_safe(task_id):
-            return
-        due_now: list[bool] = []
-        caller = canonical(caller)
-
-        def back(old: TaskRecord) -> TaskRecord | None:
-            due_now.clear()
-            if old.notice is None or old.told is not None or old.caller != caller:
-                return None
-            if owed(old) and (given is None or mark(given) != mark(old)):
-                due_now.append(True)
-            return old.model_copy(update={"told": mark(old)})
-
-        try:
-            new = await self.update(tenant, task_id, back)
-        except Exception as exc:  # noqa: BLE001 - the call's own outcome stands
-            log.warning(
-                "task %s: what its call returned wasn't noted (%s)",
-                task_id,
-                type(exc).__name__,
-            )
-            return
-        if new is not None and due_now:
-            await self._notices.post(new)
 
     async def remember_answer(self, tenant: str, message_id: str, task_id: str) -> None:
         """Notes that the answering message ``message_id`` completed ``task_id``, for
@@ -1058,3 +1108,159 @@ class TaskRecords:
         agent = canonical(agent)
         await self._store.delete(context_key(tenant, caller, agent, context_id))
         await self._store.delete(context_index_key(tenant, caller, agent, context_id))
+
+
+def clock() -> datetime:
+    """Now, as an aware UTC datetime: the one clock liveness is read and written by."""
+    return datetime.now(UTC)
+
+
+def _expiry(value: Any) -> datetime | None:
+    """The expiry a ``live:`` key holds; None for one that doesn't parse."""
+    try:
+        when = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
+
+
+class InboxRecords:
+    """Inbox records, the tenant's inbox index and liveness (STA-1, MAIL-23,
+    MAIL-30). Every write is a ``Store.update``. No method lists keys."""
+
+    def __init__(self, store: Store, settings: MailSettings) -> None:
+        self._store = store
+        self._settings = settings
+
+    def _record(self, tenant: str, address: str) -> dict[str, Any]:
+        return InboxRecord(
+            tenant=tenant, address=address, created_at=utc_now()
+        ).model_dump(mode="json")
+
+    async def touch(self, tenant: str, address: str) -> bool:
+        """Makes ``address``'s inbox record when it is absent, with ``mail.inbox_ttl``,
+        and leaves one that is there as it is. True when it made it; the address
+        then joins the index."""
+        made: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            made.clear()
+            if stored is not None:
+                return Store.KEEP
+            made.append(True)
+            return self._record(tenant, address)
+
+        await self._store.update(
+            inbox_record_key(tenant, address),
+            write,
+            create=True,
+            ttl=self._settings.inbox_ttl,
+        )
+        if made:
+            await self._join(tenant, address)
+        return bool(made)
+
+    async def refresh(self, tenant: str, address: str) -> None:
+        """Writes ``address``'s inbox record again, or makes it, which resets its
+        ``mail.inbox_ttl``, then puts the address first in the index: an index lives
+        as long as its inboxes are kept, and a join that failed is made again."""
+
+        def write(stored: Any) -> Any:
+            return self._record(tenant, address) if stored is None else stored
+
+        await self._store.update(
+            inbox_record_key(tenant, address),
+            write,
+            create=True,
+            ttl=self._settings.inbox_ttl,
+        )
+        await self._join(tenant, address)
+
+    async def _join(self, tenant: str, address: str) -> None:
+        """Puts ``address`` first in the tenant's index, once, cut to
+        ``INBOX_INDEX_MAX``."""
+
+        def write(index: Any) -> Any:
+            kept = [a for a in index or [] if a != address]
+            return [address, *kept][:INBOX_INDEX_MAX]
+
+        await self._store.update(
+            inbox_index_key(tenant), write, create=True, ttl=self._settings.inbox_ttl
+        )
+
+    async def exists(self, tenant: str, addresses: list[str]) -> list[bool]:
+        """Whether each of ``addresses`` has an inbox record."""
+        keyed = [a for a in addresses if is_key_safe(a)]
+        found = await self._store.get_many(inbox_record_key(tenant, a) for a in keyed)
+        there = {a for a, value in zip(keyed, found, strict=True) if value is not None}
+        return [a in there for a in addresses]
+
+    async def listing(self, tenant: str) -> list[str]:
+        """The tenant's inboxes, most recently made or kept first. The addresses whose
+        record is gone are left out and dropped from the stored index, by
+        compare-and-set, each checked again inside it: a join that races the drop
+        makes it read again, so an inbox made again meanwhile stays. A failed drop
+        is logged by type, and the next read drops them."""
+        index = await self._store.get(inbox_index_key(tenant))
+        addresses = [a for a in index or [] if isinstance(a, str)]
+        found = await self.exists(tenant, addresses)
+        gone = {a for a, there in zip(addresses, found, strict=True) if not there}
+        if gone:
+
+            async def write(stored: Any) -> Any:
+                stored = stored or []
+                listed = [a for a in stored if a in gone]
+                there = await self.exists(tenant, listed)
+                dead = {a for a, ok in zip(listed, there, strict=True) if not ok}
+                kept = [a for a in stored if a not in dead]
+                if len(kept) == len(stored):
+                    return Store.KEEP
+                return kept or Store.DELETE
+
+            try:
+                await self._store.update(
+                    inbox_index_key(tenant), write, ttl=self._settings.inbox_ttl
+                )
+            except Exception as exc:  # noqa: BLE001 - the listing is right without it
+                log.warning("the inbox index wasn't pruned (%s)", type(exc).__name__)
+        return [a for a in addresses if a not in gone]
+
+    async def set_live(self, tenant: str, address: str, until: datetime) -> datetime:
+        """Keeps ``address`` live until the later of its stored expiry and ``until``,
+        by compare-and-set, so liveness only ever extends (MAIL-30). The key's TTL
+        runs to the expiry it keeps, which it returns."""
+        kept: list[datetime] = []
+
+        def write(stored: Any) -> Any:
+            kept.clear()
+            old = None if stored is None else _expiry(stored)
+            if old is not None and old >= until:
+                kept.append(old)
+                return Store.KEEP
+            kept.append(until)
+            return until.isoformat()
+
+        ttl = max(1.0, (until - clock()).total_seconds())
+        await self._store.update(live_key(tenant, address), write, create=True, ttl=ttl)
+        return kept[0]
+
+    async def live_until(self, tenant: str, address: str) -> datetime | None:
+        """The expiry ``address``'s ``live:`` key holds while it is still to come;
+        None when the inbox is not live."""
+        if not is_key_safe(address):
+            return None
+        when = _expiry(await self._store.get(live_key(tenant, address)))
+        return when if when is not None and when > clock() else None
+
+    async def live(self, tenant: str, addresses: list[str]) -> list[bool]:
+        """Whether each of ``addresses`` is live: its ``live:`` key is there and its
+        expiry is still to come."""
+        keyed = [a for a in addresses if is_key_safe(a)]
+        found = await self._store.get_many(live_key(tenant, a) for a in keyed)
+        now = clock()
+        live = {
+            a
+            for a, value in zip(keyed, found, strict=True)
+            if (when := _expiry(value)) is not None and when > now
+        }
+        return [a in live for a in addresses]

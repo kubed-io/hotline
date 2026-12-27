@@ -156,7 +156,7 @@ async def test_records_expire(state) -> None:
         task_ttl=2,
         context_ttl=1,
         input_timeout=1,
-        members={"answer_timeout": 1},
+        mail={"answer_timeout": 1},
         backends=SHORT_JOBS,
     ).resolve(TaskRecords)
     t = task()
@@ -179,7 +179,7 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
         task_ttl=2,
         context_ttl=1,
         input_timeout=1,
-        members={"answer_timeout": 1},
+        mail={"answer_timeout": 1},
         backends=SHORT_JOBS,
     )
     records = await app.resolve(TaskRecords)
@@ -705,8 +705,8 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
     from kubed.mcp.entrypoints import Implementations
     from kubed.mcp.store import Engine
 
-    from kubed.hotline.config import HubSettings, MembersSettings
-    from kubed.hotline.hub import Jobs, Notices, TaskRecords, Turns
+    from kubed.hotline.config import HubSettings, MailSettings
+    from kubed.hotline.hub import Jobs, TaskRecords, Turns
 
     engines = await app.resolve(Implementations[Engine])
     shared = await engines.load(engine["store"]["engine"])
@@ -716,8 +716,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         store,
         bus,
         await app.resolve(HubSettings),
-        await app.resolve(MembersSettings),
-        await app.resolve(Notices),
+        await app.resolve(MailSettings),
         await app.resolve(Turns),
         await app.resolve(Jobs),
     )
@@ -867,31 +866,13 @@ async def test_a_record_whose_tenant_differs_reads_as_missing(
     assert await store.get(f"t:work:task:{t.task_id}") == t.model_dump(mode="json")
 
 
-async def test_every_key_hotline_writes_is_in_a_tenant(records, members, store) -> None:
-    from kubed.hotline.domain import MemberRecord, hash_token
-
+async def test_every_key_hotline_writes_is_in_a_tenant(records, store) -> None:
     for tenant in ("work", "personal"):
         await records.create(task(tenant=tenant, box="mbr_1"))
         await records.claim_context(
             tenant, "alice", "ns/a", "c1", task_id="t1", expected=None
         )
         await records.remember_answer(tenant, "m1", "t1")
-        now = utc_now()
-        m = MemberRecord(
-            tenant=tenant,
-            member_key=f"mbr_{tenant}",
-            namespace="ops",
-            name="a",
-            member_id="id1",
-            token_hash=hash_token("mtk_x"),
-            created_at=now,
-            updated_at=now,
-        )
-        await members.write(m)
-        await members.claim_name(tenant, "ops", "a", m.member_key)
-        await members.claim_member_id(tenant, "id1", m.member_key)
-        await members.set_presence(tenant, m.member_key, "h", 60)
-        await members.index(tenant, m.member_key)
         await records.index_job("main", f"resp_{tenant}", tenant, "t1")
     await records.first_delivery("main", "msg_1")
     keys = await keys_of(store)
@@ -1053,13 +1034,11 @@ async def test_two_mail_creates_at_once_both_join(records, round_: int) -> None:
 async def test_the_open_list_lives_answer_timeout_plus_60(app, records) -> None:
     from kubed.mcp.store import Store
 
-    from kubed.hotline.config import MembersSettings
-
     await records.create(mail())
     store = await app.resolve(Store)
     conn = await store._conn()
     ttl = await conn.ttl(store._full(open_key_of()))
-    limit = (await app.resolve(MembersSettings)).answer_timeout + 60
+    limit = 3600 + 60  # mail.answer_timeout's default, plus 60 s (STA-1)
     assert 0 < ttl <= limit
     assert ttl > limit - 30
 

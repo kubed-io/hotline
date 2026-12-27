@@ -1,8 +1,7 @@
-"""What a member's presence starts and ends (MAIL-7, MAIL-21, MCP-32): the ``lapse:``
-timer, and the release of what ``a2a://inbox/_next`` gave when a presence ends. And the
-notifications of mail that waits for an absent member (MAIL-36 to MAIL-38): a series
-starts when mail lands, repeats on keyed Docket timers, pauses while its member is
-present, and resumes at once when a presence ends.
+"""The notifications of mail that waits in an inbox nobody reads (MAIL-36 to
+MAIL-38): a series starts when mail lands, repeats on keyed Docket timers, pauses
+while its inbox is live (MAIL-30), and resumes at once when that liveness lapses,
+which the inbox's ``lapse:`` timer catches.
 
 ``Notifications`` never fails what caused it: its own errors are logged by type.
 """
@@ -14,7 +13,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
-from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
 from ..config import address, display
@@ -27,20 +25,20 @@ from ..domain import (
     tenant_key,
 )
 from ..notifiers.registry import NotifierRegistry
-from .member_records import MemberRecords, box_name, next_reader
-from .records import TaskRecords, repeat_key
+from .records import InboxRecords, TaskRecords, repeat_key
 from .turns import resolved
 
 log = logging.getLogger(__name__)
 
 
-def lapse_key(tenant: str, member_key: str) -> str:
-    """The Docket key of a member's ``lapse:`` timer, under its tenant (MAIL-16)."""
-    return tenant_key(tenant, f"lapse:{member_key}")
+def lapse_key(tenant: str, inbox: str) -> str:
+    """The Docket key of an inbox's ``lapse:`` timer, under its tenant (MAIL-30,
+    STA-1)."""
+    return tenant_key(tenant, f"lapse:{inbox}")
 
 
-# Seconds after the presence expires that its ``lapse:`` timer fires, so the store has
-# dropped the presence by then.
+# Seconds after an inbox's liveness expires that its ``lapse:`` timer fires, so the
+# inbox is no longer live by then.
 LAPSE_MARGIN = 1
 
 # Seconds from repeat ``n`` to the next: ``PAUSES[min(n, 4)]`` (MAIL-36).
@@ -54,9 +52,9 @@ class NotificationTimers:
     def __init__(self, docket: Callable[[], Awaitable[Docket]]) -> None:
         self._docket = docket
 
-    async def replace_lapse(self, tenant: str, key: str, when: datetime) -> None:
-        """Queues ``work.lapse`` for ``when`` under ``lapse:<key>``, in place of the
-        timer under the key.
+    async def replace_lapse(self, tenant: str, inbox: str, when: datetime) -> None:
+        """Queues ``work.lapse`` for ``when`` under ``inbox``'s ``lapse_key``, in
+        place of the timer under the key.
 
         Raises:
             NoScheduler: where Docket does not resolve.
@@ -64,24 +62,11 @@ class NotificationTimers:
         from . import work
 
         await (await resolved(self._docket)).replace(
-            work.lapse, when=when, key=lapse_key(tenant, key)
-        )(tenant, key)
-
-    async def cancel_lapse(self, tenant: str, key: str) -> None:
-        """Cancels the ``lapse:`` timer, best effort: where there is no Docket there
-        is no timer.
-
-        Raises:
-            NoScheduler: never.
-        """
-        try:
-            docket = await resolved(self._docket)
-        except NoScheduler:
-            return
-        await docket.cancel(lapse_key(tenant, key))
+            work.lapse, when=when, key=lapse_key(tenant, inbox)
+        )(tenant, inbox)
 
     async def queue_repeat(
-        self, tenant: str, key: str, notification_id: str, n: int, when: datetime
+        self, tenant: str, inbox: str, notification_id: str, n: int, when: datetime
     ) -> None:
         """Queues ``work.notify`` for ``when`` under ``repeat_key``: the series
         ``notification_id``'s repeat ``n``. A timer under the key already is kept.
@@ -92,11 +77,11 @@ class NotificationTimers:
         from . import work
 
         await (await resolved(self._docket)).add(
-            work.notify, when=when, key=repeat_key(tenant, key, notification_id, n)
-        )(tenant, key, notification_id, n)
+            work.notify, when=when, key=repeat_key(tenant, inbox, notification_id, n)
+        )(tenant, inbox, notification_id, n)
 
     async def resume_repeat(
-        self, tenant: str, key: str, notification_id: str, n: int
+        self, tenant: str, inbox: str, notification_id: str, n: int
     ) -> None:
         """Puts the series ``notification_id``'s repeat ``n`` at now, in place of
         the timer under its key, whether or not that one ran.
@@ -109,91 +94,74 @@ class NotificationTimers:
         await (await resolved(self._docket)).replace(
             work.notify,
             when=datetime.now(UTC),
-            key=repeat_key(tenant, key, notification_id, n),
-        )(tenant, key, notification_id, n)
+            key=repeat_key(tenant, inbox, notification_id, n),
+        )(tenant, inbox, notification_id, n)
 
 
 class Notifications:
     def __init__(
         self,
-        records: MemberRecords,
-        inbox: Inbox,
+        inboxes: InboxRecords,
         timers: NotificationTimers,
         tasks: TaskRecords,
         notifiers: NotifierRegistry,
     ) -> None:
-        self._records = records
-        self._inbox = inbox
+        self._inboxes = inboxes
         self._timers = timers
         self._tasks = tasks
         self._notifiers = notifiers
 
-    # -- a presence that starts or ends (MAIL-7, MAIL-21) -------------------
+    # -- an inbox's liveness and its lapse (MAIL-30) ------------------------
 
-    async def present(self, tenant: str, key: str, ttl: int) -> None:
-        """A presence began or was refreshed for ``ttl`` seconds: the ``lapse:`` timer
-        is replaced to fire ``LAPSE_MARGIN`` after the presence expires. Never raises,
-        cancellation aside."""
+    async def seen(self, tenant: str, inbox: str, until: datetime) -> None:
+        """``inbox`` was read, and is live until ``until``: its ``lapse:`` timer is
+        replaced to fire ``LAPSE_MARGIN`` seconds after that. A name no notifier
+        covers has no series to resume, so it gets none. Never raises, cancellation
+        aside."""
         try:
-            when = datetime.now(UTC) + timedelta(seconds=ttl + LAPSE_MARGIN)
-            await self._timers.replace_lapse(tenant, key, when)
+            if not self._notifiers.covers(*address(inbox)):
+                return
+            when = until + timedelta(seconds=LAPSE_MARGIN)
+            await self._timers.replace_lapse(tenant, inbox, when)
         except asyncio.CancelledError:
             raise
         except NoScheduler:
-            log.debug("member %s: no Docket here, so no lapse timer", key)
-        except Exception as exc:  # noqa: BLE001 - the join or heartbeat went well
-            log.warning(
-                "member %s: its presence wasn't noted (%s)", key, type(exc).__name__
-            )
+            log.debug("no Docket here, so no lapse timer")
+        except Exception as exc:  # noqa: BLE001 - the read went well
+            log.warning("an inbox's lapse timer wasn't set (%s)", type(exc).__name__)
 
-    async def absent(self, tenant: str, key: str) -> None:
-        """The member left: its ``lapse:`` timer is cancelled, and what ``_next`` gave
-        is acknowledged. Never raises, cancellation aside."""
+    async def lapsed(self, tenant: str, inbox: str) -> None:
+        """The ``lapse:`` timer fired: once ``inbox`` is no longer live, its series
+        resumes (``_resume``). While it is still live the timer arms itself again at
+        the stored expiry, ``LAPSE_MARGIN`` after it: the ``live:`` write and the
+        timer's replace are two steps, so an older read's replace may have landed
+        last, or a read's replace may never have run. Never raises, cancellation
+        aside."""
         try:
-            await self._timers.cancel_lapse(tenant, key)
+            until = await self._inboxes.live_until(tenant, inbox)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - the leave went well
-            log.warning(
-                "member %s: its lapse wasn't cancelled (%s)", key, type(exc).__name__
-            )
-        await self._ended(tenant, key)
-
-    async def lapsed(self, tenant: str, key: str) -> None:
-        """The ``lapse:`` timer fired: for a member still not present, what ``_next``
-        gave is acknowledged; one that is present again is left alone. Never raises,
-        cancellation aside."""
-        await self._ended(tenant, key)
-
-    async def _ended(self, tenant: str, key: str) -> None:
-        try:
-            member = await self._records.get(tenant, key)
-            if member is None:
-                return
-            (present,) = await self._records.present(tenant, [key])
-            if present:
-                return
-            await self._release_next(tenant, key)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
-            log.warning("member %s: its end wasn't noted (%s)", key, type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - the lapse tries nothing else
+            log.warning("an inbox's liveness wasn't read (%s)", type(exc).__name__)
             return
-        await self._resume(tenant, key)
+        if until is None:
+            await self._resume(tenant, inbox)
+        else:
+            await self.seen(tenant, inbox, until)
 
     # -- notifications (MAIL-36 to MAIL-38) ----------------------------------
 
     async def landed(self, record: TaskRecord) -> None:
         """The mail task ``record``'s message is in its box: when a notifier covers
-        its name, it joins its box's series. While the member is absent, every join
+        its name, it joins its inbox's series. While the inbox isn't live, every join
         queues the series' current repeat now: Docket keeps a timer it holds under
         that key already, so this changes nothing but for a timer that was lost (a
         join that started the series and failed or was cancelled before it queued),
         which it rebuilds; repeat ``n`` run again is safe (``repeat``). While the
-        member is present nothing goes until the presence ends (``_resume``). Never
-        raises, cancellation aside."""
-        key = record.box
-        if key is None:
+        inbox is live nothing goes until it is resumed (``_resume``). Never raises,
+        cancellation aside."""
+        inbox = record.box
+        if inbox is None:
             return
         try:
             if not self._notifiers.covers(*address(record.agent)):
@@ -201,12 +169,12 @@ class Notifications:
             series, _ = await self._tasks.join_series(record)
             if series is None:
                 return
-            (present,) = await self._records.present(record.tenant, [key])
-            if present:
+            (live,) = await self._inboxes.live(record.tenant, [inbox])
+            if live:
                 return
             await self._timers.queue_repeat(
                 record.tenant,
-                key,
+                inbox,
                 series.notification_id,
                 series.repeat,
                 datetime.now(UTC),
@@ -222,15 +190,17 @@ class Notifications:
                 type(exc).__name__,
             )
 
-    async def repeat(self, tenant: str, key: str, notification_id: str, n: int) -> None:
-        """Repeat ``n`` of the series ``notification_id`` of ``key``'s box (MAIL-36,
+    async def repeat(
+        self, tenant: str, inbox: str, notification_id: str, n: int
+    ) -> None:
+        """Repeat ``n`` of the series ``notification_id`` of ``inbox`` (MAIL-36,
         MAIL-38). It sends nothing and arms nothing when the series is gone or moved
-        on, nothing waits, or the member is present. Otherwise it arms repeat ``n +
-        1``, then advances the series by compare-and-set, so a crash between the two
+        on, nothing waits, or the inbox is live. Otherwise it arms repeat ``n + 1``,
+        then advances the series by compare-and-set, so a crash between the two
         loses one repeat, never the chain, and a redelivered timer loses the write.
         Then each covering entry is called once. Never raises, cancellation aside."""
         try:
-            series = await self._tasks.series(tenant, key)
+            series = await self._tasks.series(tenant, inbox)
             if (
                 series is None
                 or series.notification_id != notification_id
@@ -240,25 +210,24 @@ class Notifications:
             waiting = await self._tasks.waiting(series)
             if not waiting:
                 return
-            (present,) = await self._records.present(tenant, [key])
-            if present:
+            (live,) = await self._inboxes.live(tenant, [inbox])
+            if live:
                 return
             pause = timedelta(seconds=PAUSES[min(n, len(PAUSES) - 1)])
             await self._timers.queue_repeat(
-                tenant, key, notification_id, n + 1, datetime.now(UTC) + pause
+                tenant, inbox, notification_id, n + 1, datetime.now(UTC) + pause
             )
-            if await self._tasks.advance(tenant, key, notification_id, n) is None:
+            if await self._tasks.advance(tenant, inbox, notification_id, n) is None:
                 return
             notification = _notification(series, waiting, n)
         except asyncio.CancelledError:
             raise
         except NoScheduler:
-            log.debug("member %s: no Docket here, so no repeat", key)
+            log.debug("notification %s: no Docket here, so no repeat", notification_id)
             return
         except Exception as exc:  # noqa: BLE001 - the next repeat tries again
             log.warning(
-                "member %s: notification %s wasn't repeated (%s)",
-                key,
+                "notification %s wasn't repeated (%s)",
                 notification_id,
                 type(exc).__name__,
             )
@@ -285,45 +254,27 @@ class Notifications:
                     type(exc).__name__,
                 )
 
-    async def _resume(self, tenant: str, key: str) -> None:
-        """A presence ended with mail waiting (MAIL-36): the series' current repeat
-        goes now, the same series, the next number. Never raises, cancellation
-        aside."""
+    async def _resume(self, tenant: str, inbox: str) -> None:
+        """``inbox``'s liveness lapsed with mail waiting (MAIL-36): unless the inbox
+        is still live, the series' current repeat goes now, the same series, the next
+        number. Never raises, cancellation aside."""
         try:
-            series = await self._tasks.series(tenant, key)
+            series = await self._tasks.series(tenant, inbox)
             if series is None or not series.waiting:
                 return
+            (live,) = await self._inboxes.live(tenant, [inbox])
+            if live:
+                return
             await self._timers.resume_repeat(
-                tenant, key, series.notification_id, series.repeat
+                tenant, inbox, series.notification_id, series.repeat
             )
         except asyncio.CancelledError:
             raise
         except NoScheduler:
-            log.debug("member %s: no Docket here, so no notification", key)
-        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
+            log.debug("no Docket here, so no notification")
+        except Exception as exc:  # noqa: BLE001 - the lapse tries nothing else
             log.warning(
-                "member %s: its notifications weren't resumed (%s)",
-                key,
-                type(exc).__name__,
-            )
-
-    async def _release_next(self, tenant: str, key: str) -> None:
-        """A presence ended (MCP-32): what ``a2a://inbox/_next`` gave and the member
-        never read past is acknowledged, so its box can empty. Only ``next_reader``'s
-        holdings go, never another reader's take. A store failure is one WARNING by
-        type, and the end goes on; cancellation aside, never raises."""
-        box = box_name(tenant, key)
-        try:
-            held = await self._inbox.pending(box, next_reader(key))
-            if held:
-                await self._inbox.ack(box, held)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - what ended the presence went well
-            log.warning(
-                "a presence that ended didn't acknowledge what a2a://inbox/_next "
-                "gave (%s)",
-                type(exc).__name__,
+                "an inbox's notifications weren't resumed (%s)", type(exc).__name__
             )
 
 

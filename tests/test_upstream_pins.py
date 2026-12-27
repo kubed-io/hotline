@@ -973,9 +973,9 @@ async def test_a_folder_address_with_a_query_is_a_miss() -> None:
 
 
 def test_a_special_takes_no_waits() -> None:
-    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/_next`` answers at once
-    (#65's Decided 5). Delete this pin, and the next, when kubed-mcp adds waits to a
-    special."""
+    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/next``, which waits,
+    is an item and not a special (MCP-39). Delete this pin, and the next, when
+    kubed-mcp adds waits to a special."""
     from kubed.mcp.resources import special
 
     with pytest.raises(TypeError, match="waits"):

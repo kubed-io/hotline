@@ -18,8 +18,8 @@ from .components import (
     BackendsComponent,
     HttpComponent,
     HubComponent,
+    MailComponent,
     McpComponent,
-    MembersComponent,
     TasksComponent,
 )
 from .names import DISTRIBUTION, HEADER_PREFIX, SERVER_NAME, package_version
@@ -32,11 +32,11 @@ def components() -> tuple[Component, ...]:
     """New instances each call: one load builds one server."""
     return (
         BackendsComponent(),
+        MailComponent(),
         HubComponent(),
         McpComponent(),
         A2AComponent(),
         HttpComponent(),
-        MembersComponent(),
         # Last, so HotlineVisibility's middleware runs before the carry (a bad
         # Hotline-Agent is refused with its own text, not as an internal error).
         TasksComponent(),

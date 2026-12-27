@@ -117,19 +117,15 @@ def test_a_glob_never_backtracks_exponentially(glob, name):
         "x;;y",
         "ops/**x*Y",
         f"{'a' * 65}*",
+        "label:team=party",
+        "label:team",
+        "*/x;label:k=v",
     ],
 )
 def test_a_bad_item_is_refused_naming_it(bad):
     with pytest.raises(InvalidSelection) as raised:
         Selection.parse("ok," + bad)
     assert str(raised.value) == f"Hotline-Agents item 2 '{bad}' {SHAPE}"
-
-
-@pytest.mark.parametrize("item", ["label:team=party", "label:team", "*/x;label:k=v"])
-def test_a_label_item_is_a_bad_item(item):
-    with pytest.raises(InvalidSelection) as raised:
-        Selection.parse(item)
-    assert str(raised.value) == f"Hotline-Agents item 1 '{item}' {SHAPE}"
 
 
 def test_a_name_part_ending_in_a_newline_is_refused():
@@ -172,18 +168,11 @@ def test_no_accepts_is_every_caller():
     assert accepts_of(None) is EVERY
 
 
-@pytest.mark.parametrize("bad", ["Bad", "a/b/c", "x;"])
+@pytest.mark.parametrize("bad", ["Bad", "a/b/c", "x;", "label:team=x"])
 def test_a_bad_accepts_item_is_named_by_position_only(bad):
     with pytest.raises(InvalidSelection) as refused:
         accepts_of("ok," + bad)
     assert str(refused.value) == f"accepts item 2 {SHAPE}"
-
-
-def test_a_label_item_in_accepts_is_a_bad_item():
-    with pytest.raises(InvalidSelection) as refused:
-        accepts_of("ops/a, label:team=x")
-    assert str(refused.value) == f"accepts item 2 {SHAPE}"
-    assert "team" not in str(refused.value)
 
 
 @pytest.mark.parametrize("text", ["", " ", " , "])

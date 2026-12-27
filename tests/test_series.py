@@ -1,5 +1,5 @@
-"""The notification series (STA-1's ``notify:`` row, MAIL-36): one record per member
-box listing its mail tasks still ``submitted``. A task joins when its message lands
+"""The notification series (STA-1's ``notify:`` row, MAIL-36): one record per inbox
+listing its mail tasks still ``submitted``. A task joins when its message lands
 and leaves on the write that moves it out of ``submitted``; an emptied series is
 deleted, and the next task starts a new one."""
 
@@ -14,7 +14,6 @@ import pytest
 from kubed.hotline import domain
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Registration,
     SendRequest,
     TaskRecord,
     TaskState,
@@ -22,19 +21,22 @@ from kubed.hotline.domain import (
     utc_now,
 )
 from kubed.hotline.domain.commands import RefuseRequest
-from kubed.hotline.hub import Hub, Mail, Members
+from kubed.hotline.hub import Hub, Inboxes, Mail
 from kubed.hotline.hub import records as records_module
+from tests.conftest import covering
 
 pytestmark = pytest.mark.unit
 
 T = DEFAULT_TENANT
-BOX = "mbr_" + "1" * 32
+BOX = "default/x"
 NOTIFICATION_ID = re.compile(r"ntf_[0-9a-f]{32}")
 
 
 @pytest.fixture
 def app(state):
-    return state(members={"message_ttl": 120, "answer_timeout": 60})
+    return state(
+        mail={"inbox_ttl": 120, "answer_timeout": 60}, notifiers=covering("jobs")
+    )
 
 
 def mail(box: str = BOX, **overrides: Any) -> TaskRecord:
@@ -73,8 +75,7 @@ async def test_the_first_waiting_task_starts_a_series_and_the_next_joins_it(
     first, started = await records.join_series(a)
     assert started is True
     assert first.tenant == T
-    assert first.member_key == BOX
-    assert first.address == "default/x"
+    assert first.address == BOX
     assert NOTIFICATION_ID.fullmatch(first.notification_id)
     assert first.repeat == 0
     assert first.waiting == [a.task_id]
@@ -125,32 +126,31 @@ async def test_a_join_for_a_task_taken_since_it_landed_lists_nothing(records) ->
     assert await records.series(T, BOX) == series
 
 
-async def register(app) -> tuple[str, str]:
-    members = await app.resolve(Members)
-    joined = await members.register(T, Registration(namespace="ops", name="x"))
-    return joined.member_key, joined.member_token
+async def opened(app) -> None:
+    """``ops/x``'s inbox, made."""
+    await (await app.resolve(Inboxes)).touch(T, "ops/x")
 
 
-async def take(app, hub: Hub, key: str, token: str, task_id: str) -> None:
-    [given] = await (await app.resolve(Mail)).take(T, key, token, count=1)
-    assert given["task_id"] == task_id
+async def take(app, hub: Hub, task_id: str) -> None:
+    given, _ = await (await app.resolve(Mail)).next(T, "ops/x")
+    assert given is not None and given.task_id == task_id
 
 
-async def answer(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def answer(app, hub: Hub, task_id: str) -> None:
     request = SendRequest(to="alice", message="done", task_id=task_id)
     await hub.send(T, "ops/x", request, wait=0)
 
 
-async def refuse(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def refuse(app, hub: Hub, task_id: str) -> None:
     await hub.refuse(T, RefuseRequest(task_id=task_id, reason="not for me"))
 
 
-async def cancel(app, hub: Hub, key: str, token: str, task_id: str) -> None:
+async def cancel(app, hub: Hub, task_id: str) -> None:
     await hub.cancel(T, "alice", task_id)
 
 
-async def expire(app, hub: Hub, key: str, token: str, task_id: str) -> None:
-    await (await app.resolve(Mail)).expire(T, task_id, key)
+async def expire(app, hub: Hub, task_id: str) -> None:
+    await (await app.resolve(Mail)).expire(T, task_id, "ops/x")
 
 
 @pytest.mark.parametrize(
@@ -167,7 +167,7 @@ async def expire(app, hub: Hub, key: str, token: str, task_id: str) -> None:
 async def test_a_task_leaves_when_it_stops_being_submitted(
     app, hub: Hub, records, writer, ends: TaskState
 ) -> None:
-    key, token = await register(app)
+    await opened(app)
     asked = [
         await hub.send(T, "alice", SendRequest(to="ops/x", message=text), wait=0)
         for text in ("first", "second")
@@ -175,11 +175,14 @@ async def test_a_task_leaves_when_it_stops_being_submitted(
     for record in asked:
         await records.join_series(await records.get(T, record.task_id))
     first, second = (r.task_id for r in asked)
-    assert await listed(records, key) == [first, second]
-    await writer(app, hub, key, token, first)
+    assert await listed(records, "ops/x") == [first, second]
+    await writer(app, hub, first)
     stored = await records.get(T, first)
     assert stored is not None and stored.state == ends
-    assert await listed(records, key) == [second]
+    assert await listed(records, "ops/x") == [second]
+    # Taken it is still open; any ending leaves the inbox's mail list.
+    left = [r.task_id for r in await records.inbox_mail(T, "ops/x")]
+    assert left == ([first, second] if ends == TaskState.WORKING else [second])
 
 
 async def test_a_write_that_keeps_a_task_submitted_keeps_it_listed(records) -> None:
@@ -212,8 +215,7 @@ async def test_an_emptied_series_is_deleted_and_the_next_task_starts_a_new_id(
 def stored_series(waiting: list[str], **overrides: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {
         "tenant": T,
-        "member_key": BOX,
-        "address": "default/x",
+        "address": BOX,
         "notification_id": "ntf_old",
         "repeat": 3,
         "waiting": waiting,
@@ -261,7 +263,7 @@ async def test_waiting_skips_an_id_no_longer_submitted(records, store) -> None:
 
 
 async def test_advance_moves_only_the_series_and_repeat_it_names(records) -> None:
-    other_box = "mbr_" + "2" * 32
+    other_box = "default/y"
     mine, _ = await records.join_series(await landed(records))
     theirs, _ = await records.join_series(await landed(records, box=other_box))
     nid = mine.notification_id
@@ -282,8 +284,8 @@ async def test_advance_moves_only_the_series_and_repeat_it_names(records) -> Non
     assert moved.notification_id == nid
     # The other box's series never moved, and a box with none gets none.
     assert await records.series(T, other_box) == theirs
-    assert await records.advance(T, "mbr_" + "3" * 32, nid, 0) is None
-    assert await records.series(T, "mbr_" + "3" * 32) is None
+    assert await records.advance(T, "default/z", nid, 0) is None
+    assert await records.series(T, "default/z") is None
 
 
 @pytest.mark.usefixtures("racy")
@@ -337,3 +339,12 @@ def test_the_keys_are_built_under_the_tenant() -> None:
         records_module.repeat_key("work", BOX, "ntf_1", 4)
         == f"t:work:notify:{BOX}:ntf_1:4"
     )
+
+
+async def test_a_series_is_keyed_by_its_inbox(hub: Hub, store, docket) -> None:
+    record = await hub.send(T, "alice", SendRequest(to="jobs/x", message="hi"), wait=0)
+    stored = await store.get(records_module.series_key("default", "jobs/x"))
+    series = domain.NotificationSeries.model_validate(stored)
+    assert (series.address, series.waiting) == ("jobs/x", [record.task_id])
+    repeat = records_module.repeat_key("default", "jobs/x", series.notification_id, 0)
+    assert repeat in docket.timers

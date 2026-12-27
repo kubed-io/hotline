@@ -1,4 +1,4 @@
-"""The caller and the carried headers (MCP-1, MCP-2, MCP-16)."""
+"""The caller and the carried headers (MCP-1, MCP-37, MCP-16)."""
 
 from __future__ import annotations
 

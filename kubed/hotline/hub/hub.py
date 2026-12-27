@@ -50,6 +50,7 @@ from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
+    NO_NAMES,
     TERMINAL_STATES,
     ContextNotFound,
     ContextRecord,
@@ -78,13 +79,13 @@ from ..domain import (
     new_id,
     utc_now,
 )
-from ..domain.members import SLUG
+from ..domain.tenant import SLUG
 from . import cleanup, jobs
 from .directory import Directory
+from .inboxes import Inboxes
 from .inputs import InputTimers
 from .jobs import Jobs
 from .mail import Mail
-from .notices import CANCELLED_BY_CALLER
 from .notifications import Notifications
 from .records import (
     SETTLED,
@@ -107,6 +108,7 @@ _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 INTERRUPTED = "interrupted by a restart; send again"
 NOT_PENDING = "that input is no longer pending; send again"
+CANCELLED_BY_CALLER = "cancelled by the caller"
 SERVER_STOPPED = "the server stopped; send again"
 NOT_QUEUED = "the turn couldn't be queued; send again"
 # A task behind its queue's head (STA-17); the claim of its turn clears it.
@@ -125,7 +127,6 @@ EVENTS_OFF = "no such backend takes events"
 
 # What a cleanup's warning says was left undone.
 UNFREED = "its claimed conversation wasn't freed"
-UNNOTED = "what its call returned wasn't noted"
 UNPENDED = "its pending result wasn't written"
 UNFORGOTTEN = "an event's delivery note wasn't forgotten"
 
@@ -146,7 +147,7 @@ class Accepted:
 
     @property
     def mail(self) -> bool:
-        """The task is mail to a member's box: it runs no turn (MAIL-3)."""
+        """The task is mail to an inbox: it runs no turn (MAIL-23)."""
         return self.record.box is not None
 
 
@@ -407,6 +408,7 @@ class Hub:
         mail: Mail,
         inputs: InputTimers,
         notifications: Notifications,
+        inboxes: Inboxes,
         jobs: Jobs,
     ) -> None:
         self.settings = settings
@@ -418,6 +420,7 @@ class Hub:
         self._mail = mail
         self._inputs = inputs
         self._notifications = notifications
+        self._inboxes = inboxes
         self._jobs = jobs
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
@@ -441,8 +444,6 @@ class Hub:
         task_id: str | None = None,
         scope: Selection = EVERY,
         queued: bool = False,
-        bound: bool = False,
-        member_key: str | None = None,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
 
@@ -459,11 +460,6 @@ class Hub:
         as if it were not there, before anything else of the request is read; an
         answer (below) still lands.
 
-        ``bound`` says ``caller`` is a member proven by its key and token, and
-        ``member_key`` is the key that proved it: its own box, where its task's
-        states go (MAIL-22). A ``bound`` caller with none is resolved by its
-        address here.
-
         ``queued`` says the caller will queue the turn on Docket (``send``, path B):
         a send that is no answer is then refused with ``NoScheduler`` before anything
         is written, where there is no Docket (outside a serving app). Mail
@@ -474,12 +470,12 @@ class Hub:
         its conversation busy (MAIL-32): a claim another sender beat is read and made
         again, so two senders racing on one conversation are both accepted.
 
-        A new task for a member is mail (MAIL-3): the ``expire:`` timer is armed
+        A new task for an inbox is mail (MAIL-23): the ``expire:`` timer is armed
         first (``Mail.arm``), then the task is recorded, then its message is posted
-        (``Mail.post``), so a crash at any point is ended by the expiry. It runs no
-        turn: a member takes it (``Mail.take``) and answers it by sending a message.
+        in the box of its address (``Mail.post``), so a crash at any point is ended by
+        the expiry. It runs no turn: its reader answers it by sending a message.
 
-        Every send to a member is a task of its own (MAIL-32): one already open from
+        Every send to an inbox is a task of its own (MAIL-32): one already open from
         the same sender stays open. The order for mail: the new task's expiry is
         armed (a Docket that fails there has written nothing); the task is created,
         which puts it on the open list of its pair (``open_tasks``); its message is
@@ -527,7 +523,7 @@ class Hub:
                 if answered is not None:
                     return answered
             raise
-        if answers and card.kind == "member":
+        if answers and card.kind == "inbox":
             answered = await self._answered(
                 tenant, caller, request.to, request.message or "", message_id
             )
@@ -535,11 +531,6 @@ class Hub:
                 return answered
         agent = canonical(request.to)
         shown = display(card.namespace, card.name)
-        # A proven sender's own box, resolved while its address is proven, so its
-        # notices follow it through a rename (MAIL-22).
-        notice = None
-        if bound:
-            notice = member_key or await self._mail.key_of(tenant, caller)
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
         if request.inputs is not None and request.task_id is None:
@@ -548,40 +539,20 @@ class Hub:
             await self._turns.ready()
         if request.task_id is not None:
             return await self._answer(tenant, caller, agent, request, message_id)
-        box = None
-        if card.kind == "member":
-            box = await self._mail.box_for(tenant, card.namespace, card.name)
-            if box is None:
-                raise await self.directory.unknown(
-                    tenant, request.to, scope, caller=caller
-                )
-        if box is None:
+        if card.kind != "inbox":
             opened, _ = await self._open(
-                tenant,
-                caller,
-                agent,
-                shown,
-                request,
-                message_id,
-                task_id,
-                notice=notice,
+                tenant, caller, agent, shown, request, message_id, task_id
             )
             return opened
+        # The box is the address (MAIL-23).
+        box = agent
         new = task_id or new_id("tsk")
-        # The expiry first, so every later crash is ended by it (MAIL-5), and a send
+        # The expiry first, so every later crash is ended by it (MAIL-27), and a send
         # refused for it destroys nothing.
         await self._mail.arm(tenant, new, box)
         try:
             opened, fresh = await self._open(
-                tenant,
-                caller,
-                agent,
-                shown,
-                request,
-                message_id,
-                new,
-                box,
-                notice=notice,
+                tenant, caller, agent, shown, request, message_id, new, box
             )
         except BaseException:
             with cleanup.shielded("an unused expiry wasn't cleaned up", new):
@@ -837,13 +808,11 @@ class Hub:
                 return None
             if not set(inputs) <= {p.input_id for p in old.pending_inputs}:
                 return None  # answered, or replaced, since it was read
-            # The sender's call waits on the task again (MAIL-22).
             return old.model_copy(
                 update={
                     "state": TaskState.WORKING,
                     "status_message": None,
                     "messages": [*old.messages, answer],
-                    "told": None,
                 }
             )
 
@@ -867,13 +836,10 @@ class Hub:
         message_id: str,
         task_id: str | None,
         box: str | None = None,
-        *,
-        notice: str | None = None,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
-        ``box`` is the member key of mail (MAIL-3); ``notice`` is a proven sender's
-        member key, whose box its task's states reach (MAIL-22). Also says whether this
-        call made the task: a redelivery finds it already made."""
+        ``box`` is mail's inbox, its address (MAIL-23). Also says whether this call made
+        the task: a redelivery finds it already made."""
         if task_id is not None:
             found = await self._records.get(tenant, task_id)
             if found is not None:
@@ -908,7 +874,6 @@ class Hub:
                 )
             ],
             box=box,
-            notice=notice,
             queue=queue,
             created_at=now,
             updated_at=now,
@@ -1909,10 +1874,12 @@ class Hub:
         namespace, name = address(agent)
         return await self._backends.line(name, namespace)
 
-    async def unread(self, tenant: str, agent: str) -> int:
-        """How many messages in the box at ``agent`` the ``a2a://inbox/_next``
-        cursor has not given yet (MCP-33): ``Mail.unread``. Reads only."""
-        return await self._mail.unread(tenant, *address(agent))
+    async def touch(self, tenant: str, agent: str) -> None:
+        """A request named ``agent``: its inbox is made when it has none (MAIL-23).
+        No name (``NO_NAMES``) has one, so a door that forgets to check is safe.
+        Never raises, cancellation aside: ``Inboxes.touch`` logs a failure by type."""
+        if canonical(agent) not in NO_NAMES:
+            await self._inboxes.touch(tenant, agent)
 
     @staticmethod
     def _found(task_id: str, record: TaskRecord | None) -> TaskRecord:
@@ -1929,13 +1896,17 @@ class Hub:
         wait: float | None = None,
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
-        bound: bool = False,
-        member_key: str | None = None,
+        early: bool = False,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
         it is, never as an error (MCP-13), and so is one whose wait the bus's closing
         stopped (the server stopping), with a warning.
+
+        With ``early``, a new mail task to an inbox that isn't live is returned as it
+        was posted, ``submitted``, without the wait (A2A-18): nobody reads it to
+        answer in time. A liveness read that fails is logged by type, and the send
+        waits as usual.
 
         ``accepted`` is called with the accepted task before its turn is queued.
 
@@ -1961,8 +1932,6 @@ class Hub:
                 task_id=request_id,
                 scope=scope,
                 queued=True,
-                bound=bound,
-                member_key=member_key,
             )
             if accepted is not None:
                 accepted(a.record)
@@ -1972,19 +1941,21 @@ class Hub:
             with cleanup.shielded(what, task_id):
                 await self._end_unrun(tenant, task_id, message_id, self._ended(), what)
             raise
-        given: TaskRecord | None = None
-        try:
-            given = await self.settle(a.record, wait)
-            return given
-        finally:
-            if a.record.notice is not None:
-                with cleanup.shielded(UNNOTED, a.record.task_id):
-                    await self.returned(tenant, caller, a.record.task_id, given)
+        box = a.record.box
+        if early and box is not None and a.record.task_id == request_id:
+            try:
+                [live] = await self._inboxes.live(tenant, [box])
+            except Exception as exc:  # noqa: BLE001 - the mail is posted: wait for it
+                log.warning("an inbox's liveness wasn't read (%s)", type(exc).__name__)
+                live = True
+            if not live:
+                return a.record
+        return await self.settle(a.record, wait)
 
     async def enqueue(self, a: Accepted, message_id: str) -> None:
         """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
-        mail, which a member takes (MAIL-3), or for a task that waits behind its
-        queue's head, whose fallback is armed (STA-18).
+        mail, which its inbox's reader answers (MAIL-23), or for a task that waits
+        behind its queue's head, whose fallback is armed (STA-18).
 
         A turn that can't be queued would never run: the task is failed, best effort,
         and the queue's error raised (``message_id`` is the request's message)."""
@@ -1996,14 +1967,6 @@ class Hub:
         except Exception:
             await self._unqueued(tenant, task_id, message_id)
             raise
-
-    async def returned(
-        self, tenant: str, caller: str, task_id: str, given: TaskRecord | None
-    ) -> None:
-        """``caller``'s call on its task returned ``given``, or nothing: what it was
-        told, and the notice it is owed (``TaskRecords.returned``, MAIL-22). Never
-        raises, cancellation aside."""
-        await self._records.returned(tenant, caller, task_id, given)
 
     async def settle(self, record: TaskRecord, wait: float | None) -> TaskRecord:
         """Waits up to ``wait`` seconds (``clamp_wait``) for ``record``'s task to
@@ -2175,7 +2138,7 @@ class Hub:
         return record if record.state == TaskState.CANCELLED else None
 
     async def withdraw(self, tenant: str, caller: str, task_id: str) -> None:
-        """A path A wait cancelled (MCP-17): on mail (MAIL-3), on a task behind its
+        """A path A wait cancelled (MCP-17): on mail (MAIL-23), on a task behind its
         queue's head (MCP-12), or on a pending task (BCK-32). The task is cancelled
         as ``cancel`` does, unless the hub is stopping (a stop ends the wait, not the
         task); mail's message stays in its box. Never raises: a task already ended or

@@ -32,7 +32,7 @@ from kubed.mcp.protocol import types
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
 from tests.served import (
     AGENTS,
@@ -507,7 +507,7 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
         ("call-2", {"approved": False}),
     ]
     assert out["state"] == "completed" and queued == []
-    assert record.caller == "default/anonymous"  # Found 4, pinned
+    assert record.caller == f"default/{CALLER}"  # Found 4, pinned
     # What the person answered, beside the agent's reply.
     assert told(result) == ["Answered: inputs={'call-1': true, 'call-2': false}."]
 
@@ -842,13 +842,13 @@ async def test_an_unanswered_input_fails_on_path_a(engine) -> None:
 
 
 async def _tasks(app: QuickMCP, agent: str = "assistant") -> list[TaskRecord]:
-    """The anonymous caller's tasks with ``agent``, newest first."""
+    """The test client's tasks with ``agent``, newest first."""
     from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery
     from kubed.hotline.hub import Hub
 
     hub = await app.resolve(Hub)
     page = await hub.list_tasks(
-        DEFAULT_TENANT, "default/anonymous", TaskQuery(agent=agent)
+        DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent=agent)
     )
     return page.tasks
 
@@ -972,16 +972,15 @@ async def test_tasks_cancel_of_another_tenant_changes_nothing(engine) -> None:
 
 
 async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
-    """MAIL-3: a path A send to a member, cancelled while it waits, cancels the mail
-    task; its message stays in the box."""
+    """MAIL-23: a path A send to an inbox, cancelled while it waits, cancels the mail
+    task; ``next`` then skips its message (MAIL-28)."""
     from kubed.hotline.domain import DEFAULT_TENANT
-    from kubed.hotline.hub import Hub
-    from tests import member_setup
+    from kubed.hotline.hub import Inboxes, Mail
 
-    app = create_app({**config(engine), "members": {"answer_timeout": 30}})
+    app = create_app({**config(engine), "mail": {"answer_timeout": 30}})
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
-        joined = await member_setup.join(app, "default", "helper")
-        hub = await app.resolve(Hub)
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/helper")
+        mail = await app.resolve(Mail)
         async with asyncio.timeout(ENDS):
             task = await call_tool_task(
                 client,
@@ -990,15 +989,15 @@ async def test_tasks_cancel_cancels_mail_on_path_a(engine) -> None:
             )
 
             async def posted() -> bool:
-                return await hub.unread(DEFAULT_TENANT, "default/helper") > 0
+                return await mail.waiting(DEFAULT_TENANT, "default/helper") > 0
 
             await until(posted, timeout=ENDS)
             [sent] = await _tasks(app, "helper")
             await task.cancel()
             record = await settles(app, sent.task_id, TaskState.CANCELLED)
-            [message] = await member_setup.take(app, joined)
+            taken = await mail.next(DEFAULT_TENANT, "default/helper")
     assert record.status_message == "cancelled by the caller"
-    assert (message["task_id"], message["text"]) == (sent.task_id, "ping")
+    assert taken == (None, 0)
 
 
 # A path A send that waits in its conversation's queue (MCP-12, STA-18).
@@ -1029,7 +1028,7 @@ async def second(app: QuickMCP, head_id: str) -> TaskRecord:
 
     async def waits() -> bool:
         page = await hub.list_tasks(
-            DEFAULT_TENANT, "default/anonymous", TaskQuery(agent="assistant")
+            DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="assistant")
         )
         found[:] = [t for t in page.tasks if t.task_id != head_id]
         return bool(found) and found[0].status_message is not None

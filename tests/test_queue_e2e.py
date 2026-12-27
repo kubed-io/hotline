@@ -18,7 +18,7 @@ from kubed.hotline.hub import Turns
 from kubed.hotline.hub import turns as turns_module
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock
 from tests.served import BACKENDS, ENDS, config, n8n_config, posts, serving, stored
 
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.unit
 
 WAITING = "waiting for the tasks before it in this conversation"
 # The callers of an MCP request and of an A2A one that names none.
-MCP, A2A = "default/anonymous", "default/a2a"
+MCP, A2A = f"default/{CALLER}", "default/a2a"
 
 
 @pytest.fixture
