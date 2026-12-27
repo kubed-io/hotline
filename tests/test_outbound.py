@@ -30,6 +30,7 @@ from kubed.hotline.backends.outbound import (
     origin_of,
     refusal_of,
 )
+from kubed.hotline.main import create_app
 
 pytestmark = pytest.mark.unit
 
@@ -375,3 +376,42 @@ def test_httpx2_still_sends_through_the_transports_pool(monkeypatch) -> None:
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "__init__", no_pool)
     with pytest.raises(RuntimeError):
         StrangerClient(resolve=FakeResolver({}), network=FakeNetwork()).client()
+
+
+REDIRECT_RESPONSE = b"HTTP/1.1 302 Found\r\nLocation: https://other.example/\r\nContent-Length: 5\r\n\r\n"
+
+
+async def test_a_redirect_fails_and_is_closed() -> None:
+    stranger, resolver, network = guard({HOST: [["8.8.8.8"]]}, REDIRECT_RESPONSE)
+    with pytest.raises(StrangerRefused, match=REDIRECT):
+        await stranger.client().get(URL)
+    assert "other.example" not in resolver.calls
+    (stream,) = network.streams
+    assert stream.closed
+
+
+async def test_a_redirect_through_stream_fails_too() -> None:
+    stranger, _, _ = guard({HOST: [["8.8.8.8"]]}, REDIRECT_RESPONSE)
+    with pytest.raises(StrangerRefused, match=REDIRECT):
+        async with stranger.client().stream("GET", URL):
+            pass
+
+
+async def test_an_env_proxy_is_ignored(monkeypatch) -> None:
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://proxy.example:3128")
+    stranger, resolver, network = guard({HOST: [["8.8.8.8"]]})
+    response = await stranger.client().get(URL)
+    assert response.status_code == 200
+    assert network.dialled == [("8.8.8.8", 443)]
+    assert "proxy.example" not in resolver.calls
+
+
+async def test_the_server_owns_one_stranger_client() -> None:
+    app = create_app()
+    asgi = app.server.http_app()
+    async with asgi.router.lifespan_context(asgi):
+        stranger = await app.resolve(StrangerClient)
+        assert stranger is await app.resolve(StrangerClient)
+        held = stranger.client()
+    assert held.is_closed

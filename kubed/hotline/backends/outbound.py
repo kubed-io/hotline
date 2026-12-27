@@ -239,6 +239,13 @@ class _GuardTransport(httpx2.AsyncHTTPTransport):
         return await super().handle_async_request(request)
 
 
+async def _no_redirect(response: httpx2.Response) -> None:
+    """Fail any 3xx (BCK-36), its response closed first so no stream stays open."""
+    if 300 <= response.status_code <= 399:
+        await response.aclose()
+        raise StrangerRefused(REDIRECT)
+
+
 def _networks(allowed: Iterable[str | Network]) -> tuple[Network, ...]:
     """``allowed`` normalised: equal lists, however written, are one key."""
     networks = {ip_network(each, strict=False) for each in allowed}
@@ -276,6 +283,7 @@ class StrangerClient:
                 transport=_GuardTransport(backend),
                 trust_env=False,
                 follow_redirects=False,
+                event_hooks={"response": [_no_redirect]},
             )
             self._clients[key] = client
         return client
