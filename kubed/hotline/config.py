@@ -153,7 +153,10 @@ class A2ASettings(BaseModel):
     )
     public_url: str | None = Item(
         None,
-        doc="The base URL a card advertises; the request's own when unset.",
+        doc=(
+            "The base URL the cards and the catalog advertise; the request's own "
+            "when unset."
+        ),
         env="A2A_PUBLIC_URL",
         arg="--a2a-public-url",
     )

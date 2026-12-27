@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /.well-known/ai-catalog.json` is an AI Catalog of the tenant's agents, each a link to its A2A card.
 - A chat can listen for its mail: `a2a://inbox/_listen` gives a one-use WebSocket address that sends one line for each message or outcome that lands, never its text. A gateway in front must pass WebSocket upgrades on `/inbox/listen/`.
 - The `inbox` prompt reads your waiting mail and answers each message, and the server's instructions tell a model that "check your mail" means that.
 - `HOTLINE_AGENT` names a stdio connection, so it can send.

@@ -24,7 +24,7 @@
           ],
           "arg": "--a2a-public-url",
           "default": null,
-          "description": "The base URL a card advertises; the request's own when unset.",
+          "description": "The base URL the cards and the catalog advertise; the request's own when unset.",
           "env": "A2A_PUBLIC_URL",
           "title": "Public Url"
         },
