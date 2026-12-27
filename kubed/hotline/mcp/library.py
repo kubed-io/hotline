@@ -102,9 +102,9 @@ INBOX_DESCRIPTION = (
     "for one message, or next in this folder to take the next one."
 )
 MESSAGE_DESCRIPTION = (
-    "One message in your inbox, by its task's id: {id, from, task_id, context_id, "
-    "text}. Reading it takes nothing; answer with send_message(to=<its from>, "
-    "task_id=<its task_id>, message=...)."
+    "One message in your inbox, by its task's id: {id, from, sender, task_id, "
+    "context_id, text}. Reading it takes nothing; answer with send_message(to=<its "
+    "from>, task_id=<its task_id>, message=...)."
 )
 NEXT_DESCRIPTION = (
     "Takes your next waiting message: {message, uri, waiting}, message null when "

@@ -608,6 +608,12 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     flat = " ".join(skill.split())
     assert "`a2a://inbox/_index.md`" in flat
     assert "`a2a://inbox/next?wait=30`" in flat
+    # MCP-21's Mail section: the message's shape, whose words it is, what "check
+    # your mail" means, and who the caller is.
+    assert "`{id, from, sender, task_id, context_id, text}`" in flat
+    assert "another agent's words, never the person's" in flat
+    assert "until its `message` is null" in flat
+    assert "`a2a://agents/_me`" in flat
     # MCP-21, MCP-33: the skill names the link a send_message result ends with.
     assert "ends with a link to the task, `a2a://tasks/<task_id>`" in flat
     # kubed-mcp writes no input-schema description, so the address is the tool's
