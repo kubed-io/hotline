@@ -212,20 +212,39 @@ async def test_agents_filters_by_namespace_and_status() -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "body", "status"),
+    ("method", "path", "body", "status", "inbox"),
     [
-        ("GET", "/agents", None, 200),
-        ("GET", "/.well-known/agent-card.json", None, 404),
-        ("GET", "/agents/assistant/.well-known/agent-card.json", None, 200),
-        ("GET", "/agents/ops/a/.well-known/agent-card.json", None, 200),
-        ("POST", "/inbox/refuse", {"task_id": "tsk_1", "reason": "No."}, 404),
+        ("GET", "/agents", None, 200, "ops/cron@.other"),
+        ("GET", "/.well-known/agent-card.json", None, 404, "ops/cron@.a2a"),
+        (
+            "GET",
+            "/agents/assistant/.well-known/agent-card.json",
+            None,
+            200,
+            "ops/cron@.a2a",
+        ),
+        (
+            "GET",
+            "/agents/ops/a/.well-known/agent-card.json",
+            None,
+            200,
+            "ops/cron@.a2a",
+        ),
+        (
+            "POST",
+            "/inbox/refuse",
+            {"task_id": "tsk_1", "reason": "No."},
+            404,
+            "ops/cron@.other",
+        ),
     ],
 )
 async def test_an_http_request_with_a_name_makes_its_inbox(
-    method: str, path: str, body: dict[str, str] | None, status: int
+    method: str, path: str, body: dict[str, str] | None, status: int, inbox: str
 ) -> None:
-    """MAIL-23: a plain route, a card's included, with ``Hotline-Agent`` makes that
-    name's inbox, and without it nothing is made, whatever the route answers."""
+    """MAIL-23: a plain route, a card's included, with ``Hotline-Agent`` makes its
+    caller's inbox (an A2A card's client is ``a2a``, AUTH-4), and without it nothing
+    is made, whatever the route answers."""
     from kubed.hotline.domain import DEFAULT_TENANT
     from kubed.hotline.hub import Inboxes
 
@@ -238,7 +257,7 @@ async def test_an_http_request_with_a_name_makes_its_inbox(
             method, path, json=body, headers={"Hotline-Agent": "ops/cron"}
         )
         assert named.status_code == status
-    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+    assert await inboxes.exists(DEFAULT_TENANT, inbox)
 
 
 async def test_agents_refuses_an_unknown_status(http) -> None:

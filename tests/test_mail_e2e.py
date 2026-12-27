@@ -20,7 +20,7 @@ from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
-from tests.fakes import CALLER, until
+from tests.fakes import CALLER, CALLER_ID, until
 from tests.mock_backends import OpenAIMock
 from tests.served import BACKENDS, ENDS, Served, config, serving, stored
 from tests.test_inbox import mail_rows
@@ -43,8 +43,14 @@ def build(
     )
 
 
+# The identities of test clients named ``helper`` and ``docs``: no sign-in, client
+# ``other`` (AUTH-3).
+HELPER, DOCS = "default/helper@.other", "default/docs@.other"
+
+
 async def opened(app: QuickMCP, address: str) -> str:
-    """``address``'s inbox, made as a request with its name makes it (MAIL-23)."""
+    """``address``'s inbox, made as a request by it makes it (MAIL-23): an identity,
+    or a covered name's plain address (MAIL-26)."""
     await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
     return address
 
@@ -68,11 +74,11 @@ async def take(app: QuickMCP, address: str) -> list[dict[str, Any]]:
             await asyncio.sleep(0.05)
 
 
-async def answer(served: Served, address: str, to: str, text: str) -> dict[str, Any]:
-    """``address``'s ``send_message`` to ``to`` over MCP, which answers its open
+async def answer(served: Served, name: str, to: str, text: str) -> dict[str, Any]:
+    """``name``'s ``send_message`` to ``to`` over MCP, which answers its open
     mail (MAIL-33): its structured content."""
     sent = {"to": to, "message": text, "wait_seconds": 0}
-    async with served.mcp({"Hotline-Agent": address}, mode="legacy") as client:
+    async with served.mcp({"Hotline-Agent": name}, mode="legacy") as client:
         return (await client.call_tool("send_message", sent)).structured_content
 
 
@@ -86,7 +92,7 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
         }
     )
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        await opened(app, "default/idle")
+        await opened(app, "default/idle@.other")
         async with asyncio.timeout(ENDS):
             sent = await c.call_tool(
                 "send_message", {"to": "idle", "message": "hi", "wait_seconds": 0}
@@ -121,15 +127,15 @@ async def test_mail_to_a_covered_name_is_taken_once_it_is_used(engine) -> None:
 async def test_an_a2a_sender_gets_the_inboxs_answer(engine) -> None:
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served:
-        helper = await opened(app, "default/helper")
+        helper = await opened(app, HELPER)
         # A live inbox, so the blocking send waits for the answer (A2A-18).
-        await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, "helper")
+        await (await app.resolve(Inboxes)).read(DEFAULT_TENANT, HELPER)
         async with asyncio.timeout(ENDS):
             _, client = await a2a_client(served.http, "helper")
             sending = asyncio.create_task(a2a_send(client, "ping"))
             try:
                 [message] = await take(app, helper)
-                answered = await answer(served, helper, A2A_ANONYMOUS, "pong")
+                answered = await answer(served, "helper", A2A_ANONYMOUS, "pong")
                 assert answered["state"] == "completed"
                 task = await sending
             finally:
@@ -144,14 +150,14 @@ async def test_an_a2a_sender_gets_the_inboxs_answer(engine) -> None:
 async def test_an_mcp_sender_gets_the_inboxs_answer(engine) -> None:
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        helper = await opened(app, "default/helper")
+        helper = await opened(app, HELPER)
         async with asyncio.timeout(ENDS):
             sending = asyncio.create_task(
                 c.call_tool("send_message", {"to": "helper", "message": "ping"})
             )
             try:
                 [message] = await take(app, helper)
-                answered = await answer(served, helper, CALLER, "pong")
+                answered = await answer(served, "helper", CALLER, "pong")
                 assert answered["state"] == "completed"
                 sent = (await sending).structured_content
             finally:
@@ -167,7 +173,7 @@ async def test_two_senders_under_one_name_do_not_cancel_each_other(engine) -> No
     is a task of its own, and both stay open (MAIL-33)."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        helper = await opened(app, "default/helper")
+        helper = await opened(app, HELPER)
         async with asyncio.timeout(ENDS):
             first, second = [
                 (
@@ -193,8 +199,8 @@ async def test_a_name_answers_each_message_by_its_task_id(engine) -> None:
     mail names, over MCP as a model would, and each sender's task gets its own."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        helper = await opened(app, "default/helper")
-        named = {"Hotline-Agent": helper}
+        helper = await opened(app, HELPER)
+        named = {"Hotline-Agent": "helper"}
         async with asyncio.timeout(ENDS):
             asked = [
                 (
@@ -220,7 +226,7 @@ async def test_a_name_answers_each_message_by_its_task_id(engine) -> None:
                     )
                     assert done.structured_content["task_id"] == message["task_id"]
             records = [await stored(app, task_id) for task_id in asked]
-            mailed = await outcomes(app, f"default/{CALLER}")
+            mailed = await outcomes(app, CALLER_ID)
     assert [(r.state, r.messages[-1].parts[0].text) for r in records] == [
         (TaskState.COMPLETED, "re one"),
         (TaskState.COMPLETED, "re two"),
@@ -238,12 +244,12 @@ async def test_an_outcome_is_never_answered(engine) -> None:
     ended task, and the outcome stays listed."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        docs = await opened(app, "default/docs")
+        await opened(app, DOCS)
         async with asyncio.timeout(ENDS):
             sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
             out = (await c.call_tool("send_message", sent)).structured_content
             task_id, context_id = out["task_id"], out["context_id"]
-            await answer(served, docs, CALLER, "pong")
+            await answer(served, "docs", CALLER, "pong")
             thanks = {"to": "docs", "task_id": task_id, "message": "thanks"}
             with pytest.raises(ToolError) as refused:
                 await c.call_tool("send_message", thanks)
@@ -262,8 +268,8 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
     completed."""
     app = build(engine, {"answer_timeout": 30})
     async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
-        helper = await opened(app, "default/helper")
-        named = {"Hotline-Agent": helper}
+        helper = await opened(app, HELPER)
+        named = {"Hotline-Agent": "helper"}
         async with asyncio.timeout(ENDS):
             for text in ("one", "two"):
                 await c.call_tool(
@@ -282,7 +288,7 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
                 done = (await task.result()).structured_content
             record = await stored(app, first["task_id"])
             other = await stored(app, taken[1]["task_id"])
-            mailed = await outcomes(app, f"default/{CALLER}")
+            mailed = await outcomes(app, CALLER_ID)
             answerers = await outcomes(app, helper)
     assert (done["task_id"], done["state"]) == (first["task_id"], "completed")
     assert record.state == TaskState.COMPLETED
@@ -306,16 +312,14 @@ async def still_waits(task: ToolTask) -> None:
 async def sent_to_docs(app: QuickMCP, client: Any) -> tuple[ToolTask, str]:
     """``tester``'s send to ``docs`` (opened) as an MCP task with no wait, and the
     Hotline task it made."""
-    await opened(app, "default/docs")
+    await opened(app, DOCS)
     hub = await app.resolve(Hub)
     sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
     task = await call_tool_task(client, "send_message", sent)
     found: list[str] = []
 
     async def made() -> bool:
-        page = await hub.list_tasks(
-            DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
-        )
+        page = await hub.list_tasks(DEFAULT_TENANT, CALLER_ID, TaskQuery(agent=DOCS))
         found[:] = [t.task_id for t in page.tasks]
         return bool(found)
 
@@ -331,7 +335,7 @@ async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
         async with asyncio.timeout(ENDS):
             task, task_id = await sent_to_docs(app, client)
             await still_waits(task)
-            [message] = await take(app, "default/docs")
+            [message] = await take(app, DOCS)
             async with served.mcp({"Hotline-Agent": "default/docs"}) as docs:
                 await docs.call_tool(
                     "send_message",
@@ -339,7 +343,7 @@ async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
                 )
             out = (await task.result()).structured_content
             record = await stored(app, task_id)
-            mailed = await outcomes(app, f"default/{CALLER}")
+            mailed = await outcomes(app, CALLER_ID)
     assert (out["task_id"], out["state"], out["message"]) == (
         task_id,
         "completed",
@@ -362,7 +366,7 @@ async def test_cancelling_a_held_send_cancels_its_task(engine) -> None:
                 return (await stored(app, task_id)).state == TaskState.CANCELLED
 
             await until(cancelled, timeout=ENDS)
-            box = box_name(DEFAULT_TENANT, "default/docs")
+            box = box_name(DEFAULT_TENANT, DOCS)
             held = await (await app.resolve(Inbox)).take(
                 box, reader="the-test", count=10
             )

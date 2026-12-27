@@ -9,11 +9,11 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ..backends import AgentEntry, BackendRegistry
 from ..backends.base import SLUG
-from ..config import address, display
+from ..config import address, canonical, display
 from ..domain import (
     EVERY,
     NO_NAMES,
@@ -30,13 +30,21 @@ from ..domain import (
     UnknownAgent,
     accepts_of,
 )
+from ..domain.identity import parts, plain
 from ..notifiers.registry import NotifierRegistry
 from .inboxes import Inboxes
+
+if TYPE_CHECKING:
+    from ..caller import Caller
 
 logger = logging.getLogger(__name__)
 
 # The unknown-agent refusal, in Words' placeholders.
 UNKNOWN_AGENT = "Unknown agent '{agent}'. {where}: {listed}. {inspect} to inspect."
+
+# MAIL-25's refusal of a plain name that names several inboxes, in Words'
+# placeholders: ``listed`` is their shown full addresses (MAIL-24).
+SHARED = "'{agent}' names several inboxes. Send to one of: {listed}."
 
 # An inbox card's description (MAIL-23).
 INBOX = "An inbox; mail to it waits until it is read."
@@ -55,9 +63,10 @@ class Directory:
 
     @staticmethod
     def inbox_card(inbox: str, live: bool) -> AgentCard:
-        """An inbox's card (MAIL-23, DOM-1): a ``mail`` skill, as mail is all an
-        inbox takes; ``online`` while it is live."""
-        namespace, name = address(inbox)
+        """The card of the inbox of the identity ``inbox`` (MAIL-23, DOM-1), under its
+        plain name: a ``mail`` skill, as mail is all an inbox takes; ``online`` while
+        it is live."""
+        namespace, name = address(plain(inbox))
         return AgentCard(
             namespace=namespace,
             name=name,
@@ -69,6 +78,7 @@ class Directory:
             capabilities=AgentCapabilities(
                 streaming=True, multi_turn=True, approvals=False
             ),
+            inbox=canonical(inbox),
         )
 
     async def _inbox_cards(self, tenant: str, inboxes: list[str]) -> list[AgentCard]:
@@ -78,18 +88,70 @@ class Directory:
         live = await self._inboxes.live(tenant, inboxes)
         return list(map(self.inbox_card, inboxes, live))
 
-    async def _reaches(self, tenant: str, namespace: str, name: str) -> bool:
-        """Whether a name an exact item or a lookup gives has an inbox: one that
-        exists, or one a notifier covers (MAIL-41). A configured agent's name, the
-        two no names (``NO_NAMES``, MCP-41) and anything not a slug have none, and
-        ask no store."""
+    async def _reaches(self, tenant: str, namespace: str, name: str) -> list[str]:
+        """The inboxes a name an exact item or a lookup gives has: its plain one when a
+        notifier covers it (MAIL-41), else the identities of those that exist. A
+        configured agent's name, the two no names (``NO_NAMES``, MCP-41) and anything
+        not a slug have none, and ask no store."""
         if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
-            return False
+            return []
         where = f"{namespace}/{name}"
         if where in self._backends.addresses or where in NO_NAMES:
-            return False
-        return self._notifiers.covers(namespace, name) or await self._inboxes.exists(
-            tenant, where
+            return []
+        if self._notifiers.covers(namespace, name):
+            return [where]
+        return await self._inboxes.named(tenant, where)
+
+    async def own(self, caller: Caller) -> Caller:
+        """The caller as it acts: under a name a notifier covers, its plain name, one
+        caller whatever its client (MAIL-26, AUTH-3); else as it is. Coverage is asked
+        of the plain name, never of the identity."""
+        if caller.named and self._notifiers.covers(*address(caller.name)):
+            return caller.model_copy(update={"agent": caller.name})
+        return caller
+
+    async def resolve(
+        self,
+        tenant: str,
+        to: str,
+        *,
+        caller: str | None = None,
+        scope: Selection = EVERY,
+    ) -> str:
+        """The identity ``to`` names (MAIL-25): a configured agent's address, a no
+        name and a covered name are their plain one; a full address is the inbox whose
+        own full address it is (MAIL-24); a plain name is its only inbox, or, of
+        several, the one of ``caller``'s (an identity) subject when that subject has
+        exactly one; a plain name with none is itself, for ``card`` to judge.
+        ``scope`` only words a refusal (``unknown``).
+
+        Raises:
+            UnknownAgent: a full address that names no inbox, or a plain name of
+                several inboxes that ``caller`` doesn't settle (``SHARED``).
+        """
+        name, at, _ = to.partition("@")
+        namespace, bare = address(name)
+        slugs = bool(re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, bare))
+        if at:
+            found = await self._reaches(tenant, namespace, bare) if slugs else []
+            fulls = await self._inboxes.full(tenant, found)
+            wanted = canonical(to)
+            for identity in found:
+                if canonical(fulls[identity]) == wanted:
+                    return identity
+            raise await self.unknown(tenant, to, scope, caller=caller)
+        found = await self._reaches(tenant, namespace, bare) if slugs else []
+        if len(found) <= 1:
+            return found[0] if found else canonical(to)
+        subject = None if caller is None else parts(caller).subject
+        mine = [i for i in found if subject is not None and parts(i).subject == subject]
+        if len(mine) == 1:
+            return mine[0]
+        shown = await self._inboxes.shown(tenant, found)
+        raise UnknownAgent.worded(
+            SHARED,
+            agent=display(namespace, bare),
+            listed=", ".join(shown[i] for i in found),
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
@@ -151,10 +213,11 @@ class Directory:
             where = address(item.exact)
             if where in reached:
                 reached[where].append(item)
-            elif where not in known and await self._reaches(tenant, *where):
+            elif where not in known:
                 reached[where] = [item]
-        extra = await self._inbox_cards(tenant, ["/".join(w) for w in reached])
-        chosen += list(zip(extra, reached.values(), strict=True))
+        for where, items in reached.items():
+            found = await self._reaches(tenant, *where)
+            chosen += [(card, items) for card in await self._inbox_cards(tenant, found)]
         return chosen
 
     async def _candidates(
@@ -257,9 +320,9 @@ class Directory:
 
     @staticmethod
     def _accepting(cards: list[AgentCard], caller: str) -> list[AgentCard]:
-        """The cards whose ``accepts`` take ``caller``, by its address alone
+        """The cards whose ``accepts`` take ``caller``, by its plain address alone
         (TNT-12, TNT-13)."""
-        namespace, name = address(caller)
+        namespace, name = address(plain(caller))
         return [
             card
             for card in cards
@@ -327,9 +390,10 @@ class Directory:
         scope: Selection = EVERY,
         caller: str | None = None,
     ) -> AgentCard:
-        """The card of the agent at the address ``agent``; a bare name is in
-        ``default``. With no selection, a name's inbox is found whether or not the
-        index lists it, and so is a name a notifier covers. ``caller`` only words the
+        """The card of the agent at the address ``agent``, resolved first
+        (``resolve``); a bare name is in ``default``. With no selection, a name's
+        inbox is found whether or not the index lists it, and so is a name a notifier
+        covers. ``caller`` (an identity) settles a shared plain name and words the
         refusal (``unknown``): the card is returned whoever asks, so discovery is not
         narrowed by ``accepts``.
 
@@ -337,12 +401,15 @@ class Directory:
             UnknownAgent: nothing in the directory, or in ``scope``, has that
                 address.
         """
-        namespace, name = address(agent)
+        target = await self.resolve(tenant, agent, caller=caller, scope=scope)
+        where = address(plain(target))
         for card in await self._candidates(tenant, scope):
-            if (card.namespace, card.name) == (namespace, name):
+            if card.inbox == target or (
+                card.inbox is None and (card.namespace, card.name) == where
+            ):
                 return card
-        if scope.items is None and await self._reaches(tenant, namespace, name):
-            [card] = await self._inbox_cards(tenant, [f"{namespace}/{name}"])
+        if scope.items is None and target in await self._reaches(tenant, *where):
+            [card] = await self._inbox_cards(tenant, [target])
             return card
         raise await self.unknown(tenant, agent, scope, caller=caller)
 

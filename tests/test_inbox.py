@@ -44,12 +44,15 @@ ALICE = {"Hotline-Agent": "alice"}
 TESTER = {"Hotline-Agent": "tester"}
 BOB = {"Hotline-Agent": "bob"}
 SECRET_URL = "redis://user:pass@db:6379"
+# The identities of the test clients ``docs`` and ``tester`` (AUTH-3).
+DOCS_ID, TESTER_ID = "default/docs@.other", "default/tester@.other"
 ENDS = 10.0
 
 
 async def inboxed(app: Any, name: str = "docs") -> None:
-    """``name``'s inbox, as a request by that name makes it (MAIL-23)."""
-    await (await app.resolve(Inboxes)).touch(T, name)
+    """``name``'s inbox, as a request by a test client of that name makes it
+    (MAIL-23): its identity, with no sign-in and the client ``other`` (AUTH-3)."""
+    await (await app.resolve(Inboxes)).touch(T, f"default/{name}@.other")
 
 
 async def send(client: Client, text: str, to: str = "docs") -> str:
@@ -182,14 +185,14 @@ async def test_two_readers_never_get_one_message(app, hub: Hub, racy) -> None:
     sent = await hub.send(T, "alice", SendRequest(to="docs", message="hi"), wait=0)
     mail, records = await app.resolve(Mail), await app.resolve(TaskRecords)
     before = await records.get(T, sent.task_id)
-    got = await asyncio.gather(mail.next(T, "docs"), mail.next(T, "docs"))
+    got = await asyncio.gather(mail.next(T, DOCS_ID), mail.next(T, DOCS_ID))
     after = await records.get(T, sent.task_id)
     given = [message for message, _ in got if message is not None]
     assert [message.task_id for message in given] == [sent.task_id]
     # The loser counts what waits unordered with the winner's move: 0 or 1 is right.
     [(_, lost)] = [(m, n) for m, n in got if m is None]
     assert lost in (0, 1)
-    assert await mail.waiting(T, "docs") == 0
+    assert await mail.waiting(T, DOCS_ID) == 0
     assert before is not None and after is not None
     assert (after.state, after.version) == (TaskState.WORKING, before.version + 1)
 
@@ -206,7 +209,7 @@ async def test_next_skips_a_cancelled_message(app) -> None:
     assert (given["message"]["task_id"], given["message"]["text"]) == (second, "second")
     assert (given["uri"], given["waiting"]) == (f"a2a://inbox/{second}", 0)
     assert [row["uri"] for row in rows] == [f"a2a://inbox/{second}"]
-    assert await inbox.size(box_name(T, "default/docs")) == 0
+    assert await inbox.size(box_name(T, DOCS_ID)) == 0
 
 
 async def test_next_waits_for_mail(app) -> None:
@@ -215,7 +218,7 @@ async def test_next_waits_for_mail(app) -> None:
     async with connections(app, ALICE, DOCS) as (alice, docs):
         reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=5"))
         await asyncio.sleep(0.2)
-        live = await inboxes.live(T, ["docs"])
+        live = await inboxes.live(T, [DOCS_ID])
         task_id = await send(alice, "late")
         async with asyncio.timeout(2):
             given = await reading
@@ -231,7 +234,7 @@ async def test_a_short_wait_holds_the_name_for_its_own_wait(state) -> None:
     async with connections(app, DOCS) as (docs,):
         start = clock()
         given = await read_json(docs, f"{NEXT}?wait=200ms")
-    stored = await (await app.resolve(Store)).get(live_key(T, "default/docs"))
+    stored = await (await app.resolve(Store)).get(live_key(T, DOCS_ID))
     expiry = datetime.fromisoformat(stored)
     assert given == {"message": None, "uri": None, "waiting": 0}
     assert start + timedelta(seconds=90.19) <= expiry < start + timedelta(seconds=95)
@@ -243,7 +246,7 @@ async def test_a_waiting_read_renews_the_name_while_it_waits(
     await inboxed(app)
     monkeypatch.setattr(mail_module, "RENEW_LIVE", 0.02)
     store = await app.resolve(Store)
-    key = live_key(T, "default/docs")
+    key = live_key(T, DOCS_ID)
     async with connections(app, DOCS) as (docs,):
         reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=200ms"))
         async with asyncio.timeout(0.15):  # the wait's first renewal
@@ -272,7 +275,7 @@ async def test_two_waiting_readers_get_the_message_once(app) -> None:
     assert messages == sorted(["", task_id])
     # One landing wakes both; the loser's count may come before the winner's move.
     assert all(g["waiting"] in (0, 1) for g in got)
-    assert await (await app.resolve(Mail)).waiting(T, "docs") == 0
+    assert await (await app.resolve(Mail)).waiting(T, DOCS_ID) == 0
 
 
 async def test_an_unnamed_or_other_reader_misses(app) -> None:
@@ -290,16 +293,16 @@ async def test_an_unnamed_or_other_reader_misses(app) -> None:
 async def test_an_inbox_read_makes_the_name_live(app) -> None:
     await inboxed(app)
     inboxes = await app.resolve(Inboxes)
-    before = await inboxes.live(T, ["docs"])
+    before = await inboxes.live(T, [DOCS_ID])
     async with connections(app, DOCS) as (docs,):
         await read_text(docs, INDEX_MD)
-    assert (before, await inboxes.live(T, ["docs"])) == ([False], [True])
+    assert (before, await inboxes.live(T, [DOCS_ID])) == ([False], [True])
 
 
 async def test_an_entry_with_no_task_is_skipped(app) -> None:
     await inboxed(app)
     inbox = await app.resolve(Inbox)
-    box = box_name(T, "default/docs")
+    box = box_name(T, DOCS_ID)
     await inbox.send(box, {"from": "ops/odd", "text": "no task"})
     async with connections(app, ALICE, DOCS) as (alice, docs):
         gone = await send(alice, "its task is gone")
@@ -335,7 +338,7 @@ async def test_a_folder_read_and_a_completion_are_the_callers_own(app) -> None:
 
 
 async def test_a_name_reads_its_inbox_through_read_resource(app) -> None:
-    await inboxed(app)
+    # The connection makes its own inbox: its client is ``vscode`` (AUTH-4).
     async with connections(app, ALICE, DOCS, url=VSCODE) as (alice, docs):
         task_id = await send(alice, "hi")
         read = await docs.call_tool("read_resource", {"uri": NEXT})
@@ -450,7 +453,7 @@ async def test_an_outcome_reads_as_its_end(app) -> None:
                 headers=DOCS,
             )
             assert reply.status_code == 200
-        await (await app.resolve(Mail)).expire(T, expired["task_id"], "default/docs")
+        await (await app.resolve(Mail)).expire(T, expired["task_id"], DOCS_ID)
         got = [
             await read_json(tester, f"a2a://inbox/{sent['task_id']}")
             for sent in (done, refused, expired)
@@ -505,7 +508,7 @@ async def test_a_waiting_next_wakes_for_an_outcome(app) -> None:
         async def waits() -> bool:
             # A send keeps no name live: only the wait's renewal (``Mail._arriving``)
             # makes ``tester`` live before the read answers.
-            return await inboxes.live(T, ["tester"]) == [True]
+            return await inboxes.live(T, [TESTER_ID]) == [True]
 
         await until(waits, timeout=ENDS)
         assert not reading.done()
@@ -531,7 +534,7 @@ async def test_an_expired_outcomes_task_is_neither_listed_nor_given(app) -> None
         given = await read_json(tester, NEXT)
     assert rows == []
     assert given == {"message": None, "uri": None, "waiting": 0}
-    assert await store.get(outcomes_key(T, "default/tester")) is None
+    assert await store.get(outcomes_key(T, TESTER_ID)) is None
 
 
 async def test_a_name_that_mails_itself(app) -> None:

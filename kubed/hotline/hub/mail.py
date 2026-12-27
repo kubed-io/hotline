@@ -29,8 +29,9 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..config import HubSettings, MailSettings, address, canonical, display
+from ..config import HubSettings, MailSettings, canonical
 from ..domain import TERMINAL_STATES, NoScheduler, TaskRecord, TaskState, tenant_key
+from ..domain.identity import shown_name
 from ..views import MessageView, OutcomeView, sent_text
 from .inboxes import LIVE_FOR, Inboxes
 from .records import TaskRecords, box_name, is_key_safe, landed_topic
@@ -69,7 +70,7 @@ def expire_key(tenant: str, task_id: str) -> str:
 def no_answer(agent: str) -> str:
     """The reason of a mail task nobody answered (MAIL-27): ``agent`` is the
     record's."""
-    return f"no answer from {display(*address(agent))}"
+    return f"no answer from {shown_name(agent)}"
 
 
 class MailTimers:
@@ -161,7 +162,7 @@ class Mail:
             {
                 "task_id": record.task_id,
                 "context_id": record.context_id,
-                "from": display(*address(record.caller)),
+                "from": shown_name(record.caller),
                 "text": sent_text(record),
             },
             max_len=BOX_MAX,

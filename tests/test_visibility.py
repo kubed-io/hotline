@@ -686,8 +686,9 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
     from kubed.hotline.hub.records import box_name
 
     inboxes = await mcp.resolve(Inboxes)
-    await inboxes.touch("work", "ops/w")
-    await inboxes.touch("personal", "ops/p")
+    # As test clients of those names make them, with no sign-in (AUTH-3).
+    await inboxes.touch("work", "ops/w@.other")
+    await inboxes.touch("personal", "ops/p@.other")
     inbox = await mcp.resolve(Inbox)
     async with over_http(mcp, {TENANT: "work"}, mode="legacy") as client:
         await client.call_tool(
@@ -712,7 +713,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
         taken[tenant] = json.loads(got[0].text)["message"]
     assert taken["personal"] is None
     assert taken["work"]["text"] == "hi"
-    assert await inbox.size(box_name("work", "ops/w")) == 0
+    assert await inbox.size(box_name("work", "ops/w@.other")) == 0
 
 
 async def test_a_bad_tenant_header_is_refused_naming_it(mcp) -> None:
@@ -781,7 +782,7 @@ async def test_a_send_with_no_name_is_refused(
     named = {**headers, "Hotline-Agent": "web/code-12"}
     async with over_http(served, named, **options) as client:
         await client.call_tool(name, arguments)
-    assert await tasks_of(served, "web/code-12") is not None
+    assert await tasks_of(served, "web/code-12@.other") is not None
     assert added != []
 
 
@@ -797,14 +798,14 @@ async def test_a_stdio_send_takes_the_processs_name(
         with pytest.raises(ToolError) as refused:
             await client.call_tool(*SEND[:2])
     assert str(refused.value) == NOT_JOINED_TEXT
-    assert await tasks_of(served, "ops/cron") is None
+    assert await tasks_of(served, "ops/cron@.other") is None
     monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
     inboxes = await served.resolve(Inboxes)
-    assert not await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+    assert not await inboxes.exists(DEFAULT_TENANT, "ops/cron@.other")
     async with Client(served.server) as client:
         await client.call_tool(*SEND[:2])
-    assert await tasks_of(served, "ops/cron") is not None
-    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron")
+    assert await tasks_of(served, "ops/cron@.other") is not None
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/cron@.other")
 
 
 async def test_anonymous_named_is_no_name(served) -> None:
@@ -834,14 +835,14 @@ async def test_the_first_request_makes_the_inbox(mcp) -> None:
     from kubed.hotline.hub import Inboxes
 
     inboxes = await mcp.resolve(Inboxes)
-    assert not await inboxes.exists(DEFAULT_TENANT, "web/code-12")
+    assert not await inboxes.exists(DEFAULT_TENANT, "web/code-12@.other")
     async with over_http(mcp, {"Hotline-Agent": "web/code-12"}) as client:
         await client.list_tools()
-    assert await inboxes.exists(DEFAULT_TENANT, "web/code-12")
+    assert await inboxes.exists(DEFAULT_TENANT, "web/code-12@.other")
     # No name, or a name refused, makes none.
     async with over_http(mcp, {"Hotline-Agent": "anonymous"}) as client:
         await client.list_tools()
     async with over_http(mcp, {"Hotline-Agent": "ops/x", TENANT: "Work"}) as client:
         with pytest.raises(MCPError):
             await client.list_tools()
-    assert await inboxes.listing(DEFAULT_TENANT) == ["web/code-12"]
+    assert await inboxes.listing(DEFAULT_TENANT) == ["web/code-12@.other"]

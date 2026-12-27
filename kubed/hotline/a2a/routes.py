@@ -11,7 +11,7 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import name_of, tenant_of
+from ..caller import A2A_CLIENT, tenant_of, touching_of
 from ..config import A2ASettings
 from ..domain import AgentOffline, InvalidRequest, UnknownAgent
 from ..http.params import (
@@ -77,8 +77,10 @@ def register(mcp: QuickMCP) -> None:
         except InvalidRequest as refused:
             body = {"error": "invalid_request", "detail": str(refused)}
             return JSONResponse(body, status_code=400)
-        if (agent := name_of(request)) is not None:
-            await (await mcp.resolve(Hub)).touch(tenant, agent)
+        if (caller := touching_of(request, client=A2A_CLIENT)) is not None:
+            hub = await mcp.resolve(Hub)
+            caller = await hub.directory.own(caller)
+            await hub.touch(caller.tenant, caller)
         return tenant
 
     async def serve_card(request: Request, agent: str, tenant: str) -> Response:

@@ -29,6 +29,9 @@ from kubed.hotline.hub import Hub
 # The name a test's MCP client sends unless it names its own: a send needs one
 # (MCP-41).
 CALLER = "tester"
+# Its identity (AUTH-3, STA-1): no sign-in, and a client kubed-mcp doesn't know
+# (fastmcp's ``clientInfo``), so ``other`` (AUTH-4).
+CALLER_ID = "default/tester@.other"
 
 
 def naming(

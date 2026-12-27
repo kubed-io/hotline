@@ -466,6 +466,7 @@ async def test_an_exact_item_reaches_a_covered_name() -> None:
         capabilities=AgentCapabilities(
             streaming=True, multi_turn=True, approvals=False
         ),
+        inbox="jobs/x",
     )
     assert [
         t.tool for t in await d.select(DEFAULT_TENANT, Selection.parse("jobs/x"))

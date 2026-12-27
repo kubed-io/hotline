@@ -16,7 +16,7 @@ from kubed.hotline import components
 from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.hub import TaskRecords
 from kubed.hotline.main import create_app
-from tests.fakes import CALLER, until
+from tests.fakes import CALLER_ID, until
 from tests.mock_backends import N8nMock, OpenAIMock
 from tests.served import (
     AGENTS,
@@ -174,7 +174,7 @@ async def test_a_job_past_its_limit_fails_and_the_agent_is_told(engine) -> None:
             await until(lambda: mock.cancelled, timeout=ENDS)
             record = await stored(app, task_id)
             mailed = await (await app.resolve(TaskRecords)).outcomes(
-                DEFAULT_TENANT, f"default/{CALLER}"
+                DEFAULT_TENANT, CALLER_ID
             )
         told = list(mock.cancelled)
     assert record.status_message == "the agent did not finish within 0.5 s"

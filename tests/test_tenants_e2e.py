@@ -23,7 +23,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, TaskNotFound, TaskState
 from kubed.hotline.hub import Inboxes, Mail, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
-from tests.fakes import CALLER, until
+from tests.fakes import CALLER_ID, until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, posts, serving, stored
 
@@ -42,9 +42,13 @@ def in_tenant(tenant: str) -> dict[str, str]:
     return {TENANT: tenant}
 
 
+# ``helper``'s identity as a test client with no sign-in (AUTH-3).
+HELPER = "default/helper@.other"
+
+
 async def helper_in(app: QuickMCP, tenant: str) -> None:
     """``default/helper``'s inbox in ``tenant``, made."""
-    await (await app.resolve(Inboxes)).touch(tenant, "default/helper")
+    await (await app.resolve(Inboxes)).touch(tenant, HELPER)
 
 
 async def take(app: QuickMCP, tenant: str) -> list[dict[str, Any]]:
@@ -52,7 +56,7 @@ async def take(app: QuickMCP, tenant: str) -> list[dict[str, Any]]:
     ``a2a://inbox/next`` gives it, taken again until it gives one."""
     mail = await app.resolve(Mail)
     while True:
-        message, _ = await mail.next(tenant, "default/helper")
+        message, _ = await mail.next(tenant, HELPER)
         if message is not None:
             return [message.model_dump(mode="json", by_alias=True)]
         await asyncio.sleep(0.05)
@@ -102,8 +106,8 @@ async def test_a_turn_runs_in_the_tenant_that_sent_it(engine) -> None:
             task = await a2a_send(client, "three")
             seen = posts(mock)
             turns = [
-                (path_b["task_id"], f"default/{CALLER}"),
-                (path_a["task_id"], f"default/{CALLER}"),
+                (path_b["task_id"], CALLER_ID),
+                (path_a["task_id"], CALLER_ID),
                 (task.id, "default/a2a"),
             ]
             records = [await stored(app, i, c, tenant=WORK) for i, c in turns]
@@ -151,7 +155,7 @@ async def test_the_same_agent_in_two_tenants_keeps_two_conversations(engine) -> 
                     )
                     second[tenant] = sent.structured_content
             cursors = {
-                t: await cursor_in(app, t, f"default/{CALLER}", first[t]["task_id"])
+                t: await cursor_in(app, t, CALLER_ID, first[t]["task_id"])
                 for t in (WORK, PERSONAL)
             }
         seen = {p.json["input"]: p.json for p in posts(mock)}
@@ -231,7 +235,7 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
             assert answered["state"] == "completed"
             mine = await a2a_send(sender[WORK], "ping")
             [mail] = await take(app, WORK)
-            nobody, _ = await (await app.resolve(Mail)).next(PERSONAL, "default/helper")
+            nobody, _ = await (await app.resolve(Mail)).next(PERSONAL, HELPER)
 
             async def failed() -> bool:
                 record = await stored(app, mine.id, "default/a2a", tenant=WORK)

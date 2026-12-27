@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
 - An `inbox` prompt reads your waiting mail and answers each message, and "check your mail" does the same.
 - `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.

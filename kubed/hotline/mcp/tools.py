@@ -516,7 +516,7 @@ async def send_message(
     lists pending_inputs: reply with task_id and inputs. The result ends with links to
     what to read next."""
     with refusals():
-        caller = caller_of()
+        caller = await hub.directory.own(caller_of())
         via = await via_of(hub, caller, to)
         request = SendRequest(
             to=to,
@@ -550,7 +550,7 @@ async def cancel_task(
 ) -> ToolResult:
     """Cancel one of your tasks."""
     with refusals():
-        caller = caller_of()
+        caller = await hub.directory.own(caller_of())
         # Whichever agent it is with (MCP-8): ``Hub.cancel``'s refusals, such as
         # ``Task '<id>' not found.`` or one already ended, pass to ``refusals``.
         record = await hub.cancel(caller.tenant, caller.agent, task_id)

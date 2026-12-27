@@ -37,7 +37,7 @@ from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import (
-    CALLER,
+    CALLER_ID,
     Scripted,
     closed,
     completed,
@@ -50,7 +50,7 @@ from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
-TESTER = f"default/{CALLER}"  # every client's caller (``tests.fakes.naming``)
+TESTER = CALLER_ID  # every client's caller (``tests.fakes.naming``)
 # A direct server call's caller: it has no request, so no name (MCP-37).
 ANONYMOUS = "default/anonymous"
 ENDS = 5.0
@@ -798,9 +798,9 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "default/alice", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "default/alice@.other", out["task_id"])
     assert out["message"] == "hi alice"
-    assert mine.caller == "default/alice"
+    assert mine.caller == "default/alice@.other"
     assert mine.messages[0].message_id == "msg_" + out["task_id"].removeprefix("tsk_")
     assert enqueued == []
 

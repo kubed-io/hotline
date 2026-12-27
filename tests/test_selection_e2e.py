@@ -35,16 +35,17 @@ def app(state):
 
 
 async def opened(app, namespace: str, name: str) -> str:
-    """The name's inbox, made; its address."""
+    """The name's inbox, as a test client of that name with no sign-in makes it
+    (AUTH-3); its address."""
     address = f"{namespace}/{name}"
-    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, f"{address}@.other")
     return address
 
 
 async def mail_of(app, address: str) -> list[dict[str, Any]]:
     inbox = await app.resolve(Inbox)
     taken = await inbox.take(
-        box_name(DEFAULT_TENANT, address), reader="the-test", count=10
+        box_name(DEFAULT_TENANT, f"{address}@.other"), reader="the-test", count=10
     )
     return [message for _, message in taken]
 
@@ -204,7 +205,7 @@ async def test_an_answer_outside_the_selection_lands(app) -> None:
             "send_message",
             {"to": message["from"], "message": "back", "wait_seconds": 0},
         )
-    task = await (await app.resolve(Hub)).get(DEFAULT_TENANT, "ops/bob", task_id)
+    task = await (await app.resolve(Hub)).get(DEFAULT_TENANT, "ops/bob@.other", task_id)
     assert task.state == TaskState.COMPLETED
 
 

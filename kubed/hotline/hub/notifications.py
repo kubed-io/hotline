@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 
 from kubed.mcp.tasks import Docket
 
-from ..config import address, display
+from ..config import address
 from ..domain import (
     NoScheduler,
     Notification,
@@ -24,6 +24,7 @@ from ..domain import (
     TaskRecord,
     tenant_key,
 )
+from ..domain.identity import shown_name
 from ..notifiers.registry import NotifierRegistry
 from .records import InboxRecords, TaskRecords, repeat_key
 from .turns import resolved
@@ -288,11 +289,11 @@ def _notification(
     person = oldest.sender
     return Notification(
         tenant=series.tenant,
-        address=display(*address(series.address)),
+        address=shown_name(series.address),
         waiting=len(waiting),
         task_id=oldest.task_id,
         from_=Sender(
-            name=display(*address(oldest.caller)),
+            name=shown_name(oldest.caller),
             subject=None if person is None else person.subject,
             username=None if person is None else person.username,
         ),

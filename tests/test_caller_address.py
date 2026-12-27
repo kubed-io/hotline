@@ -59,9 +59,13 @@ def app(state):
     return state()
 
 
+# The suffix of a test client's identity: no sign-in, client ``other`` (AUTH-3).
+OTHER = "@.other"
+
+
 async def inbox(app, address: str) -> str:
-    """``address``'s inbox, made; the address."""
-    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
+    """The inbox of a test client named ``address``, made; the address."""
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address + OTHER)
     return address
 
 
@@ -101,7 +105,7 @@ async def unseen(app, headers: dict[str, str], task_id: str) -> None:
 
 async def take(app, address: str) -> list[dict[str, Any]]:
     queue = await app.resolve(Inbox)
-    box = box_name(DEFAULT_TENANT, address)
+    box = box_name(DEFAULT_TENANT, address + OTHER)
     return [m for _, m in await queue.take(box, reader="the-test", count=10)]
 
 
@@ -132,14 +136,19 @@ async def test_the_open_list_is_one_for_a_bare_name_and_its_default_address(
     second = await send(app, {AGENT: "default/alice"})
     other = await send(app, {AGENT: "ops/alice"})
     hub = await app.resolve(Hub)
-    one = await hub.get(DEFAULT_TENANT, "default/alice", first)
-    two = await hub.get(DEFAULT_TENANT, "default/alice", second)
+    one = await hub.get(DEFAULT_TENANT, "default/alice@.other", first)
+    two = await hub.get(DEFAULT_TENANT, "default/alice@.other", second)
     assert (one.state, two.state) == (TaskState.SUBMITTED, TaskState.SUBMITTED)
     records = await app.resolve(TaskRecords)
-    listed = await records.open_tasks(DEFAULT_TENANT, "default/alice", "ops/bob")
+    listed = await records.open_tasks(
+        DEFAULT_TENANT, "default/alice@.other", "ops/bob@.other"
+    )
     assert [r.task_id for r in listed] == [first, second]
-    assert await records.open_tasks(DEFAULT_TENANT, "alice", "ops/bob") == listed
-    assert (await hub.get(DEFAULT_TENANT, "ops/alice", other)).state == (
+    assert (
+        await records.open_tasks(DEFAULT_TENANT, "alice@.other", "ops/bob@.other")
+        == listed
+    )
+    assert (await hub.get(DEFAULT_TENANT, "ops/alice@.other", other)).state == (
         TaskState.SUBMITTED
     )
     assert len(await take(app, bob)) == 3
@@ -150,12 +159,17 @@ async def test_a_namespaced_caller_keeps_its_namespace_in_every_key(app) -> None
     task_id = await send(app, {AGENT: "cluster/cluster-15"})
     store = await app.resolve(Store)
     keys = {k async for k in store.keys("")}
-    assert "t:default:idx:caller:cluster/cluster-15" in keys
-    assert "t:default:open:cluster/cluster-15:ops/bob" in keys
-    assert any(k.startswith("t:default:ctx:cluster/cluster-15:ops/bob:") for k in keys)
+    assert "t:default:idx:caller:cluster/cluster-15@.other" in keys
+    assert "t:default:open:cluster/cluster-15@.other:ops/bob@.other" in keys
+    assert any(
+        k.startswith("t:default:ctx:cluster/cluster-15@.other:ops/bob@.other:")
+        for k in keys
+    )
     assert not [k for k in keys if re.search(r"(?<!cluster/)cluster-15", k)]
     records = await app.resolve(TaskRecords)
-    assert (await records.get(DEFAULT_TENANT, task_id)).caller == "cluster/cluster-15"
+    assert (await records.get(DEFAULT_TENANT, task_id)).caller == (
+        "cluster/cluster-15@.other"
+    )
     [message] = await take(app, bob)
     assert message["from"] == "cluster/cluster-15"
 
@@ -165,11 +179,13 @@ async def test_a_bare_name_is_stored_in_default(app) -> None:
     task_id = await send(app, {AGENT: "alice"})
     store = await app.resolve(Store)
     keys = {k async for k in store.keys("")}
-    assert "t:default:idx:caller:default/alice" in keys
-    assert "t:default:open:default/alice:ops/bob" in keys
+    assert "t:default:idx:caller:default/alice@.other" in keys
+    assert "t:default:open:default/alice@.other:ops/bob@.other" in keys
     assert not [k for k in keys if re.search(r"(?<!default/)alice", k)]
     records = await app.resolve(TaskRecords)
-    assert (await records.get(DEFAULT_TENANT, task_id)).caller == "default/alice"
+    assert (await records.get(DEFAULT_TENANT, task_id)).caller == (
+        "default/alice@.other"
+    )
 
 
 async def test_one_name_in_two_namespaces_is_two_callers(app) -> None:
@@ -178,7 +194,7 @@ async def test_one_name_in_two_namespaces_is_two_callers(app) -> None:
     ids = {who: await send(app, {AGENT: who}) for who in callers}
     hub = await app.resolve(Hub)
     for who, task_id in ids.items():
-        stored = await hub.get(DEFAULT_TENANT, canonical(who), task_id)
+        stored = await hub.get(DEFAULT_TENANT, canonical(who) + OTHER, task_id)
         assert stored.state == TaskState.SUBMITTED
         for other in callers:
             if other != who:
@@ -276,10 +292,10 @@ async def test_path_a_keeps_the_namespaced_caller(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
     hub = await served.resolve(Hub)
-    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15", out["task_id"])
-    assert record.caller == "cluster/cluster-15"
+    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15@.other", out["task_id"])
+    assert record.caller == "cluster/cluster-15@.other"
     with pytest.raises(Exception, match="not found"):
-        await hub.get(DEFAULT_TENANT, "default/cluster-15", out["task_id"])
+        await hub.get(DEFAULT_TENANT, "default/cluster-15@.other", out["task_id"])
     await unseen(served, {AGENT: "cluster-15"}, out["task_id"])
 
 

@@ -514,7 +514,7 @@ class TaskRecords:
         no inbox: a no name or a configured agent's. A failure is one warning by type,
         never raised: the end stands."""
         tenant, caller = record.tenant, canonical(record.caller)
-        if caller in self._unmailed:
+        if plain(caller) in self._unmailed:
             return
         try:
             key = outcomes_key(tenant, caller)

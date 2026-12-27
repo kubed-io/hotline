@@ -153,7 +153,7 @@ async def test_reading_me_keeps_no_name_live(app) -> None:
 
 async def test_me_through_read_resource(app) -> None:
     """DLV-6: a client with resources off reads ``_me`` through the tool."""
-    await inboxed(app)
+    # The connection makes its own inbox: its client is ``vscode`` (AUTH-4).
     async with connections(app, ALICE, DOCS, url=VSCODE) as (alice, docs):
         await send(alice, "hi")
         read = await docs.call_tool("read_resource", {"uri": ME})

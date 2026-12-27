@@ -43,12 +43,11 @@ from kubed.mcp.protocol import (
 )
 from starlette.requests import Request
 
-from ..caller import Caller, caller_of, name_of, process_name, tenant_of
+from ..caller import Caller, caller_of, touching_of
 from ..config import canonical
 from ..domain import (
     NOT_JOINED,
     AgentTool,
-    InvalidRequest,
     InvalidSelection,
     Selection,
 )
@@ -223,8 +222,9 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def _touch(self) -> None:
-        """A live request with a name makes that name's inbox (MAIL-23), whatever
-        it asks. The name and the tenant are read as the caller's are; a bad one is
+        """A live request with a name makes its caller's inbox (MAIL-23), whatever
+        it asks (``touching_of``, then ``Directory.own``). The name and the tenant are
+        read as the caller's are; a bad one is
         no touch, never a refusal here: the request's own handling refuses it. A
         path A worker has no live request and touches nothing; stdio's is the
         process's ``HOTLINE_AGENT``, when it names one."""
@@ -238,14 +238,12 @@ class HotlineVisibility(Middleware):
         except RuntimeError:  # no live HTTP request
             if request_values() is not None:  # a worker's carry
                 return
-        try:
-            agent = name_of(request) if request is not None else process_name()
-            if agent is None:
-                return
-            tenant = tenant_of(request)
-        except InvalidRequest:
+        caller = touching_of(request)
+        if caller is None:
             return
-        await (await self._hub()).touch(tenant, agent)
+        hub = await self._hub()
+        caller = await hub.directory.own(caller)
+        await hub.touch(caller.tenant, caller)
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
@@ -287,8 +285,8 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-        caller = _caller(refusals)
         directory = await self._directory()
+        caller = await directory.own(_caller(refusals))
         if caller.agents.items is not None:
             # The whole selection, before anything runs: a clash is the same refusal
             # on every call, never a tool error from inside send_message.

@@ -41,7 +41,7 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from ..backends.base import SLUG
 from ..backends.sanitize import redact
 from ..caller import Caller, caller_of
-from ..config import address, display
+from ..config import display
 from ..domain import (
     TERMINAL_STATES,
     AgentCard,
@@ -52,6 +52,7 @@ from ..domain import (
     UnknownAgent,
     WatchStopped,
 )
+from ..domain.identity import shown_name
 from ..hub.records import SETTLED
 from ..views import MeView, TaskView
 from . import hints
@@ -167,7 +168,7 @@ async def scoped(hub: Hub) -> Caller:
     """The request's caller, its selection checked whole when it has items (MCP-23):
     a folder read and a completion run no ``HotlineVisibility``. A bad header or
     selection raises its refusal, for ``answered`` to make the miss."""
-    who = caller_of()
+    who = await hub.directory.own(caller_of())
     if who.agents.items is not None:
         await hub.directory.select(who.tenant, who.agents)
     return who
@@ -186,7 +187,7 @@ def inbox_entry(record: TaskRecord) -> Entry:
     """One ``a2a://inbox`` row: an open mail task's sender, with the user name it
     signed in as (MCP-39), its task and state, never its text, which only a read of
     the message gives."""
-    sender = display(*address(record.caller))
+    sender = shown_name(record.caller)
     state = record.state.value
     signed = "" if record.sender is None else f", signed in as {record.sender.username}"
     return Entry(
@@ -206,7 +207,7 @@ def inbox_entry(record: TaskRecord) -> Entry:
 def outcome_entry(record: TaskRecord) -> Entry:
     """One ``a2a://inbox`` row of an outcome (MAIL-34): named by the agent the task
     went to, with its end, never its text."""
-    agent = display(*address(record.agent))
+    agent = shown_name(record.agent)
     state = record.state.value
     return Entry(
         f"inbox/{record.task_id}",

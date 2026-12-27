@@ -31,7 +31,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from ..caller import A2A_ANONYMOUS, Caller, agent_of, sender_of, tenant_of
+from ..caller import a2a_caller, tenant_of
 from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
 from ..hub import Directory, Hub
 from .errors import (
@@ -224,14 +224,12 @@ async def serve(
         with refusals():
             # The agent and the tenant only: A2A routes by its URL, never by
             # Hotline-Agents (A2A-8). The tenant's own refusal is -32602 (TNT-6).
-            caller = Caller(
-                agent=agent_of(request, default=A2A_ANONYMOUS),
-                tenant=tenant_of(request, params=_mapping(payload.get("params"))),
-                sender=sender_of(),
+            hub = await mcp.resolve(Hub)
+            caller = await hub.directory.own(
+                a2a_caller(request, params=_mapping(payload.get("params")))
             )
             # A request with a name makes its inbox (MAIL-23); A2A's default has none.
-            if caller.named:
-                await (await mcp.resolve(Hub)).touch(caller.tenant, caller.agent)
+            await hub.touch(caller.tenant, caller)
             params = _params(method.params, payload.get("params"))
             handler = getattr(a2a, method.handler)
             if not method.streams:

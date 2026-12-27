@@ -203,7 +203,7 @@ async def test_a_task_in_a_tenant_is_unknown_in_the_other(engine) -> None:
                 )
             mine = await work_a2a.get_task(GetTaskRequest(id=over_a2a.id, tenant=WORK))
             for task_id, caller in (
-                (over_mcp["task_id"], "default/alice"),
+                (over_mcp["task_id"], "default/alice@.other"),
                 (over_a2a.id, "default/a2a"),
             ):
                 assert (await stored(app, task_id, caller, tenant=WORK)).tenant == WORK

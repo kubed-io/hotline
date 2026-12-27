@@ -69,6 +69,8 @@ NAMES = {
     PERSONAL: {"assistant", "peer", "asker", "homeonly", "alice"},
 }
 ONLY = {WORK: "workonly", PERSONAL: "homeonly"}
+# ``alice``'s identity on each door, with no sign-in (AUTH-3, AUTH-4).
+MCP_ALICE, A2A_ALICE = "default/alice@.other", "default/alice@.a2a"
 
 
 @pytest.fixture
@@ -84,14 +86,15 @@ def app(engine):
 
 @pytest.fixture
 async def world(app, hub: Hub) -> dict[str, dict[str, str]]:
-    """Each tenant's inboxes, made: ``world[tenant][name]`` is the address."""
+    """Each tenant's inboxes, made as a test client of each name makes it:
+    ``world[tenant][name]`` is the identity (AUTH-3)."""
     inboxes = await app.resolve(Inboxes)
     made: dict[str, dict[str, str]] = {}
     for tenant in TENANTS:
         made[tenant] = {}
         for name in INBOXES[tenant]:
-            await inboxes.touch(tenant, f"repo/{name}")
-            made[tenant][name] = f"repo/{name}"
+            await inboxes.touch(tenant, f"repo/{name}@.other")
+            made[tenant][name] = f"repo/{name}@.other"
     return made
 
 
@@ -128,11 +131,11 @@ def names_of(rows: list[dict[str, Any]]) -> set[str]:
 AGENTS_SEEN = (
     "assistant",
     "wk",
-    "repo/peer",
-    "repo/asker",
-    "repo/same",
-    "repo/workonly",
-    "repo/homeonly",
+    "repo/peer@.other",
+    "repo/asker@.other",
+    "repo/same@.other",
+    "repo/workonly@.other",
+    "repo/homeonly@.other",
 )
 
 
@@ -274,7 +277,12 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
     inbox = await app.resolve(Inbox)
     for name in INBOXES[theirs]:
         assert await inbox.size(box_name(theirs, world[theirs][name])) == 0
-    for caller in ("default/alice", "repo/workonly", "repo/homeonly"):
+    for caller in (
+        MCP_ALICE,
+        A2A_ALICE,
+        "repo/workonly@.other",
+        "repo/homeonly@.other",
+    ):
         assert await tasks_of(records, theirs, caller) == []
     assert await records.get(theirs, task_id) is None
     mine = await records.get(sender, task_id)
@@ -296,10 +304,9 @@ async def test_a_send_in_one_tenant_never_reaches_the_other(
 async def test_a_take_is_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
     inbox = await app.resolve(Inbox)
-    peer = world[WORK]["peer"]
-    box = box_name(WORK, peer)
+    box = box_name(WORK, world[WORK]["peer"])
     # The work inbox's name in personal takes nothing; the mail stays.
-    async with mcp_in(app, PERSONAL, **{AGENT: peer}) as client:
+    async with mcp_in(app, PERSONAL, **{AGENT: "repo/peer"}) as client:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got == {"message": None, "uri": None, "waiting": 0}
     assert await inbox.size(box) == 1
@@ -307,8 +314,8 @@ async def test_a_take_is_in_its_tenant(app, world, web) -> None:
 
 async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
     await send_work(app, web, world, "mcp", WORK)
-    peer, there = world[WORK]["peer"], world[PERSONAL]["peer"]
-    async with mcp_in(app, WORK, **{AGENT: peer}) as client:
+    there = world[PERSONAL]["peer"]
+    async with mcp_in(app, WORK, **{AGENT: "repo/peer"}) as client:
         got = json.loads((await client.read_resource(NEXT))[0].text)
     assert got["message"]["text"] == "hi"
     inbox = await app.resolve(Inbox)
@@ -321,34 +328,42 @@ async def test_the_inbox_reads_in_its_tenant(app, world, web) -> None:
 async def test_a_task_cannot_be_read_listed_cancelled_or_subscribed_from_another_tenant(
     app, world, web, records
 ) -> None:
-    task_id = await send_work(app, web, world, "mcp", WORK)
-    unknown = UNKNOWN_TASK.format(task_id)
-    other = {TENANT: PERSONAL, AGENT: "alice"}
+    # One task a door: each door's probes act on its own (AUTH-4).
+    over_mcp = await send_work(app, web, world, "mcp", WORK)
+    over_a2a = await send_work(app, web, world, "a2a", WORK)
+    unknown = UNKNOWN_TASK.format(over_mcp)
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError) as refused:
-            await client.call_tool("cancel_task", {"task_id": task_id})
+            await client.call_tool("cancel_task", {"task_id": over_mcp})
         assert unknown in str(refused.value)
         with pytest.raises(Exception, match="not found") as missed:
-            await client.read_resource(f"a2a://tasks/{task_id}")
-        assert str(missed.value) == f"Resource not found: 'a2a://tasks/{task_id}'"
+            await client.read_resource(f"a2a://tasks/{over_mcp}")
+        assert str(missed.value) == f"Resource not found: 'a2a://tasks/{over_mcp}'"
+    other = {TENANT: PERSONAL, AGENT: "alice"}
     for method, params in (
-        ("GetTask", {"id": task_id}),
-        ("CancelTask", {"id": task_id}),
-        ("SubscribeToTask", {"id": task_id}),
+        ("GetTask", {"id": over_a2a}),
+        ("CancelTask", {"id": over_a2a}),
+        ("SubscribeToTask", {"id": over_a2a}),
     ):
         answer = await rpc(web, method, params, path=PEER_A2A, headers=other)
-        assert answer.json()["error"] == {"code": -32001, "message": unknown}, method
+        assert answer.json()["error"] == {
+            "code": -32001,
+            "message": UNKNOWN_TASK.format(over_a2a),
+        }, method
     listed = await rpc(web, "ListTasks", {}, path=PEER_A2A, headers=other)
     assert listed.json()["result"]["tasks"] == []
-    # The task is as it was, and work still has it, through every read.
-    stored = await records.get(WORK, task_id)
-    assert stored is not None and stored.state == TaskState.SUBMITTED
-    assert stored.status_message is None
+    # The tasks are as they were, and work still has them, through every read.
+    for task_id in (over_mcp, over_a2a):
+        stored = await records.get(WORK, task_id)
+        assert stored is not None and stored.state == TaskState.SUBMITTED
+        assert stored.status_message is None
     mine = {TENANT: WORK, AGENT: "alice"}
+    got = await rpc(web, "GetTask", {"id": over_a2a}, path=PEER_A2A, headers=mine)
+    assert got.json()["result"]["id"] == over_a2a
     seen = await rpc(web, "ListTasks", {}, path=PEER_A2A, headers=mine)
-    assert [t["id"] for t in seen.json()["result"]["tasks"]] == [task_id]
+    assert [t["id"] for t in seen.json()["result"]["tasks"]] == [over_a2a]
     async with mcp_in(app, WORK) as client:
-        got = await client.read_resource(f"a2a://tasks/{task_id}")
+        got = await client.read_resource(f"a2a://tasks/{over_mcp}")
         assert json.loads(got[0].text)["state"] == "submitted"
 
 
@@ -359,12 +374,17 @@ async def test_a_context_id_is_not_portable_across_tenants(
     app, world, web, hub, docket, scripted
 ) -> None:
     wire(docket, hub)
-    scripted.results = [completed("w"), completed("again")]
-    done = await hub.send(WORK, "alice", SendRequest(to="assistant", message="a"))
-    assert done.state == TaskState.COMPLETED
-    context = done.context_id
+    scripted.results = [completed("w"), completed("w"), completed("again")]
+    # Each door's ``alice`` is its own caller (AUTH-4): its context is seeded under
+    # the identity that probes with it.
+    contexts: dict[str, str] = {}
+    for caller in (MCP_ALICE, A2A_ALICE):
+        done = await hub.send(WORK, caller, SendRequest(to="assistant", message="a"))
+        assert done.state == TaskState.COMPLETED
+        contexts[caller] = done.context_id
     # The id in personal is no context there: the unknown-context text, over MCP
     # and A2A.
+    context = contexts[MCP_ALICE]
     async with mcp_in(app, PERSONAL) as client:
         with pytest.raises(ToolError) as refused:
             await client.call_tool(
@@ -372,6 +392,7 @@ async def test_a_context_id_is_not_portable_across_tenants(
                 {"to": "assistant", "message": "x", "context_id": context},
             )
     assert f"Context '{context}' not found for agent 'assistant'" in str(refused.value)
+    context = contexts[A2A_ALICE]
     message = {**a2a_message()["message"], "contextId": context}
     answer = await rpc(
         web,
@@ -385,21 +406,28 @@ async def test_a_context_id_is_not_portable_across_tenants(
         "message": f"Context '{context}' not found for agent 'assistant'; "
         "omit message.contextId to start a new conversation.",
     }
-    assert scripted.sent == ["a"]
+    assert scripted.sent == ["a", "a"]
     # In work it continues.
     again = await hub.send(
-        WORK, "alice", SendRequest(to="assistant", message="b", context_id=context)
+        WORK,
+        MCP_ALICE,
+        SendRequest(to="assistant", message="b", context_id=contexts[MCP_ALICE]),
     )
-    assert again.context_id == context
-    page = await hub.list_tasks(PERSONAL, "alice", TaskQuery(agent="assistant"))
-    assert page.tasks == []
+    assert again.context_id == contexts[MCP_ALICE]
+    for caller in (MCP_ALICE, A2A_ALICE):
+        page = await hub.list_tasks(PERSONAL, caller, TaskQuery(agent="assistant"))
+        assert page.tasks == []
 
 
 # Open lists and answers (MAIL-23, MAIL-33).
 
 
-async def open_ids(records, tenant: str, caller: str = "repo/asker") -> list[str]:
-    return [r.task_id for r in await records.open_tasks(tenant, caller, "repo/peer")]
+# The identities of test clients named ``repo/asker`` and ``repo/peer`` (AUTH-3).
+ASKER, PEER = "repo/asker@.other", "repo/peer@.other"
+
+
+async def open_ids(records, tenant: str, caller: str = ASKER) -> list[str]:
+    return [r.task_id for r in await records.open_tasks(tenant, caller, PEER)]
 
 
 async def test_open_lists_and_answers_never_cross(
@@ -409,7 +437,7 @@ async def test_open_lists_and_answers_never_cross(
     ask = SendRequest(to="repo/peer", message="q")
     opened: dict[str, list[str]] = {WORK: [], PERSONAL: []}
     for tenant in TENANTS:
-        first = await hub.send(tenant, "repo/asker", ask, wait=0)
+        first = await hub.send(tenant, ASKER, ask, wait=0)
         opened[tenant].append(first.task_id)
     assert opened[WORK] != opened[PERSONAL]
     # A->B in each tenant is its own open task, and its own timer.
@@ -419,7 +447,7 @@ async def test_open_lists_and_answers_never_cross(
     assert len([k for k in docket.timers if ":expire:" in k]) == 2
     # B's send to A in personal completes personal's task only.
     answered = await hub.send(
-        PERSONAL, "repo/peer", SendRequest(to="repo/asker", message="a"), wait=0
+        PERSONAL, PEER, SendRequest(to="repo/asker", message="a"), wait=0
     )
     assert answered.task_id == opened[PERSONAL][0]
     assert answered.state == TaskState.COMPLETED
@@ -428,14 +456,14 @@ async def test_open_lists_and_answers_never_cross(
     assert await open_ids(records, WORK) == opened[WORK]
     assert await open_ids(records, PERSONAL) == []
     # A second send in work keeps the first open, and leaves personal alone.
-    again = await hub.send(WORK, "repo/asker", ask, wait=0)
+    again = await hub.send(WORK, ASKER, ask, wait=0)
     old = await records.get(WORK, opened[WORK][0])
     assert old is not None and old.state == TaskState.SUBMITTED
     assert again.state == TaskState.SUBMITTED
     assert await open_ids(records, WORK) == [opened[WORK][0], again.task_id]
     assert await open_ids(records, PERSONAL) == []
     # Two timers, one a tenant: firing personal's fails its task and work's stays.
-    fresh = await hub.send(PERSONAL, "repo/asker", ask, wait=0)
+    fresh = await hub.send(PERSONAL, ASKER, ask, wait=0)
     key = f"t:{PERSONAL}:expire:{fresh.task_id}"
     expiring = sorted(k for k in docket.timers if ":expire:" in k)
     work_keys = [f"t:{WORK}:expire:{i}" for i in (opened[WORK][0], again.task_id)]
@@ -531,7 +559,7 @@ async def test_a_task_no_longer_open_is_answered_in_no_tenant(
 
     async def moved(tenant: str) -> str:
         """A mail task that is no longer submitted or working, but not over."""
-        made = await hub.send(tenant, "repo/asker", asked, wait=0)
+        made = await hub.send(tenant, ASKER, asked, wait=0)
         await records.update(
             tenant,
             made.task_id,
@@ -542,7 +570,7 @@ async def test_a_task_no_longer_open_is_answered_in_no_tenant(
 
     held = {tenant: await moved(tenant) for tenant in (PERSONAL, WORK)}
     answer = SendRequest(to="repo/asker", message="a")
-    reply = await hub.send(PERSONAL, "repo/peer", answer, wait=0)
+    reply = await hub.send(PERSONAL, PEER, answer, wait=0)
     assert reply.task_id not in held.values()
     assert (reply.tenant, reply.state) == (PERSONAL, TaskState.SUBMITTED)
     for tenant, task_id in held.items():
@@ -615,7 +643,7 @@ async def test_every_key_is_in_a_tenant_after_a_full_flow(
     assert any(k.startswith(f"t:{WORK}:") for k in keys)
     assert any(k.startswith(f"t:{PERSONAL}:") for k in keys)
     # Remove work's keys (this test's own, by prefix): personal's flow reads on.
-    personal_tasks = await tasks_of(records, PERSONAL)
+    personal_tasks = await tasks_of(records, PERSONAL, MCP_ALICE)
     assert personal_tasks
     for key in [k for k in keys if k.startswith((f"t:{WORK}:", f"inbox:t:{WORK}:"))]:
         await store.delete(key)
@@ -623,17 +651,19 @@ async def test_every_key_is_in_a_tenant_after_a_full_flow(
     assert rest and not any(f"t:{WORK}:" in k for k in rest)
     for task in personal_tasks:
         assert (
-            await hub.get(PERSONAL, "default/alice", task.task_id)
+            await hub.get(PERSONAL, MCP_ALICE, task.task_id)
         ).task_id == task.task_id
     with pytest.raises(TaskNotFound):
-        await hub.get(WORK, "default/alice", personal_tasks[0].task_id)
+        await hub.get(WORK, MCP_ALICE, personal_tasks[0].task_id)
 
 
 async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
     racy, app, hub, docket, scripted, records
 ) -> None:
     inboxes = await app.resolve(Inboxes)
-    await asyncio.gather(*[inboxes.touch(tenant, "repo/same") for tenant in TENANTS])
+    await asyncio.gather(
+        *[inboxes.touch(tenant, "repo/same@.other") for tenant in TENANTS]
+    )
     ask = SendRequest(to="repo/same", message="q")
     sent = await asyncio.gather(
         *[hub.send(t, "default/alice", ask, wait=0) for t in TENANTS for _ in range(3)]
@@ -643,5 +673,5 @@ async def test_two_tenants_racing_the_same_name_and_context_never_interleave(
         assert [t.state for t in page] == [TaskState.SUBMITTED] * 3, tenant
         mine = {s.task_id for s in sent if s.tenant == tenant}
         assert {t.task_id for t in page} == mine
-        listed = await records.open_tasks(tenant, "alice", "repo/same")
+        listed = await records.open_tasks(tenant, "alice", "repo/same@.other")
         assert {r.task_id for r in listed} == mine

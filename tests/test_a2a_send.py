@@ -197,11 +197,11 @@ async def test_an_a2a_send_records_what_it_returned(
         late = task_in(await rpc(http, "SendMessage", early, headers=alice))
         scripted.gate.set()
         await asyncio.gather(*docket.tasks.values())
-        assert await mailed("default/alice") == [(late["id"], TaskState.COMPLETED)]
+        assert await mailed("default/alice@.a2a") == [(late["id"], TaskState.COMPLETED)]
 
         now = task_in(await rpc(http, "SendMessage", message(), headers=alice))
         assert now["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert await mailed("default/alice") == [(late["id"], TaskState.COMPLETED)]
+        assert await mailed("default/alice@.a2a") == [(late["id"], TaskState.COMPLETED)]
 
         with caplog.at_level(logging.WARNING, logger="kubed.hotline"):
             anon = task_in(await rpc(http, "SendMessage", early))

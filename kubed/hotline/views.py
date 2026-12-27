@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import address, display
 from .domain import (
     NOT_JOINED,
     AgentCapabilities,
@@ -23,6 +22,7 @@ from .domain import (
     TaskState,
     TextPart,
 )
+from .domain.identity import shown_name
 
 STRICT = ConfigDict(extra="forbid")
 
@@ -98,7 +98,7 @@ class TaskView(BaseModel):
         agent and so takes no ``to``. In ``input_required`` the status message is
         MCP-11's prompt: one ``inputs`` entry per pending input, its value what the
         input takes."""
-        agent = display(*address(record.agent))
+        agent = shown_name(record.agent)
         message = agent_text(record)
         status_message = record.status_message
         if record.state == TaskState.INPUT_REQUIRED:
@@ -165,7 +165,7 @@ class MessageView(BaseModel):
         it."""
         return cls(
             id=record.task_id,
-            from_=display(*address(record.caller)),
+            from_=shown_name(record.caller),
             sender=record.sender,
             task_id=record.task_id,
             context_id=record.context_id,
@@ -200,7 +200,7 @@ class OutcomeView(BaseModel):
             text = record.status_message
         return cls(
             id=record.task_id,
-            from_=display(*address(record.agent)),
+            from_=shown_name(record.agent),
             task_id=record.task_id,
             context_id=record.context_id,
             state=record.state,
@@ -238,7 +238,7 @@ class MeView(BaseModel):
                 waiting=0,
                 text=NOT_JOINED,
             )
-        shown = display(*address(agent))
+        shown = shown_name(agent)
         return cls(
             tenant=tenant, name=shown, address=shown, sender=sender, waiting=waiting
         )

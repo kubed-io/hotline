@@ -12,7 +12,7 @@ from kubed.mcp.openapi import Param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import name_of, selection_of, tenant_of
+from ..caller import selection_of, tenant_of, touching_of
 from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
@@ -96,8 +96,9 @@ def register(mcp: QuickMCP) -> None:
             )
         hub = await mcp.resolve(Hub)
         # A request with a name makes its inbox (MAIL-23).
-        if (agent := name_of(request)) is not None:
-            await hub.touch(tenant, agent)
+        if (caller := touching_of(request)) is not None:
+            caller = await hub.directory.own(caller)
+            await hub.touch(caller.tenant, caller)
         if scope.items is not None:
             # The tool names the selection would give are checked as MCP-23 does.
             try:

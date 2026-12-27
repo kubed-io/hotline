@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import name_of, tenant_of
+from ..caller import tenant_of, touching_of
 from ..domain import RefuseRequest
 from ..hub import Hub
 from ..views import TaskView
@@ -47,8 +47,9 @@ def register(mcp: QuickMCP) -> None:
             tenant = tenant_of(request)
             hub = await mcp.resolve(Hub)
             # A request with a name makes its inbox (MAIL-23).
-            if (agent := name_of(request)) is not None:
-                await hub.touch(tenant, agent)
+            if (caller := touching_of(request)) is not None:
+                caller = await hub.directory.own(caller)
+                await hub.touch(caller.tenant, caller)
             ask = await read_body(request, RefuseRequest, empty_ok=False)
             record = await hub.refuse(tenant, ask)
             out.response = JSONResponse(

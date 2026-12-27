@@ -328,7 +328,7 @@ async def test_a_stream_cut_before_the_end_is_mailed(
     records = await app.resolve(TaskRecords)
 
     async def mailed() -> list[tuple[str, TaskState]]:
-        found = await records.outcomes(DEFAULT_TENANT, "default/alice")
+        found = await records.outcomes(DEFAULT_TENANT, "default/alice@.a2a")
         return [(r.task_id, r.state) for r in found]
 
     async with asyncio.timeout(ENDS), client_of(app) as client:

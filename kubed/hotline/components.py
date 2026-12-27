@@ -188,8 +188,12 @@ class McpComponent(Component):
         from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
 
+        async def caller() -> Caller:
+            """The call's caller as it acts (``Directory.own``)."""
+            return await (await mcp.resolve(Hub)).directory.own(caller_of())
+
         # One per call, so every tool and resource in a call sees one caller.
-        mcp.transient(Caller, caller_of)
+        mcp.transient(Caller, caller)
         tools.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared
         # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
