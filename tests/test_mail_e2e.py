@@ -69,7 +69,7 @@ async def answer(served: Served, address: str, to: str, text: str) -> dict[str, 
 async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
     app: QuickMCP = create_app(
         {
-            **config(engine, task_ttl=60, input_timeout=30),
+            **config(engine, input_timeout=30),
             "backends": [{**b, "job_timeout": 1} for b in BACKENDS],  # CFG-15
             "mail": {"answer_timeout": 1},
             "notifiers": [],

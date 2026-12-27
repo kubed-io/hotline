@@ -15,6 +15,8 @@ This module imports no FastMCP, so ``hotline schema`` loads none.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
 from typing import Any
 
 from kubed.mcp import Field as Item
@@ -108,12 +110,25 @@ class HubSettings(BaseModel):
 
 # What an MCP task outlives its input timeout by (STA-16): its park index's margin too.
 PARK_MARGIN = 300
+# What an MCP task outlives a mail answer or a job by, so its result is read (CFG-5).
+RESULT_KEPT = 3600
+# kubed-mcp's own default TTL, the least an MCP task lives.
+TTL_FLOOR = 900
 
 
-def execution_ttl(hub: HubSettings) -> float:
-    """An MCP task's TTL, kubed-mcp's ``execution_ttl`` (CFG-5): kubed-mcp's default of
-    900 seconds, or longer, so a task parked at an input outlives ``input_timeout``."""
-    return max(900, hub.input_timeout + PARK_MARGIN)
+def execution_ttl(
+    hub: HubSettings, mail: MailSettings, job_timeouts: Iterable[float]
+) -> int:
+    """An MCP task's TTL, kubed-mcp's ``execution_ttl`` (CFG-5): the longest answer a
+    held send can wait for, and ``RESULT_KEPT`` past a mail answer or a job, never
+    under ``TTL_FLOOR``, in whole seconds."""
+    longest = max(
+        TTL_FLOOR,
+        hub.input_timeout + PARK_MARGIN,
+        mail.answer_timeout + RESULT_KEPT,
+        *(timeout + RESULT_KEPT for timeout in job_timeouts),
+    )
+    return math.ceil(longest)
 
 
 @config("a2a")
@@ -296,8 +311,30 @@ class HotlineConfig(BaseModel):
         hub = getattr(self, "hub", None)
         if hub is None:
             return self
-        backends = {backend.name: backend for backend in self.backends}
-        for agent in self.agents:
-            if hub.task_ttl <= resolve(agent, backends[agent.backend]).job_timeout:
+        for timeout in job_timeouts(self):
+            if hub.task_ttl <= timeout:
                 raise ValueError("hub.task_ttl must be greater than every job_timeout")
         return self
+
+    @model_validator(mode="after")
+    def _task_ttl_covers_execution_ttl(self) -> HotlineConfig:
+        """CFG-5: an MCP task is kept for ``execution_ttl``, and a task record must
+        outlast it. ``hub`` and ``mail`` are fields only on the composed config."""
+        hub = getattr(self, "hub", None)
+        mail = getattr(self, "mail", None)
+        if hub is None or mail is None:
+            return self
+        if hub.task_ttl < execution_ttl(hub, mail, job_timeouts(self)):
+            raise ValueError(
+                "hub.task_ttl must be at least the MCP task's execution_ttl, "
+                "from hub.input_timeout, mail.answer_timeout and every job_timeout"
+            )
+        return self
+
+
+def job_timeouts(config: HotlineConfig) -> list[float]:
+    """The resolved ``job_timeout`` of each configured agent (CFG-15)."""
+    backends = {backend.name: backend for backend in config.backends}
+    return [
+        resolve(agent, backends[agent.backend]).job_timeout for agent in config.agents
+    ]

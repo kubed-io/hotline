@@ -33,7 +33,6 @@ from kubed.hotline.hub.records import (
     task_key,
 )
 from kubed.hotline.hub.turns import turn_key
-from tests.conftest import SHORT_JOBS
 from tests.fakes import closed
 
 pytestmark = pytest.mark.unit
@@ -149,16 +148,26 @@ async def test_progress_sets_the_message_only_while_working(records) -> None:
     assert await records.get(DEFAULT_TENANT, done.task_id) == done
 
 
-async def test_records_expire(state) -> None:
-    from kubed.hotline.hub import TaskRecords
+async def short_lived(app) -> Any:
+    """Records of seconds, built from the app's parts: the load refuses a ``task_ttl``
+    under the MCP task's lifetime, which holds a config, not a record store."""
+    from kubed.mcp.store import Store
 
-    records = await state(
-        task_ttl=2,
-        context_ttl=1,
-        input_timeout=1,
-        mail={"answer_timeout": 1},
-        backends=SHORT_JOBS,
-    ).resolve(TaskRecords)
+    from kubed.hotline.config import HubSettings, MailSettings
+    from kubed.hotline.hub import Jobs, TaskRecords, Turns
+
+    return TaskRecords(
+        await app.resolve(Store),
+        await app.resolve(Bus),
+        HubSettings(task_ttl=2, context_ttl=1, input_timeout=1),
+        MailSettings(answer_timeout=1, inbox_ttl=1),
+        await app.resolve(Turns),
+        await app.resolve(Jobs),
+    )
+
+
+async def test_records_expire(state) -> None:
+    records = await short_lived(state())
     t = task()
     await records.create(t)
     await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", context())
@@ -173,16 +182,8 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
     does not outlive them."""
     from kubed.mcp.store import Store
 
-    from kubed.hotline.hub import TaskRecords
-
-    app = state(
-        task_ttl=2,
-        context_ttl=1,
-        input_timeout=1,
-        mail={"answer_timeout": 1},
-        backends=SHORT_JOBS,
-    )
-    records = await app.resolve(TaskRecords)
+    app = state()
+    records = await short_lived(app)
     store = await app.resolve(Store)
     t = task()
     keys = [

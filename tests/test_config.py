@@ -32,6 +32,7 @@ from kubed.hotline.config import (
     canonical,
     display,
     execution_ttl,
+    job_timeouts,
 )
 from kubed.hotline.domain import Selection
 from kubed.hotline.main import cli, components, create_app
@@ -439,7 +440,7 @@ def test_an_agent_entry_round_trips() -> None:
 
 
 ITEMS = [
-    ("HUB_TASK_TTL", "--hub-task-ttl", "hub", "task_ttl", "60", 60),
+    ("HUB_TASK_TTL", "--hub-task-ttl", "hub", "task_ttl", "90000", 90000),
     ("HUB_CONTEXT_TTL", "--hub-context-ttl", "hub", "context_ttl", "120", 120),
     ("HUB_POLL_INTERVAL", "--hub-poll-interval", "hub", "poll_interval", "0.5", 0.5),
     ("HUB_DEFAULT_WAIT", "--hub-default-wait", "hub", "default_wait", "0", 0.0),
@@ -601,9 +602,40 @@ def test_mail_lifetimes_must_be_positive() -> None:
             load(environ={env: "0"})
 
 
-def test_execution_ttl_covers_a_parked_task() -> None:
-    assert execution_ttl(HubSettings(input_timeout=1800)) == 2100
-    assert execution_ttl(HubSettings(input_timeout=60)) == 900
+def test_execution_ttl_outlasts_the_longest_wait() -> None:
+    defaults = (HubSettings(), MailSettings())
+    assert execution_ttl(*defaults, [3600.0]) == 7200
+    assert (
+        execution_ttl(
+            HubSettings(input_timeout=3000), MailSettings(answer_timeout=60), []
+        )
+        == 3660
+    )
+    assert execution_ttl(HubSettings(), MailSettings(answer_timeout=60), [1.0]) == 3660
+    assert (
+        execution_ttl(HubSettings(), MailSettings(answer_timeout=1), [7200.0]) == 10800
+    )
+    short = HubSettings(input_timeout=60)
+    assert execution_ttl(short, MailSettings(answer_timeout=1), [1.0]) == 3601
+
+
+def test_task_ttl_must_cover_execution_ttl() -> None:
+    with pytest.raises(
+        ValueError, match=r"hub\.task_ttl must be at least the MCP task's execution_ttl"
+    ) as refused:
+        create_app({"hub": {"task_ttl": 5000}})
+    assert "5000" not in str(refused.value)
+    assert create_app({"hub": {"task_ttl": 7200}}).config.hub.task_ttl == 7200
+
+
+def test_an_agents_job_timeout_lengthens_execution_ttl() -> None:
+    config = agents({**AGENT, "job_timeout": 10000}, hub={"task_ttl": 86400})
+    assert job_timeouts(config) == [10000.0]
+    with pytest.raises(
+        ValueError,
+        match=r"hub\.task_ttl must be at least the MCP task's execution_ttl",
+    ):
+        agents({**AGENT, "job_timeout": 10000}, hub={"task_ttl": 13000})
 
 
 def test_an_address_is_namespace_and_name() -> None:

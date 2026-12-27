@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An MCP task of `send_message` lives an hour past the longest answer it can wait for, and the load refuses a `hub.task_ttl` shorter than that.
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.17.

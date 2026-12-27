@@ -66,7 +66,7 @@ async def test_a_task_lives_past_its_input_timeout(engine) -> None:
         )
         ttl = task.create_result.ttl_ms
         await task.result()
-    assert ttl == 1_500_000
+    assert ttl == 7_200_000
 
 
 # The input timeout (STA-16), on path B; Task 6 adds path A.
