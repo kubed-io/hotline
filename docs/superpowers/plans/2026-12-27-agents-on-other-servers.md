@@ -105,6 +105,15 @@
    that tenant, behind sign-in as the cards are (AUTH-2), each entry's `url` being its card with the
    tenant it is in. A catalog's agents never appear in it (Dr K, 2026-12-27). Hotline isn't their
    publisher, and two Hotlines that read each other can't go round in circles.
+   An entry's identifier is `urn:air:<host>:<namespace>/<name>:a2a`. The host is that of the base
+   URL (A2A-2), lowercased, with no port. Outside `default` the name part starts with the tenant,
+   `<tenant>/<namespace>/<name>`, because each tenant's card is another endpoint and a client that
+   merges catalogs must not take two for one (#158, 2026-12-27). The catalog is a Level 1 catalog,
+   with `specVersion` `"0.9"`, no `host` object and no `representativeQueries`.
+   It lists every card A2A-5 serves, so an agent that is not `offline`. An IPv6 host writes each
+   `:` as `-`. #158 also refuses, at load, an `a2a.public_url` that isn't an absolute `http(s)` URL
+   with a host (CFG-7). Without that check such a value makes every card's URLs wrong and the
+   catalog a 500.
 9. **#24 checks its facts before its spec, and fixes BCK-26's "one-to-one"** against DOM-4.
    kagent's documentation has moved since #24 was written.
    A HITL response must list the extension in `extensions`. `ask_user` can now be answered, as
@@ -154,3 +163,6 @@ None open.
   Mismatch note that #24 and #159 take off as they build their parts. They resolve `StrangerClient`
   from the container, send credentials only where `carries_credentials` says, and catch
   `StrangerRefused` beside `httpx2.HTTPError`.
+- 2026-12-27: #158's identifier names its tenant outside `default`.
+- 2026-12-27: #158's plan is approved. The `a2a.public_url` load check is folded into it, not filed
+  apart.
