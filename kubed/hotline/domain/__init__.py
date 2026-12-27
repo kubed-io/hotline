@@ -1,7 +1,8 @@
 """The model every backend is normalized into, shaped on A2A 1.0.
 
-Pure pydantic: no I/O, no ``kubed.mcp``. How a type is stored is the hub's, and how
-it is written on a wire is each surface's.
+Pure pydantic: no I/O, no ``kubed.mcp``, but for ``identity``, which imports
+``config`` for its addresses and so isn't re-exported here. How a type is stored is
+the hub's, and how it is written on a wire is each surface's.
 """
 
 from __future__ import annotations

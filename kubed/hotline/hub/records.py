@@ -14,7 +14,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Any
+from typing import Any, NamedTuple
 
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
@@ -40,6 +40,7 @@ from ..domain import (
     topic,
     utc_now,
 )
+from ..domain.identity import plain
 from . import cleanup
 from .jobs import Jobs
 from .turns import Turns
@@ -183,6 +184,11 @@ def inbox_record_key(tenant: str, inbox: str) -> str:
 def inbox_index_key(tenant: str) -> str:
     """The key of the tenant's inbox index, its addresses newest first (STA-1)."""
     return tenant_key(tenant, "idx:inboxes")
+
+
+def names_key(tenant: str, name: str) -> str:
+    """The key of the identities of ``name``'s inboxes, newest first (STA-1)."""
+    return tenant_key(tenant, f"names:{canonical(name)}")
 
 
 def inbox_mail_key(tenant: str, inbox: str) -> str:
@@ -1335,6 +1341,26 @@ def _expiry(value: Any) -> datetime | None:
     return when if when.tzinfo is not None else None
 
 
+class InboxOwner(NamedTuple):
+    """Who an inbox is (MAIL-24): its record's user part, ``sub`` slug and client.
+    A write given none doesn't know them, and keeps the stored ones."""
+
+    user: str | None = None
+    sub: str | None = None
+    client: str | None = None
+
+
+def _owned(stored: dict[str, Any], owner: InboxOwner | None) -> Any:
+    """``stored`` with ``owner``'s fields, or ``Store.KEEP`` when there is no owner or
+    they are its own already."""
+    if owner is None:
+        return Store.KEEP
+    fields = owner._asdict()
+    if all(stored.get(k) == v for k, v in fields.items()):
+        return Store.KEEP
+    return {**stored, **fields}
+
+
 class InboxRecords:
     """Inbox records, the tenant's inbox index and liveness (STA-1, MAIL-23,
     MAIL-30). Every write is a ``Store.update``. No method lists keys."""
@@ -1343,23 +1369,31 @@ class InboxRecords:
         self._store = store
         self._settings = settings
 
-    def _record(self, tenant: str, address: str) -> dict[str, Any]:
+    def _record(
+        self, tenant: str, address: str, owner: InboxOwner | None
+    ) -> dict[str, Any]:
         return InboxRecord(
-            tenant=tenant, address=address, created_at=utc_now()
+            tenant=tenant,
+            address=address,
+            created_at=utc_now(),
+            **(owner or InboxOwner())._asdict(),
         ).model_dump(mode="json")
 
-    async def touch(self, tenant: str, address: str) -> bool:
+    async def touch(
+        self, tenant: str, address: str, *, owner: InboxOwner | None = None
+    ) -> bool:
         """Makes ``address``'s inbox record when it is absent, with ``mail.inbox_ttl``,
-        and leaves one that is there as it is. True when it made it; the address
-        then joins the index."""
+        and leaves one that is there as it is but for an ``owner`` that differs, which
+        it writes in. True when it made it; the address then joins the index and its
+        name's ``names:``."""
         made: list[bool] = []
 
         def write(stored: Any) -> Any:
             made.clear()
             if stored is not None:
-                return Store.KEEP
+                return _owned(stored, owner)
             made.append(True)
-            return self._record(tenant, address)
+            return self._record(tenant, address, owner)
 
         await self._store.update(
             inbox_record_key(tenant, address),
@@ -1371,13 +1405,19 @@ class InboxRecords:
             await self._join(tenant, address)
         return bool(made)
 
-    async def refresh(self, tenant: str, address: str) -> None:
+    async def refresh(
+        self, tenant: str, address: str, *, owner: InboxOwner | None = None
+    ) -> None:
         """Writes ``address``'s inbox record again, or makes it, which resets its
-        ``mail.inbox_ttl``, then puts the address first in the index: an index lives
-        as long as its inboxes are kept, and a join that failed is made again."""
+        ``mail.inbox_ttl``, with ``owner`` written in when given, then puts the address
+        first in the index and its name's ``names:``: an index lives as long as its
+        inboxes are kept, and a join that failed is made again."""
 
         def write(stored: Any) -> Any:
-            return self._record(tenant, address) if stored is None else stored
+            if stored is None:
+                return self._record(tenant, address, owner)
+            owned = _owned(stored, owner)
+            return stored if owned is Store.KEEP else owned
 
         await self._store.update(
             inbox_record_key(tenant, address),
@@ -1388,34 +1428,50 @@ class InboxRecords:
         await self._join(tenant, address)
 
     async def _join(self, tenant: str, address: str) -> None:
-        """Puts ``address`` first in the tenant's index, once, cut to
-        ``INBOX_INDEX_MAX``."""
+        """Puts ``address`` first in the tenant's index and in its name's ``names:``,
+        once, each cut to ``INBOX_INDEX_MAX``."""
 
         def write(index: Any) -> Any:
             kept = [a for a in index or [] if a != address]
             return [address, *kept][:INBOX_INDEX_MAX]
 
-        await self._store.update(
-            inbox_index_key(tenant), write, create=True, ttl=self._settings.inbox_ttl
-        )
+        for key in (inbox_index_key(tenant), names_key(tenant, plain(address))):
+            await self._store.update(
+                key, write, create=True, ttl=self._settings.inbox_ttl
+            )
 
     async def exists(self, tenant: str, addresses: list[str]) -> list[bool]:
         """Whether each of ``addresses`` has an inbox record."""
+        return [r is not None for r in await self._records(tenant, addresses)]
+
+    async def _records(self, tenant: str, addresses: list[str]) -> list[Any]:
+        """The stored inbox record of each of ``addresses``; None where it is gone."""
         keyed = [a for a in addresses if is_key_safe(a)]
         found = await self._store.get_many(inbox_record_key(tenant, a) for a in keyed)
-        there = {a for a, value in zip(keyed, found, strict=True) if value is not None}
-        return [a in there for a in addresses]
+        stored = dict(zip(keyed, found, strict=True))
+        return [stored.get(a) for a in addresses]
 
     async def listing(self, tenant: str) -> list[str]:
-        """The tenant's inboxes, most recently made or kept first. The addresses whose
-        record is gone are left out and dropped from the stored index, by
-        compare-and-set, each checked again inside it: a join that races the drop
-        makes it read again, so an inbox made again meanwhile stays. A failed drop
-        is logged by type, and the next read drops them."""
-        index = await self._store.get(inbox_index_key(tenant))
+        """The tenant's inboxes, most recently made or kept first."""
+        return [a for a, _ in await self._present(tenant, inbox_index_key(tenant))]
+
+    async def named(self, tenant: str, name: str) -> list[InboxRecord]:
+        """The records of ``name``'s inboxes, most recently made or kept first."""
+        return [
+            InboxRecord.model_validate(stored)
+            for _, stored in await self._present(tenant, names_key(tenant, name))
+        ]
+
+    async def _present(self, tenant: str, key: str) -> list[tuple[str, Any]]:
+        """The addresses the index at ``key`` lists whose record is there, each with
+        its record. The addresses whose record is gone are left out and dropped from
+        the stored index, by compare-and-set, each checked again inside it: a join
+        that races the drop makes it read again, so an inbox made again meanwhile
+        stays. A failed drop is logged by type, and the next read drops them."""
+        index = await self._store.get(key)
         addresses = [a for a in index or [] if isinstance(a, str)]
-        found = await self.exists(tenant, addresses)
-        gone = {a for a, there in zip(addresses, found, strict=True) if not there}
+        found = await self._records(tenant, addresses)
+        gone = {a for a, stored in zip(addresses, found, strict=True) if stored is None}
         if gone:
 
             async def write(stored: Any) -> Any:
@@ -1429,12 +1485,14 @@ class InboxRecords:
                 return kept or Store.DELETE
 
             try:
-                await self._store.update(
-                    inbox_index_key(tenant), write, ttl=self._settings.inbox_ttl
-                )
+                await self._store.update(key, write, ttl=self._settings.inbox_ttl)
             except Exception as exc:  # noqa: BLE001 - the listing is right without it
-                log.warning("the inbox index wasn't pruned (%s)", type(exc).__name__)
-        return [a for a in addresses if a not in gone]
+                log.warning("an inbox index wasn't pruned (%s)", type(exc).__name__)
+        return [
+            (a, stored)
+            for a, stored in zip(addresses, found, strict=True)
+            if stored is not None
+        ]
 
     async def set_live(self, tenant: str, address: str, until: datetime) -> datetime:
         """Keeps ``address`` live until the later of its stored expiry and ``until``,
