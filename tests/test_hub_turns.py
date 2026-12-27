@@ -4,6 +4,7 @@ BCK-17, BCK-19, #32), and ``send`` accepts, starts and waits (STA-7, MCP-13)."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -33,13 +34,14 @@ from kubed.hotline.hub import Accepted, Hub, Inboxes, TaskRecords, Turns, turn_k
 from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.hub.records import task_key
 from kubed.hotline.hub.turns import queued_key
-from kubed.hotline.main import create_app
+from kubed.hotline.main import build, create_app
 from tests.conftest import AGENTS
 from tests.fakes import (
     FakeDocket,
     Scripted,
     closed,
     completed,
+    load_file,
     lost_cancel,
     new_task,
     pending,
@@ -575,14 +577,14 @@ async def test_inputs_and_artifacts_are_redacted_for_any_backend(
 
 
 @pytest.fixture
-async def sas(engine, scripted: Scripted, monkeypatch) -> Hub:
-    """A hub whose agent's URL holds a credential given to it as a ``params`` env."""
+async def sas(engine, scripted: Scripted, tmp_path) -> Hub:
+    """A hub whose agent's URL holds a credential given to it as a ``params``
+    reference, loaded from a file as only a reference can be (CFG-21)."""
     from kubed.mcp.tasks import Docket
 
     from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 
-    monkeypatch.setenv("SIG", "sv-secret-sig")
-    app = create_app(
+    text = json.dumps(
         {
             **engine,
             "backends": [
@@ -597,11 +599,12 @@ async def sas(engine, scripted: Scripted, monkeypatch) -> Hub:
                     "name": "assistant",
                     "description": "A general assistant.",
                     "backend": "main",
-                    "params": {"sig": {"env": "SIG"}},
+                    "params": {"sig": "env://SIG"},
                 }
             ],
         }
     )
+    app = build(load_file(tmp_path, text, SIG="sv-secret-sig"))
     app.override(OpenAIResponsesBackend, scripted)
     app.override(Docket, FakeDocket())
     return await app.resolve(Hub)

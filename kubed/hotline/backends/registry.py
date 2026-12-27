@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from kubed.mcp import ConfigError
 from pydantic import SecretStr, ValidationError
 
 from ..domain import AgentCapabilities
@@ -27,11 +28,40 @@ from .discovery import discover
 # backend is built once, with what its __init__ asks for.
 Build = Callable[[type[Backend]], Awaitable[Backend]]
 
+# What a ``params`` reference fills its placeholder with when it isn't read (CFG-21).
+UNREAD = "unread"
+
+
+class UnreadParam(Exception):
+    """A ``params`` value whose reference found nothing (CFG-21). Its text names the
+    agent and the key, never the reference: the read's own error is never chained."""
+
+    def __init__(self, agent: str, key: str) -> None:
+        super().__init__(f"agent {agent}: params key {key} could not be read")
+        self.agent = agent
+        self.key = key
+
+
+def _value(entry: AgentEntry, key: str, value: str | SecretStr, read: bool) -> str:
+    """The text ``value`` fills its placeholder with: a literal as written, a
+    reference read, or ``UNREAD`` when ``read`` is False."""
+    if not isinstance(value, SecretStr):
+        return value
+    if not read:
+        return UNREAD
+    try:
+        return value.get_secret_value()
+    except ConfigError:
+        # Its text names the reference: none of it goes on.
+        raise UnreadParam(entry.name, key) from None
+
 
 def resolve(
     entry: AgentEntry,
     backend: BackendConfig,
     kinds: Mapping[str, type[Backend]] | None = None,
+    *,
+    read: bool = True,
 ) -> BackendConfig:
     """The agent ``entry`` on ``backend``: one value of the backend's own model
     (BCK-27).
@@ -41,7 +71,11 @@ def resolve(
     ``namespace`` (CFG-16), and it carries the agent's ``name``, ``title`` and
     ``namespace``. ``backend`` itself is left as it is.
 
+    With ``read`` False, as at load, a ``params`` reference is never read: it fills
+    its placeholder with ``UNREAD``, and every check still runs (CFG-21).
+
     Raises:
+        UnreadParam: with ``read``, a ``params`` reference that found nothing.
         ValueError: a setting the kind doesn't list in ``agent_fields``, a
             placeholder with no value, a ``params`` key no placeholder uses, or a
             resolved value its model refuses. Names the agent, never a value.
@@ -55,8 +89,7 @@ def resolve(
                 f"{backend.kind}"
             )
     params = {
-        key: value.get_secret_value() if isinstance(value, SecretStr) else value
-        for key, value in entry.params.items()
+        key: _value(entry, key, value, read) for key, value in entry.params.items()
     }
     values = {"name": entry.name, "namespace": entry.namespace, **params}
     data: dict[str, Any] = {

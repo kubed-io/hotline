@@ -24,7 +24,6 @@ it the part of a task it needs and stores what comes back.
 from __future__ import annotations
 
 import binascii
-import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -209,27 +208,6 @@ class BackendConfig(BaseModel):
         return data
 
 
-class EnvRef(BaseModel):
-    """``{env: NAME}``: a credential read from the environment at load (CFG-2)."""
-
-    model_config = STRICT
-
-    env: str = Field(
-        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", description="The variable's name."
-    )
-
-
-def read_env(ref: EnvRef) -> SecretStr:
-    """CFG-2: the variable's value, stripped. It reads ``os.environ`` because
-    kubed-mcp hands a validator no environ."""
-    if ref.env not in os.environ:
-        raise ValueError(f"environment variable {ref.env} is not set")
-    value = os.environ[ref.env]
-    if not value.strip():
-        raise ValueError(f"environment variable {ref.env} is empty")
-    return SecretStr(value.strip())
-
-
 class AgentAuth(BaseModel):
     """How Hotline authenticates to an agent's endpoint."""
 
@@ -348,11 +326,17 @@ class AgentEntry(BaseModel):
         "Hotline-Agents' grammar, matched against the caller's address. "
         "Every caller in its tenant when unset; an answer always passes.",
     )
-    params: dict[str, str | SecretStr | EnvRef] = Field(
+    # kubed.mcp.Field refuses json_schema_extra, so "references" is written here as
+    # it writes it: a value is a reference only when a connection answers its scheme.
+    params: dict[str, str | SecretStr] = Field(
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16). A "
-        "credential goes through {env: NAME}, which Hotline keeps secret.",
-        json_schema_extra={"propertyNames": {"pattern": PARAM_KEY}},
+        "credential goes in as a reference (env://NAME, file://PATH), which Hotline "
+        "keeps secret.",
+        json_schema_extra={
+            "propertyNames": {"pattern": PARAM_KEY},
+            "references": "optional",
+        },
     )
     skills: list[AgentSkill] = Field(
         default_factory=list, description="A2A skills; one default when empty."
@@ -387,20 +371,28 @@ class AgentEntry(BaseModel):
             raise ValueError(str(refused)) from None
         return accepts
 
+    @field_validator("params", mode="before")
+    @classmethod
+    def _no_env_form(cls, params: Any) -> Any:
+        """CFG-22: a ``{env: NAME}`` value is refused at the field, so the error names
+        ``params`` and never the key or the value."""
+        if isinstance(params, Mapping) and any(
+            isinstance(value, Mapping) for value in params.values()
+        ):
+            raise ValueError(ENV_GONE)
+        return params
+
     @field_validator("params")
     @classmethod
     def _params_keys_are_placeholder_keys(
-        cls, params: dict[str, str | SecretStr | EnvRef]
+        cls, params: dict[str, str | SecretStr]
     ) -> dict[str, str | SecretStr]:
         """A key's own pattern error would put the key in its location, so this
-        checks them, and names none: a misplaced secret is never echoed. An
-        ``EnvRef`` value becomes a ``SecretStr`` (CFG-16)."""
+        checks them, and names none: a misplaced secret is never echoed. A value
+        is never read here (CFG-21)."""
         if not all(re.fullmatch(PARAM_KEY, key) for key in params):
             raise ValueError("a params key must be letters, digits or underscores")
-        return {
-            key: read_env(value) if isinstance(value, EnvRef) else value
-            for key, value in params.items()
-        }
+        return params
 
     @model_validator(mode="after")
     def _title_defaults_to_name(self) -> AgentEntry:

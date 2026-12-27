@@ -294,7 +294,7 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
 
 def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
-    and its entry's (a ``params`` value given as ``{env: NAME}``). It never raises:
+    and its entry's (a ``params`` value given as a reference). It never raises:
     a reference that finds nothing is skipped (``secrets_of``)."""
     return secrets_of(line.agent) + secrets_of(line.entry)
 

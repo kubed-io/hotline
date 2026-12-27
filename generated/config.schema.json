@@ -174,17 +174,14 @@
                 "format": "password",
                 "type": "string",
                 "writeOnly": true
-              },
-              {
-                "$ref": "#/$defs/EnvRef"
               }
             ]
           },
-          "description": "Values for the backend's {key} placeholders (CFG-16). A credential goes through {env: NAME}, which Hotline keeps secret.",
+          "description": "Values for the backend's {key} placeholders (CFG-16). A credential goes in as a reference (env://NAME, file://PATH), which Hotline keeps secret.",
           "propertyNames": {
             "pattern": "^\\w+$"
           },
-          "references": true,
+          "references": "optional",
           "sensitive": true,
           "title": "Params",
           "type": "object"
@@ -380,23 +377,6 @@
         }
       },
       "title": "DeliverySettings",
-      "type": "object"
-    },
-    "EnvRef": {
-      "additionalProperties": false,
-      "description": "``{env: NAME}``: a credential read from the environment at load (CFG-2).",
-      "properties": {
-        "env": {
-          "description": "The variable's name.",
-          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-          "title": "Env",
-          "type": "string"
-        }
-      },
-      "required": [
-        "env"
-      ],
-      "title": "EnvRef",
       "type": "object"
     },
     "HubSettings": {

@@ -3,7 +3,8 @@ the agent's replies never show a caller the agent's secrets or a URL's userinfo
 (#103, BCK-15).
 
 The agent is n8n behind ``N8nMock``, its token given as written and its URL's ``sig``
-as ``{env: …}``; the gated call's arguments and every reply quote all three secrets.
+as an ``env://`` reference in ``params`` (CFG-21); the gated call's arguments and every
+reply quote all three secrets.
 Every surface a caller reads is collected and searched: ``send_message``'s result and
 a read of ``a2a://tasks/`` (path B), the form and the task status of a parked MCP
 task (path A), and the JSON-RPC answers of ``SendMessage`` and ``GetTask`` on A2A.
@@ -21,16 +22,16 @@ import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp.protocol import types
 
-from kubed.hotline.main import create_app
+from kubed.hotline.main import build
 from tests.a2a_client import rpc
-from tests.fakes import until
+from tests.fakes import load_file, until
 from tests.mock_backends import N8nMock
 from tests.served import ENDS, N8N_AGENTS, N8N_BACKENDS, config, serving
 
 pytestmark = pytest.mark.unit
 
 TOKEN = "n8n-token"  # what N8nMock requires: the agent's token
-SIG = "sv-n8n-sig"  # the agent's params credential, given as an env
+SIG = "sv-n8n-sig"  # the agent's params credential, given as a reference
 PASSWORD = "hunter2"  # a URL's userinfo in the arguments
 SECRETS = (TOKEN, SIG, PASSWORD)
 
@@ -55,21 +56,24 @@ PATH = "/agents/default/assistant/a2a"
 
 
 @pytest.fixture
-def secret_config(engine, monkeypatch) -> dict[str, Any]:
-    """``n8n_config`` with the token, and a ``sig`` in the URL given as an env."""
-    monkeypatch.setenv("HOTLINE_TEST_N8N_SIG", SIG)
+def secret_app(engine, tmp_path) -> Any:
+    """``n8n_config``'s server with the token, and a ``sig`` in the URL given as an
+    ``env://`` reference, loaded from a file as only a reference can be."""
     [backend], [agent] = N8N_BACKENDS, N8N_AGENTS
-    return {
-        **config(engine),
-        "backends": [
-            {
-                **backend,
-                "url": f"{backend['url']}?sig={{sig}}",
-                "auth": {"type": "bearer", "token": TOKEN},
-            }
-        ],
-        "agents": [{**agent, "params": {"sig": {"env": "HOTLINE_TEST_N8N_SIG"}}}],
-    }
+    text = json.dumps(
+        {
+            **config(engine),
+            "backends": [
+                {
+                    **backend,
+                    "url": f"{backend['url']}?sig={{sig}}",
+                    "auth": {"type": "bearer", "token": TOKEN},
+                }
+            ],
+            "agents": [{**agent, "params": {"sig": "env://HOTLINE_TEST_N8N_SIG"}}],
+        }
+    )
+    return build(load_file(tmp_path, text, HOTLINE_TEST_N8N_SIG=SIG))
 
 
 def mock() -> N8nMock:
@@ -91,11 +95,11 @@ def shown(result: Any) -> str:
     return "\n".join([*texts, json.dumps(result.structured_content)])
 
 
-async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_config) -> None:
+async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_app) -> None:
     """Path B: the pending inputs, their value schemas and the status, as the call
     returns them and as ``a2a://tasks/`` reads them; then the answered turn's tool
     item, an artifact."""
-    app = create_app(secret_config)
+    app = secret_app
     async with serving(app, mock()) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
             sent = await client.call_tool(
@@ -127,7 +131,7 @@ async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_config) -> N
     assert done.structured_content["message"].endswith(redacted)
 
 
-async def test_a_parked_mcp_task_shows_no_secret(secret_config) -> None:
+async def test_a_parked_mcp_task_shows_no_secret(secret_app) -> None:
     """Path A: the form's message and its schema's titles, in the elicitation the
     client is handed and in ``tasks/get``'s ``inputRequests``."""
     forms: list[types.ElicitRequestFormParams] = []
@@ -138,7 +142,7 @@ async def test_a_parked_mcp_task_shows_no_secret(secret_config) -> None:
             action="accept", content={"call-1": True, "call-2": True}
         )
 
-    app = create_app(secret_config)
+    app = secret_app
     async with (
         serving(app, mock()) as served,
         served.mcp(elicitation_handler=accept) as client,
@@ -166,10 +170,10 @@ async def test_a_parked_mcp_task_shows_no_secret(secret_config) -> None:
     assert leaked(*seen) == []
 
 
-async def test_a2a_shows_no_secret_of_an_approvals_arguments(secret_config) -> None:
+async def test_a2a_shows_no_secret_of_an_approvals_arguments(secret_app) -> None:
     """``SendMessage``'s data parts, ``GetTask``, and the answered turn's artifact,
     on the JSON-RPC wire."""
-    app = create_app(secret_config)
+    app = secret_app
     ask = {
         "message": {
             "messageId": "m1",

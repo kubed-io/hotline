@@ -17,13 +17,13 @@ from kubed.hotline.backends import (
     AgentEntry,
     BackendConfig,
     BackendRegistry,
-    EnvRef,
     HttpBackendConfig,
     discover,
     resolve,
 )
 from kubed.hotline.backends.base import ENV_GONE, auth_headers
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
+from kubed.hotline.backends.registry import UnreadParam
 from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
@@ -352,42 +352,73 @@ def test_the_filled_url_is_checked_and_never_echoed() -> None:
 
 
 SAS_BACKEND = {**BACKEND, "url": "https://agents.example.com/{name}?sig={sig}"}
-SAS_AGENT = {**AGENT, "params": {"sig": {"env": "SIG"}}}
 
 
-def test_a_params_env_reference_is_a_secret_and_fills_the_url(monkeypatch) -> None:
-    monkeypatch.setenv("SIG", " sv=abc \n")
-    config = agents(SAS_AGENT, backends=[SAS_BACKEND])
+def sas_file(tmp_path: pathlib.Path, params: dict[str, Any], **environ: str):
+    """The config of ``AGENT`` with ``params`` on ``SAS_BACKEND``, from a file, so a
+    ``params`` reference is held (CFG-21)."""
+    text = json.dumps(
+        {"backends": [SAS_BACKEND], "agents": [{**AGENT, "params": params}]}
+    )
+    return load_file(tmp_path, text, **environ).config
+
+
+def test_a_params_env_reference_is_a_secret_and_fills_the_url(tmp_path) -> None:
+    config = sas_file(tmp_path, {"sig": "env://SIG"}, SIG="sv=abc")
     sig = config.agents[0].params["sig"]
     assert isinstance(sig, SecretStr)
-    assert sig.get_secret_value() == "sv=abc"
     assert "sv=abc" not in repr(config)
     resolved = resolve(config.agents[0], config.backends[0])
     assert resolved.url == "https://agents.example.com/assistant?sig=sv=abc"
 
 
-def test_a_plain_params_value_stays_a_str() -> None:
-    agent = {**AGENT, "params": {"sig": "plain"}}
-    config = agents(agent, backends=[SAS_BACKEND])
-    assert config.agents[0].params["sig"] == "plain"
+@pytest.mark.parametrize(
+    ("url", "refused"),
+    [
+        ("https://agents.example.com/r", "params key key is used by no placeholder"),
+        (
+            "https://agents.example.com/{key}/{other}",
+            r"placeholder \{other\} has no value",
+        ),
+    ],
+    ids=["unused-key", "unfilled-placeholder"],
+)
+def test_held_params_are_still_checked(tmp_path, url: str, refused: str) -> None:
+    """A held value fills nothing at load, and is checked as any other (CFG-16)."""
+    agent = {**AGENT, "params": {"key": "env://NOPE"}}
+    text = json.dumps({"backends": [{**BACKEND, "url": url}], "agents": [agent]})
+    with pytest.raises(ConfigError, match=f"agent assistant: {refused}"):
+        load_file(tmp_path, text)
 
 
-def test_an_unset_params_env_reference_fails_naming_the_variable(monkeypatch) -> None:
-    monkeypatch.delenv("SIG", raising=False)
-    with pytest.raises(ValueError, match="environment variable SIG is not set"):
-        agents(SAS_AGENT, backends=[SAS_BACKEND])
+def test_a_url_param_is_text(tmp_path) -> None:
+    """A value is a reference only when a connection answers its scheme (CFG-21)."""
+    config = sas_file(tmp_path, {"sig": "https://example.com/x"})
+    assert config.agents[0].params["sig"] == "https://example.com/x"
+    resolved = resolve(config.agents[0], config.backends[0])
+    assert (
+        resolved.url == "https://agents.example.com/assistant?sig=https://example.com/x"
+    )
 
 
-@pytest.mark.parametrize("value", ["", "  "])
-def test_an_empty_params_env_reference_fails(monkeypatch, value: str) -> None:
-    monkeypatch.setenv("SIG", value)
-    with pytest.raises(ValueError, match="environment variable SIG is empty"):
-        agents(SAS_AGENT, backends=[SAS_BACKEND])
+def test_resolve_without_read_reads_nothing(tmp_path) -> None:
+    """A ``params`` reference that finds nothing still loads (CFG-21). Unread, it fills
+    its placeholder with ``UNREAD``; read, it is ``UnreadParam``, which names no
+    reference (CFG-21, CFG-22)."""
+    missing = tmp_path / "missing-sig"
+    config = sas_file(tmp_path, {"sig": f"file://{missing}"})
+    entry, backend = config.agents[0], config.backends[0]
+    unread = resolve(entry, backend, read=False)
+    assert unread.url == "https://agents.example.com/assistant?sig=unread"
+    with pytest.raises(UnreadParam) as refused:
+        resolve(entry, backend)
+    assert (refused.value.agent, refused.value.key) == ("assistant", "sig")
+    assert str(missing) not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
 
 
-def test_a_params_key_error_names_no_key_or_value(monkeypatch) -> None:
-    monkeypatch.setenv("SIG", "sv=abc")
-    agent = {**AGENT, "params": {"bad key": {"env": "SIG"}}}
+def test_a_params_key_error_names_no_key_or_value() -> None:
+    agent = {**AGENT, "params": {"bad key": "sv=abc"}}
     with pytest.raises(ValueError, match="a params key must be") as info:
         agents(agent, backends=[SAS_BACKEND])
     assert "bad key" not in str(info.value)
@@ -419,7 +450,6 @@ def test_every_backend_model_forbids_unknown_keys_and_hides_input() -> None:
         BackendConfig,
         HttpBackendConfig,
         AgentAuth,
-        EnvRef,
         OpenAIResponsesConfig,
         AgentEntry,
     ):
@@ -722,6 +752,7 @@ def test_an_env_token_in_hotline_backends_is_followed(tmp_path) -> None:
 ENV_FORM = {"type": "bearer", "token": {"env": "SECRET_NAME_ABC"}}
 WEBHOOK = {"kind": "webhook", "addresses": "web/*", "url": "https://ci.example.com/"}
 EVENTS_ENV_FORM = {**BACKEND, "events_secret": {"env": "SECRET_NAME_ABC"}}
+PARAMS_ENV_FORM = {**AGENT, "params": {"sig_key": {"env": "SECRET_NAME_ABC"}}}
 
 
 @pytest.mark.parametrize(
@@ -735,8 +766,9 @@ EVENTS_ENV_FORM = {**BACKEND, "events_secret": {"env": "SECRET_NAME_ABC"}}
             "auth.token",
         ),
         ({"backends": [EVENTS_ENV_FORM], "agents": [AGENT]}, {}, "events_secret"),
+        ({"backends": [BACKEND], "agents": [PARAMS_ENV_FORM]}, {}, "params"),
     ],
-    ids=["backend", "notifier", "hotline-backends", "events-secret"],
+    ids=["backend", "notifier", "hotline-backends", "events-secret", "params"],
 )
 def test_env_form_is_refused(
     tmp_path, config: dict[str, Any], environ: dict[str, str], field: str
@@ -748,6 +780,7 @@ def test_env_form_is_refused(
         )
     assert ENV_GONE in str(refused.value)
     assert field in str(refused.value)
+    assert "sig_key" not in str(refused.value)
     assert "SECRET_NAME_ABC" not in str(refused.value)
     assert "sk-live-VALUE" not in str(refused.value)
 
@@ -859,9 +892,8 @@ def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
     assert "hunter2" not in str(info.value)
 
 
-def test_the_example_config_loads(monkeypatch) -> None:
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
-    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b"}
+def test_the_example_config_loads() -> None:
+    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b", "RESEARCHER_KEY": "c"}
     config = load(["--config-file", str(EXAMPLE)], environ)
     assert config.transport == "http"
     assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
@@ -886,9 +918,8 @@ def test_the_example_config_loads(monkeypatch) -> None:
     assert config.a2a.public_url == "https://hotline.example.com"
 
 
-def test_hotline_check_loads_the_example(monkeypatch) -> None:
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
-    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b"}
+def test_hotline_check_loads_the_example() -> None:
+    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b", "RESEARCHER_KEY": "c"}
     assert cli(["check", "--config-file", str(EXAMPLE)], environ) == 0
 
 
@@ -1010,8 +1041,7 @@ def test_the_schema_lists_tenants_on_agents(capsys) -> None:
     assert "tenants" in on_disk["$defs"]["AgentEntry"]["properties"]
 
 
-def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
+def test_the_example_config_lists_tenants_on_one_agent() -> None:
     config = load(["--config-file", str(EXAMPLE)])
     listed = [a for a in config.agents if a.tenants]
     assert len(listed) == 1 and listed[0].tenants

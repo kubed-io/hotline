@@ -257,7 +257,8 @@ class HotlineConfig(BaseModel):
     @model_validator(mode="after")
     def _entries_hold_together(self) -> HotlineConfig:
         """CFG-9's unique names, CFG-8's known backend, and every agent resolved on
-        its backend (BCK-27), so a bad agent fails the load naming it."""
+        its backend (BCK-27), so a bad agent fails the load naming it. No ``params``
+        reference is read (CFG-21)."""
         backends: dict[str, Any] = {}
         for backend in self.backends:
             if backend.name in backends:
@@ -278,7 +279,7 @@ class HotlineConfig(BaseModel):
                     "configured"
                 )
         for agent in self.agents:
-            resolve(agent, backends[agent.backend])
+            resolve(agent, backends[agent.backend], read=False)
         return self
 
     @model_validator(mode="after")
@@ -366,8 +367,10 @@ class HotlineConfig(BaseModel):
 
 
 def job_timeouts(config: HotlineConfig) -> list[float]:
-    """The resolved ``job_timeout`` of each configured agent (CFG-15)."""
+    """The resolved ``job_timeout`` of each configured agent (CFG-15), with no
+    ``params`` reference read (CFG-21)."""
     backends = {backend.name: backend for backend in config.backends}
     return [
-        resolve(agent, backends[agent.backend]).job_timeout for agent in config.agents
+        resolve(agent, backends[agent.backend], read=False).job_timeout
+        for agent in config.agents
     ]
