@@ -5,9 +5,9 @@ delivers each turn once, and carries approvals and conversations across.
 
 Nothing inside Hotline is faked: the only override is the backend's HTTP client,
 both replicas reaching one ``OpenAIMock``, and the ``ran_on`` spy calls the real
-``Hub.run_turn``. Every request is ``Hotline-Agent: alice``'s: MCP's anonymous caller
-is ``anonymous`` and A2A's ``a2a``, and either would make the other replica's reads
-not found. Redis only: two apps on the memory engine share their queue, store and
+``Hub.run_turn``. Every request is ``Hotline-Agent: alice``'s, and a task is read
+through the door it was sent through: MCP's alice and A2A's are two callers (AUTH-3),
+and either reading the other's task would find it not found. Redis only: two apps on the memory engine share their queue, store and
 bus by prefix within one loop, so a replica pair is a Redis deployment.
 
 Each replica serves in an asyncio task of its own, so a test can stop one (its own
@@ -59,7 +59,10 @@ from tests.streaming_asgi import StreamingASGITransport
 pytestmark = pytest.mark.unit
 
 REDIS_HOST = os.environ.get("HOTLINE_TEST_REDIS_HOST")
-CALLER = "default/alice"
+# Alice's identities (AUTH-3, STA-1): no sign-in, and MCP's client is one kubed-mcp
+# doesn't know (AUTH-4).
+MCP_ALICE = "default/alice@.other"
+A2A_ALICE = "default/alice@.a2a"
 ALICE = {"Hotline-Agent": "alice"}
 COMPLETED = A2AState.TASK_STATE_COMPLETED
 STOPPED = "the server stopped; send again"
@@ -263,16 +266,19 @@ async def test_a_task_started_on_a_is_read_on_b(shared) -> None:
 
             await until(completed, timeout=ENDS)
             listed = await a2a_b.list_tasks(ListTasksRequest())
-            record = await stored(b.app, task.id, CALLER)
+            record = await stored(b.app, task.id, A2A_ALICE)
         seen = posts(mock)
     assert (out["state"], out["message"]) == ("completed", "turn 1")
     assert json.loads(read[0].text) == out
-    assert {t.id for t in listed.tasks} == {out["task_id"], task.id}
-    assert (record.state, record.caller) == (TaskState.COMPLETED, CALLER)
+    # A2A's alice lists her own task, never MCP's alice's (AUTH-3).
+    assert {t.id for t in listed.tasks} == {task.id}
+    assert (record.state, record.caller) == (TaskState.COMPLETED, A2A_ALICE)
     assert sorted(p.json["input"] for p in seen) == ["hello", "hi"]
 
 
 async def test_b_hears_when_a_finishes(shared, listeners) -> None:
+    """Each door's waiter on B hears its task finish on A. A task is read only
+    through the door that sent it (AUTH-3), so each door sends its own."""
     mock = OpenAIMock()
     events: list[StreamResponse] = []
     async with (
@@ -286,12 +292,14 @@ async def test_b_hears_when_a_finishes(shared, listeners) -> None:
                 {"to": "assistant", "message": "gated", "wait_seconds": 0},
             )
             task_id = sent.structured_content["task_id"]
-            # The turn is sent and held: no write comes before its result.
-            await until(lambda: mock.waiting == 1, timeout=ENDS)
+            _, polling = await a2a_client(a.http, "assistant", polling=True)
+            streamed_id = (await a2a_send(polling, "gated")).id
+            # Both turns are sent and held: no write comes before their results.
+            await until(lambda: mock.waiting == 2, timeout=ENDS)
             _, streaming = await a2a_client(b.http, "assistant", streaming=True)
 
             async def subscribe() -> None:
-                request = SubscribeToTaskRequest(id=task_id)
+                request = SubscribeToTaskRequest(id=streamed_id)
                 async for event in streaming.subscribe(request):
                     events.append(event)
 
@@ -304,7 +312,11 @@ async def test_b_hears_when_a_finishes(shared, listeners) -> None:
                 subscribed = start(subscribe())
 
                 async def both_wait() -> bool:
-                    return await listeners(changed_topic(DEFAULT_TENANT, task_id)) == 2
+                    heard = [
+                        await listeners(changed_topic(DEFAULT_TENANT, t))
+                        for t in (task_id, streamed_id)
+                    ]
+                    return heard == [1, 1]
 
                 # Both wait on B: B's task read and B's subscription each listen.
                 await until(both_wait, timeout=ENDS)
@@ -323,7 +335,7 @@ async def test_b_hears_when_a_finishes(shared, listeners) -> None:
     assert (read["state"], read["message"]) == ("completed", "turn 1")
     assert events[0].WhichOneof("payload") == "task"
     assert status_of(events[-1]).state == COMPLETED
-    assert len(seen) == 1
+    assert len(seen) == 2
 
 
 async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
@@ -339,17 +351,17 @@ async def test_a_path_b_turn_is_cancelled_from_the_other_replica(
             task = await a2a_send(on_a, "gated")
             await until(lambda: ran_on and mock.waiting == 1, timeout=ENDS)
             _, other = split(pair, ran_on[0])
-            running = await stored(other.app, task.id, CALLER)
+            running = await stored(other.app, task.id, A2A_ALICE)
             _, there = await a2a_client(other.http, "assistant")
             cancelled = await there.cancel_task(CancelTaskRequest(id=task.id))
 
             async def released() -> bool:
-                return (await stored(other.app, task.id, CALLER)).runner_key is None
+                return (await stored(other.app, task.id, A2A_ALICE)).runner_key is None
 
             # Cut, not answered: the gate never opens before both hold.
             await until(lambda: mock.waiting == 0, timeout=ENDS)
             await until(released, timeout=ENDS)
-            record = await stored(other.app, task.id, CALLER)
+            record = await stored(other.app, task.id, A2A_ALICE)
         seen = posts(mock)
     assert running.runner_key == turn_key(DEFAULT_TENANT, task.id, 1)
     assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
@@ -365,7 +377,8 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
     shared, ran_on, listeners
 ) -> None:
     """A running path A turn hears a cancel sent to the other replica over the bus
-    topic ``t:<tenant>:cancel:task:<id>``, on which its execution listens."""
+    topic ``t:<tenant>:cancel:task:<id>``, on which its execution listens. The cancel
+    is MCP's ``cancel_task``: only MCP's alice may cancel her task (AUTH-3)."""
     mock = OpenAIMock()
     async with replicas(shared, mock) as pair, pair[0].mcp() as on_a:
         async with asyncio.timeout(ENDS):
@@ -375,20 +388,22 @@ async def test_a_path_a_turn_is_cancelled_from_the_other_replica(
             await until(lambda: ran_on and mock.waiting == 1, timeout=ENDS)
             _, other = split(pair, ran_on[0])
             page = await other.hub.list_tasks(
-                DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
+                DEFAULT_TENANT, MCP_ALICE, TaskQuery(agent="assistant")
             )
             [running] = page.tasks
             heard = await listeners(cancel_topic(DEFAULT_TENANT, running.task_id))
-            _, there = await a2a_client(other.http, "assistant")
-            cancelled = await there.cancel_task(CancelTaskRequest(id=running.task_id))
+            async with other.mcp(mode="legacy") as there:
+                cancelled = await there.call_tool(
+                    "cancel_task", {"task_id": running.task_id}
+                )
             # It ends only if its runner heard: the gate never opens before then.
             out = (await task.result()).structured_content
             await until(lambda: mock.waiting == 0, timeout=ENDS)
-            record = await stored(other.app, running.task_id, CALLER)
+            record = await stored(other.app, running.task_id, MCP_ALICE)
         seen = posts(mock)
     assert running.runner_key == f"mcp:{running.task_id}"
     assert heard == 1
-    assert A2AState.Name(cancelled.status.state) == "TASK_STATE_CANCELED"
+    assert cancelled.structured_content["state"] == "cancelled"
     assert (out["task_id"], out["state"]) == (running.task_id, "cancelled")
     assert (record.state, record.status_message, record.runner_key) == (
         TaskState.CANCELLED,
@@ -494,18 +509,18 @@ async def test_a_job_started_on_a_stopped_replica_is_finished_by_the_other(
             task_id = sent.structured_content["task_id"]
 
             async def pending() -> bool:
-                return (await stored(pair[0].app, task_id, CALLER)).job is not None
+                return (await stored(pair[0].app, task_id, MCP_ALICE)).job is not None
 
             await until(lambda: ran_on, timeout=ENDS)
             await until(pending, timeout=ENDS)
             runs, other = split(pair, ran_on[0])
             await runs.stop()
-            left = await stored(other.app, task_id, CALLER)
+            left = await stored(other.app, task_id, MCP_ALICE)
             checked = sum(r.method == "GET" for r in mock.requests)
             mock.finish("resp_1")
 
             async def completed() -> bool:
-                record = await stored(other.app, task_id, CALLER)
+                record = await stored(other.app, task_id, MCP_ALICE)
                 return record.state == TaskState.COMPLETED
 
             await until(completed, timeout=ENDS)
@@ -544,7 +559,7 @@ async def test_an_approval_asked_on_a_is_answered_on_b(shared, ran_on) -> None:
                 "inputs": {pending["input_id"]: True},
             }
             done = (await on_b.call_tool("send_message", answer)).structured_content
-            record = await stored(a.app, asked["task_id"], CALLER)
+            record = await stored(a.app, asked["task_id"], MCP_ALICE)
         seen = posts(mock)
     assert asked["state"] == "input_required"
     assert (done["task_id"], done["state"], done["message"]) == (
@@ -579,14 +594,14 @@ async def test_a_task_parked_on_a_hears_tasks_cancel_on_b(shared) -> None:
             )
             await task.wait(state="input_required", timeout=ENDS)
             page = await a.hub.list_tasks(
-                DEFAULT_TENANT, CALLER, TaskQuery(agent="deployer")
+                DEFAULT_TENANT, MCP_ALICE, TaskQuery(agent="deployer")
             )
             [parked] = page.tasks
             cancel = tasks_wire.CancelTaskRequest(
                 params=tasks_wire.CancelTaskRequestParams(task_id=task.task_id)
             )
             await tasks_on_b.session.send_request(cancel, types.Result)
-            kept = await stored(b.app, parked.task_id, CALLER)
+            kept = await stored(b.app, parked.task_id, MCP_ALICE)
             [pending] = kept.pending_inputs
             answer: dict[str, Any] = {
                 "to": "deployer",
@@ -598,7 +613,7 @@ async def test_a_task_parked_on_a_hears_tasks_cancel_on_b(shared) -> None:
             await on_b.call_tool("send_message", answer)
             await until(lambda: mock.waiting == 1, timeout=ENDS)
             await tasks_on_b.session.send_request(cancel, types.Result)
-            record = await stored(a.app, parked.task_id, CALLER)
+            record = await stored(a.app, parked.task_id, MCP_ALICE)
         seen = posts(mock)
     assert kept.state == TaskState.INPUT_REQUIRED
     assert (record.state, record.status_message) == (
@@ -674,7 +689,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 before = await clients()
                 [warmed] = (
                     await (await served.app.resolve(Hub)).list_tasks(
-                        DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
+                        DEFAULT_TENANT, MCP_ALICE, TaskQuery(agent="assistant")
                     )
                 ).tasks
                 started = await asyncio.gather(
@@ -689,7 +704,7 @@ async def test_one_subscriber_per_running_path_a_turn(
                 )
                 await until(lambda: mock.waiting == turns, timeout=ENDS)
                 page = await (await served.app.resolve(Hub)).list_tasks(
-                    DEFAULT_TENANT, CALLER, TaskQuery(agent="assistant")
+                    DEFAULT_TENANT, MCP_ALICE, TaskQuery(agent="assistant")
                 )
                 ids = [t.task_id for t in page.tasks if t.task_id != warmed.task_id]
                 during_subscribers = await numsub(ids)
