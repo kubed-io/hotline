@@ -75,6 +75,11 @@ class BackendsComponent(Component):
         mcp.singleton(
             httpx2.AsyncClient, lambda: httpx2.AsyncClient(follow_redirects=False)
         )
+        # The one way to an address no config entry names (BCK-37), closed with the
+        # server as the shared client is.
+        from .backends.outbound import StrangerClient
+
+        mcp.singleton(StrangerClient, lambda: StrangerClient())
         # httpx2 logs each request's full URL at INFO, and kubed-mcp opens it at
         # DEBUG; an agent's query can carry a secret (CFG-16's `params`). httpcore2's
         # DEBUG traces show response headers. Held whatever `--log-levels` says.
