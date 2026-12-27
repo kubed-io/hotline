@@ -214,7 +214,7 @@ async def test_agents_filters_by_namespace_and_status() -> None:
 @pytest.mark.parametrize(
     ("method", "path", "body", "status", "inbox"),
     [
-        ("GET", "/agents", None, 200, "ops/cron@.other"),
+        ("GET", "/agents", None, 200, None),
         ("GET", "/.well-known/agent-card.json", None, 404, "ops/cron@.a2a"),
         (
             "GET",
@@ -235,16 +235,16 @@ async def test_agents_filters_by_namespace_and_status() -> None:
             "/inbox/refuse",
             {"task_id": "tsk_1", "reason": "No."},
             404,
-            "ops/cron@.other",
+            None,
         ),
     ],
 )
-async def test_an_http_request_with_a_name_makes_its_inbox(
-    method: str, path: str, body: dict[str, str] | None, status: int, inbox: str
+async def test_only_a_card_fetch_with_a_name_makes_its_inbox(
+    method: str, path: str, body: dict[str, str] | None, status: int, inbox: str | None
 ) -> None:
-    """MAIL-23: a plain route, a card's included, with ``Hotline-Agent`` makes its
-    caller's inbox (an A2A card's client is ``a2a``, AUTH-4), and without it nothing
-    is made, whatever the route answers."""
+    """MAIL-23: an A2A card fetch with ``Hotline-Agent`` makes its caller's inbox (its
+    client is ``a2a``, AUTH-4); a plain route (``inbox`` None) makes none, and
+    without the header nothing is made, whatever the route answers."""
     from kubed.hotline.domain import DEFAULT_TENANT
     from kubed.hotline.hub import Inboxes
 
@@ -257,7 +257,10 @@ async def test_an_http_request_with_a_name_makes_its_inbox(
             method, path, json=body, headers={"Hotline-Agent": "ops/cron"}
         )
         assert named.status_code == status
-    assert await inboxes.exists(DEFAULT_TENANT, inbox)
+    if inbox is None:
+        assert await inboxes.listing(DEFAULT_TENANT) == []
+    else:
+        assert await inboxes.exists(DEFAULT_TENANT, inbox)
 
 
 async def test_agents_refuses_an_unknown_status(http) -> None:

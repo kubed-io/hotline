@@ -62,11 +62,11 @@ class Directory:
         self._notifiers = notifiers
 
     @staticmethod
-    def inbox_card(inbox: str, live: bool) -> AgentCard:
-        """The card of the inbox of the identity ``inbox`` (MAIL-23, DOM-1), under its
-        plain name: a ``mail`` skill, as mail is all an inbox takes; ``online`` while
-        it is live."""
-        namespace, name = address(plain(inbox))
+    def inbox_card(inbox: str, live: bool, shown: str | None = None) -> AgentCard:
+        """The card of the inbox of the identity ``inbox`` (MAIL-23, DOM-1), under
+        ``shown``, what is shown for it (MAIL-24; its plain name when not given): a
+        ``mail`` skill, as mail is all an inbox takes; ``online`` while it is live."""
+        namespace, name = address(shown or plain(inbox))
         return AgentCard(
             namespace=namespace,
             name=name,
@@ -86,7 +86,11 @@ class Directory:
         if not inboxes:
             return []
         live = await self._inboxes.live(tenant, inboxes)
-        return list(map(self.inbox_card, inboxes, live))
+        shown = await self._inboxes.shown(tenant, inboxes)
+        return [
+            self.inbox_card(inbox, up, shown[inbox])
+            for inbox, up in zip(inboxes, live, strict=True)
+        ]
 
     async def _reaches(self, tenant: str, namespace: str, name: str) -> list[str]:
         """The inboxes a name an exact item or a lookup gives has: its plain one when a
@@ -198,14 +202,12 @@ class Directory:
             )
         chosen = []
         for card in cards:
-            given = [
-                item for item in scope.items if item.matches(card.namespace, card.name)
-            ]
+            given = [item for item in scope.items if item.matches(*_plain(card))]
             if given:
                 chosen.append((card, given))
         if not inboxes:
             return chosen
-        known = {(c.namespace, c.name) for c in cards}
+        known = {_plain(c) for c in cards}
         reached: dict[tuple[str, str], list[SelectionItem]] = {}
         for item in scope.items:
             if item.exact is None:
@@ -274,8 +276,10 @@ class Directory:
                     )
                 aliases.setdefault(i, item)
         taken = {item.alias for item in aliases.values()}
+        # A tool is named by the plain name, an inbox's too: MCP-25's names for a
+        # full address are #154's Task 4.
         shared = Counter(
-            card.name for i, (card, _) in enumerate(chosen) if i not in aliases
+            _plain(card)[1] for i, (card, _) in enumerate(chosen) if i not in aliases
         )
         # Each tool name, with the item that gives it (None for every agent). An
         # exact item gives its agent's name whatever else shares it.
@@ -284,12 +288,13 @@ class Directory:
             giver = aliases.get(i) or next(
                 (g for g in given if g.exact), given[0] if given else None
             )
+            name = _plain(card)[1]
             if i in aliases:
-                tool = aliases[i].alias or card.name
-            elif (shared[card.name] > 1 or card.name in taken) and (
+                tool = aliases[i].alias or name
+            elif (shared[name] > 1 or name in taken) and (
                 giver is None or giver.exact is None
             ):
-                tool = f"{card.namespace}__{card.name}"
+                tool = f"{card.namespace}__{name}"
                 if len(tool) > MAX_TOOL:
                     if strict:
                         logger.warning(
@@ -301,7 +306,7 @@ class Directory:
                         )
                     continue
             else:
-                tool = card.name
+                tool = name
             tools.append((i, tool, giver))
         if strict:
             given_by: dict[str, SelectionItem | None] = {}
@@ -444,3 +449,9 @@ class Directory:
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."
             )
         return card
+
+
+def _plain(card: AgentCard) -> tuple[str, str]:
+    """The ``(namespace, name)`` a card is selected and named by: an inbox's plain
+    name, whatever it is shown as (MAIL-25)."""
+    return address(plain(card.inbox)) if card.inbox else (card.namespace, card.name)

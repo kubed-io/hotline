@@ -22,7 +22,6 @@ from .domain import (
     TaskState,
     TextPart,
 )
-from .domain.identity import shown_name
 
 STRICT = ConfigDict(extra="forbid")
 
@@ -92,13 +91,14 @@ class TaskView(BaseModel):
     status_message: str | None
 
     @classmethod
-    def of(cls, record: TaskRecord, *, via: str = "send_message") -> TaskView:
-        """``record`` as its caller sees it. ``via`` is the tool that answers an
-        input: ``send_message``, or an agent's own tool (#33), which is bound to its
-        agent and so takes no ``to``. In ``input_required`` the status message is
-        MCP-11's prompt: one ``inputs`` entry per pending input, its value what the
-        input takes."""
-        agent = shown_name(record.agent)
+    def of(
+        cls, record: TaskRecord, *, agent: str, via: str = "send_message"
+    ) -> TaskView:
+        """``record`` as its caller sees it, its agent shown as ``agent`` (MAIL-24).
+        ``via`` is the tool that answers an input: ``send_message``, or an agent's
+        own tool (#33), which is bound to its agent and so takes no ``to``. In
+        ``input_required`` the status message is MCP-11's prompt: one ``inputs``
+        entry per pending input, its value what the input takes."""
         message = agent_text(record)
         status_message = record.status_message
         if record.state == TaskState.INPUT_REQUIRED:
@@ -160,12 +160,12 @@ class MessageView(BaseModel):
     text: str
 
     @classmethod
-    def of(cls, record: TaskRecord) -> MessageView:
-        """The mail task ``record``'s message, from its sender as ``display`` writes
-        it."""
+    def of(cls, record: TaskRecord, *, from_: str) -> MessageView:
+        """The mail task ``record``'s message, from its sender shown as ``from_``
+        (MAIL-24)."""
         return cls(
             id=record.task_id,
-            from_=shown_name(record.caller),
+            from_=from_,
             sender=record.sender,
             task_id=record.task_id,
             context_id=record.context_id,
@@ -191,16 +191,16 @@ class OutcomeView(BaseModel):
     )
 
     @classmethod
-    def of(cls, record: TaskRecord) -> OutcomeView:
+    def of(cls, record: TaskRecord, *, from_: str) -> OutcomeView:
         """The ended task ``record``'s outcome, read as stored, so redacted
-        (BCK-15)."""
+        (BCK-15), from its agent shown as ``from_`` (MAIL-24)."""
         if record.state == TaskState.COMPLETED:
             text = agent_text(record)
         else:
             text = record.status_message
         return cls(
             id=record.task_id,
-            from_=shown_name(record.agent),
+            from_=from_,
             task_id=record.task_id,
             context_id=record.context_id,
             state=record.state,
@@ -226,10 +226,17 @@ class MeView(BaseModel):
 
     @classmethod
     def of(
-        cls, *, tenant: str, agent: str | None, sender: Person | None, waiting: int
+        cls,
+        *,
+        tenant: str,
+        name: str | None,
+        address: str | None,
+        sender: Person | None,
+        waiting: int,
     ) -> MeView:
-        """The caller with the address ``agent``, or None for no name."""
-        if agent is None:
+        """The caller with the plain name ``name``, shown as ``address`` (MAIL-24),
+        or None for no name."""
+        if name is None or address is None:
             return cls(
                 tenant=tenant,
                 name=None,
@@ -238,9 +245,12 @@ class MeView(BaseModel):
                 waiting=0,
                 text=NOT_JOINED,
             )
-        shown = shown_name(agent)
         return cls(
-            tenant=tenant, name=shown, address=shown, sender=sender, waiting=waiting
+            tenant=tenant,
+            name=name,
+            address=address,
+            sender=sender,
+            waiting=waiting,
         )
 
 

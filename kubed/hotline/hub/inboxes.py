@@ -10,7 +10,6 @@ and ``read`` never fail what called them: a failure is one warning naming its ty
 from __future__ import annotations
 
 import logging
-from collections import Counter
 from collections.abc import Iterable
 from datetime import timedelta
 from time import monotonic
@@ -20,9 +19,10 @@ from kubed.mcp.auth import OidcSettings
 
 from ..backends.registry import BackendRegistry
 from ..config import canonical
-from ..domain import NO_NAMES, InboxRecord
-from ..domain.identity import full_address, parts, plain, shown_name, user_slug
+from ..domain import NO_NAMES
+from ..domain.identity import parts, plain, user_slug
 from . import records
+from .addresses import Addresses
 from .notifications import Notifications
 from .records import InboxOwner, InboxRecords
 
@@ -49,9 +49,11 @@ class Inboxes:
         backends: BackendRegistry,
         notifications: Notifications,
         oidc: OidcSettings,
+        addresses: Addresses,
     ) -> None:
         self._records = records
-        # Beside OIDC a record with no user part shows its ``sub`` (MAIL-24).
+        self._addresses = addresses
+        # Beside OIDC the token's admin has the user part ``admin`` (MAIL-24).
         self._oidc = oidc.issuer is not None
         # The names that have no inbox: the configured agents' and the no names.
         self._configured = backends.addresses | NO_NAMES
@@ -161,67 +163,9 @@ class Inboxes:
         return [r.address for r in await self._records.named(tenant, name)]
 
     async def full(self, tenant: str, identities: Iterable[str]) -> dict[str, str]:
-        """Each identity's own full address (MAIL-24), whether or not it is shown; a
-        plain identity's is its plain name."""
-        identities = list(identities)
-        named = await self._named(tenant, identities)
-        fulls = self._fulls(named)
-        return {i: _full(i, fulls) for i in identities}
+        """Each identity's own full address (``Addresses.full``, MAIL-24)."""
+        return await self._addresses.full(tenant, identities)
 
     async def shown(self, tenant: str, identities: Iterable[str]) -> dict[str, str]:
-        """What is shown for each identity (MAIL-24): its plain name while it is its
-        name's only inbox, its full address beside another."""
-        identities = list(identities)
-        named = await self._named(tenant, identities)
-        fulls = self._fulls(named)
-        shown: dict[str, str] = {}
-        for identity in identities:
-            others = {r.address for r in named.get(plain(identity), [])} - {identity}
-            shown[identity] = _full(identity, fulls) if others else shown_name(identity)
-        return shown
-
-    async def _named(
-        self, tenant: str, identities: list[str]
-    ) -> dict[str, list[InboxRecord]]:
-        """The records of the inboxes of each name an identity that isn't plain
-        names, read once a name."""
-        names = {plain(i) for i in identities if parts(i).subject is not None}
-        return {name: await self._records.named(tenant, name) for name in names}
-
-    def _fulls(self, named: dict[str, list[InboxRecord]]) -> dict[str, str]:
-        """The full address of every inbox in ``named``, by MAIL-24's collision rule
-        within each group of one name and one client."""
-        groups: dict[tuple[str, str | None], list[InboxRecord]] = {}
-        for found in named.values():
-            for r in found:
-                name, _, client = parts(r.address)
-                groups.setdefault((name, client), []).append(r)
-        fulls: dict[str, str] = {}
-        for group in groups.values():
-            users = Counter(r.user for r in group)
-            subbed = {
-                r.address
-                for r in group
-                if (r.user is None and self._oidc) or users[r.user] > 1
-            }
-            picked = {
-                r.address: r.sub if r.address in subbed else r.user for r in group
-            }
-            counts = Counter(picked.values())
-            for r in group:
-                part = picked[r.address]
-                if r.address in subbed and (part is None or counts[part] > 1):
-                    part = parts(r.address).subject
-                fulls[r.address] = full_address(
-                    shown_name(r.address), part, parts(r.address).client or ""
-                )
-        return fulls
-
-
-def _full(identity: str, fulls: dict[str, str]) -> str:
-    """``identity``'s full address from ``fulls``: its plain name when it is plain,
-    ``<display>@<client>`` when its record is gone."""
-    _, subject, client = parts(identity)
-    if subject is None:
-        return shown_name(identity)
-    return fulls.get(identity) or full_address(shown_name(identity), None, client or "")
+        """What is shown for each identity (``Addresses.shown``, MAIL-24)."""
+        return await self._addresses.shown(tenant, identities)

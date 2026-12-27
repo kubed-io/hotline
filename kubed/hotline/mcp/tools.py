@@ -206,6 +206,8 @@ async def deliver(
     Raises:
         ToolError: a refusal or a failure, with the text the caller reads.
     """
+    # The ``to`` as given until path A's accept resolves it; path B's beat keeps it,
+    # as its ``accepted`` is synchronous.
     shown = display(*address(request.to))
     seen: str | None = request.task_id
     # The task the hub accepted: ``seen`` is pre-filled before then on path A.
@@ -232,6 +234,7 @@ async def deliver(
                 if parked_on is not None:
                     record = await _resume(hub, caller, ctx, *parked_on, runner)
                     accepted(record)
+                    shown = await _shown(hub, caller.tenant, record)
                 else:
                     try:
                         a = await hub.accept(
@@ -243,6 +246,8 @@ async def deliver(
                             sender=caller.sender,
                         )
                         accepted(a.record)
+                        # The beat names the agent as it is shown (MAIL-24).
+                        shown = await _shown(hub, caller.tenant, a.record)
                         if not (a.mail or a.waits):
                             record = await hub.run_turn(
                                 a.record.tenant,
@@ -271,7 +276,9 @@ async def deliver(
                         # message stays in its box (MAIL-23).
                         settled = await _settled(hub, caller, a.record)
                         if a.mail or settled.state in RUNNING:
-                            return _answer(await _returning(hub, caller, settled), via)
+                            return await _answer(
+                                hub, caller, await _returning(hub, caller, settled), via
+                            )
                         record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
                 if not stopped and _pending(record):
@@ -281,16 +288,18 @@ async def deliver(
                     record = await _settled(hub, caller, record)
                     stopped = record.state in RUNNING
                 if stopped:
-                    return _answer(await _returning(hub, caller, record), via)
+                    return await _answer(
+                        hub, caller, await _returning(hub, caller, record), via
+                    )
             # Parked or ended, the call returns this record (MAIL-34).
             await _returning(hub, caller, record)
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):
-                return forms.ask(record)
+                return forms.ask(record, await _shown(hub, caller.tenant, record))
             if parked_on is not None and told is not None:
                 answers = forms.answers_of(record, parked_on[1])
                 if answers:
                     told(answers)
-            return TaskView.of(record, via=via)
+            return await _view(hub, caller.tenant, record, via)
         async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
             record = await hub.send(
                 caller.tenant,
@@ -301,7 +310,7 @@ async def deliver(
                 scope=caller.agents,
                 sender=caller.sender,
             )
-    return _answer(await _returning(hub, caller, record), via)
+    return await _answer(hub, caller, await _returning(hub, caller, record), via)
 
 
 async def _resume(
@@ -418,9 +427,22 @@ async def _returning(hub: Hub, caller: Caller, record: TaskRecord) -> TaskRecord
     return record
 
 
-def _answer(record: TaskRecord, via: str) -> TaskView:
+async def _shown(hub: Hub, tenant: str, record: TaskRecord) -> str:
+    """The task's agent as it is shown (MAIL-24). Every view here follows a write,
+    so a failed read shows the plain name (``Hub.shown``'s ``soft``)."""
+    return (await hub.shown(tenant, record.agent, soft=True))[record.agent]
+
+
+async def _view(
+    hub: Hub, tenant: str, record: TaskRecord, via: str = "send_message"
+) -> TaskView:
+    """``record``'s view, its agent as it is shown (MAIL-24)."""
+    return TaskView.of(record, agent=await _shown(hub, tenant, record), via=via)
+
+
+async def _answer(hub: Hub, caller: Caller, record: TaskRecord, via: str) -> TaskView:
     """The view of a send's task, which names how to poll one still running."""
-    view = TaskView.of(record, via=via)
+    view = await _view(hub, caller.tenant, record, via)
     if record.state in RUNNING:
         text = STILL_WORKING.format(task_id=record.task_id)
         return view.model_copy(update={"status_message": hints.written(text)})
@@ -554,7 +576,7 @@ async def cancel_task(
         # Whichever agent it is with (MCP-8): ``Hub.cancel``'s refusals, such as
         # ``Task '<id>' not found.`` or one already ended, pass to ``refusals``.
         record = await hub.cancel(caller.tenant, caller.agent, task_id)
-        view = TaskView.of(record)
+        view = await _view(hub, caller.tenant, record)
     return hints.result(view, await hints.links(view))
 
 

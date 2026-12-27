@@ -719,9 +719,10 @@ class Hub:
                 return Accepted(again, 1)  # a redelivery of an answer made
         open_ = await self._records.open_tasks(tenant, asker, caller)
         if len(open_) > 1 and refuse_several:
+            shown = await self.shown(tenant, asker)
             raise InvalidRequest.worded(
                 SEVERAL_OPEN,
-                agent=shown_name(asker),
+                agent=shown[asker],
                 ids=", ".join(r.task_id for r in open_),
             )
         if len(open_) != 1:
@@ -1957,6 +1958,23 @@ class Hub:
     async def _line(self, agent: str) -> Line:
         namespace, name = address(agent)
         return await self._backends.line(name, namespace)
+
+    async def shown(
+        self, tenant: str, *identities: str, soft: bool = False
+    ) -> dict[str, str]:
+        """What is shown for each identity (``Inboxes.shown``, MAIL-24): its plain
+        name while it is its name's only inbox, its full address beside another.
+
+        ``soft`` is for a view built after a write, which must not fail it: a failure
+        is one WARNING naming its type, and each identity shows its plain name,
+        cancellation aside."""
+        if not soft:
+            return await self._inboxes.shown(tenant, identities)
+        try:
+            return await self._inboxes.shown(tenant, identities)
+        except Exception as exc:  # noqa: BLE001 - what was written stands
+            log.warning("a view shows plain names (%s)", type(exc).__name__)
+            return {i: shown_name(i) for i in identities}
 
     async def touch(self, tenant: str, caller: Caller) -> None:
         """A request by ``caller``: its identity's inbox is made when it has none

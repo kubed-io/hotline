@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ..caller import tenant_of, touching_of
+from ..caller import tenant_of
 from ..domain import RefuseRequest
 from ..hub import Hub
 from ..views import TaskView
 from .errors import read_body, refusals
-from .params import NAME, NAME_QUERY, TENANT, TENANT_QUERY
+from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -27,7 +27,7 @@ def register(mcp: QuickMCP) -> None:
         "/inbox/refuse",
         body=RefuseRequest,
         response=TaskView,
-        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
+        parameters=[TENANT, TENANT_QUERY],
         errors={
             400: "The body isn't a refusal, its reason is missing, empty or over "
             "1,000 characters, or the tenant isn't a slug.",
@@ -46,14 +46,11 @@ def register(mcp: QuickMCP) -> None:
         with refusals() as out:
             tenant = tenant_of(request)
             hub = await mcp.resolve(Hub)
-            # A request with a name makes its inbox (MAIL-23).
-            if (caller := touching_of(request)) is not None:
-                caller = await hub.directory.own(caller)
-                await hub.touch(caller.tenant, caller)
             ask = await read_body(request, RefuseRequest, empty_ok=False)
             record = await hub.refuse(tenant, ask)
+            shown = await hub.shown(tenant, record.agent, soft=True)
             out.response = JSONResponse(
-                TaskView.of(record).model_dump(mode="json"),
+                TaskView.of(record, agent=shown[record.agent]).model_dump(mode="json"),
                 headers={"Cache-Control": "no-store"},
             )
         assert out.response is not None

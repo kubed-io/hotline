@@ -24,8 +24,8 @@ from ..domain import (
     TaskRecord,
     tenant_key,
 )
-from ..domain.identity import shown_name
 from ..notifiers.registry import NotifierRegistry
+from .addresses import Addresses
 from .records import InboxRecords, TaskRecords, repeat_key
 from .turns import resolved
 
@@ -106,11 +106,13 @@ class Notifications:
         timers: NotificationTimers,
         tasks: TaskRecords,
         notifiers: NotifierRegistry,
+        addresses: Addresses,
     ) -> None:
         self._inboxes = inboxes
         self._timers = timers
         self._tasks = tasks
         self._notifiers = notifiers
+        self._addresses = addresses
 
     # -- an inbox's liveness and its lapse (MAIL-30) ------------------------
 
@@ -197,8 +199,9 @@ class Notifications:
         """Repeat ``n`` of the series ``notification_id`` of ``inbox`` (MAIL-36,
         MAIL-38). It sends nothing and arms nothing when the series is gone or moved
         on, nothing waits, or the inbox is live. Otherwise it arms repeat ``n + 1``,
-        then advances the series by compare-and-set, so a crash between the two
-        loses one repeat, never the chain, and a redelivered timer loses the write.
+        reads its shown addresses (MAIL-24), then advances the series by
+        compare-and-set, so a crash or a failed read between loses one repeat, never
+        the chain, and a redelivered timer loses the write.
         Then each covering entry is called once. Never raises, cancellation aside."""
         try:
             series = await self._tasks.series(tenant, inbox)
@@ -218,15 +221,20 @@ class Notifications:
             await self._timers.queue_repeat(
                 tenant, inbox, notification_id, n + 1, datetime.now(UTC) + pause
             )
+            # After the next repeat is queued and before the series advances: a
+            # failed read loses this repeat, never the chain.
+            shown = await self._addresses.shown(
+                tenant, [series.address, waiting[0].caller]
+            )
             if await self._tasks.advance(tenant, inbox, notification_id, n) is None:
                 return
-            notification = _notification(series, waiting, n)
+            notification = _notification(series, waiting, n, shown)
         except asyncio.CancelledError:
             raise
         except NoScheduler:
             log.debug("notification %s: no Docket here, so no repeat", notification_id)
             return
-        except Exception as exc:  # noqa: BLE001 - the next repeat tries again
+        except Exception as exc:  # noqa: BLE001 - repeat n + 1 tries again if queued
             log.warning(
                 "notification %s wasn't repeated (%s)",
                 notification_id,
@@ -239,9 +247,9 @@ class Notifications:
         self, series: NotificationSeries, notification: Notification
     ) -> None:
         """``notification`` through each entry that covers the series' address,
-        once. A failure is one WARNING naming the entry's index, the address and the
-        failure's type, never a URL, a token or the failure's text, and the others
-        still go."""
+        once. A failure is one WARNING naming the entry's index, the notification's
+        id and the failure's type, never an address, a URL, a token or the
+        failure's text, and the others still go."""
         for index, _ in self._notifiers.covering(*address(series.address)):
             try:
                 await self._notifiers.send(index, notification)
@@ -249,9 +257,9 @@ class Notifications:
                 raise
             except Exception as exc:  # noqa: BLE001 - the next repeat tries again
                 log.warning(
-                    "notifiers[%d]: %s wasn't notified (%s)",
+                    "notifiers[%d]: notification %s wasn't sent (%s)",
                     index,
-                    notification.address,
+                    notification.notification_id,
                     type(exc).__name__,
                 )
 
@@ -280,20 +288,23 @@ class Notifications:
 
 
 def _notification(
-    series: NotificationSeries, waiting: list[TaskRecord], n: int
+    series: NotificationSeries,
+    waiting: list[TaskRecord],
+    n: int,
+    shown: dict[str, str],
 ) -> Notification:
     """MAIL-37's payload of repeat ``n``: the oldest waiting task and its sender,
-    each address as ``display`` writes it (MAIL-2), with the sender's sign-in, null
-    for a sender with none."""
+    each address as ``shown`` (``Addresses.shown``) writes it (MAIL-24), with the
+    sender's sign-in, null for a sender with none."""
     oldest = waiting[0]
     person = oldest.sender
     return Notification(
         tenant=series.tenant,
-        address=shown_name(series.address),
+        address=shown[series.address],
         waiting=len(waiting),
         task_id=oldest.task_id,
         from_=Sender(
-            name=shown_name(oldest.caller),
+            name=shown[oldest.caller],
             subject=None if person is None else person.subject,
             username=None if person is None else person.username,
         ),

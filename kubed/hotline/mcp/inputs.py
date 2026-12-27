@@ -28,7 +28,6 @@ from kubed.mcp.protocol import types
 
 from ..backends import Answer
 from ..domain import DataPart, TaskRecord
-from ..domain.identity import shown_name
 
 # The form's key in ``inputRequests``: fastmcp-tasks hands its answer back under it.
 INPUTS = "inputs"
@@ -40,10 +39,10 @@ ASKS = "{agent} asks: {prompts}. (task {task_id})"
 ANSWERED = "Answered: inputs={{{answers}}}."
 
 
-def ask(record: TaskRecord) -> types.InputRequiredResult:
-    """The one form ``record``'s pending inputs make, and the state a re-run leg
-    resumes from: the task and the turn that asked."""
-    agent = shown_name(record.agent)
+def ask(record: TaskRecord, agent: str) -> types.InputRequiredResult:
+    """The one form ``record``'s pending inputs make, its agent shown as ``agent``
+    (MAIL-24), and the state a re-run leg resumes from: the task and the turn that
+    asked."""
     pending = record.pending_inputs
     schema = {
         "type": "object",

@@ -113,19 +113,12 @@ def test_the_view_message_is_the_latest_agent_text() -> None:
             ),
         ]
     )
-    view = TaskView.of(answered)
+    view = TaskView.of(answered, agent="assistant")
     assert view.message == "hi back"
-    assert view.agent == "assistant", "a default-namespace agent shows its bare name"
-    assert (
-        TaskView.of(record(messages=[message("user", TextPart(text="hi"))])).message
-        is None
-    )
+    unanswered = record(messages=[message("user", TextPart(text="hi"))])
+    assert TaskView.of(unanswered, agent="assistant").message is None
     assert "backend_state" not in TaskView.model_fields
     assert "s3cr3t" not in view.model_dump_json()
-
-
-def test_the_view_shows_a_namespaced_agent_as_its_address() -> None:
-    assert TaskView.of(record(agent="ops/assistant")).agent == "ops/assistant"
 
 
 def test_the_view_tells_how_to_answer() -> None:
@@ -134,20 +127,22 @@ def test_the_view_tells_how_to_answer() -> None:
         pending_inputs=pending("in_1"),
         status_message="the backend's own text",
     )
-    assert TaskView.of(waiting).status_message == (
+    assert TaskView.of(waiting, agent="assistant").status_message == (
         "Waiting for input: call send_message(to='assistant', task_id='tsk_1', "
         "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
-    assert TaskView.of(waiting, via="reviewer").status_message == (
+    assert TaskView.of(waiting, agent="assistant", via="reviewer").status_message == (
         "Waiting for input: call reviewer(task_id='tsk_1', "
         "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
-    assert [p.input_id for p in TaskView.of(waiting).pending_inputs] == ["in_1"]
+    assert [
+        p.input_id for p in TaskView.of(waiting, agent="assistant").pending_inputs
+    ] == ["in_1"]
 
 
 def test_the_view_keeps_any_other_status_message() -> None:
     failed = record(state=TaskState.FAILED, status_message="send again")
-    assert TaskView.of(failed).status_message == "send again"
+    assert TaskView.of(failed, agent="assistant").status_message == "send again"
 
 
 # send_message, path B: a plain call.

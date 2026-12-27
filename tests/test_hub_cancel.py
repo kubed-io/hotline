@@ -1083,7 +1083,7 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
     assert scripted.answered == []
     assert scripted.sent == ["hello"], "only the first turn was sent"
     assert stored.pending_inputs == []
-    assert TaskView.of(stored).pending_inputs == []
+    assert TaskView.of(stored, agent="echo").pending_inputs == []
 
 
 # A path B hang-up (#42).
@@ -1237,7 +1237,7 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
     assert stored.pending_inputs == []
-    assert TaskView.of(stored).pending_inputs == []
+    assert TaskView.of(stored, agent="echo").pending_inputs == []
     assert stored.runner_key is None
     assert scripted.answered == []
     with pytest.raises(TaskTerminal):
@@ -1639,7 +1639,7 @@ async def ended_without_inputs(records: TaskRecords, task_id: str, state: Any) -
     assert stored is not None
     assert stored.state == state
     assert stored.pending_inputs == []
-    view = TaskView.of(stored)
+    view = TaskView.of(stored, agent="echo")
     assert view.state == state
     assert view.pending_inputs == []
 
@@ -1913,7 +1913,7 @@ async def test_a_resumed_leg_cancelled_ends_with_the_store_down(
     asked = await asking_task(hub, scripted)
 
     class Resumed(Background):
-        request_state = forms.ask(asked).request_state
+        request_state = forms.ask(asked, "echo").request_state
         input_responses = {  # noqa: RUF012 - read only
             forms.INPUTS: types.ElicitResult(action="accept", content={"in_1": True})
         }

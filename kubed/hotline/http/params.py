@@ -1,5 +1,5 @@
-"""OpenAPI parameters shared by the plain routes: the tenant a request is in (TNT-2),
-and the caller's name."""
+"""OpenAPI parameters shared by the routes: the tenant a request is in (TNT-2), and
+the caller's name a card fetch reads."""
 
 from __future__ import annotations
 
@@ -38,7 +38,8 @@ A2A_TENANT_QUERY = Param(
     ),
 )
 
-# The caller's name on a route that reads it only to make its inbox (MAIL-23).
+# The caller's name on an A2A card route, which reads it only to make its inbox
+# (MAIL-23).
 NAME = Param(
     "Hotline-Agent",
     in_="header",

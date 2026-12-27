@@ -139,6 +139,7 @@ class HubComponent(Component):
         from kubed.mcp.tasks import Docket
 
         from .hub import (
+            Addresses,
             Directory,
             Hub,
             Inboxes,
@@ -155,6 +156,7 @@ class HubComponent(Component):
 
         mcp.singleton(TaskRecords)
         mcp.singleton(InboxRecords)
+        mcp.singleton(Addresses)
         mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))

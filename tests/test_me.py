@@ -15,6 +15,7 @@ from kubed.hotline.hub import Inboxes, Mail
 from tests.test_inbox import (
     ALICE,
     DOCS,
+    DOCS_ID,
     SECRET_URL,
     TESTER,
     VSCODE,
@@ -95,7 +96,7 @@ async def test_me_with_no_name(app) -> None:
 async def test_me_is_the_callers_own(app) -> None:
     """Only the caller's own inbox, in the request's tenant."""
     await inboxed(app)
-    await (await app.resolve(Inboxes)).touch("acme", "docs")
+    await (await app.resolve(Inboxes)).touch("acme", DOCS_ID)
     headers = (ALICE, DOCS, {**ALICE, **ACME}, {**DOCS, **ACME})
     async with connections(app, *headers) as (alice, docs, acme_alice, acme_docs):
         await send(alice, "one")
