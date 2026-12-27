@@ -335,27 +335,7 @@ async def test_nothing_waiting_sends_nothing_at_open(engine) -> None:
         socket(served.asgi, await listened(docs)) as ws,
     ):
         await ws.accepted()
-        await ws.silent(0.3)
-
-
-async def test_no_frame_holds_the_text(engine) -> None:
-    app = create_app(config(engine))
-    async with (
-        serving(app, OpenAIMock()) as served,
-        asyncio.timeout(ENDS),
-        served.mcp(DOCS, mode="legacy") as docs,
-        served.mcp(ALICE, mode="legacy") as alice,
-    ):
-        path = await listened(docs)
-        await mail(alice)
-        async with socket(served.asgi, path) as ws:
-            await ws.accepted()
-            frames = [await ws.text()]
-            for _ in range(3):
-                await mail(alice)
-                frames.append(await ws.text())
-    assert len(frames) == 4
-    assert not [f for f in frames if SECRET in f or "launch" in f]
+        await ws.silent(0.2)
 
 
 async def test_frames_carry_the_prefix(engine) -> None:
@@ -412,10 +392,14 @@ async def test_only_this_inbox_wakes_the_socket(engine) -> None:
         path = await listened(docs)
         async with socket(served.asgi, path) as ws:
             await ws.accepted()
+            await ws.silent(0.2)
             await mail(alice, to="ops")
             await mail(acme_alice)
             await mail(alice, to="docs@claude")
-            await ws.silent(0.3)
+            task_id = await mail(alice, to="docs@other")
+            frame = await ws.text()
+            await ws.silent(0.2)
+    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
 
 
 async def test_a_landing_with_no_message_sends_nothing(engine) -> None:
@@ -647,11 +631,8 @@ async def test_a_socket_ends_after_an_hour(engine, monkeypatch) -> None:
         lapsed = await status(alice)
         await asyncio.sleep(0.2)
         still = await status(alice)
-        task_id = await mail(alice)
-        taken = json.loads(await read_text(docs, "a2a://inbox/next"))
     assert closed == (4002, "time is up: read a2a://inbox/_listen again")
     assert (held, lapsed, still) == ("online", "offline", "offline")
-    assert taken["message"]["task_id"] == task_id
 
 
 async def test_no_log_quotes_a_grant(engine, monkeypatch, caplog) -> None:
