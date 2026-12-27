@@ -360,7 +360,9 @@ async def test_a_message_to_a_finished_task_is_32004(
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32004,
         f"Task '{done['id']}' is completed and takes no input. "
-        f"Send with message.contextId '{done['contextId']}' to start a new turn.",
+        f"Send your message now with message.contextId '{done['contextId']}' "
+        "and without message.taskId: it becomes a task of its own in this "
+        "conversation.",
     )
     await held(records, done["id"], "mcp:x")
     code, _ = error_of(await rpc(http, "SendMessage", params))
@@ -391,7 +393,9 @@ async def test_a_hung_up_answer_reads_as_finished(
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32004,
         f"Task '{first['id']}' is cancelled and takes no input. "
-        f"Send with message.contextId '{first['contextId']}' to start a new turn.",
+        f"Send your message now with message.contextId '{first['contextId']}' "
+        "and without message.taskId: it becomes a task of its own in this "
+        "conversation.",
     )
     follow = message({"text": "again"}, contextId=first["contextId"])
     task = task_in(await rpc(http, "SendMessage", follow))

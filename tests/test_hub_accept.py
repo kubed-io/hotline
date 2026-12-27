@@ -280,8 +280,9 @@ async def test_a_terminal_or_working_task_takes_no_input(
             SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert str(refused.value) == (
-        f"Task 'tsk_x' is {now.value} and takes no input. "
-        "Send with context_id='ctx_1' to start a new turn."
+        f"Task 'tsk_x' is {now.value} and takes no input. Send your message now "
+        "with context_id='ctx_1' and without task_id: it becomes a task of its own "
+        "in this conversation."
     )
 
 
@@ -298,8 +299,9 @@ async def test_a_message_to_a_finished_task_is_task_terminal(
         )
     assert isinstance(refused.value, TaskNotAcceptingInput)
     assert str(refused.value) == (
-        f"Task 'tsk_x' is {now.value} and takes no input. "
-        "Send with context_id='ctx_1' to start a new turn."
+        f"Task 'tsk_x' is {now.value} and takes no input. Send your message now "
+        "with context_id='ctx_1' and without task_id: it becomes a task of its own "
+        "in this conversation."
     )
 
 

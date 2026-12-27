@@ -255,8 +255,9 @@ async def test_an_outcome_is_never_answered(engine) -> None:
                 await c.call_tool("send_message", thanks)
             rows = await mail_rows(c)
     assert str(refused.value) == (
-        f"Task '{task_id}' is completed and takes no input. Send with "
-        f"context_id='{context_id}' to start a new turn."
+        f"Task '{task_id}' is completed and takes no input. Send your message now "
+        f"with context_id='{context_id}' and without task_id: it becomes a task of "
+        "its own in this conversation."
     )
     assert [row["uri"] for row in rows] == [f"a2a://inbox/{task_id}"]
 

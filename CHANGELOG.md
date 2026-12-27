@@ -20,7 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
 - An `inbox` prompt reads your waiting mail and answers each message, and "check your mail" does the same.
 - `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
@@ -35,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `a2a://agents/_me` tells a connection its name, who signed in and how many messages wait for it.
 - `hub.max_running_turns` caps the backend turns a replica runs at once (20).
 - The outcome of a send nobody waited for (its answer, refusal or failure) reaches the sender's inbox once; the inbox lists outcomes first, and `a2a://inbox/next` gives them first.
+- Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
 
 ### Changed
 
@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrading from 0.7 with Redis: start on an empty store (or a new `store.prefix`); tasks, mail and member records written before don't load, and mail sent before isn't in the new inboxes.
 - `send_message` run as an MCP task now holds until its task settles, for mail, a queued message and a background turn alike, instead of returning "Still working" after `wait_seconds`.
 - An MCP task of `send_message` lives an hour past the longest answer it can wait for, and the load refuses a `hub.task_ttl` shorter than that.
+- A message to a task that takes no input is refused with how to send it now: with its `context_id` and no `task_id`, as a task of its own in the conversation.
 
 ### Removed
 

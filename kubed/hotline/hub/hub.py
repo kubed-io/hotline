@@ -195,7 +195,8 @@ NO_MESSAGE = "{send} needs a message, or {inputs} with {task_id}."
 INPUTS_NEED_TASK = "{inputs} requires {task_id}: it answers a task's pending inputs."
 NO_INPUT = (
     "Task '{task}' is {state} and takes no input. "
-    "Send with {context} to start a new turn."
+    "Send your message now with {context} and without {task_id}: "
+    "it becomes a task of its own in this conversation."
 )
 # An answer by task_id to a mail task already answered, or ended (MCP-9).
 ANSWERED = "Task '{task}' is {state} and takes no answer."
