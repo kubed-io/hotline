@@ -1435,6 +1435,19 @@ async def test_a_submitted_return_covers_the_turn_it_waits_to_run(records) -> No
     assert await told(records, answered.task_id) is None
 
 
+async def test_a_stale_return_leaves_a_later_one(records) -> None:
+    """A door's return that names an earlier turn than ``told`` already does, such
+    as an answer's call recording after a second answer's, changes nothing, so the
+    end at the later turn is still mailed."""
+    t = await sent(records, turn=2)
+    await returned(records, t.task_id, TaskState.WORKING, 3)
+    await returned(records, t.task_id, TaskState.WORKING, 2)
+    assert await told(records, t.task_id) == "working:3"
+    await claimed(records, t.task_id, turn=3)
+    await end_as(records, t.task_id)
+    assert await outcome_ids(records) == [t.task_id]
+
+
 async def test_another_callers_return_changes_nothing(records) -> None:
     t = await sent(records)
     await returned(records, t.task_id, TaskState.WORKING, 1, caller="default/docs")

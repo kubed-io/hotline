@@ -161,6 +161,17 @@ def turn_of(record: TaskRecord, message_id: str) -> int | None:
     return users.index(message_id) + 1 if message_id in users else None
 
 
+def returned_turn(record: TaskRecord) -> int:
+    """The turn a door returns ``record`` at (MAIL-34): its own, or, for a configured
+    agent's task an answer moved to ``working`` before a worker claimed the answer's
+    turn, that turn: the place of its latest user message (``turn_of``). Mail runs
+    no turn, and a ``submitted`` task's next turn is ``covers``'."""
+    users = sum(1 for m in record.messages if m.role == "user")
+    if record.state == TaskState.WORKING and record.box is None and users > record.turn:
+        return users
+    return record.turn
+
+
 def _answered_with(record: TaskRecord, message_id: str) -> bool:
     """Whether ``record`` holds the agent message ``message_id``: an answer made."""
     return any(
@@ -2090,7 +2101,7 @@ class Hub:
         with cleanup.shielded(what, task_id):
             try:
                 await self._records.returned(
-                    tenant, caller, task_id, record.state, record.turn
+                    tenant, caller, task_id, record.state, returned_turn(record)
                 )
             except Exception as exc:  # noqa: BLE001 - the return stands
                 log.warning("task %s: %s (%s)", task_id, what, type(exc).__name__)

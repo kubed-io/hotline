@@ -113,12 +113,17 @@ def told_of(state: TaskState, turn: int) -> str:
     return f"{state}:{turn}"
 
 
+def told_turn(told: str) -> int:
+    """The turn ``told`` names (DOM-8): ``2`` for ``completed:2``."""
+    return int(told.rpartition(":")[2])
+
+
 def covers(told: str, turn: int) -> bool:
     """Whether ``told`` names ``turn`` (DOM-8): its own turn, and a ``submitted``
     one's the turn after, which it waits to run (a configured agent's task is made
     at turn 0, and its claim moves it to turn 1)."""
-    state, _, at = told.rpartition(":")
-    return turn == int(at) or (state == TaskState.SUBMITTED and turn == int(at) + 1)
+    at = told_turn(told)
+    return turn == at or (told.startswith(f"{TaskState.SUBMITTED}:") and turn == at + 1)
 
 
 def own_end(record: TaskRecord) -> TaskRecord:
@@ -971,7 +976,8 @@ class TaskRecords:
         in ``state`` at ``turn`` (MAIL-34), by compare-and-set.
 
         Another caller's return writes nothing, as does one that names no turn at or
-        after the task's (``covers``: a later call waits), one for a task whose end
+        after the task's (``covers``: a later call waits) or an earlier turn than
+        ``told`` does (a later call was given more), one for a task whose end
         was already told or mailed, and one that ``told`` already names. A return
         that names the turn the task ended at, in a state other than its end, mails
         that end. Any other return sets ``told`` to what was returned."""
@@ -986,6 +992,8 @@ class TaskRecords:
                 return None
             if turn < old.turn and not covers(given, old.turn):
                 return None
+            if old.told is not None and turn < told_turn(old.told):
+                return None  # a later call was given a later turn
             if ended and old.told == told_of(old.state, old.turn):
                 return None
             if ended and covers(given, old.turn) and old.state != state:
