@@ -16,7 +16,13 @@
 > - a test of the spec's MUSTs stands in for a schema;
 > - it is a Level 1 catalog, with no `host` and no `representativeQueries`.
 >
-> The approved sketch had four tasks. This plan has two, because the generated pages and the docs
+> Approving the plan, the epic's agent added Task 3: CFG-7 refuses, at load, an `a2a.public_url`
+> that isn't an absolute `http(s)` URL with a host, in place of the sub-issue I had offered. The
+> catalog needs that setting, and without the check such a value makes the catalog a 500. It also
+> let stand the publisher a DNS host `2001-db8--1` shares with `[2001:db8::1]`, since only an
+> operator could make that collision, and only against their own server.
+>
+> The approved sketch had four tasks for the catalog. This plan has two, because the generated pages and the docs
 > go with the task that changes them. The sketch's new `a2a/catalog.py` became the existing
 > `a2a/wire.py` and `a2a/mapping.py`:
 > - the catalog's models are A2A wire models;
@@ -38,7 +44,8 @@ result. That route reads the tenant and touches the caller's inbox through the c
 **Tech Stack:** Python 3.11+, pydantic, Starlette, kubed-mcp's `mcp.route`, pytest. No new
 dependency: the host is read with `urllib.parse.urlsplit`.
 
-**Spec:** the wiki's `superpowers/specs/a2a.md` (A2A-6, A2A-24, A2A-25) and `auth.md` (AUTH-2).
+**Spec:** the wiki's `superpowers/specs/a2a.md` (A2A-6, A2A-24, A2A-25), `auth.md` (AUTH-2),
+`tenants.md` (TNT-12) and `config.md` (CFG-7's `public_url` check).
 
 The plan is small enough to build without subagents.
 
@@ -107,8 +114,9 @@ The plan is small enough to build without subagents.
 - Python 3.11 floor; no 3.12+ syntax. No new dependency.
 - `DEFAULT_TENANT` is read only in `mapping.py` among the files this plan touches (AGENTS.md).
 - No task changes a file under `.github/`.
-- Each task builds its own rows and takes their *(proposed)* off: A2A-25 in Task 1, and in Task 2
-  A2A-24 and the marked catalog clauses of A2A-6, AUTH-2 and TNT-12.
+- Each task builds its own rows and takes their *(proposed)* off: A2A-25 in Task 1; in Task 2
+  A2A-24 and the marked catalog clauses of A2A-6, AUTH-2 and TNT-12; in Task 3 CFG-7's
+  `public_url` sentence.
 - Each task keeps true the `AGENTS.md` lines and the wiki pages that describe what it changes.
 - The checks every task passes:
   - `ruff check .`
@@ -134,10 +142,9 @@ The plan is small enough to build without subagents.
 5. **Nothing of the backend leaks:** an entry has exactly the five keys, and the body has no
    backend kind or URL (Tasks 1 and 2).
 
-Left out, by the approved spec: an `a2a.public_url` with no host (`hub.example.com`, no scheme)
-makes the catalog a 500, as it already makes every card's URLs wrong. A load check for it is the
-sub-issue offered beside this plan, not a task here. A DNS host spelt `2001-db8--1` and the
-literal `[2001:db8::1]` share a publisher, which A2A-25 accepts.
+Left out, by the approved spec: a DNS host spelt `2001-db8--1` and the literal `[2001:db8::1]`
+share a publisher. An `a2a.public_url` with no host can't reach the catalog once Task 3 refuses it
+at load.
 
 ---
 
@@ -302,6 +309,60 @@ literal `[2001:db8::1]` share a publisher, which A2A-25 accepts.
 - [ ] **Step 4: Regenerate** (Files), then run `pytest` whole.
 - [ ] **Step 5: Docs and spec** (Files), with the four *(proposed)* marks off.
 - [ ] **Step 6: The checks** (Global Constraints).
+
+### Task 3: `a2a.public_url` at load (CFG-7)
+
+**Files:**
+- Modify: `kubed/hotline/config.py` (a validator on `A2ASettings`, which owns the field)
+- Test: `tests/test_config.py`
+- Docs: `CHANGELOG.md` `[Unreleased]`, under `### Changed`: "An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now
+  fails the load."
+- Spec: `config.md`: take the *(proposed)* off CFG-7's `public_url` sentence.
+
+**Interfaces:**
+- Consumes: nothing from Tasks 1 and 2. This task stands alone.
+- Produces: `A2ASettings._public_url_is_absolute`, a `@model_validator(mode="after")` that
+  returns `self`.
+
+**Decided:**
+- None and `""` pass. `public_base` already reads `""` as unset, and a blank `A2A_PUBLIC_URL` is
+  common in a chart.
+- Any other value is split with `urllib.parse.urlsplit`, and its `.port` is read in the same
+  `try`. Any `ValueError` there becomes the one refusal, because one of them, the port's for
+  `"https://h:abc"`, quotes the value.
+- The value is refused unless its `scheme` is `http` or `https` and its `hostname` is set.
+- The text is `a2a.public_url must be an absolute http:// or https:// URL with a host`. It names
+  the setting whatever location kubed-mcp prefixes, and quotes no value (CFG-1, AGENTS.md's
+  config-check invariant). A path and a query are allowed.
+- It changes no field and no `doc`, so `generated/` and `wiki/Configuration.md` stay as they are.
+  Their checks prove it.
+
+**Seams:**
+- **The config load**, through `tests/test_config.py`'s `agents(AGENT, a2a={...})`, as
+  `test_default_agent_is_an_address` does. Its tests catch:
+  - a bad value that loads;
+  - a refusal that doesn't name `a2a.public_url`;
+  - a refusal whose text quotes the value;
+  - a good URL refused.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_config.py`:
+  - `test_a_public_url_that_is_no_absolute_http_url_fails_the_load`, parametrized over
+    `"hub.example.com"`, `"/x"`, `"ftp://example.com"`, `"https://:8443/x"` (no host), `"https://[::1"` and
+    `"https://hub.example.com:abc"`. Each raises `ValueError` matching
+    `r"a2a\.public_url must be an absolute http:// or https:// URL with a host"`, and the bad
+    value isn't in the error's text.
+  - `test_an_absolute_public_url_loads`, parametrized over `"https://hub.example.com/hotline"`,
+    `"http://127.0.0.1:8000"`, `"https://[2001:db8::1]:8443/"` and `""`. Each loads, and
+    `config.a2a.public_url` is the value as given.
+- [ ] **Step 2: Run them:** `pytest tests/test_config.py -k public_url`. The refusals fail: each
+  value loads.
+- [ ] **Step 3: Implement** the validator (Decided).
+- [ ] **Step 4: Run `pytest` whole.** No test or example config sets a `public_url` that is
+  refused: `examples/config.yaml`'s test holds the example.
+- [ ] **Step 5: Docs and spec** (Files).
+- [ ] **Step 6: The checks** (Global Constraints). `python -m kubed.mcp.generate
+  kubed.hotline.main:create_app --check` and `python scripts/generate_wiki.py --check` pass with
+  no regeneration.
 
 ### Decided 7: what AGENTS.md gains (Task 2)
 
