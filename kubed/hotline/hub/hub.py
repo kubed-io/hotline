@@ -19,6 +19,7 @@ second queued task (path A, STA-7).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -412,6 +413,16 @@ def _turn_input(
         None,
     )
     return text, inputs
+
+
+def _raise_lost_cancel() -> None:
+    """Raises the cancel the running task was asked for and never got (MCP-44): on
+    3.11, redis-py's ``asyncio.wait_for`` can return a finished read and drop the
+    ``CancelledError`` without ``uncancel()``, so ``cancelling()`` stays raised. A
+    cancel taken back (an anyio scope's, an ``asyncio.timeout``'s) counts no more."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError()
 
 
 class Hub:
@@ -2140,20 +2151,31 @@ class Hub:
         """``TaskRecords.wait``, which ``stop`` ends as the bus closing does: with
         ``WatchStopped`` (MCP-44, STA-14). The drain waits for every execution, a
         path A hold's too, and the bus closes only after it. A ``timeout`` of 0 never
-        raises."""
+        raises it.
+
+        A cancel its task was asked for and lost below it is raised, on entry and
+        after the wait, never in place of a stop's ``WatchStopped`` (MCP-44)."""
+        _raise_lost_cancel()
         if timeout <= 0:
-            return await self._records.wait(tenant, task_id, after=after, timeout=0)
-        with anyio.CancelScope() as scope:
-            self._watches.add(scope)
-            try:
-                if self._stopping:
-                    scope.cancel()
-                return await self._records.wait(
-                    tenant, task_id, after=after, timeout=timeout
-                )
-            finally:
-                self._watches.discard(scope)
-        raise WatchStopped(task_id)
+            woken = await self._records.wait(tenant, task_id, after=after, timeout=0)
+        else:
+            waited = False
+            with anyio.CancelScope() as scope:
+                self._watches.add(scope)
+                try:
+                    if self._stopping:
+                        scope.cancel()
+                    woken = await self._records.wait(
+                        tenant, task_id, after=after, timeout=timeout
+                    )
+                    waited = True
+                finally:
+                    self._watches.discard(scope)
+            if not waited:
+                raise WatchStopped(task_id)
+        # After the scope, whose own cancels anyio took back: only one from outside.
+        _raise_lost_cancel()
+        return woken
 
     async def hold(self, record: TaskRecord) -> TaskRecord:
         """Waits with no deadline for ``record``'s task to settle (MCP-12, STA-19):

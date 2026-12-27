@@ -196,8 +196,10 @@ async def deliver(
     to poll (``refusals``), never one inviting a second send.
 
     Whatever either path returns, a form included, is recorded as returned to the
-    caller first (``Hub.returned``, MAIL-34), so only an end no call returned is
-    mailed to it.
+    caller (``Hub.returned``, MAIL-34), so only an end no call returned is mailed to
+    it. Path A records before it parks or builds its view: only its own cancel or a
+    stop cuts it. Path B records last, once its view is built, and a cut after
+    ``Hub.send`` returned records the task it accepted, so that end is mailed.
 
     Path A cancelled before its turn's claim, or on it, abandons the task
     (``Hub.abandon``, shielded), so it never holds its conversation until it expires.
@@ -212,13 +214,16 @@ async def deliver(
     seen: str | None = request.task_id
     # The task the hub accepted: ``seen`` is pre-filled before then on path A.
     taken: str | None = None
+    # Its record as accepted: what path B records when its call is cut (MAIL-34).
+    first: TaskRecord | None = None
 
     def beat() -> str:
         return f"{shown} ({seen or '…'}) working..."
 
     def accepted(record: TaskRecord) -> None:
-        nonlocal seen, taken
+        nonlocal seen, taken, first
         seen = taken = record.task_id
+        first = record
 
     with refusals(lambda: taken):
         if in_task(ctx):
@@ -300,17 +305,29 @@ async def deliver(
                 if answers:
                     told(answers)
             return await _view(hub, caller.tenant, record, via)
-        async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
-            record = await hub.send(
-                caller.tenant,
-                caller.agent,
-                request,
-                wait=wait_seconds,
-                accepted=accepted,
-                scope=caller.agents,
-                sender=caller.sender,
-            )
-    return await _answer(hub, caller, await _returning(hub, caller, record), via)
+        sent: TaskRecord | None = None
+        try:
+            async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
+                sent = await hub.send(
+                    caller.tenant,
+                    caller.agent,
+                    request,
+                    wait=wait_seconds,
+                    accepted=accepted,
+                    scope=caller.agents,
+                    sender=caller.sender,
+                )
+            view = await _answer(hub, caller, sent, via)
+        except anyio.get_cancelled_exc_class():
+            # Cut after ``Hub.send`` returned: the caller saw none of it, so the
+            # task it accepted is what it was given. A cut inside ``Hub.send`` is
+            # its own to record.
+            if sent is not None and first is not None:
+                await hub.returned(caller.tenant, caller.agent, first)
+            raise
+        # Recorded last, with nothing awaited after it: a cut can't fall between.
+        await _returning(hub, caller, sent)
+        return view
 
 
 async def _resume(

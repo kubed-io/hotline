@@ -437,6 +437,56 @@ async def test_an_outcome_is_listed_before_the_messages(app) -> None:
     assert rows[0]["_meta"]["io.kubed.hotline/state"] == "completed"
 
 
+# Each part of the listing is capped apart (MCP-39): ``INBOX_ROWS`` is 2 here.
+
+
+async def test_a_full_outcome_list_still_lists_the_mail(app, monkeypatch) -> None:
+    monkeypatch.setattr(mail_module, "INBOX_ROWS", 2)
+    await inboxed(app)
+    await inboxed(app, "tester")
+    async with connections(app, TESTER, DOCS, BOB) as (tester, docs, bob):
+        first = (await outcome(tester, docs))["task_id"]
+        second = (await outcome(tester, docs))["task_id"]
+        message = await send(bob, "hi", to="tester")
+        rows = await mail_rows(tester)
+        index = await read_text(tester, INDEX_MD)
+    expected = [f"a2a://inbox/{i}" for i in (first, second, message)]
+    assert [row["uri"] for row in rows] == expected
+    assert [uri for uri in expected if uri in index] == expected
+
+
+async def test_each_part_of_the_listing_is_capped_apart(app, monkeypatch) -> None:
+    monkeypatch.setattr(mail_module, "INBOX_ROWS", 2)
+    await inboxed(app)
+    await inboxed(app, "tester")
+    async with connections(app, TESTER, DOCS, BOB) as (tester, docs, bob):
+        first = (await outcome(tester, docs))["task_id"]
+        second = (await outcome(tester, docs))["task_id"]
+        oldest = await send(bob, "one", to="tester")
+        older = await send(bob, "two", to="tester")
+        await send(bob, "three", to="tester")
+        rows = await mail_rows(tester)
+    assert [row["uri"] for row in rows] == [
+        f"a2a://inbox/{i}" for i in (first, second, oldest, older)
+    ]
+
+
+async def test_an_inbox_with_no_outcomes_lists_its_oldest_messages(
+    app, monkeypatch
+) -> None:
+    monkeypatch.setattr(mail_module, "INBOX_ROWS", 2)
+    await inboxed(app)
+    async with connections(app, ALICE, DOCS) as (alice, docs):
+        oldest = await send(alice, "one")
+        older = await send(alice, "two")
+        await send(alice, "three")
+        rows = await mail_rows(docs)
+    assert [row["uri"] for row in rows] == [
+        f"a2a://inbox/{oldest}",
+        f"a2a://inbox/{older}",
+    ]
+
+
 async def test_an_outcome_reads_as_its_end(app) -> None:
     """Completed, it reads the answer; refused, the reason; expired, the failure."""
     import httpx2

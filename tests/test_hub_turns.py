@@ -29,7 +29,7 @@ from kubed.hotline.domain import (
     agent_message,
     utc_now,
 )
-from kubed.hotline.hub import Accepted, Hub, TaskRecords, Turns, turn_key
+from kubed.hotline.hub import Accepted, Hub, Inboxes, TaskRecords, Turns, turn_key
 from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.hub.records import task_key
 from kubed.hotline.hub.turns import queued_key
@@ -40,6 +40,7 @@ from tests.fakes import (
     Scripted,
     closed,
     completed,
+    lost_cancel,
     new_task,
     pending,
     until,
@@ -914,6 +915,137 @@ async def test_hold_returns_the_task_when_the_bus_closes(
     [warned] = caplog.records
     assert warned.levelno == logging.WARNING
     assert held.task_id in warned.getMessage()
+
+
+# A cancel the wait below lost still ends the wait (MCP-44). Each test cancels once,
+# with a bare ``Task.cancel()``: an anyio scope would cancel again.
+
+
+async def working_task(hub: Hub, records: TaskRecords) -> TaskRecord:
+    record = await new_task(hub)
+    working = await records.update(
+        DEFAULT_TENANT,
+        record.task_id,
+        lambda r: r.model_copy(update={"state": TaskState.WORKING}),
+    )
+    assert working is not None
+    return working
+
+
+async def held_until_completed(
+    hub: Hub, records: TaskRecords, working: TaskRecord, *, taken_back: bool = False
+) -> None:
+    """A hold through a couple of ``HOLD_EVERY`` wake-ups and a write that settles
+    nothing, then the task completed: it returns the completed task, and its own
+    task is left with no cancel. With ``taken_back``, that task first has a cancel
+    its scope took back (a timeout that fired)."""
+
+    async def holding() -> tuple[TaskRecord, int]:
+        if taken_back:
+            with anyio.move_on_after(0):
+                await anyio.sleep(1)
+        held = await hub.hold(working)
+        await asyncio.sleep(0)  # raises a cancel left on this task
+        task = asyncio.current_task()
+        assert task is not None
+        return held, task.cancelling()
+
+    hold = asyncio.ensure_future(holding())
+    await asyncio.sleep(0.12)
+    await records.update(
+        DEFAULT_TENANT,
+        working.task_id,
+        lambda r: r.model_copy(update={"status_message": "still going"}),
+    )
+    await asyncio.sleep(0.06)
+    assert not hold.done()
+    await records.update(
+        DEFAULT_TENANT,
+        working.task_id,
+        lambda r: r.model_copy(update={"state": TaskState.COMPLETED}),
+    )
+    held, cancelling = await asyncio.wait_for(hold, ENDS)
+    assert held.state == TaskState.COMPLETED
+    assert cancelling == 0
+
+
+async def cancelled_once(waiting: asyncio.Event, call: Any) -> None:
+    """Runs ``call``, cancels it once ``waiting`` is set, and requires it to end
+    cancelled within ``ENDS``."""
+    task = asyncio.ensure_future(call)
+    await asyncio.wait_for(waiting.wait(), ENDS)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, ENDS)
+
+
+async def test_a_lost_cancel_ends_a_wait(hub, records, monkeypatch) -> None:
+    working = await working_task(hub, records)
+    waiting = lost_cancel(records, monkeypatch)
+    call = hub.wait(DEFAULT_TENANT, working.caller, working.task_id, timeout=ENDS * 10)
+    await cancelled_once(waiting, call)
+
+
+async def test_a_lost_cancel_records_path_bs_accepted_task(
+    app, hub, records, monkeypatch
+) -> None:
+    """``Hub.send`` cut in its wait records the task it accepted (MAIL-34)."""
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    seen: list[TaskRecord] = []
+    waiting = lost_cancel(records, monkeypatch)
+    call = hub.send(
+        DEFAULT_TENANT,
+        "default/alice",
+        SendRequest(to="ops/x", message="hi"),
+        wait=ENDS * 10,
+        accepted=seen.append,
+    )
+    await cancelled_once(waiting, call)
+    stored = await records.get(DEFAULT_TENANT, seen[0].task_id)
+    assert stored is not None
+    assert stored.told == "submitted:0"
+
+
+async def test_a_hold_after_a_taken_back_cancel_still_holds(
+    hub, records, monkeypatch
+) -> None:
+    """A cancel its scope took back (a timeout that fired) is no cancel."""
+    monkeypatch.setattr(hub_module, "HOLD_EVERY", 0.05)
+    working = await working_task(hub, records)
+    await held_until_completed(hub, records, working, taken_back=True)
+
+
+async def test_a_stop_during_a_hold_returns_the_task_as_it_is(
+    hub, records, monkeypatch, caplog
+) -> None:
+    """The stop wins: the hold returns the working task, and its caller goes on
+    with no cancel (MCP-44)."""
+    working = await working_task(hub, records)
+    waiting = asyncio.Event()
+    real = records.wait
+
+    async def spied(*args: Any, **kwargs: Any) -> Any:
+        waiting.set()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(records, "wait", spied)
+
+    async def caller() -> tuple[TaskRecord, int]:
+        held = await hub.hold(working)
+        await asyncio.sleep(0)  # raises a cancel left on this task
+        task = asyncio.current_task()
+        assert task is not None
+        return held, task.cancelling()
+
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        holding = asyncio.ensure_future(caller())
+        await asyncio.wait_for(waiting.wait(), ENDS)
+        await hub.stop()
+        held, cancelling = await asyncio.wait_for(holding, ENDS)
+    assert held.state == TaskState.WORKING
+    assert cancelling == 0
+    [warned] = caplog.records
+    assert working.task_id in warned.getMessage()
 
 
 class QueueDown(RuntimeError):

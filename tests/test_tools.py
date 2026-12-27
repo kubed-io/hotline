@@ -205,9 +205,6 @@ async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
     from kubed.hotline.caller import Caller
     from kubed.hotline.mcp.tools import deliver
 
-    class Plain(Beats):
-        is_background_task = False
-
     _, hub = mcp_hub
     with pytest.raises(ToolError) as refused:
         await deliver(
@@ -574,6 +571,92 @@ async def test_path_a_progress_shows_only_mcp_14s_text(served) -> None:
     )
     assert out["message"] == "all done"
     assert enqueued == []
+
+
+# A path B call cut as it returns still mails its task's end (MAIL-34).
+
+
+class Plain(Beats):
+    """A plain call's ``Context``: path B."""
+
+    is_background_task = False
+
+
+def plain_send(hub: Hub, **request: Any) -> asyncio.Future[TaskView]:
+    """``deliver``'s path B for alice, in a task of its own, so a cut is its own."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    return asyncio.ensure_future(
+        deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Plain(),  # type: ignore[arg-type]
+            SendRequest(to="assistant", **request),
+            wait_seconds=ENDS,
+            via="send_message",
+        )
+    )
+
+
+def cut_once() -> None:
+    """Cancels the running task, once."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+
+
+async def test_path_b_cut_as_its_heartbeat_ends_mails_the_end(
+    hub, records, scripted, docket, monkeypatch
+) -> None:
+    """The cut lands at the heartbeat's exit, after ``Hub.send`` returned."""
+    wire(docket, hub)
+    scripted.results = [completed()]
+    real = hub.send
+    sent: list[TaskRecord] = []
+
+    async def send(*args: Any, **kwargs: Any) -> TaskRecord:
+        record = await real(*args, **kwargs)
+        sent.append(record)
+        cut_once()
+        return record
+
+    monkeypatch.setattr(hub, "send", send)
+    with pytest.raises(asyncio.CancelledError):
+        await plain_send(hub, message="hi")
+    [done] = sent
+    assert done.state == TaskState.COMPLETED
+    ids = await records.outcome_ids(DEFAULT_TENANT, "default/alice")
+    assert ids == [done.task_id]
+
+
+async def test_path_b_cut_while_its_view_is_built_mails_the_end(
+    hub, records, scripted, docket, monkeypatch
+) -> None:
+    wire(docket, hub)
+    scripted.results = [completed()]
+    real = hub.shown
+    cuts: list[int] = []
+
+    async def shown(*args: Any, **kwargs: Any) -> Any:
+        if not cuts:
+            cuts.append(1)
+            cut_once()
+            await asyncio.sleep(0)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "shown", shown)
+    with pytest.raises(asyncio.CancelledError):
+        await plain_send(hub, message="hi")
+    assert cuts == [1]
+    [done] = (
+        await hub.list_tasks(
+            DEFAULT_TENANT, "default/alice", TaskQuery(agent="assistant")
+        )
+    ).tasks
+    assert done.state == TaskState.COMPLETED
+    ids = await records.outcome_ids(DEFAULT_TENANT, "default/alice")
+    assert ids == [done.task_id]
 
 
 async def test_path_a_input_required_parks_the_leg(served, scripted) -> None:
