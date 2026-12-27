@@ -1,7 +1,9 @@
-"""The caller and the carried headers (MCP-1, MCP-2, MCP-16)."""
+"""The caller and the carried headers (MCP-1, MCP-37, MCP-16)."""
 
 from __future__ import annotations
 
+import asyncio
+import re
 from urllib.parse import quote
 
 import pytest
@@ -17,6 +19,8 @@ from kubed.hotline.caller import (
     CARRIED_TENANT,
     CARRIED_TOOLS,
     Caller,
+    _ascii,
+    a2a_caller,
     agent_of,
     caller_of,
     carried,
@@ -31,8 +35,16 @@ from kubed.hotline.domain import (
     InvalidSelection,
     Selection,
 )
+from kubed.hotline.main import create_app
+from tests.mock_backends import OpenAIMock
+from tests.served import ENDS, config, serving, stored
 
 pytestmark = pytest.mark.unit
+
+
+class _Worker:
+    """What ``WORKER`` holds on a worker, for ``on_worker()``: kubed-mcp's sign-in
+    looks it up in a weak map, so it must take a weak reference."""
 
 
 def _request(
@@ -60,8 +72,8 @@ def test_defaults() -> None:
 
 def test_a_header_beats_the_query() -> None:
     request = _request({"Hotline-Agent": " alice "}, "agent=bob")
-    assert caller_of(request).agent == "default/alice"
-    assert caller_of(_request(query="agent=bob")).agent == "default/bob"
+    assert caller_of(request).name == "default/alice"
+    assert caller_of(_request(query="agent=bob")).name == "default/bob"
 
 
 @pytest.mark.parametrize("value", ["a:b", "a b", "a\x07", "A", "a" * 65])
@@ -122,16 +134,15 @@ def test_a_live_request_ignores_carried_headers() -> None:
 def test_carried_overwrites_and_mints() -> None:
     request = _request({"Hotline-Agent": "alice", CARRIED_AGENT: "mallory"})
     first, second = carried(request), carried(request)
-    assert first[CARRIED_AGENT] == "default/alice"
+    assert first[CARRIED_AGENT] == "default/alice@.other"
     assert first[CARRIED_TASK].startswith("tsk_")
     assert first[CARRIED_TASK] != second[CARRIED_TASK]
 
 
-def test_the_carried_selection_is_ascii_whatever_the_label() -> None:
-    request = _request(query="agents=label:team=%E2%82%AC&agents=x")
-    text = carried(request)[CARRIED_AGENTS]
-    assert text == "label:team=%E2%82%AC,x"
-    assert text.isascii()
+def test_the_carried_selection_is_ascii() -> None:
+    # A valid selection is ASCII, so the carry is seen keeping a raw text latin-1.
+    assert _ascii("ops/\u20ac,x") == "ops/%E2%82%AC,x"
+    assert _ascii(None) is None
 
 
 def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,9 +158,9 @@ def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> No
     }
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
     # Not on a worker: the carried agent is ignored, the client's header is read.
-    assert caller_of().agent == "default/mallory"
+    assert caller_of().name == "default/mallory"
     assert carried_task() is None
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().agent == "default/alice"
         assert carried_task() == "tsk_carried"
@@ -167,7 +178,7 @@ def test_the_selection_header_beats_the_query() -> None:
 def test_the_query_form() -> None:
     request = _request(query="tools=agents&agents=x&agent=foo")
     assert caller_of(request) == Caller(
-        agent="foo",
+        agent="default/foo@.other",
         tools="agents",
         agents=Selection.parse("x"),
         tenant=DEFAULT_TENANT,
@@ -211,10 +222,6 @@ def test_the_header_still_beats_the_query() -> None:
 def test_a_query_comma_may_be_encoded() -> None:
     both = selection_of(_request(query="agents=ops/a%2Cops/b"))
     assert _items(both) == A_AND_B
-    label = selection_of(_request(query="agents=label:k=a%252Cb"))
-    assert label.items is not None and len(label.items) == 1
-    assert label.matches("x", "y", {"k": "a,b"})
-    assert not label.matches("x", "y", {"k": "a"})
 
 
 def test_blank_repeats_are_no_selection() -> None:
@@ -235,7 +242,7 @@ def test_the_carry_keeps_every_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     headers = {CARRIED_AGENTS: held[CARRIED_AGENTS]}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert _items(selection_of()) == A_AND_B
         assert _items(caller_of().agents) == A_AND_B
@@ -282,7 +289,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
 
     headers = {CARRIED_TOOLS: "agents", CARRIED_AGENTS: "x"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert caller.tools == "agents"
@@ -291,7 +298,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
         WORKER.reset(token)
     # An absent carried value is the default.
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: {})
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert (caller.tools, caller.agents) == ("directory", EVERY)
@@ -300,7 +307,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
     # The plain headers are the request's, not the worker's: ignored there.
     plain = {"hotline-tools": "off", "hotline-agents": "x"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert (caller.tools, caller.agents) == ("directory", EVERY)
@@ -375,7 +382,7 @@ def test_a_worker_reads_the_carried_tenant_and_a_live_request_ignores_it(
     # Not on a worker: the carry is the client's own, ignored.
     assert caller_of().tenant == "mallory"
     assert caller_of(_request({CARRIED_TENANT: "work"})).tenant == "default"
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().tenant == "work"
         assert tenant_of() == "work"
@@ -384,7 +391,7 @@ def test_a_worker_reads_the_carried_tenant_and_a_live_request_ignores_it(
     # A worker with none is default; the plain header is the request's, ignored.
     plain = {"hotline-tenant": "mallory"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().tenant == "default"
     finally:
@@ -403,7 +410,7 @@ def test_the_tenant_does_not_change_the_agent() -> None:
     )
     caller = caller_of(request)
     assert (caller.agent, caller.tasks, caller.tools) == (
-        "default/alice",
+        "default/alice@.other",
         "off",
         "agents",
     )
@@ -443,7 +450,7 @@ def test_a_bare_name_is_in_default() -> None:
     header = _request({"Hotline-Agent": "alice"})
     query = _request(query="agent=alice")
     for request in (header, query):
-        assert caller_of(request).agent == "default/alice"
+        assert caller_of(request).name == "default/alice"
         assert agent_of(request) == "default/alice"
 
 
@@ -452,13 +459,13 @@ def test_a_namespaced_name_is_kept(value: str) -> None:
     header = _request({"Hotline-Agent": value})
     query = _request(query=f"agent={quote(value, safe='')}")
     for request in (header, query):
-        assert caller_of(request).agent == value
+        assert caller_of(request).name == value
         assert agent_of(request) == value
 
 
 def test_a_slash_in_the_query_may_be_percent_encoded() -> None:
     request = _request(query="agent=cluster%2Fcluster-15")
-    assert caller_of(request).agent == "cluster/cluster-15"
+    assert caller_of(request).name == "cluster/cluster-15"
     assert agent_of(request) == "cluster/cluster-15"
 
 
@@ -523,9 +530,9 @@ def test_a_caller_built_by_hand_is_canonical() -> None:
 
 def test_the_carry_keeps_the_full_address() -> None:
     held = carried(_request({"Hotline-Agent": "cluster/cluster-15"}))
-    assert held[CARRIED_AGENT] == "cluster/cluster-15"
+    assert held[CARRIED_AGENT] == "cluster/cluster-15@.other"
     assert carried(_request({"Hotline-Agent": "alice"}))[CARRIED_AGENT] == (
-        "default/alice"
+        "default/alice@.other"
     )
 
 
@@ -543,8 +550,97 @@ def test_a_worker_reads_a_namespaced_carried_agent(
         monkeypatch.setattr(
             request_module, "get_http_headers", lambda _h=headers, **_: _h
         )
-        token = WORKER.set(object())  # type: ignore[arg-type]
+        token = WORKER.set(_Worker())  # type: ignore[arg-type]
         try:
             assert caller_of().agent == expected
+        finally:
+            WORKER.reset(token)
+
+
+# The caller is its identity (AUTH-3, AUTH-4, STA-1).
+
+# SHA-256 of ``token:admin``, its first 16 hex digits (STA-1).
+ADMIN_SUBJECT = "6a36bdbf412c0c4c"
+
+
+@pytest.mark.parametrize(
+    "value", ["docs@claude", "docs@dana.claude", "default/docs@.claude"]
+)
+def test_a_full_address_in_hotline_agent_is_a_bad_header(value: str) -> None:
+    """MAIL-25: a caller gives its own name plain."""
+    for request in (
+        _request({"Hotline-Agent": value}),
+        _request(query=f"agent={quote(value, safe='')}"),
+    ):
+        with pytest.raises(InvalidRequest) as refused:
+            caller_of(request)
+        assert str(refused.value) == BAD_AGENT
+
+
+async def test_a_client_header_kubed_mcp_refuses_is_other(engine) -> None:
+    """Review Focus 3: a ``Hotline-Client`` kubed-mcp refuses is the client
+    ``other``, and the request goes on (AUTH-4); ``test_client_slug`` holds the
+    slug of one it takes."""
+    app = create_app(config(engine))
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        async with served.mcp({"Hotline-Client": "My App!"}, mode="legacy") as c:
+            sent = await c.call_tool(
+                "send_message", {"to": "assistant", "message": "hi"}
+            )
+        out = sent.structured_content
+        record = await stored(app, out["task_id"], "default/tester@.other")
+    assert (record.caller, out["state"]) == ("default/tester@.other", "completed")
+
+
+def test_a_no_name_is_plain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A no name is one caller whatever its subject and client (AUTH-3); a name
+    signed in as the token's admin is its identity."""
+    from kubed.mcp import auth
+    from kubed.mcp.auth import Principal
+
+    monkeypatch.setattr(auth, "principal", lambda: Principal("token", "admin"))
+    anonymous, a2a, docs = (
+        caller_of(_request()),
+        a2a_caller(_request()),
+        caller_of(_request({"Hotline-Agent": "docs"})),
+    )
+    assert (anonymous.agent, anonymous.named) == ("default/anonymous", False)
+    assert (a2a.agent, a2a.client, a2a.named) == ("default/a2a", "a2a", False)
+    assert (docs.agent, docs.name, docs.subject) == (
+        f"default/docs@{ADMIN_SUBJECT}.other",
+        "default/docs",
+        ADMIN_SUBJECT,
+    )
+    assert a2a_caller(_request({"Hotline-Agent": "docs"})).agent == (
+        f"default/docs@{ADMIN_SUBJECT}.a2a"
+    )
+
+
+def test_a_worker_reads_the_carried_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker reads the identity the carry holds; a carried value that is neither
+    an identity nor an address is refused."""
+    from kubed.mcp import request as request_module
+    from kubed.mcp.container import WORKER
+
+    for value, expected in (
+        (f"default/alice@{ADMIN_SUBJECT}.claude", None),
+        ("docs@claude", BAD_AGENT),
+    ):
+        headers = {CARRIED_AGENT: value}
+        monkeypatch.setattr(
+            request_module, "get_http_headers", lambda _h=headers, **_: _h
+        )
+        token = WORKER.set(_Worker())  # type: ignore[arg-type]
+        try:
+            if expected is None:
+                caller = caller_of()
+                assert (caller.agent, caller.client, caller.subject) == (
+                    value,
+                    "claude",
+                    ADMIN_SUBJECT,
+                )
+            else:
+                with pytest.raises(InvalidRequest, match=re.escape(expected)):
+                    caller_of()
         finally:
             WORKER.reset(token)

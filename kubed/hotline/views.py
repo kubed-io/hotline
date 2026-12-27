@@ -5,22 +5,23 @@ it, so a tool's output schema and a route's response never drift apart.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import address, display
 from .domain import (
+    NOT_JOINED,
     AgentCapabilities,
     AgentCard,
     AgentSkill,
     AgentStatus,
     Artifact,
     PendingInput,
+    Person,
     TaskRecord,
     TaskState,
     TextPart,
-    WakeView,
 )
 
 STRICT = ConfigDict(extra="forbid")
@@ -39,15 +40,6 @@ class AgentView(BaseModel):
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities
-    labels: dict[str, str] = Field(
-        description="A member's labels: shown, never a credential. Empty for a "
-        "configured agent."
-    )
-    wake: WakeView | None = Field(
-        description="The box's wake state (MAIL-8), with the member_key a waker "
-        "claims and redrives with; null when it has none. Always null for a "
-        "configured agent."
-    )
 
     @classmethod
     def of(cls, card: AgentCard) -> AgentView:
@@ -100,19 +92,15 @@ class TaskView(BaseModel):
     status_message: str | None
 
     @classmethod
-    def of(cls, record: TaskRecord, *, via: str = "send_message") -> TaskView:
-        """``record`` as its caller sees it. ``via`` is the tool that answers an
-        input: ``send_message``, or an agent's own tool (#33), which is bound to its
-        agent and so takes no ``to``. In ``input_required`` the status message is
-        MCP-11's prompt: one ``inputs`` entry per pending input, its value what the
-        input takes."""
-        agent = display(*address(record.agent))
-        messages = [m for m in record.messages if m.role == "agent"]
-        message = (
-            "".join(p.text for p in messages[-1].parts if isinstance(p, TextPart))
-            if messages
-            else None
-        )
+    def of(
+        cls, record: TaskRecord, *, agent: str, via: str = "send_message"
+    ) -> TaskView:
+        """``record`` as its caller sees it, its agent shown as ``agent`` (MAIL-24).
+        ``via`` is the tool that answers an input: ``send_message``, or an agent's
+        own tool (#33), which is bound to its agent and so takes no ``to``. In
+        ``input_required`` the status message is MCP-11's prompt: one ``inputs``
+        entry per pending input, its value what the input takes."""
+        message = agent_text(record)
         status_message = record.status_message
         if record.state == TaskState.INPUT_REQUIRED:
             target = f"to='{agent}', " if via == "send_message" else ""
@@ -136,6 +124,139 @@ class TaskView(BaseModel):
         )
 
 
+def agent_text(record: TaskRecord) -> str | None:
+    """The task's ``message`` (DOM-10): the text parts of its latest agent message,
+    or None when there is none."""
+    messages = [m for m in record.messages if m.role == "agent"]
+    if not messages:
+        return None
+    return "".join(p.text for p in messages[-1].parts if isinstance(p, TextPart))
+
+
+def sent_text(record: TaskRecord) -> str:
+    """The text a mail task was sent with: its user messages' text parts, a line
+    each."""
+    return "\n".join(
+        part.text
+        for message in record.messages
+        if message.role == "user"
+        for part in message.parts
+        if isinstance(part, TextPart)
+    )
+
+
+class MessageView(BaseModel):
+    """One message of an inbox as its reader sees it (MCP-39): its id is its task's.
+    Dumped by alias, so ``from_`` is ``from``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(description="The message's id, its task's id.")
+    from_: str = Field(alias="from", description="The sender, to answer to.")
+    sender: Person | None = Field(
+        description="Who signed in to send it (AUTH-7); null with no sign-in."
+    )
+    task_id: str
+    context_id: str
+    text: str
+
+    @classmethod
+    def of(cls, record: TaskRecord, *, from_: str) -> MessageView:
+        """The mail task ``record``'s message, from its sender shown as ``from_``
+        (MAIL-24)."""
+        return cls(
+            id=record.task_id,
+            from_=from_,
+            sender=record.sender,
+            task_id=record.task_id,
+            context_id=record.context_id,
+            text=sent_text(record),
+        )
+
+
+class OutcomeView(BaseModel):
+    """The outcome of one of the reader's own tasks that no call returned, as its
+    inbox gives it (MCP-39, MAIL-34): its id is its task's. Dumped by alias, so
+    ``from_`` is ``from``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(description="The outcome's id, its task's id.")
+    from_: str = Field(alias="from", description="The agent the task was sent to.")
+    task_id: str
+    context_id: str
+    state: TaskState = Field(description="The task's end (DOM-4).")
+    text: str = Field(
+        description="The agent's message when the task completed, else its status "
+        "message; empty when there is none."
+    )
+
+    @classmethod
+    def of(cls, record: TaskRecord, *, from_: str) -> OutcomeView:
+        """The ended task ``record``'s outcome, read as stored, so redacted
+        (BCK-15), from its agent shown as ``from_`` (MAIL-24)."""
+        if record.state == TaskState.COMPLETED:
+            text = agent_text(record)
+        else:
+            text = record.status_message
+        return cls(
+            id=record.task_id,
+            from_=from_,
+            task_id=record.task_id,
+            context_id=record.context_id,
+            state=record.state,
+            text=text or "",
+        )
+
+
+class MeView(BaseModel):
+    """Who the caller is (MCP-40): its keys are an interface the plugin reads. Dumped
+    with ``exclude_unset``, so ``text`` is there only for a connection with no
+    name."""
+
+    model_config = STRICT
+
+    tenant: str
+    name: str | None = Field(description="The caller's name; null with no name.")
+    address: str | None = Field(description="The address send_message takes for it.")
+    sender: Person | None = Field(
+        description="Who signed in (AUTH-7); null with no sign-in."
+    )
+    waiting: int = Field(description="How many of its inbox's messages still wait.")
+    text: str | None = None
+
+    @classmethod
+    def of(
+        cls,
+        *,
+        tenant: str,
+        name: str | None,
+        address: str | None,
+        sender: Person | None,
+        waiting: int,
+        unnamed: str = NOT_JOINED,
+    ) -> MeView:
+        """The caller with the plain name ``name``, shown as ``address`` (MAIL-24),
+        or None for no name, whose ``text`` is ``unnamed``: MCP-41's words, a covered
+        name's for a caller that isn't its listener (MAIL-26)."""
+        if name is None or address is None:
+            return cls(
+                tenant=tenant,
+                name=None,
+                address=None,
+                sender=sender,
+                waiting=0,
+                text=unnamed,
+            )
+        return cls(
+            tenant=tenant,
+            name=name,
+            address=address,
+            sender=sender,
+            waiting=waiting,
+        )
+
+
 def _takes(pending: PendingInput) -> str:
     """What a pending input takes, as MCP-11's prompt writes it: ``true|false`` for
     an approval, ``'x'|'y'`` for a choice and ``'<text>'`` for an open question. Read
@@ -146,3 +267,13 @@ def _takes(pending: PendingInput) -> str:
     if "enum" in schema:
         return "|".join(f"'{option}'" for option in schema["enum"])
     return "'<text>'"
+
+
+class ListenAddress(BaseModel):
+    """A one-use WebSocket address for the reader's inbox (MCP-43): ``a2a://inbox/
+    _listen``'s answer."""
+
+    model_config = STRICT
+
+    url: str = Field(description="The address to open, once.")
+    expires_at: datetime = Field(description="When it can no longer be opened.")

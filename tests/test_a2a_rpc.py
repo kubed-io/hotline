@@ -30,7 +30,7 @@ from kubed.hotline.hub import Hub, TaskRecords, turn_key
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS, UNKEYABLE
-from tests.fakes import completed, wire
+from tests.fakes import completed, docketed, wire
 
 pytestmark = pytest.mark.unit
 
@@ -314,14 +314,14 @@ async def test_a_namespaced_caller_is_read(http, hub, docket, scripted) -> None:
         http, "SendMessage", HELLO, headers={"Hotline-Agent": "cluster/cluster-15"}
     )
     task_id = result_of(answer)["task"]["id"]
-    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15", task_id)
-    assert record.caller == "cluster/cluster-15"
+    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15@.a2a", task_id)
+    assert record.caller == "cluster/cluster-15@.a2a"
 
 
 async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
     """A2A routes by its URL: ``Hotline-Agents``, ``Hotline-Tools`` and
     ``Hotline-Tasks`` are never read, so never refused and never quoted."""
-    record = await accepted(hub, caller="default/alice")
+    record = await accepted(hub, caller="default/alice@.a2a")
     ignored = {
         "Hotline-Agents": "UPPER",
         "Hotline-Tools": "bogus",
@@ -348,7 +348,7 @@ async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
 
 
 async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> None:
-    record = await accepted(hub, caller="default/alice")
+    record = await accepted(hub, caller="default/alice@.a2a")
     params = {"id": record.task_id}
 
     by_header = await rpc(http, "GetTask", params, headers={"Hotline-Agent": "alice"})
@@ -368,6 +368,21 @@ async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> No
 
     as_a2a = await rpc(http, "GetTask", params)
     assert error_of(as_a2a) == (-32001, f"Task '{record.task_id}' not found.")
+
+
+async def test_an_a2a_request_with_a_name_makes_its_inbox(app, http) -> None:
+    """MAIL-23: any request with a name; A2A's default caller has none."""
+    from kubed.hotline.hub import Inboxes
+
+    inboxes = await app.resolve(Inboxes)
+    missing = await rpc(http, "GetTask", {"id": "tsk_1"})
+    assert error_of(missing) == (-32001, "Task 'tsk_1' not found.")
+    assert await inboxes.listing(DEFAULT_TENANT) == []
+    named = await rpc(
+        http, "GetTask", {"id": "tsk_1"}, headers={"Hotline-Agent": "ops/bot"}
+    )
+    assert error_of(named) == (-32001, "Task 'tsk_1' not found.")
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/bot@.a2a")
 
 
 async def test_the_answer_echoes_a_string_id(http) -> None:
@@ -673,6 +688,7 @@ async def test_the_default_endpoint(engine) -> None:
             "a2a": {"default_agent": "assistant"},
         }
     )
+    docketed(app)
     hub = await app.resolve(Hub)
     mine = await accepted(hub)
     ops = await accepted(hub, to="ops/a")
@@ -883,11 +899,9 @@ async def test_the_order_of_refusals_is_unchanged(http) -> None:
 
 
 async def test_an_agent_not_in_the_tenant_is_404(app, http) -> None:
-    from kubed.hotline.domain import Registration
-    from kubed.hotline.hub import Members
+    from kubed.hotline.hub import Inboxes
 
-    members = await app.resolve(Members)
-    await members.register(WORK, Registration(namespace="repo", name="cluster-1"))
+    await (await app.resolve(Inboxes)).touch(WORK, "repo/cluster-1")
     path = "/agents/repo/cluster-1/a2a"
     seen = await rpc(http, "ListTasks", {"tenant": WORK}, path=path)
     assert result_of(seen)["tasks"] == []

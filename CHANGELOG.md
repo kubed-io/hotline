@@ -18,12 +18,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A chat can listen for its mail: `a2a://inbox/_listen` gives a one-use WebSocket address that sends one line for each message or outcome that lands, never its text. A gateway in front must pass WebSocket upgrades on `/inbox/listen/`.
+- The `inbox` prompt reads your waiting mail and answers each message, and the server's instructions tell a model that "check your mail" means that.
+- `HOTLINE_AGENT` names a stdio connection, so it can send.
+- A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
+- `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
+- A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody reads its inbox. A covered name takes mail before anyone has used it.
+- `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected` (A2A `TASK_STATE_REJECTED`, MCP tasks `failed`).
+- Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
+- `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
+- Sign-in: set `auth.token`, or `oidc`, and every door asks for a bearer; a gateway in front must pass the bearer on.
+- A task records who sent it: the signed-in subject and user name.
+- An inbox message and a notification show the sender's signed-in user name.
+- `a2a://agents/_me` tells a connection its name, who signed in and how many messages wait for it.
+- `hub.max_running_turns` caps the backend turns a replica runs at once (20).
+- The outcome of a send nobody waited for (its answer, refusal or failure), a call cut just as it returned included, reaches the sender's inbox once; the inbox lists up to 100 outcomes first, then up to 100 messages, and `a2a://inbox/next` gives outcomes first.
+- Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
+- While a name has two inboxes, the directory, `GET /agents`, `_me`, a message's or an outcome's `from`, a notification and a refusal show each by its full address, as in `docs@claude`; with one, the plain name.
+- `Hotline-Agents` and `accepts` take a full address, as in `docs@claude`, to select or accept one inbox of a name; in the `agents` mode, each inbox of a shared name gets its own tool, as in `docs_claude`.
+- A2A reaches one inbox of a shared name by its full address: its card and endpoint, as in `/agents/default/docs@claude/a2a`, and `a2a://agents/default/docs@claude`.
+- A `notifiers` entry's `listener` names who reads the names it covers, by its OIDC `sub` (never its user name; `admin` for the server token); with OIDC it is required, and anyone else under a covered name, the admin included, is refused.
+- `POST /inbox/refuse`: only the inbox's own subject, its listener, or the admin can refuse a message.
+
+### Changed
+
+- `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
+- An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
+- Requires `kubed-mcp` 0.17.
+- The task workers rise to 256, so waiting sends never delay a turn.
+- A connection's name is its inbox: any MCP or A2A request with a name makes it, and mail to the name waits there. An MCP connection needs a name to send: name it with `Hotline-Agent`, `HOTLINE_AGENT` on stdio, or the plugin's `agent` option, in place of joining.
+- Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
+- A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
+- `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.
+- An inbox's card has `kind` `inbox`, where a member's had `member`.
+- `mail.inbox_ttl` must be at least `mail.answer_timeout`, or the config fails to load.
+- Upgrading from 0.7 with Redis: start on an empty store (or a new `store.prefix`); tasks, mail and member records written before don't load, and mail sent before isn't in the new inboxes.
+- `send_message` run as an MCP task now holds until its task settles, for mail, a queued message and a background turn alike, instead of returning "Still working" after `wait_seconds`; cancelling it ends the hold and its task within a minute, on Python 3.11 too.
+- An MCP task of `send_message` lives an hour past the longest answer it can wait for, and the load refuses a `hub.task_ttl` shorter than that.
+- A message to a task that takes no input is refused with how to send it now: with its `context_id` and no `task_id`, as a task of its own in the conversation.
+
+### Removed
+
+- Wakes: the `wake` topics, `POST /members/{member_key}/wake` and `/wake/claim`, `GET /agents?wake=`, and the `wake` field of `GET /agents` cards and `a2a://agents` rows.
+- `hotline hook claude` and the example Claude Code settings in `examples/claude-code/`.
+- `hotline member` (`join`, `heartbeat`, `take`, `ack`, `send` and `leave`) and `HOTLINE_NAMESPACE`.
+- The `/members` routes: `register`, `heartbeat`, `inbox/take`, `inbox/ack`, `send` and `DELETE`.
+- Labels: the `labels` of cards, `a2a://agents` rows and A2A cards, `label:` items in a selection or an `accepts` (now a bad item, and a config with one fails to load), and `GET /agents?label=`.
+- The Mail extension on member cards.
+- `a2a://inbox/_next` and one-use read addresses.
+- `join`, `leave`, `member_id` and the `members` config section, `members.namespaces` included; a `send_message` that still passes `member_id` is refused, a config file that still has `members` or a `--members-*` argument fails to load, and `MEMBERS_*` variables are ignored.
+
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
-### Changed
-
-- Requires `kubed-mcp` 0.16.
 
 ## [0.7.3] - 2026-12-19
 

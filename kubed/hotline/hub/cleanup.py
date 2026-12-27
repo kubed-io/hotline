@@ -19,14 +19,19 @@ CLEANUP_TIMEOUT = 10.0
 
 
 @contextmanager
-def shielded(what: str, task_id: str) -> Iterator[None]:
+def shielded(what: str, task_id: str | None) -> Iterator[None]:
     """Shields a best-effort cleanup from cancellation for at most
     ``CLEANUP_TIMEOUT``, then abandons it and goes on after the block.
 
     Running out of time raises nothing, and the block's own ``except Exception``
-    never sees it, so it is logged here: ``what`` is what was left undone. A
-    ``return`` inside the block is skipped too: return a value after it."""
+    never sees it, so it is logged here: ``what`` is what was left undone, of the
+    task ``task_id`` when there is one. A ``return`` inside the block is skipped
+    too: return a value after it."""
     with anyio.move_on_after(CLEANUP_TIMEOUT, shield=True) as scope:
         yield
-    if scope.cancelled_caught:
+    if not scope.cancelled_caught:
+        return
+    if task_id is None:
+        log.warning("%s (timed out)", what)
+    else:
         log.warning("task %s: %s (timed out)", task_id, what)

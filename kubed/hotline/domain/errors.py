@@ -45,7 +45,7 @@ MCP_WORDS = Words(
 
 class WatchStopped(Exception):
     """The bus closed under a wait on a task, as the server stops, and no change will
-    wake it again. Not a ``HotlineError``: it refuses nothing, and each caller of a
+    end it now. Not a ``HotlineError``: it refuses nothing, and each caller of a
     wait decides what it means. Only ``TaskRecords.wait`` raises it."""
 
 
@@ -106,6 +106,11 @@ class NotAccepted(UnknownAgent):
     tell the two apart tests for it."""
 
 
+class NotListener(HotlineError):
+    """A request under a name a notifier covers, from a caller that isn't its
+    ``listener`` (MAIL-26). Its text is MCP-41's ``NOT_LISTENER``."""
+
+
 class AgentOffline(HotlineError):
     """The agent is disabled, or its session is gone."""
 
@@ -116,10 +121,6 @@ class TaskNotFound(HotlineError):
 
 class ContextNotFound(HotlineError):
     """No such conversation for this caller and agent."""
-
-
-class ContextBusy(HotlineError):
-    """The conversation's latest task is still working or waiting on an input."""
 
 
 class TaskNotAcceptingInput(HotlineError):
@@ -134,28 +135,21 @@ class TaskNotCancelable(HotlineError):
     """The task is already terminal."""
 
 
-class MemberNotFound(HotlineError):
-    """No such member, or its record has expired."""
-
-
-class MemberForbidden(HotlineError):
-    """The member token is missing, wrong or superseded, or the member has left."""
-
-
-class NameTaken(HotlineError):
-    """Another member holds the name."""
-
-
 class NoScheduler(HotlineError):
     """Docket isn't there: it resolves only while a server serves, so a turn or an
     expiry can't be scheduled. A send that needs one is refused before anything is
     written."""
 
 
-class NoWake(HotlineError):
-    """The box has no wake, or no such box."""
+class EventsOff(HotlineError):
+    """The backend takes no events: no backends entry of that name, one without an
+    ``events_secret``, or a kind that reads no event (BCK-35)."""
 
 
-class WakeConflict(HotlineError):
-    """The wake can't take that: it is stuck, it has moved on, or the box is present
-    or empty."""
+class BodyTooLarge(HotlineError):
+    """An event's body is over the route's limit, 1 MiB (HTTP-7): refused before
+    its signature is checked or anything is stored."""
+
+
+class BadSignature(HotlineError):
+    """An event's Standard Webhooks signature is missing, wrong or stale (BCK-35)."""

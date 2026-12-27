@@ -19,7 +19,6 @@ from kubed.hotline.backends import BackendRegistry, TurnResult
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
-    Registration,
     SendRequest,
     TaskNotCancelable,
     TaskNotFound,
@@ -31,19 +30,20 @@ from kubed.hotline.domain import (
 from kubed.hotline.hub import (
     Directory,
     Hub,
+    Inboxes,
     InputTimers,
+    Jobs,
     Mail,
-    Members,
+    Notifications,
     TaskRecords,
     Turns,
-    Wakes,
     cleanup,
     turn_key,
 )
 from kubed.hotline.hub.records import cancel_topic
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import completed, pending, until, wire
+from tests.fakes import completed, lost_cancel, pending, until, wire
 from tests.fakes import new_task as seeded
 
 pytestmark = pytest.mark.unit
@@ -86,8 +86,10 @@ async def hub2(app, hub: Hub) -> Hub:
         turns=await app.resolve(Turns),
         bus=await app.resolve(Bus),
         mail=await app.resolve(Mail),
-        wakes=await app.resolve(Wakes),
         inputs=await app.resolve(InputTimers),
+        notifications=await app.resolve(Notifications),
+        inboxes=await app.resolve(Inboxes),
+        jobs=await app.resolve(Jobs),
     )
     assert other is not hub
     return other
@@ -925,6 +927,49 @@ async def test_abandon_leaves_a_turn_another_request_started(hub, records) -> No
     )
 
 
+@pytest.mark.parametrize("end", ["cancel", "abandon", "withdraw", "execution"])
+async def test_a_senders_own_end_is_never_mailed(
+    hub, records, scripted, end: str
+) -> None:
+    """MAIL-34: a task its sender ends records that end as told in the write that
+    makes it, so it is never mailed, though a call returned it working. The
+    ``execution`` case is MCP-17's ``tasks/cancel`` of a running path A turn: its
+    runner's cleanup (``_cancelled``) writes the end."""
+    record = await new_task(hub)
+    runner = path_a(record.task_id)
+
+    async def returned() -> None:
+        await records.returned(
+            DEFAULT_TENANT, "default/alice", record.task_id, TaskState.WORKING, 1
+        )
+
+    if end == "execution":
+        scripted.gate = asyncio.Event()
+
+        async def sent() -> None:
+            await until(lambda: scripted.sent, timeout=ENDS)
+            await returned()
+
+        await cut_once(
+            lambda: hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=runner),
+            sent,
+        )
+    else:
+        await held(records, record.task_id, runner)
+        await returned()
+        if end == "cancel":
+            await hub.cancel(DEFAULT_TENANT, "default/alice", record.task_id)
+        elif end == "abandon":
+            first = record.messages[0].message_id
+            await hub.abandon(DEFAULT_TENANT, record.task_id, runner, message_id=first)
+        else:
+            await hub.withdraw(DEFAULT_TENANT, "default/alice", record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.told) == (TaskState.CANCELLED, "cancelled:1")
+    assert await records.outcomes(DEFAULT_TENANT, "default/alice") == []
+
+
 @pytest.mark.parametrize("runner", ["mcp:tsk_y", None])
 async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
     """Fix round 1: once our turn is marked sent, what the backend did is unknown.
@@ -1038,7 +1083,7 @@ async def test_a_path_a_answer_cancelled_before_its_claim_is_cancelled(
     assert scripted.answered == []
     assert scripted.sent == ["hello"], "only the first turn was sent"
     assert stored.pending_inputs == []
-    assert TaskView.of(stored).pending_inputs == []
+    assert TaskView.of(stored, agent="echo").pending_inputs == []
 
 
 # A path B hang-up (#42).
@@ -1124,7 +1169,7 @@ async def asking_task(hub: Hub, scripted: Any) -> TaskRecord:
 
 
 async def assert_free(hub: Hub, context_id: str, task_id: str) -> None:
-    """A new message on the conversation is accepted at once, never ContextBusy."""
+    """A new message on the conversation is accepted, as its own task."""
     follow = await hub.accept(
         DEFAULT_TENANT,
         "default/alice",
@@ -1192,7 +1237,7 @@ async def test_a_hung_up_answer_is_cancelled_and_its_conversation_free(
     assert stored.state == TaskState.CANCELLED
     assert stored.status_message == "cancelled by the caller"
     assert stored.pending_inputs == []
-    assert TaskView.of(stored).pending_inputs == []
+    assert TaskView.of(stored, agent="echo").pending_inputs == []
     assert stored.runner_key is None
     assert scripted.answered == []
     with pytest.raises(TaskTerminal):
@@ -1241,6 +1286,62 @@ async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
     assert done.state == TaskState.COMPLETED
     assert done.runner_key is None
     assert scripted.sent == ["hi"]
+
+
+async def test_a_hang_up_while_it_waits_mails_the_end(
+    hub, records, scripted, docket
+) -> None:
+    """MAIL-34: the caller hung up while it waited on its running turn. The task runs
+    on, recorded as returned as it was then, so its end, which no call returned, is
+    mailed once."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    ids: list[str] = []
+
+    async def sent() -> None:
+        await until(lambda: scripted.sent == ["hi"], timeout=ENDS)
+
+    await cut_once(
+        lambda: hub.send(
+            DEFAULT_TENANT,
+            "default/alice",
+            SendRequest(to="assistant", message="hi"),
+            wait=ENDS,
+            accepted=lambda record: ids.append(record.task_id),
+        ),
+        sent,
+    )
+    [task_id] = ids
+    cut = await records.get(DEFAULT_TENANT, task_id)
+    assert cut is not None and cut.told == "submitted:0"
+    scripted.gate.set()
+    await asyncio.wait_for(docket.tasks[turn_key(DEFAULT_TENANT, task_id, 1)], ENDS)
+    done = await records.get(DEFAULT_TENANT, task_id)
+    assert done is not None and done.told == "completed:1"
+    assert await records.outcome_ids(DEFAULT_TENANT, "default/alice") == [task_id]
+
+
+async def test_an_answer_returned_before_its_claim_mails_its_end(
+    hub, records, scripted
+) -> None:
+    """MAIL-34: a door returned an answered task before a worker claimed its turn:
+    ``working``, still at the asking turn. Its end, at the answer's turn, which no
+    call returned, is mailed once."""
+    asked = await asking_task(hub, scripted)
+    scripted.results = [completed()]
+    answered = await hub.send(
+        DEFAULT_TENANT,
+        "default/alice",
+        SendRequest(to="assistant", task_id=asked.task_id, inputs={"in_1": True}),
+        wait=0,
+    )
+    assert (answered.state, answered.turn) == (TaskState.WORKING, 1)
+    await hub.returned(DEFAULT_TENANT, "default/alice", answered)
+    key = turn_key(DEFAULT_TENANT, asked.task_id, 2)
+    done = await hub.run_turn(DEFAULT_TENANT, asked.task_id, 2, runner=key)
+    assert (done.state, done.turn) == (TaskState.COMPLETED, 2)
+    assert await records.outcome_ids(DEFAULT_TENANT, "default/alice") == [asked.task_id]
 
 
 async def test_a_queued_turn_after_a_hang_up_sends_nothing(
@@ -1375,6 +1476,23 @@ async def hang_up_level(send: Callable[[], Awaitable[Any]], reached: asyncio.Eve
     assert ended == ["cancelled"]
 
 
+async def cut_once(
+    send: Callable[[], Awaitable[Any]], reached: Callable[[], Awaitable[None]]
+) -> None:
+    """``hang_up_level`` once ``reached()`` returns. A bare ``task.cancel()`` can be
+    lost on 3.11, where redis-py's ``asyncio.wait_for`` returns a read or write that
+    ends as it is cancelled; anyio, as a door's call is cut, cancels again."""
+    at = asyncio.Event()
+
+    async def watch() -> None:
+        await reached()
+        at.set()
+
+    watching = asyncio.ensure_future(watch())
+    await hang_up_level(send, at)
+    await watching
+
+
 async def conversation(hub: Hub, records: TaskRecords) -> TaskRecord:
     """alice's completed task: its conversation takes a new message."""
     record = await new_task(hub)
@@ -1401,9 +1519,9 @@ async def on(hub: Hub, context_id: str) -> list[TaskRecord]:
 async def test_a_send_cancelled_after_its_claim_frees_its_conversation(
     hub, records, scripted, docket, monkeypatch, racy, path: str
 ) -> None:
-    """The claim names a task that was never created: the conversation would be
-    busy for ``CLAIM_GRACE``. The task is created ended, as a cancel a moment later
-    leaves it, and the next message is accepted at once."""
+    """The claim names a task that was never created. The task is created ended, as
+    a cancel a moment later leaves it, so the conversation's latest task is one that
+    exists (STA-13), and the next message is accepted."""
     first = await conversation(hub, records)
     c = first.context_id
     reached = hung_on_claim(monkeypatch, records)
@@ -1480,7 +1598,7 @@ async def test_a_failing_claim_cleanup_never_replaces_the_cancellation(
     hub, records, scripted, monkeypatch, caplog, racy
 ) -> None:
     """The cleanup is best effort: its failure is logged, redacted, and the send
-    still ends by its cancellation. The claim then lapses after ``CLAIM_GRACE``."""
+    still ends by its cancellation. The claim is left naming a task nobody creates."""
     first = await conversation(hub, records)
     c = first.context_id
     reached = hung_on_claim(monkeypatch, records)
@@ -1521,7 +1639,7 @@ async def ended_without_inputs(records: TaskRecords, task_id: str, state: Any) -
     assert stored is not None
     assert stored.state == state
     assert stored.pending_inputs == []
-    view = TaskView.of(stored)
+    view = TaskView.of(stored, agent="echo")
     assert view.state == state
     assert view.pending_inputs == []
 
@@ -1581,9 +1699,8 @@ UNFREED = "its claimed conversation wasn't freed (timed out)"
 UNENDED = "a hung-up send's task wasn't ended (timed out)"
 UNARMED = "an unused expiry wasn't cleaned up (timed out)"
 UNCLEANED = "a cancelled turn's cleanup failed (timed out)"
-UNNOTED = "what its call returned wasn't noted (timed out)"
 UNABANDONED = "a cancelled call's task wasn't abandoned (timed out)"
-UNWITHDRAWN = "a cancelled wait's mail wasn't cancelled (timed out)"
+UNWITHDRAWN = "a cancelled wait's task wasn't cancelled (timed out)"
 
 
 class Unreachable:
@@ -1674,8 +1791,7 @@ async def test_a_send_cancelled_on_its_claim_ends_with_the_store_down(
 async def test_a_mail_cancelled_on_its_claim_ends_with_the_store_down(
     app, hub, records, monkeypatch, caplog, unreachable
 ) -> None:
-    service = await app.resolve(Members)
-    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     reached = hang_here(monkeypatch, records, "claim_context", unreachable)
     request = SendRequest(to="ops/x", message="hi")
     await hang_up_level(
@@ -1718,7 +1834,7 @@ async def test_a_path_a_turn_cancelled_ends_with_the_store_down(
 ) -> None:
     reached = hang_here(monkeypatch, scripted, "send", unreachable)
     await hang_up_level(sending(hub, "a", message="hi"), reached)
-    assert cleanups(caplog) == [UNCLEANED, UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNCLEANED, UNABANDONED]
 
 
 async def test_the_hubs_cancel_returns_the_turns_record_with_the_store_down(
@@ -1762,61 +1878,14 @@ async def test_a_cancelled_turns_ended_record_outlives_a_hung_backend(
     assert cleanups(caplog) == [UNCLEANED]
 
 
-async def member(app) -> None:
-    """alice, joined: a task she sends is noted when its call returns (MAIL-22)."""
-    service = await app.resolve(Members)
-    await service.register(
-        DEFAULT_TENANT, Registration(namespace="default", name="alice")
-    )
-
-
-def member_send(hub: Hub) -> Callable[[], Awaitable[TaskRecord]]:
-    request = SendRequest(to="assistant", message="hi")
-    return lambda: hub.send(
-        DEFAULT_TENANT, "default/alice", request, wait=0, bound=True
-    )
-
-
-async def test_a_members_send_cancelled_in_its_wait_ends_with_the_store_down(
-    app, hub, monkeypatch, caplog, unreachable
-) -> None:
-    await member(app)
-    reached = hang_here(monkeypatch, hub, "settle", unreachable)
-    await hang_up_level(member_send(hub), reached)
-    assert cleanups(caplog) == [UNNOTED]
-
-
-async def test_a_members_send_returns_its_task_with_the_store_down(
-    app, hub, monkeypatch, caplog, unreachable
-) -> None:
-    """Nothing is cancelled: the note of what the call returned runs out of time, and
-    the call still returns it."""
-    await member(app)
-    down_from(monkeypatch, hub, "returned", unreachable)
-    given = await asyncio.wait_for(member_send(hub)(), ENDS)
-    assert given.state == TaskState.SUBMITTED
-    assert cleanups(caplog) == [UNNOTED]
-
-
-async def test_a_path_a_result_is_returned_with_the_store_down(
-    hub, scripted, monkeypatch, caplog, unreachable
-) -> None:
-    scripted.results = [completed()]
-    down_from(monkeypatch, hub, "returned", unreachable)
-    view = await asyncio.wait_for(path_a_send(hub, message="hi"), ENDS)
-    assert view.state == TaskState.COMPLETED
-    assert cleanups(caplog) == [UNNOTED]
-
-
 async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
     app, hub, monkeypatch, caplog, unreachable
 ) -> None:
     from kubed.hotline.caller import Caller
     from kubed.hotline.mcp.tools import deliver
 
-    service = await app.resolve(Members)
-    await service.register(DEFAULT_TENANT, Registration(namespace="ops", name="x"))
-    reached = hang_here(monkeypatch, hub, "settle", unreachable)
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    reached = hang_here(monkeypatch, hub, "hold", unreachable)
     await hang_up_level(
         lambda: deliver(
             hub,
@@ -1828,7 +1897,40 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
         ),
         reached,
     )
-    assert cleanups(caplog) == [UNWITHDRAWN, UNNOTED]
+    assert cleanups(caplog) == [UNWITHDRAWN]
+
+
+async def test_a_held_mail_send_withdraws_on_a_lost_cancel(
+    app, hub, records, monkeypatch
+) -> None:
+    """``tasks/cancel`` lost below the hold still cancels the task, as the sender's
+    own end: nothing is mailed back (MCP-44, MAIL-34)."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    waiting = lost_cancel(records, monkeypatch)
+    send = asyncio.ensure_future(
+        deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Background(),  # type: ignore[arg-type]
+            SendRequest(to="ops/x", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        )
+    )
+    await asyncio.wait_for(waiting.wait(), ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/alice", TaskQuery(agent="ops/x")
+    )
+    [stored] = page.tasks
+    assert stored.state == TaskState.CANCELLED
+    assert stored.told == f"cancelled:{stored.turn}"
+    assert await records.outcomes(DEFAULT_TENANT, "default/alice") == []
 
 
 @pytest.mark.parametrize("at", ["accept", "run_turn"])
@@ -1844,7 +1946,7 @@ async def test_a_resumed_leg_cancelled_ends_with_the_store_down(
     asked = await asking_task(hub, scripted)
 
     class Resumed(Background):
-        request_state = forms.ask(asked).request_state
+        request_state = forms.ask(asked, "echo").request_state
         input_responses = {  # noqa: RUF012 - read only
             forms.INPUTS: types.ElicitResult(action="accept", content={"in_1": True})
         }
@@ -1861,7 +1963,7 @@ async def test_a_resumed_leg_cancelled_ends_with_the_store_down(
         ),
         reached,
     )
-    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNABANDONED]
 
 
 # The cursor write: its timeout is a store error, so no result is applied over the
@@ -1931,7 +2033,7 @@ async def test_a_path_a_call_hung_up_in_its_cursor_write_ends_cancelled(
     reached = down_from(monkeypatch, records, "set_cursor", unreachable)
     await hang_up_level(sending(hub, "a", message="hi"), reached)
     unreachable.down = False
-    assert cleanups(caplog) == [UNABANDONED, UNNOTED]
+    assert cleanups(caplog) == [UNABANDONED]
     stored = await only(hub)
     assert stored.runner_key is not None
     await unapplied(records, stored.task_id, stored.runner_key)

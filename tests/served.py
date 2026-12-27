@@ -20,9 +20,9 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.caller import ANONYMOUS
 from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord
 from kubed.hotline.hub import Hub
+from tests.fakes import CALLER_ID, naming
 from tests.mock_backends import N8nMock, OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
 
@@ -128,8 +128,11 @@ class Served:
     asgi: Any
     http: httpx2.AsyncClient
 
-    def mcp(self, headers: dict[str, str] | None = None, **options: Any) -> Client:
-        """An MCP client at ``http://test/mcp``, sending ``headers``; ``options`` go
+    def mcp(
+        self, headers: dict[str, str | None] | None = None, **options: Any
+    ) -> Client:
+        """An MCP client at ``http://test/mcp``, sending ``headers``, named
+        ``tester`` unless they say otherwise (``tests.fakes.naming``); ``options`` go
         to ``fastmcp.Client`` (``mode="legacy"`` for a client without tasks). Use it
         as ``async with``."""
         asgi = self.asgi
@@ -140,7 +143,7 @@ class Served:
             )
 
         transport = StreamableHttpTransport(
-            f"{BASE}/mcp", headers=headers or {}, httpx_client_factory=factory
+            f"{BASE}/mcp", headers=naming(headers), httpx_client_factory=factory
         )
         return Client(transport, **options)
 
@@ -226,17 +229,26 @@ def posts(mock: OpenAIMock) -> list[Seen]:
 
 
 @pytest.fixture
-def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A background response is polled every 10 ms, not every 2 s."""
-    from kubed.hotline.backends import openai_responses
+def fast_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending job is checked every 0.2 s, not after 2, 4, 8 … 60 s (BCK-33)."""
+    from kubed.hotline.hub import jobs
 
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(jobs, "PAUSES", (0.2,))
+
+
+@pytest.fixture
+def slow_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending job's first check comes a minute out, not 2 s (BCK-33): only an
+    event can bring its result within a test."""
+    from kubed.hotline.hub import jobs
+
+    monkeypatch.setattr(jobs, "PAUSES", (60.0,))
 
 
 async def stored(
     app: QuickMCP,
     task_id: str,
-    caller: str = f"default/{ANONYMOUS}",
+    caller: str = CALLER_ID,
     *,
     tenant: str = DEFAULT_TENANT,
 ) -> TaskRecord:

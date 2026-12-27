@@ -27,12 +27,14 @@ from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
-    MembersSettings,
+    MailSettings,
     address,
     canonical,
     display,
     execution_ttl,
+    job_timeouts,
 )
+from kubed.hotline.domain import Selection
 from kubed.hotline.main import cli, components, create_app
 
 pytestmark = pytest.mark.unit
@@ -150,6 +152,39 @@ def test_a_backend_refuses_an_agents_fields(change: dict) -> None:
         agents(AGENT, backends=[{**BACKEND, **change}])
 
 
+@pytest.mark.parametrize("continuity", [{}, {"continuity": "previous_response_id"}])
+def test_queue_false_needs_conversation_continuity(continuity: dict) -> None:
+    """Two open responses would split a ``previous_response_id`` chain (BCK-31)."""
+    backend = {**BACKEND, "queue": False, **continuity}
+    with pytest.raises(
+        ValueError,
+        match="backend main: queue: false needs continuity: conversation",
+    ):
+        agents(AGENT, backends=[backend])
+
+
+def test_metadata_past_16_pairs_fails_the_load_naming_the_agent() -> None:
+    """Hotline's four keys count, but a key the agent shares with them counts once
+    (BCK-3)."""
+    own = {f"k{i}": "v" for i in range(12)}
+    clash = {**own, "hotline_tenant": "x"}
+    assert agents({**AGENT, "body": {"metadata": clash}}).agents[0].name == "assistant"
+    with pytest.raises(
+        ValueError,
+        match=r"agent assistant: body\.metadata has more than 16 keys with Hotline's "
+        r"four$",
+    ):
+        agents({**AGENT, "body": {"metadata": {**own, "k12": "v"}}})
+
+
+def test_metadata_that_is_no_object_fails_the_load() -> None:
+    backend = {**BACKEND, "body": {"metadata": "ops"}}
+    with pytest.raises(
+        ValueError, match=r"backends\[0\].*body\.metadata must be an object"
+    ):
+        agents(AGENT, backends=[backend])
+
+
 def test_an_agent_takes_the_spec_defaults() -> None:
     agent = agents(AGENT).agents[0]
     assert (agent.title, agent.enabled, agent.skills) == ("assistant", True, [])
@@ -166,15 +201,52 @@ def test_a_name_off_the_slug_rule_fails(name: str) -> None:
         agents({**AGENT, "name": name})
 
 
-@pytest.mark.parametrize("name", ["join", "leave"])
-def test_an_agent_named_as_a_member_tool_fails(name: str) -> None:
-    """``join`` and ``leave`` are listed beside the agent tools (MCP-4), so an agent
-    of either name could never be called by its tool."""
-    with pytest.raises(
-        ValueError,
-        match="an agent is never named join or leave: those are Hotline's tools",
-    ):
-        agents({**AGENT, "name": name})
+def test_join_and_leave_are_names() -> None:
+    """No Hotline tool is named ``join`` or ``leave`` any more: an agent may be, and a
+    selection may name one."""
+    config = agents({**AGENT, "name": "join"}, {**AGENT, "name": "leave"})
+    assert [agent.name for agent in config.agents] == ["join", "leave"]
+    [item] = Selection.parse("join").items or ()
+    assert item.exact == "default/join"
+
+
+OIDC = {
+    "issuer": "https://id.example.com",
+    "audience": "hotline",
+    "jwks_uri": "https://id.example.com/jwks",
+}
+
+
+def test_sign_in_takes_the_auth_and_oidc_sections() -> None:
+    """CFG-17: kubed-mcp's two sign-in sections, each alone or both."""
+    token = create_app({"auth": {"token": "s3cret"}}).config
+    assert token.auth.token.get_secret_value() == "s3cret"
+    assert create_app({"oidc": OIDC}).config.oidc.audience == "hotline"
+    both = create_app({"auth": {"token": "s3cret"}, "oidc": OIDC}).config
+    assert (both.auth.token is not None, both.oidc.issuer) == (True, OIDC["issuer"])
+
+
+def test_an_oidc_section_short_of_its_three_fails_naming_the_missing() -> None:
+    with pytest.raises(ValueError) as info:
+        create_app({"oidc": {"issuer": "https://id.example.com"}})
+    assert "oidc.audience" in str(info.value)
+    assert "oidc.jwks_uri" in str(info.value)
+
+
+def test_a_bad_token_fails_the_load_without_echoing_it() -> None:
+    with pytest.raises(ValueError) as info:
+        create_app({"auth": {"token": ["s3cret-list"]}})
+    assert "auth.token" in str(info.value)
+    assert "s3cret-list" not in str(info.value)
+
+
+def test_a_members_section_fails_the_load(tmp_path) -> None:
+    """The section is gone: kubed-mcp refuses it as any unknown section (CFG-4)."""
+    file = tmp_path / "config.yaml"
+    file.write_text("members:\n  ttl: 300\n")
+    with pytest.raises(ValueError) as info:
+        load(["--config-file", str(file)])
+    assert "members" in str(info.value)
 
 
 def test_an_agent_must_name_a_configured_backend() -> None:
@@ -213,9 +285,9 @@ def test_an_agent_sets_only_what_its_kind_allows() -> None:
     assert resolve(config.agents[0], config.backends[0]).model == "gpt-5"
     with pytest.raises(
         ValueError,
-        match="agent assistant: timeout is not a per-agent setting of openai_responses",
+        match="agent assistant: stream is not a per-agent setting of openai_responses",
     ):
-        agents({**AGENT, "timeout": 5})
+        agents({**AGENT, "stream": True})
 
 
 def test_the_agents_setting_wins_over_the_backends() -> None:
@@ -368,12 +440,20 @@ def test_an_agent_entry_round_trips() -> None:
 
 
 ITEMS = [
-    ("HUB_TASK_TTL", "--hub-task-ttl", "hub", "task_ttl", "60", 60),
+    ("HUB_TASK_TTL", "--hub-task-ttl", "hub", "task_ttl", "90000", 90000),
     ("HUB_CONTEXT_TTL", "--hub-context-ttl", "hub", "context_ttl", "120", 120),
     ("HUB_POLL_INTERVAL", "--hub-poll-interval", "hub", "poll_interval", "0.5", 0.5),
     ("HUB_DEFAULT_WAIT", "--hub-default-wait", "hub", "default_wait", "0", 0.0),
     ("HUB_MAX_WAIT", "--hub-max-wait", "hub", "max_wait", "45", 45.0),
     ("HUB_INPUT_TIMEOUT", "--hub-input-timeout", "hub", "input_timeout", "30", 30),
+    (
+        "HUB_MAX_RUNNING_TURNS",
+        "--hub-max-running-turns",
+        "hub",
+        "max_running_turns",
+        "5",
+        5,
+    ),
     ("A2A_ENABLED", "--a2a-enabled", "a2a", "enabled", "false", False),
     (
         "A2A_PUBLIC_URL",
@@ -383,6 +463,15 @@ ITEMS = [
         "https://hotline.example.com",
         "https://hotline.example.com",
     ),
+    (
+        "MAIL_ANSWER_TIMEOUT",
+        "--mail-answer-timeout",
+        "mail",
+        "answer_timeout",
+        "90",
+        90,
+    ),
+    ("MAIL_INBOX_TTL", "--mail-inbox-ttl", "mail", "inbox_ttl", "60", 60),
 ]
 
 
@@ -395,6 +484,7 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
         "default_wait": 30.0,
         "max_wait": 90.0,
         "input_timeout": 1800,
+        "max_running_turns": 20,
     }
     assert config.a2a.model_dump() == {
         "enabled": True,
@@ -407,10 +497,10 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
 def test_each_item_reads_its_env_var_and_its_flag(
     env: str, arg: str, section: str, field: str, raw: str, value: Any
 ) -> None:
-    # hub.task_ttl must stay over members.answer_timeout (CFG-13) and
+    # hub.task_ttl must stay over mail.answer_timeout (CFG-20) and
     # hub.input_timeout (CFG-6), so a small task_ttl is loaded with smaller ones
     # beside it.
-    beside = {"MEMBERS_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
+    beside = {"MAIL_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
     assert getattr(getattr(load(environ={**beside, env: raw}), section), field) == value
     assert getattr(getattr(load([arg, raw], beside), section), field) == value
 
@@ -426,7 +516,7 @@ def test_a_flag_beats_env_beats_the_file(tmp_path) -> None:
 
 
 def test_every_section_forbids_unknown_keys_and_hides_input() -> None:
-    for model in (HotlineConfig, HubSettings, A2ASettings):
+    for model in (HotlineConfig, HubSettings, A2ASettings, MailSettings):
         assert model.model_config["extra"] == "forbid", model
         assert model.model_config["hide_input_in_errors"] is True, model
 
@@ -447,6 +537,7 @@ def test_an_unknown_key_fails_naming_it_and_no_value_is_echoed(tmp_path) -> None
         ("HUB_CONTEXT_TTL", "context_ttl", "-1"),
         ("HUB_POLL_INTERVAL", "poll_interval", "0"),
         ("HUB_DEFAULT_WAIT", "default_wait", "-0.5"),
+        ("HUB_MAX_RUNNING_TURNS", "max_running_turns", "0"),
     ],
 )
 def test_an_out_of_range_hub_value_fails_naming_its_item(
@@ -487,9 +578,74 @@ def test_input_timeout_is_under_task_ttl() -> None:
         HubSettings(task_ttl=600, input_timeout=600)
 
 
-def test_execution_ttl_covers_a_parked_task() -> None:
-    assert execution_ttl(HubSettings(input_timeout=1800)) == 2100
-    assert execution_ttl(HubSettings(input_timeout=60)) == 900
+def test_mail_section_defaults() -> None:
+    assert load().mail.model_dump() == {"answer_timeout": 3600, "inbox_ttl": 604800}
+
+
+def test_task_ttl_must_exceed_mail_answer_timeout() -> None:
+    text = "hub.task_ttl must be greater than mail.answer_timeout"
+    with pytest.raises(ValueError, match=text):
+        load(environ={"HUB_TASK_TTL": "3600"})
+    with pytest.raises(ValueError, match=text):
+        load(environ={"MAIL_ANSWER_TIMEOUT": "86400"})
+    config = load(environ={"MAIL_ANSWER_TIMEOUT": "86400", "HUB_TASK_TTL": "90000"})
+    assert config.mail.answer_timeout == 86400
+
+
+def test_inbox_ttl_is_independent_of_task_ttl() -> None:
+    """An inbox outlives its tasks: no check ties the two (CFG-20)."""
+    assert load(environ={"MAIL_INBOX_TTL": "900000"}).mail.inbox_ttl == 900000
+
+
+def test_inbox_ttl_must_cover_answer_timeout() -> None:
+    """A box outlives the wait for its message's answer (CFG-20)."""
+    with pytest.raises(
+        ValueError, match=r"mail\.inbox_ttl must be at least mail\.answer_timeout"
+    ):
+        load(environ={"MAIL_INBOX_TTL": "3599"})
+    assert load(environ={"MAIL_INBOX_TTL": "3600"}).mail.inbox_ttl == 3600
+
+
+def test_mail_lifetimes_must_be_positive() -> None:
+    for env in ("MAIL_ANSWER_TIMEOUT", "MAIL_INBOX_TTL"):
+        with pytest.raises(ValueError, match=rf"mail\.\w+ \(env {env}\)"):
+            load(environ={env: "0"})
+
+
+def test_execution_ttl_outlasts_the_longest_wait() -> None:
+    defaults = (HubSettings(), MailSettings())
+    assert execution_ttl(*defaults, [3600.0]) == 7200
+    assert (
+        execution_ttl(
+            HubSettings(input_timeout=3000), MailSettings(answer_timeout=60), []
+        )
+        == 3660
+    )
+    assert execution_ttl(HubSettings(), MailSettings(answer_timeout=60), [1.0]) == 3660
+    assert (
+        execution_ttl(HubSettings(), MailSettings(answer_timeout=1), [7200.0]) == 10800
+    )
+    short = HubSettings(input_timeout=60)
+    assert execution_ttl(short, MailSettings(answer_timeout=1), [1.0]) == 3601
+
+
+def test_task_ttl_must_cover_execution_ttl() -> None:
+    with pytest.raises(
+        ValueError, match=r"hub\.task_ttl must be at least the MCP task's execution_ttl"
+    ) as refused:
+        create_app({"hub": {"task_ttl": 5000}})
+    assert "5000" not in str(refused.value)
+    assert create_app({"hub": {"task_ttl": 7200}}).config.hub.task_ttl == 7200
+
+
+def test_an_agents_job_timeout_lengthens_execution_ttl() -> None:
+    config = agents({**AGENT, "job_timeout": 10000}, hub={"task_ttl": 86400})
+    assert job_timeouts(config) == [10000.0]
+    with pytest.raises(
+        ValueError,
+        match=r"hub\.task_ttl must be at least the MCP task's execution_ttl",
+    ):
+        agents({**AGENT, "job_timeout": 10000}, hub={"task_ttl": 13000})
 
 
 def test_an_address_is_namespace_and_name() -> None:
@@ -766,7 +922,7 @@ def test_accepts_default_to_every_caller() -> None:
 
 
 def test_accepts_load_as_written() -> None:
-    text = "*/cluster-*, label:team=party"
+    text = "*/cluster-*, ops/a"
     assert agents({**AGENT, "accepts": text}).agents[0].accepts == text
     loaded = load(
         environ={
@@ -783,6 +939,13 @@ def test_a_bad_accepts_fails_the_load_naming_the_field(bad: str) -> None:
         agents({**AGENT, "accepts": bad})
     for value in ("Bad", "ops/a"):
         assert value not in str(refused.value)
+
+
+def test_a_label_item_in_accepts_fails_the_load() -> None:
+    expected = r"agents\[0\]\.accepts .*item 2 must be"
+    with pytest.raises(ValueError, match=expected) as refused:
+        agents({**AGENT, "accepts": "ops/*, label:team=x"})
+    assert "team" not in str(refused.value)
 
 
 def test_the_schema_lists_tenants_on_agents(capsys) -> None:
@@ -807,22 +970,53 @@ def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
     assert len(listed) == 1 and listed[0].tenants
 
 
-def test_record_ttl_defaults_to_a_week() -> None:
-    assert MembersSettings().record_ttl == 604800
+def test_an_agent_sets_its_own_job_timeout_over_its_backends() -> None:
+    config = agents(
+        n8n("slow", "a", job_timeout=7200),
+        n8n("plain", "b"),
+        backends=[{**N8N, "job_timeout": 1800}],
+    )
+    resolved = {
+        agent.name: resolve(agent, config.backends[0]) for agent in config.agents
+    }
+    assert (resolved["slow"].job_timeout, resolved["plain"].job_timeout) == (7200, 1800)
+    assert config.backends[0].job_timeout == 1800
+    assert agents(n8n("x", "x"), backends=[N8N]).backends[0].job_timeout == 3600
 
 
-def test_mail_follows_the_record_unless_set() -> None:
-    assert MembersSettings(record_ttl=86400).mail_ttl == 86400
-    assert MembersSettings(record_ttl=86400, message_ttl=3600).mail_ttl == 3600
+def test_task_ttl_must_outlast_the_default_job_timeout() -> None:
+    with pytest.raises(ValueError) as info:
+        agents(
+            n8n("a", "a"),
+            backends=[N8N],
+            hub={"task_ttl": 3600},
+            mail={"answer_timeout": 60},
+        )
+    assert str(info.value).endswith(
+        "hub.task_ttl must be greater than every job_timeout"
+    )
 
 
-def test_a_record_outlives_its_presence() -> None:
+def test_an_agents_job_timeout_must_be_under_the_default_task_ttl() -> None:
     with pytest.raises(
-        ValidationError, match="record_ttl must be at least ttl and join_ttl"
+        ValueError, match=r"hub\.task_ttl must be greater than every job_timeout"
     ):
-        MembersSettings(record_ttl=600, join_ttl=3600)
+        agents(n8n("a", "a", job_timeout=90000), backends=[N8N])
 
 
-def test_mail_never_outlives_the_record() -> None:
-    with pytest.raises(ValidationError, match="message_ttl must be at most record_ttl"):
-        MembersSettings(record_ttl=3600, message_ttl=7200)
+def test_an_events_secret_is_read_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("EVENTS_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
+    config = agents(
+        n8n("a", "a"), backends=[{**N8N, "events_secret": {"env": "EVENTS_SECRET"}}]
+    )
+    secret = config.backends[0].events_secret
+    assert isinstance(secret, SecretStr)
+    assert secret.get_secret_value() == "whsec_dGVzdC1zZWNyZXQ="
+
+
+def test_an_events_secret_that_is_not_base64_fails_without_quoting_it() -> None:
+    with pytest.raises(
+        ValueError, match="events_secret is not a Standard Webhooks"
+    ) as i:
+        agents(backends=[{**N8N, "events_secret": "not*base64-s3cr3t!"}])
+    assert "s3cr3t" not in str(i.value)

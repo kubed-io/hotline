@@ -62,32 +62,20 @@ def _recorder(
     return httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
 
 
-async def test_a_poll_keeps_the_configured_query(monkeypatch) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+async def test_a_check_keeps_the_configured_query() -> None:
     urls: list[tuple[str, str]] = []
     agent = openai_agent(model="gpt-5", body=BACKGROUND, url=AZURE, timeout=0.5)
-    answers = iter(
-        [
-            {"id": "resp_1", "status": "queued", "output": []},
-            {"id": "resp_1", "status": "completed", "output": []},
-        ]
-    )
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        urls.append((request.method, str(request.url)))
-        return httpx2.Response(200, content=json.dumps(next(answers)).encode())
-
-    transport = httpx2.MockTransport(handle)
-    async with httpx2.AsyncClient(transport=transport) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
+    task = FakeTask(backend_state={"response_id": "resp_1"})
+    done = {"id": "resp_1", "status": "completed", "output": []}
+    async with _recorder(done, urls) as client:
+        result = await OpenAIResponsesBackend(client).check(agent, task)
     assert result.state is TaskState.COMPLETED
     assert urls == [
-        ("POST", AZURE),
         (
             "GET",
             "http://openai.example.com/openai/v1/responses/resp_1"
             "?api-version=2025-04-01",
-        ),
+        )
     ]
 
 

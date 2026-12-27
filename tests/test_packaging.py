@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+from importlib import metadata
 
 import pytest
 import yaml
@@ -134,7 +135,7 @@ def test_the_base_dependency_carries_the_store_and_tasks_extras() -> None:
 
 def test_requirements_script_keeps_the_base_extras() -> None:
     deps = requirements.runtime(requirements.read(PYPROJECT), [])
-    assert "kubed-mcp[tasks,store]>=0.16.0,<0.17" in deps
+    assert "kubed-mcp[tasks,store]>=0.17.0,<0.18" in deps
 
 
 def test_the_telemetry_extra_pins_kubed_mcp_as_the_dependency_does() -> None:
@@ -155,12 +156,26 @@ def test_kubed_mcp_comes_from_the_index() -> None:
     ):
         kubed = _named(deps, "kubed-mcp")
         assert kubed.url is None
-        assert kubed.specifier == SpecifierSet(">=0.16.0,<0.17")
+        assert kubed.specifier == SpecifierSet(">=0.17.0,<0.18")
 
 
 def test_direct_imports_are_declared() -> None:
     names = {Requirement(d).name for d in _project()["dependencies"]}
     assert {"kubed-mcp", "httpx2", "pydantic", "anyio", "starlette"} <= names
+
+
+def test_the_installed_entry_points_are_the_ones_pyproject_names() -> None:
+    """PKG-11, PKG-12: the backends and the notifier are registered in their groups,
+    and the editable install is current (``pip install -e .`` after a change)."""
+    declared = _project()["entry-points"]
+    assert declared["notifiers.hotline.kubed.io"] == {
+        "webhook": "kubed.hotline.notifiers.webhook:WebhookNotifier"
+    }
+    installed = metadata.distribution("kubed-hotline").entry_points
+    for group, points in declared.items():
+        assert {p.name: p.value for p in installed if p.group == group} == points, (
+            f"{group}: run pip install -e ."
+        )
 
 
 def test_the_image_serves_http_on_every_address() -> None:
@@ -198,7 +213,8 @@ def test_the_plugin_is_data_listed_with_its_package_data() -> None:
 
 
 def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> None:
-    """The hotline skill (MCP-21) reaches the wheel, and setuptools has nothing to say about it."""
+    """The bundled plugin, the hotline skill (MCP-21) and the inbox prompt (MCP-42),
+    reaches the wheel, and setuptools has nothing to say about it."""
     done = subprocess.run(
         [
             sys.executable,
@@ -220,7 +236,9 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
     assert "is absent from the `packages` configuration" not in output, output[-3000:]
     (wheel,) = tmp_path.glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
-        assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in archive.namelist()
+        names = archive.namelist()
+    assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in names
+    assert "kubed/hotline/plugin/commands/inbox.md" in names
 
 
 def test_the_stand_in_package_is_gone() -> None:

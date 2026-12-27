@@ -4,8 +4,9 @@
 
 **The switchboard for your agents.** Hotline puts your [n8n][] agents and any OpenAI-style
 [Responses API][] endpoint behind one address, as [A2A][] agents with their own Agent Cards and as
-[MCP][] tools. Your coding sessions and CI jobs join the same directory, so a person, an agent or a
-workflow can message them by name, and they pick up their mail when they're ready.
+[MCP][] tools. Your coding sessions and CI jobs connect under a name, and each name is an inbox,
+so a person, an agent or a workflow can message them by name, and they pick up their mail when
+they're ready.
 
 [![🧪 Test](https://github.com/kubed-io/hotline/actions/workflows/test.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/test.yml)
 [![🧹 Lint](https://github.com/kubed-io/hotline/actions/workflows/lint.yml/badge.svg)](https://github.com/kubed-io/hotline/actions/workflows/lint.yml)
@@ -55,35 +56,6 @@ a new kind of backend without touching Hotline.
 
 ---
 
-## 📬 Sessions and jobs that get mail
-
-Run `hotline member join` in a terminal or a CI job, and it becomes an agent in the directory with
-an inbox. Anyone allowed to reach it can send it a message, and the mail waits until it's taken. To
-try it with the package installed, point `HOTLINE_URL` at your Hotline:
-
-```sh
-export HOTLINE_URL=https://hotline.example.com
-hotline member join --name reviewer --env-file member.env
-set -a; . ./member.env; set +a
-hotline member take
-```
-
-The address is `<namespace>/reviewer`. The namespace is `HOTLINE_NAMESPACE` if you set it, else the
-name of the git repository you're in, else the current folder's name; `--namespace` picks one.
-`take` prints each waiting message as one JSON line, with who sent it:
-
-```json
-{"id": "1797550742512-0", "from": "a2a", "task_id": "tsk_66e4…", "context_id": "ctx_a722…", "text": "Can you review PR 12?"}
-```
-
-`hotline member send a2a "Looks good, approved."` answers it, and the asker's task completes with
-your text. `--accepts` limits who may write to you; anyone else is told you don't exist. A
-[Claude Code][] session can join and read its mail on its own, through `hotline hook claude`.
-
-📖 [Members and mail][wiki-members] · [Clients][wiki-clients]
-
----
-
 ## ⏳ Long turns hand back a task, then the answer
 
 An agent that takes ten minutes doesn't time your client out. `send_message` waits 30 seconds by
@@ -124,7 +96,7 @@ tenant has its own directory, mail and tasks, and nothing crosses between them. 
 selection narrows what one caller sees, and an accept list says who may reach an agent:
 
 ```text
-Hotline-Agents: */cluster-*;label:team=docs
+Hotline-Agents: */cluster-*
 ```
 
 A deployment that never names a tenant works in one called `default`.
@@ -168,7 +140,8 @@ docker run -i --rm -e HOTLINE_BACKENDS -e HOTLINE_AGENTS -e ASSISTANT_TOKEN kube
 
 [MCP Registry][] · [io.kubed/hotline][registry-entry]
 
-Each one starts an MCP server on stdio. It fronts no agent until you set `HOTLINE_BACKENDS` and
+Each one starts an MCP server on stdio, which reads, and sends once `HOTLINE_AGENT` names it
+(for Docker, `-e HOTLINE_AGENT=docs`). It fronts no agent until you set `HOTLINE_BACKENDS` and
 `HOTLINE_AGENTS`, and the token their entries read (here `ASSISTANT_TOKEN`): [Installing][wiki-installing]
 has a setup to paste. With no tag, Docker pulls the newest build of `main`. To run a release, add
 the tag from the [Releases][releases] page, as in `kubed/hotline:v<version>`.
@@ -219,7 +192,7 @@ Until `url` points at a real agent, the task ends `TASK_STATE_FAILED` with `coul
 agent`. To get an answer, put in your n8n Agent's webhook Responses URL and its id as `agent_id`,
 or the URL of any OpenAI-style Responses endpoint, and set `ASSISTANT_TOKEN` to its token.
 
-📖 [Getting started][wiki-getting-started] goes on from here to members and mail.
+📖 [Getting started][wiki-getting-started] goes on from here.
 
 ---
 
@@ -228,7 +201,7 @@ or the URL of any OpenAI-style Responses endpoint, and set `ASSISTANT_TOKEN` to 
 - [The wiki][wiki]: [Installing][wiki-installing] for a server your client starts,
   [Clients][wiki-clients] for Claude Code, [Codex][], [Antigravity][], [Cursor][], [VS Code][] and
   n8n, [Deployment][wiki-deployment], and [Configuration][wiki-configuration].
-- [How Hotline works][wiki-architecture] explains agents, members, tasks and tenants, and the
+- [How Hotline works][wiki-architecture] explains agents, inboxes, tasks and tenants, and the
   [Specification][wiki-specification] holds every rule.
 - Hotline is built on [kubed-mcp][quick-mcp], the [FastMCP][] platform it shares with two sibling
   servers: [selenium-flow][], a browser on your [Selenium Grid][] for agents, and [mcp-kb][], which
@@ -298,7 +271,6 @@ MIT. See [LICENSE][license].
 [wiki-fronting-agents-approvals]: https://github.com/kubed-io/hotline/wiki/Fronting-Agents#approvals
 [wiki-getting-started]: https://github.com/kubed-io/hotline/wiki/Getting-Started
 [wiki-installing]: https://github.com/kubed-io/hotline/wiki/Installing
-[wiki-members]: https://github.com/kubed-io/hotline/wiki/Members-and-Mail
 [wiki-resources]: https://github.com/kubed-io/hotline/wiki/Resources
 [wiki-specification]: https://github.com/kubed-io/hotline/wiki/Specification
 [wiki-tenants]: https://github.com/kubed-io/hotline/wiki/Tenants-and-Selections

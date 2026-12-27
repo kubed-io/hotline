@@ -28,13 +28,18 @@ from .config import (
     A2ASettings,
     HotlineConfig,
     HubSettings,
-    MembersSettings,
+    MailSettings,
     display,
     execution_ttl,
+    job_timeouts,
 )
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
+
+# The MCP task workers (CFG-5): a path A send held on mail, a queue or a job keeps one
+# until it settles, so twenty such holds must leave room for another send's turn.
+TASK_WORKERS = 256
 
 
 class BackendsComponent(Component):
@@ -44,6 +49,8 @@ class BackendsComponent(Component):
     Takes the root section. Registers the backends' entry-point group, so the
     container builds each backend through ``Implementations[Backend]``, one HTTP
     client for all of them, and the ``BackendRegistry`` the hub reads agents through.
+    The notifiers' group and the ``NotifierRegistry`` are the root section's too, and
+    share the client.
     """
 
     section = HotlineConfig
@@ -84,6 +91,17 @@ class BackendsComponent(Component):
             BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
         )
 
+        # The notifiers are the root section's too (MAIL-38), and share the client.
+        from .notifiers import NOTIFIERS, Notifier, NotifierRegistry
+
+        notifiers = tuple(getattr(section, "notifiers", ()))
+        mcp.add_group(NOTIFIERS)
+
+        async def notifier(kind: str) -> Notifier:
+            return await (await mcp.resolve(Implementations[Notifier])).load(kind)
+
+        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
+
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
         keyed by its address: the bare name in ``default``, ``namespace/name``
@@ -100,6 +118,13 @@ class BackendsComponent(Component):
         }
 
 
+class MailComponent(Component):
+    """Mail's lifetimes (CFG-20): its config section. ``Mail`` and ``TaskRecords``
+    take it, and ``HubComponent`` registers them."""
+
+    section = MailSettings
+
+
 class HubComponent(Component):
     """The hub and what it keeps: the directory, the records, the turns.
 
@@ -114,26 +139,36 @@ class HubComponent(Component):
         from kubed.mcp.tasks import Docket
 
         from .hub import (
+            Addresses,
             Directory,
             Hub,
+            Inboxes,
+            InboxRecords,
             InputTimers,
+            Jobs,
+            Listening,
             Mail,
             MailTimers,
-            Notices,
+            Notifications,
+            NotificationTimers,
             TaskRecords,
             Turns,
-            Wakes,
-            WakeTimers,
         )
 
-        mcp.singleton(Notices)
         mcp.singleton(TaskRecords)
+        mcp.singleton(InboxRecords)
+        mcp.singleton(Addresses)
+        mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
         mcp.singleton(MailTimers, lambda: MailTimers(lambda: mcp.resolve(Docket)))
-        mcp.singleton(WakeTimers, lambda: WakeTimers(lambda: mcp.resolve(Docket)))
+        mcp.singleton(
+            NotificationTimers, lambda: NotificationTimers(lambda: mcp.resolve(Docket))
+        )
         mcp.singleton(InputTimers, lambda: InputTimers(lambda: mcp.resolve(Docket)))
-        mcp.singleton(Wakes)
+        mcp.singleton(Jobs, lambda: Jobs(lambda: mcp.resolve(Docket)))
+        mcp.singleton(Notifications)
         mcp.singleton(Mail)
+        mcp.singleton(Listening)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
 
@@ -150,20 +185,20 @@ class McpComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .a2a.service import A2A
         from .caller import Caller, caller_of
-        from .hub import Directory, Hub, Mail, Members
-        from .mcp import membership, tools
+        from .hub import Directory, Hub, Listening, Mail
+        from .mcp import tools
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
-        from .mcp.library import GRANT_LOGGERS, A2ALibrary, mask_grants
+        from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
 
+        async def caller() -> Caller:
+            """The call's caller as it acts (``Directory.own``)."""
+            return await (await mcp.resolve(Hub)).directory.own(caller_of())
+
         # One per call, so every tool and resource in a call sees one caller.
-        mcp.transient(Caller, caller_of)
-        # A read address's grant is a credential until its read takes it (MCP-36).
-        for name in GRANT_LOGGERS:
-            mcp.logs.filter(name, mask_grants)
+        mcp.transient(Caller, caller)
         tools.register(mcp)
-        membership.register(mcp)
         # Resolved on use, so registration builds nothing. The card's item is declared
         # with A2A off too, and misses there (MCP-19): only A2AComponent registers A2A.
         a2a_on = getattr(mcp.config, "a2a").enabled  # noqa: B009 - a section key
@@ -172,33 +207,21 @@ class McpComponent(Component):
                 lambda: mcp.resolve(Hub),
                 (lambda: mcp.resolve(A2A)) if a2a_on else None,
                 lambda: mcp.resolve(Mail),
+                lambda: mcp.resolve(Listening),
             )
         )
         # The directory resolves on use, as ``Turns``'s Docket does: the container
         # builds nothing at registration.
         mcp.add_middleware(
             HotlineVisibility(
-                lambda: mcp.resolve(Directory), lambda: mcp.resolve(Members)
+                lambda: mcp.resolve(Directory),
+                lambda: mcp.resolve(Hub),
             )
         )
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.add_plugin(Path(__file__).parent / "plugin")
-
-
-class MembersComponent(Component):
-    """The members' directory (CFG-13): its config section and its control plane."""
-
-    section = MembersSettings
-
-    def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
-        from .http import members
-        from .hub import MemberRecords, Members
-
-        mcp.singleton(MemberRecords)
-        mcp.singleton(Members)
-        members.register(mcp)
 
 
 class TasksComponent(Component):
@@ -217,9 +240,10 @@ class TasksComponent(Component):
         from .hub.work import WORK, stop_hub
 
         hub = getattr(mcp.config, "hub")  # noqa: B009 - a section key
+        mail = getattr(mcp.config, "mail")  # noqa: B009 - a section key
         tasks.TasksComponent(
-            concurrency=20,
-            execution_ttl=execution_ttl(hub),
+            concurrency=TASK_WORKERS,
+            execution_ttl=execution_ttl(hub, mail, job_timeouts(mcp.config)),
             work=WORK,
             before_drain=(stop_hub,),
             carry=carried,
@@ -246,7 +270,8 @@ class A2AComponent(Component):
 
 
 class HttpComponent(Component):
-    """The plain HTTP front door: the roster, and the OpenAPI document's server."""
+    """The plain HTTP front door: the roster, the inbox's refusal, a backend's events,
+    and the OpenAPI document's server."""
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .http import routes

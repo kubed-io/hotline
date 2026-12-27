@@ -1,7 +1,7 @@
-"""Pins on kubed-mcp 0.16 (FastMCP 4.2.11, pydocket 0.36.3): the task facts the hub
+"""Pins on kubed-mcp 0.17 (FastMCP 4.2.11, pydocket 0.36.3): the task facts the hub
 and the MCP surface rely on, what agent tools need, what the A2A surface needs
-from kubed-mcp and a2a-sdk 1.4, and what two replicas in one process need (each
-plan's "Task 1 findings": #6's, #33's, #7's, then #8's).
+from kubed-mcp and a2a-sdk 1.4, what two replicas in one process need, and sign-in
+(each plan's "Task 1 findings": #6's, #33's, #7's, #8's, then #160's).
 
 Each test is one fact. When one fails, upstream moved: read the finding again before
 changing the code that relies on it. ``fastmcp.Client`` is the only in-process client
@@ -16,10 +16,12 @@ import importlib.metadata
 import inspect
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -32,6 +34,7 @@ import pytest
 import yaml
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.server.auth.providers import jwt as fastmcp_jwt
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import (
     Component,
@@ -44,6 +47,7 @@ from kubed.mcp import (
     config,
     load_config,
 )
+from kubed.mcp.auth import OidcAuth, Principal, TokenAuth, principal
 from kubed.mcp.bus import Bus
 from kubed.mcp.container import WORKER
 from kubed.mcp.openapi import Param
@@ -68,6 +72,7 @@ from kubed.hotline.hub import Hub
 from kubed.hotline.main import build, components, create_app
 from kubed.hotline.names import SERVER_NAME
 from tests.conftest import AGENTS, BACKENDS, REDIS_HOST
+from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
 from tests.streaming_asgi import StreamingASGITransport
 
 TASKS = "io.modelcontextprotocol/tasks"
@@ -973,9 +978,9 @@ async def test_a_folder_address_with_a_query_is_a_miss() -> None:
 
 
 def test_a_special_takes_no_waits() -> None:
-    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/_next`` answers at once
-    (#65's Decided 5). Delete this pin, and the next, when kubed-mcp adds waits to a
-    special."""
+    """RES-16: ``special()`` has no ``waits``, so ``a2a://inbox/next``, which waits,
+    is an item and not a special (MCP-39). Delete this pin, and the next, when
+    kubed-mcp adds waits to a special."""
     from kubed.mcp.resources import special
 
     with pytest.raises(TypeError, match="waits"):
@@ -1480,6 +1485,125 @@ async def test_fastmcp_s_env_sets_the_redelivery_timeout_a_dead_replica_needs(
             await serving_a
 
     assert ran == [(1, hub_a), (1, hub_b)]
+
+
+# --- Sign-in (#160): kubed-mcp 0.17's TokenAuth and OidcAuth -----------------------
+
+
+def _signed_in(*parts: Component, **sections: Any) -> QuickMCP:
+    """A bare server signing in with ``parts``, ``TokenAuth`` on ``TOKEN`` when none
+    are given. ``who`` names ``principal()``'s answer, in a tool and on a route."""
+    if not parts:
+        parts, sections = (TokenAuth(),), {"auth": {"token": TOKEN}}
+    mcp = QuickMCP("pin", components=parts, config=sections)
+
+    @mcp.tool
+    def who() -> dict[str, Any]:
+        return {"shown": _shown(principal())}
+
+    @mcp.route("GET", "/pin/checked")
+    async def pin_checked(request: Request) -> Response:
+        """Checked."""
+        return JSONResponse(_shown(principal()))
+
+    @mcp.route("GET", "/pin/open", public=True)
+    async def pin_open(request: Request) -> Response:
+        """Open."""
+        return JSONResponse({"open": True})
+
+    return mcp
+
+
+def _shown(who: Principal | None) -> list[Any]:
+    return [None] if who is None else [who.kind, who.subject, who.username]
+
+
+async def test_a_checked_route_answers_401_bearer() -> None:
+    """A route declared without ``public`` refuses a missing or wrong bearer before
+    its handler runs, and runs for the token (AUTH-2)."""
+    mcp = _signed_in()
+    asgi = mcp.server.http_app()
+    async with (
+        asgi.router.lifespan_context(asgi),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=asgi), base_url="http://test"
+        ) as client,
+    ):
+        none = await client.get("/pin/checked")
+        wrong = await client.get("/pin/checked", headers=bearer("wrong"))
+        good = await client.get("/pin/checked", headers=bearer(TOKEN))
+
+    for refused in (none, wrong):
+        assert refused.status_code == 401
+        assert refused.headers["www-authenticate"] == "Bearer"
+        assert refused.json() == {"error": "unauthorized", "detail": None}
+    assert (good.status_code, good.json()) == (200, ["token", "admin", None])
+
+
+async def test_a_public_route_runs_without_a_bearer() -> None:
+    """``public=True`` skips the check: how the events route stays open (AUTH-2)."""
+    [served] = await _get(_signed_in(), "/pin/open")
+    assert (served.status_code, served.json()) == (200, {"open": True})
+
+
+async def test_principal_kinds() -> None:
+    """``principal()`` is the token's admin over HTTP, and the anonymous admin over the
+    in-memory client, where nothing is checked (AUTH-1)."""
+    mcp = _signed_in()
+    async with Client(mcp.server) as client:
+        in_memory = (await client.call_tool("who", {})).data["shown"]
+    asgi = mcp.server.http_app()
+
+    def factory(**options: Any) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **options)
+
+    transport = StreamableHttpTransport(
+        "http://test/mcp", headers=bearer(TOKEN), httpx_client_factory=factory
+    )
+    async with asgi.router.lifespan_context(asgi), Client(transport) as client:
+        over_http = (await client.call_tool("who", {})).data["shown"]
+
+    assert in_memory == ["anonymous", "anonymous", None]
+    assert over_http == ["token", "admin", None]
+
+
+async def test_a_task_worker_keeps_the_principal_after_expiry(
+    issuer: Issuer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An MCP task's worker reads the JWT's principal after the JWT expired: kubed-mcp
+    carries it, before ``TasksComponent`` as in ``components()`` (its AUTH-12)."""
+    gate, seen = asyncio.Event(), []
+    mcp = _signed_in(OidcAuth(), TasksComponent(), oidc=issuer.oidc())
+
+    @mcp.tool(task=True)
+    async def later() -> bool:
+        await gate.wait()
+        seen.append(_shown(principal()))
+        return True
+
+    jwt = issuer.mint()
+    expired = SimpleNamespace(time=lambda: time.time() + 3600)
+    asgi = mcp.server.http_app()
+
+    def factory(**options: Any) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=asgi), **options)
+
+    transport = StreamableHttpTransport(
+        "http://test/mcp", headers=bearer(jwt), httpx_client_factory=factory
+    )
+    with anyio.fail_after(20):
+        async with asgi.router.lifespan_context(asgi), Client(transport) as client:
+            task = await call_tool_task(client, "later")
+            # FastMCP's JWT clock only: past exp while the worker runs.
+            monkeypatch.setattr(fastmcp_jwt, "time", expired)
+            assert await mcp.auth.verify_token(jwt) is None
+            gate.set()
+            while not seen:
+                await asyncio.sleep(0.01)
+            monkeypatch.setattr(fastmcp_jwt, "time", time)  # the client polls again
+            assert (await task.result()).data is True
+
+    assert seen == [["oidc", "6b0f", "alice"]]
 
 
 # --- What the docs generator needs (#43's Task 1 findings) -------------------------

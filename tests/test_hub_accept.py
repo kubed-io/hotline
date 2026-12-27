@@ -1,5 +1,5 @@
-"""The hub takes a message or an answer (MCP-9, STA-3, STA-10), one turn per context,
-and reads a caller's tasks (MCP-10, MCP-18, STA-5)."""
+"""The hub takes a message or an answer (MCP-9, STA-3, STA-10), each send a task of
+its own (MAIL-32), and reads a caller's tasks (MCP-10, MCP-18, STA-5)."""
 
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     TERMINAL_STATES,
     AgentOffline,
-    ContextBusy,
     ContextNotFound,
     ContextRecord,
     DataPart,
     InvalidRequest,
     Message,
     PendingInput,
+    Person,
     Selection,
     SendRequest,
     TaskNotAcceptingInput,
@@ -37,8 +37,9 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
-from kubed.hotline.hub import Accepted
+from kubed.hotline.hub import Accepted, Inboxes
 from kubed.hotline.hub.hub import message_id_for, turn_of
+from kubed.hotline.hub.records import box_name
 from tests.conftest import UNKEYABLE
 
 pytestmark = pytest.mark.unit
@@ -130,6 +131,7 @@ async def test_a_new_task_is_submitted_with_its_message(hub, records) -> None:
     )
     assert record.agent == "default/assistant"
     assert record.backend_state == {}
+    assert record.queue, "a backend entry queues by default (BCK-31)"
     [message] = record.messages
     assert message.role == "user"
     assert message.parts == [TextPart(text="hello")]
@@ -147,7 +149,9 @@ async def test_a_carried_id_names_the_task_and_its_message(hub) -> None:
     assert accepted.record.messages[0].message_id == message_id_for(tid)
 
 
-async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
+async def test_a_new_task_holds_no_cursor_until_its_turn_is_claimed(
+    hub, records
+) -> None:
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
@@ -165,7 +169,7 @@ async def test_a_continued_context_seeds_the_cursor(hub, records) -> None:
         SendRequest(to="assistant", message="more", context_id="ctx_1"),
     )
     assert accepted.record.context_id == "ctx_1"
-    assert accepted.record.backend_state == {"cursor": "resp_1"}
+    assert accepted.record.backend_state == {}
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
     assert ctx is not None
     assert (ctx.latest_task_id, ctx.backend_cursor) == (
@@ -276,8 +280,9 @@ async def test_a_terminal_or_working_task_takes_no_input(
             SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
         )
     assert str(refused.value) == (
-        f"Task 'tsk_x' is {now.value} and takes no input. "
-        "Send with context_id='ctx_1' to start a new turn."
+        f"Task 'tsk_x' is {now.value} and takes no input. Send your message now "
+        "with context_id='ctx_1' and without task_id: it becomes a task of its own "
+        "in this conversation."
     )
 
 
@@ -294,8 +299,9 @@ async def test_a_message_to_a_finished_task_is_task_terminal(
         )
     assert isinstance(refused.value, TaskNotAcceptingInput)
     assert str(refused.value) == (
-        f"Task 'tsk_x' is {now.value} and takes no input. "
-        "Send with context_id='ctx_1' to start a new turn."
+        f"Task 'tsk_x' is {now.value} and takes no input. Send your message now "
+        "with context_id='ctx_1' and without task_id: it becomes a task of its own "
+        "in this conversation."
     )
 
 
@@ -458,7 +464,9 @@ async def test_a_context_id_no_key_can_hold_is_not_found(
     assert asked == []
 
 
-async def test_a_busy_context_is_refused(hub, records) -> None:
+async def test_a_second_message_in_a_busy_conversation_is_its_own_task(
+    hub, records
+) -> None:
     await records.create(task(state=TaskState.WORKING))
     await records.put_context(
         DEFAULT_TENANT,
@@ -467,18 +475,15 @@ async def test_a_busy_context_is_refused(hub, records) -> None:
         "ctx_1",
         ContextRecord(latest_task_id="tsk_x", updated_at=utc_now()),
     )
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_x' (working); poll or answer it first."
+    second = await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", message="hi", context_id="ctx_1"),
     )
-
-
-# An answer.
+    assert second.record.task_id != "tsk_x"
+    assert second.record.context_id == "ctx_1"
+    first = await records.get(DEFAULT_TENANT, "tsk_x")
+    assert first is not None and first.state == TaskState.WORKING
 
 
 async def test_an_answer_makes_the_task_working_with_its_inputs(hub, records) -> None:
@@ -622,11 +627,13 @@ async def test_accept_retries_a_store_conflict_on_create(
     assert await records.get(DEFAULT_TENANT, accepted.record.task_id) == accepted.record
 
 
-# One turn per context (Dr K, 22:13).
+# Each send is a task of its own (MAIL-32).
 
 
 @pytest.mark.usefixtures("racy")
-async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None:
+async def test_two_sends_racing_on_one_conversation_are_both_accepted(
+    hub, records
+) -> None:
     old = task(task_id="tsk_old", state=TaskState.COMPLETED)
     await records.create(old)
     await records.put_context(
@@ -636,7 +643,7 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
         "ctx_1",
         ContextRecord(latest_task_id="tsk_old", updated_at=utc_now()),
     )
-    results = await asyncio.gather(
+    accepted = await asyncio.gather(
         *(
             hub.accept(
                 DEFAULT_TENANT,
@@ -644,53 +651,25 @@ async def test_two_sends_on_one_context_accept_exactly_one(hub, records) -> None
                 SendRequest(to="assistant", message=m, context_id="ctx_1"),
             )
             for m in ("a", "b")
-        ),
-        return_exceptions=True,
+        )
     )
-    won = [r for r in results if isinstance(r, Accepted)]
-    lost = [r for r in results if not isinstance(r, Accepted)]
-    assert len(won) == 1, results
-    [winner] = won
-    [loser] = lost
-    assert isinstance(loser, ContextBusy), loser
-    assert f"task '{winner.record.task_id}'" in str(loser)
+    ids = [a.record.task_id for a in accepted]
+    assert len(set(ids)) == 2
     ctx = await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1")
-    assert ctx is not None and ctx.latest_task_id == winner.record.task_id
+    assert ctx is not None and ctx.latest_task_id in ids
     page = await records.list(
         DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
     )
-    assert sorted(t.task_id for t in page.tasks) == sorted(
-        ["tsk_old", winner.record.task_id]
-    )
+    assert sorted(t.task_id for t in page.tasks) == sorted(["tsk_old", *ids])
 
 
-async def test_a_claim_without_its_task_is_busy_within_the_grace(hub, records) -> None:
+async def test_a_claim_without_its_task_holds_nothing(hub, records) -> None:
     await records.put_context(
         DEFAULT_TENANT,
         "alice",
         "assistant",
         "ctx_1",
-        ContextRecord(latest_task_id="tsk_gone", updated_at=utc_now()),
-    )
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_gone' (submitted); "
-        "poll or answer it first."
-    )
-
-
-async def test_a_claim_without_its_task_is_free_after_the_grace(hub, records) -> None:
-    await records.put_context(
-        DEFAULT_TENANT,
-        "alice",
-        "assistant",
-        "ctx_1",
-        ContextRecord(latest_task_id="tsk_gone", updated_at=ago(11)),
+        ContextRecord(latest_task_id="tsk_gone", updated_at=ago(0)),
     )
     accepted = await hub.accept(
         DEFAULT_TENANT,
@@ -818,45 +797,6 @@ async def test_a_redelivered_new_task_after_its_context_moved_on_is_returned(
     assert again.turn == 1
 
 
-async def test_a_lost_claim_whose_recheck_passes_is_busy(
-    hub, records, monkeypatch
-) -> None:
-    """A third sender's claim that hasn't created its task yet: the re-read finds
-    nothing in the way, and the refusal names the context's latest as submitted."""
-    await records.create(task(task_id="tsk_old", state=TaskState.COMPLETED))
-    await records.put_context(
-        DEFAULT_TENANT,
-        "alice",
-        "assistant",
-        "ctx_1",
-        ContextRecord(latest_task_id="tsk_old", updated_at=utc_now()),
-    )
-    real = records.claim_context
-    calls: list[str] = []
-
-    async def lose_once(*args: Any, **kwargs: Any) -> bool:
-        calls.append(kwargs["task_id"])
-        if len(calls) == 1:
-            return False
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(records, "claim_context", lose_once)
-    with pytest.raises(ContextBusy) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", message="hi", context_id="ctx_1"),
-        )
-    assert str(refused.value) == (
-        "Context 'ctx_1' is busy with task 'tsk_old' (submitted); "
-        "poll or answer it first."
-    )
-    page = await records.list(
-        DEFAULT_TENANT, "alice", TaskQuery(agent="assistant", context_id="ctx_1")
-    )
-    assert [t.task_id for t in page.tasks] == ["tsk_old"], "the loser left no task"
-
-
 async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     hub, records, monkeypatch
 ) -> None:
@@ -889,3 +829,100 @@ async def test_an_answer_whose_input_was_answered_meanwhile_is_refused(
     assert got is not None
     assert got.state == TaskState.INPUT_REQUIRED
     assert len(got.messages) == 1, "the answer was not appended"
+
+
+# Mail to an inbox (MAIL-23, MAIL-27).
+
+
+@pytest.fixture
+def sent(monkeypatch) -> list[tuple[str, Any, Any]]:
+    """Each ``Inbox.send``'s box and lifetimes; the send goes on to the real one."""
+    from kubed.mcp.queue import Inbox
+
+    seen: list[tuple[str, Any, Any]] = []
+    real = Inbox.send
+
+    async def spy(self: Inbox, box: str, message: Any, **kw: Any) -> str:
+        seen.append((box, kw.get("ttl"), kw.get("max_age")))
+        return await real(self, box, message, **kw)
+
+    monkeypatch.setattr(Inbox, "send", spy)
+    return seen
+
+
+async def mail_to_docs(app, hub) -> Accepted:
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    return await hub.accept(
+        DEFAULT_TENANT, "default/alice", SendRequest(to="docs", message="hi")
+    )
+
+
+async def test_mail_to_an_inbox_waits_in_its_box(app, hub, records, sent) -> None:
+    a = await mail_to_docs(app, hub)
+    assert (a.record.state, a.record.box) == (TaskState.SUBMITTED, "default/docs")
+    assert sent == [(box_name("default", "default/docs"), 604800, 3600)]
+    waiting = await records.inbox_mail(DEFAULT_TENANT, "default/docs")
+    assert [r.task_id for r in waiting] == [a.record.task_id]
+
+
+async def test_mail_to_an_unknown_name_is_an_unknown_agent(
+    app, hub, records, docket, sent
+) -> None:
+    with pytest.raises(UnknownAgent):
+        await hub.accept(
+            DEFAULT_TENANT, "default/alice", SendRequest(to="nobody", message="hi")
+        )
+    page = await hub.list_tasks(DEFAULT_TENANT, "alice", TaskQuery(agent="nobody"))
+    assert (page.tasks, sent, docket.added) == ([], [], [])
+    assert not await (await app.resolve(Inboxes)).exists(DEFAULT_TENANT, "nobody")
+
+
+async def test_an_ended_mail_task_leaves_its_inbox_list(app, hub, records) -> None:
+    a = await mail_to_docs(app, hub)
+    done = await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="alice", message="pong", task_id=a.record.task_id),
+    )
+    assert done.record.state == TaskState.COMPLETED
+    assert await records.inbox_mail(DEFAULT_TENANT, "default/docs") == []
+
+
+async def test_an_answer_keeps_the_first_sender(app, hub, records) -> None:
+    """DOM-8: the sender is written when the task is made, never by an answer."""
+    dana, eve = (
+        Person(subject="u-1", username="dana"),
+        Person(subject="u-2", username="eve"),
+    )
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    mail = await hub.accept(
+        DEFAULT_TENANT,
+        "default/alice",
+        SendRequest(to="docs", message="hi"),
+        sender=dana,
+    )
+    answered = await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="alice", message="pong", task_id=mail.record.task_id),
+        sender=eve,
+    )
+    await records.create(
+        task(
+            state=TaskState.INPUT_REQUIRED,
+            pending_inputs=pending("call-1"),
+            sender=dana,
+        )
+    )
+    resumed = await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
+        sender=eve,
+    )
+    assert answered.record.state == TaskState.COMPLETED
+    assert (mail.record.sender, answered.record.sender, resumed.record.sender) == (
+        dana,
+        dana,
+        dana,
+    )

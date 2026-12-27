@@ -1,5 +1,5 @@
 """Behind a gateway, every address Hotline sends carries the request's prefix (MCP-20,
-MCP-22, MCP-33, #66), and a text kubed-mcp serves unwritten names no address at all.
+MCP-22, MCP-33, MCP-39, #66), and a text kubed-mcp serves unwritten names no address at all.
 
 kubed-mcp writes the instructions, the tool descriptions, a path B result, the library's
 JSON and indexes, and the skill. Hotline writes the rest itself (GW-11): a path A
@@ -17,17 +17,19 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP, ToolError
+from kubed.mcp.bus import Bus
 from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import StoreUnavailable
 
-from kubed.hotline.hub import TaskRecords
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Inboxes, TaskRecords
 from kubed.hotline.main import create_app
-from kubed.hotline.mcp.hints import NEXT, TASK_HINT
+from kubed.hotline.mcp.hints import TASK_HINT
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import Scripted, completed
-from tests.test_hints import ENDS, OFF, links_of, mail_from
-from tests.test_inbox import SECRET_URL, headers_of
-from tests.test_visibility import KEY_HEADER, joined_member, over_http
+from tests.fakes import Scripted, closed
+from tests.test_hints import ENDS, OFF, links_of
+from tests.test_inbox import SECRET_URL
+from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
@@ -54,11 +56,24 @@ def blocks_of(result: Any) -> list[str]:
     return [*said, json.dumps(result.structured_content)]
 
 
-async def still_working(served: QuickMCP, path: str, headers: dict[str, str]) -> Any:
-    """A mail send to ``ops/x`` that stays ``submitted``, on ``path``."""
+async def inbox_x(served: QuickMCP) -> None:
+    """``ops/x``'s inbox, as a test client of that name with no sign-in makes it
+    (AUTH-3), which mail is sent to."""
+    await (await served.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x@.other")
+
+
+async def still_working(
+    served: QuickMCP,
+    path: str,
+    headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """A mail send to ``ops/x`` that stays ``submitted``, on ``path``: path A returns
+    it so only when the bus closes under its hold (the hub stopping)."""
     sent = {"to": "ops/x", "message": "hi", "wait_seconds": 0}
     if path == "A":
         async with over_http(served, headers) as client:
+            monkeypatch.setattr(Bus, "wait_for", closed)
             task = await call_tool_task(client, "send_message", sent)
             return await asyncio.wait_for(task.result(), ENDS)
     async with over_http(served, {**headers, **OFF}) as client:
@@ -67,12 +82,12 @@ async def still_working(served: QuickMCP, path: str, headers: dict[str, str]) ->
 
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
-    served, path: str
+    served, path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review Focus 3: kubed-mcp writes no path A result, so Hotline writes it, and
     path B's second write leaves it as it is."""
-    await joined_member(served)
-    r = await still_working(served, path, P)
+    await inbox_x(served)
+    r = await still_working(served, path, P, monkeypatch)
     task_id = r.structured_content["task_id"]
     address = f"{PREFIX}a2a://tasks/{task_id}"
     [link] = links_of(r)
@@ -87,9 +102,11 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
 
 
 @pytest.mark.parametrize("path", ["A", "B"])
-async def test_with_no_prefix_nothing_is_written(served, path: str) -> None:
-    await joined_member(served)
-    r = await still_working(served, path, {})
+async def test_with_no_prefix_nothing_is_written(
+    served, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await inbox_x(served)
+    r = await still_working(served, path, {}, monkeypatch)
     task_id = r.structured_content["task_id"]
     [link] = links_of(r)
     assert str(link.uri) == f"a2a://tasks/{task_id}"
@@ -99,25 +116,17 @@ async def test_with_no_prefix_nothing_is_written(served, path: str) -> None:
     assert not [said for said in blocks_of(r) if PREFIX in said]
 
 
-@pytest.mark.parametrize("path", ["A", "B"])
-async def test_the_inbox_link_carries_the_prefix(
-    served, scripted: Scripted, path: str
-) -> None:
-    member = await joined_member(served)
-    await mail_from(served, "alice", "a")
-    scripted.results = [completed("hi")]
-    sent = {"to": "assistant", "message": "x"}
-    headers = {**headers_of(member), **P}
-    if path == "A":
-        async with over_http(served, headers) as client:
-            task = await call_tool_task(client, "send_message", sent)
-            r = await asyncio.wait_for(task.result(), ENDS)
-    else:
-        async with over_http(served, {**headers, **OFF}) as client:
-            r = await client.call_tool("send_message", sent)
-    assert r.structured_content["state"] == "completed"
-    assert [str(x.uri) for x in links_of(r)] == [f"{PREFIX}{NEXT}"]
-    assert r.content[-1].text.startswith(f"{PREFIX}{NEXT}: 1 more")
+async def test_next_s_uri_carries_the_prefix(served) -> None:
+    """kubed-mcp writes the library's JSON: ``next``'s ``uri`` is in the prefix."""
+    await inbox_x(served)
+    async with over_http(served, {**P, **OFF}) as client:
+        sent = await client.call_tool(
+            "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
+        )
+    async with over_http(served, {**P, "Hotline-Agent": "ops/x"}) as client:
+        got = await client.read_resource(f"{PREFIX}a2a://inbox/next")
+    task_id = sent.structured_content["task_id"]
+    assert json.loads(got[0].text)["uri"] == f"{PREFIX}a2a://inbox/{task_id}"
 
 
 INSPECT = f"Read {PREFIX}a2a://agents/_index.md to inspect."
@@ -197,22 +206,15 @@ async def test_the_no_a2a_miss_carries_the_prefix() -> None:
     )
 
 
-def callers(member: Any) -> dict[str, dict[str, str]]:
-    """Each kind of caller, in each sending mode, behind ``P``."""
-    proof = headers_of(member)
-    return {
-        "directory": P,
-        "directory member": {**P, **proof},
-        "agents": {**P, **AGENTS_MODE},
-        "agents member": {**P, **AGENTS_MODE, **proof},
-    }
+def callers() -> dict[str, dict[str, str]]:
+    """Each sending mode, behind ``P``."""
+    return {"directory": P, "agents": {**P, **AGENTS_MODE}}
 
 
 async def test_no_unwritten_text_names_an_address(served) -> None:
     """MCP-8, MCP-19: kubed-mcp writes no input-schema description and no
     ``resources/list`` description, so neither names an a2a:// address at all."""
-    member = await joined_member(served)
-    for who, headers in callers(member).items():
+    for who, headers in callers().items():
         for url in ("http://test/mcp", VSCODE):
             async with over_http(served, headers, url=url) as client:
                 tools = await client.list_tools()
@@ -228,9 +230,8 @@ async def test_no_unwritten_text_names_an_address(served) -> None:
 async def test_every_written_text_carries_the_prefix(served) -> None:
     """The instructions, each tool's description, the indexes and the skill, behind
     ``hl+``: no a2a:// address is left plain, and none is written twice."""
-    member = await joined_member(served)
     texts: dict[str, str] = {}
-    for who, headers in callers(member).items():
+    for who, headers in callers().items():
         async with over_http(served, headers, url=VSCODE) as client:
             texts[f"{who} instructions"] = client.instructions or ""
             for tool in await client.list_tools():
@@ -239,12 +240,12 @@ async def test_every_written_text_carries_the_prefix(served) -> None:
             texts[f"{who} agents index"] = index[0].text
             skill = await client.read_resource("skill://hl/hotline/hotline/SKILL.md")
             texts[f"{who} skill"] = skill[0].text
-            if KEY_HEADER in headers:
-                inbox = await client.read_resource(f"{PREFIX}a2a://inbox/_index.md")
-                texts[f"{who} inbox index"] = inbox[0].text
-    assert f"{PREFIX}a2a://inbox/_next" in texts["directory member instructions"]
+            inbox = await client.read_resource(f"{PREFIX}a2a://inbox/_index.md")
+            texts[f"{who} inbox index"] = inbox[0].text
+    assert f"{PREFIX}a2a://inbox/next" in texts["directory inbox index"]
     assert f"{PREFIX}a2a://agents/" in texts["directory agents index"]
     assert f"{PREFIX}a2a://agents/_index.md" in texts["directory send_message"]
+    assert f"{PREFIX}a2a://inbox/_listen" in texts["directory skill"]
     for name, text in texts.items():
         assert PLAIN.search(text) is None, name
         assert "hl+hl+" not in text, name

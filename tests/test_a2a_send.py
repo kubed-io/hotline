@@ -4,6 +4,7 @@ the hub accepted the send (A2A-9)."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from time import monotonic
 from typing import Any
@@ -16,17 +17,18 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from kubed.hotline.a2a import errors
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskQuery, TaskState
-from kubed.hotline.hub import Hub, TaskRecords
+from kubed.hotline.hub import Hub, Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import completed, pending, wire
+from tests.fakes import completed, pending, until, wire
 from tests.test_hub_cancel import hang_up, held, hung_up
 
 pytestmark = pytest.mark.unit
 
 ONLY = "SendMessage reads text parts and one inputs data part."
 ONE_INPUTS = "SendMessage takes one inputs data part."
+DOCS = "/agents/default/docs/a2a"
 
 
 def message(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -174,6 +176,78 @@ async def test_return_immediately(http, hub, docket, scripted) -> None:
     assert scripted.sent == ["hello"]
 
 
+async def test_an_a2a_send_records_what_it_returned(
+    http, hub, docket, scripted, records, caplog
+) -> None:
+    """MAIL-34: a named caller's ``returnImmediately`` send returned the task
+    running, so its end is mailed, once; a blocking send returned the end, so nothing
+    is. A caller with no name (``default/a2a``) gets no outcome, and nothing fails
+    (Review Focus 3)."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("late"), completed("now"), completed("anon")]
+    alice = {"Hotline-Agent": "alice"}
+    early = {**message(), "configuration": {"returnImmediately": True}}
+
+    async def mailed(caller: str) -> list[tuple[str, TaskState]]:
+        found = await records.outcomes(DEFAULT_TENANT, caller)
+        return [(r.task_id, r.state) for r in found]
+
+    async with asyncio.timeout(2):
+        late = task_in(await rpc(http, "SendMessage", early, headers=alice))
+        scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+        assert await mailed("default/alice@.a2a") == [(late["id"], TaskState.COMPLETED)]
+
+        now = task_in(await rpc(http, "SendMessage", message(), headers=alice))
+        assert now["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert await mailed("default/alice@.a2a") == [(late["id"], TaskState.COMPLETED)]
+
+        with caplog.at_level(logging.WARNING, logger="kubed.hotline"):
+            anon = task_in(await rpc(http, "SendMessage", early))
+            await asyncio.gather(*docket.tasks.values())
+        ended = await records.get(DEFAULT_TENANT, anon["id"])
+    assert ended is not None and ended.state == TaskState.COMPLETED
+    assert await mailed("default/a2a") == []
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name.startswith("kubed.hotline") and r.levelno >= logging.WARNING
+    ]
+    assert warned == []
+
+
+async def inbox_docs(app: QuickMCP, *, live: bool) -> None:
+    inboxes = await app.resolve(Inboxes)
+    await (inboxes.read if live else inboxes.touch)(DEFAULT_TENANT, "docs")
+
+
+@pytest.mark.parametrize("settings", [{"max_wait": 30}])
+async def test_a2a_to_an_inbox_not_live_returns_submitted(app, http) -> None:
+    await inbox_docs(app, live=False)
+    # A real-time contract (A2A-18): the send returns at once, never at max_wait.
+    async with asyncio.timeout(1):
+        answer = await rpc(http, "SendMessage", message(), path=DOCS)
+    assert task_in(answer)["status"]["state"] == "TASK_STATE_SUBMITTED"
+
+
+@pytest.mark.parametrize("settings", [{"max_wait": 30}])
+async def test_a2a_to_a_live_inbox_waits(app, http, hub, records) -> None:
+    await inbox_docs(app, live=True)
+    sending = asyncio.create_task(rpc(http, "SendMessage", message(), path=DOCS))
+    await until(lambda: records.inbox_mail(DEFAULT_TENANT, "default/docs"))
+    [mailed] = await records.inbox_mail(DEFAULT_TENANT, "default/docs")
+    assert not sending.done()
+    await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="a2a", message="pong", task_id=mailed.task_id),
+    )
+    async with asyncio.timeout(5):
+        task = task_in(await sending)
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
 async def test_history_length_applies_to_the_answer(
     http, hub, docket, scripted
 ) -> None:
@@ -286,7 +360,9 @@ async def test_a_message_to_a_finished_task_is_32004(
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32004,
         f"Task '{done['id']}' is completed and takes no input. "
-        f"Send with message.contextId '{done['contextId']}' to start a new turn.",
+        f"Send your message now with message.contextId '{done['contextId']}' "
+        "and without message.taskId: it becomes a task of its own in this "
+        "conversation.",
     )
     await held(records, done["id"], "mcp:x")
     code, _ = error_of(await rpc(http, "SendMessage", params))
@@ -317,7 +393,9 @@ async def test_a_hung_up_answer_reads_as_finished(
     assert error_of(await rpc(http, "SendMessage", params)) == (
         -32004,
         f"Task '{first['id']}' is cancelled and takes no input. "
-        f"Send with message.contextId '{first['contextId']}' to start a new turn.",
+        f"Send your message now with message.contextId '{first['contextId']}' "
+        "and without message.taskId: it becomes a task of its own in this "
+        "conversation.",
     )
     follow = message({"text": "again"}, contextId=first["contextId"])
     task = task_in(await rpc(http, "SendMessage", follow))

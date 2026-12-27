@@ -1,14 +1,13 @@
-"""Polling a background response until it finishes."""
+"""A background create is pending at once, and ``check`` reads where its job stands
+(BCK-18, BCK-33)."""
 
 from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
-from functools import partial
 from typing import Any
 
-import anyio
 import httpx2
 import pytest
 
@@ -28,332 +27,281 @@ from tests.mock_backends import (
 pytestmark = pytest.mark.unit
 
 BACKGROUND = {"background": True}
+# What a pending create of ``resp_1`` leaves on its task.
+STARTED = {"response_id": "resp_1", "cursor": "resp_1"}
 
 
-async def test_a_background_response_is_polled_to_completion(monkeypatch) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    mock, agent = OpenAIMock(), openai_agent(model="gpt-5", body=BACKGROUND)
+def worker(**overrides: Any) -> Any:
+    return openai_agent(model="gpt-5", body=BACKGROUND, **overrides)
+
+
+def paths(mock: OpenAIMock) -> list[tuple[str, str]]:
+    return [(r.method, r.path) for r in mock.requests]
+
+
+async def test_a_background_create_is_pending_at_once() -> None:
+    mock = OpenAIMock()
     async with client_for(mock.app) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.COMPLETED
-    assert text(result) == "done"
-    assert result.cursor == "resp_1"
-    assert [(r.method, r.path) for r in mock.requests] == [
-        ("POST", "/v1/responses"),
-        ("GET", "/v1/responses/resp_1"),
-        ("GET", "/v1/responses/resp_1"),
-    ]
-    assert all(r.headers["authorization"] == "Bearer sk-test" for r in mock.requests)
+        result = await OpenAIResponsesBackend(client).send(worker(), FakeTask(), "Hi")
+    assert result.job == "resp_1"
+    assert result.backend_state["response_id"] == "resp_1"
+    assert result.state is not TaskState.FAILED
+    assert result.check_after is None
+    assert paths(mock) == [("POST", "/v1/responses")], "no GET, no cancel"
 
 
-async def test_an_n8n_response_is_never_polled_whatever_background_says() -> None:
-    """BCK-29: n8n answers completed, and a poll of its ids has no route."""
+async def test_an_n8n_response_is_never_pending_whatever_background_says() -> None:
+    """BCK-29: n8n answers completed, and a check of its ids has no route."""
     mock = N8nMock()
     agent = n8n_agent(body={"background": True})
     async with client_for(mock.app) as client:
         result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.COMPLETED
+    assert (result.state, result.job) == (TaskState.COMPLETED, None)
     assert [(r.method, r.path) for r in mock.requests] == [
         ("POST", "/agent-webhook/assistant/responses")
     ]
 
 
-async def test_a_poll_stops_at_the_agents_timeout(monkeypatch) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.2)
-    async with client_for(OpenAIMock(stuck=True).app) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.FAILED
-    assert result.status_message == "the agent did not answer within 0.2 s"
-
-
-async def test_a_poll_that_times_out_cancels_the_response_and_keeps_its_id(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
-    monkeypatch.setattr(openai_responses, "CANCEL_TIMEOUT", 0.5)
-    mock = OpenAIMock(stuck=True)
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.2)
-    async with client_for(mock.app) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.FAILED
-    assert result.status_message == "the agent did not answer within 0.2 s"
-    assert result.backend_state["response_id"] == "resp_1"
-    assert result.cursor == "resp_1"
-    assert mock.cancelled == ["resp_1"]
-    assert [r.path for r in mock.requests].count("/v1/responses/resp_1/cancel") == 1
-
-
-async def test_cancelling_during_a_poll_cancels_the_response(monkeypatch) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0.01)
-    mock, agent = OpenAIMock(stuck=True), openai_agent(model="gpt-5", body=BACKGROUND)
-    async with client_for(mock.app) as client:
-        backend = OpenAIResponsesBackend(client)
-        async with anyio.create_task_group() as group:
-            group.start_soon(partial(backend.send, agent, FakeTask(), "Hi"))
-            while len(mock.requests) < 2:  # the POST, then at least one poll
-                await anyio.sleep(0.01)
-            group.cancel_scope.cancel()
-    assert mock.cancelled == ["resp_1"]
-
-
-def _post_only_app(answer: dict[str, Any], calls: list[tuple[str, str]]) -> Any:
-    """An ASGI app that answers every POST with ``answer`` and records each call."""
+def _answering(chunks: list[bytes], kind: str, calls: list[str]) -> Any:
+    """An ASGI app that records each call's method and path, and answers every one
+    with ``chunks`` as ``kind``."""
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
-        calls.append((scope["method"], scope["path"]))
+        calls.append(f"{scope['method']} {scope['path']}")
         head = {"type": "http.response.start", "status": 200}
-        await send({**head, "headers": [(b"content-type", b"application/json")]})
-        await send({"type": "http.response.body", "body": json.dumps(answer).encode()})
+        await send({**head, "headers": [(b"content-type", kind.encode())]})
+        for chunk in chunks:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b""})
 
     return app
 
 
-async def test_a_body_with_no_id_is_not_polled_at_the_previous_turns_id(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-    app = _post_only_app({"status": "queued"}, calls)
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    task = FakeTask(backend_state={"response_id": "resp_old"})
-    async with client_for(app) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
-    assert calls == [("POST", "/v1/responses")]
-    assert (result.state, result.status_message) == (
-        TaskState.FAILED,
-        "the agent's response is unfinished and has no id to follow",
-    )
+def _sse(event: dict[str, Any]) -> bytes:
+    return f"data: {json.dumps(event)}\n\n".encode()
 
 
-async def test_a_response_id_that_cannot_be_polled_fails_the_turn(monkeypatch) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-    app = _post_only_app({"id": "..", "status": "queued"}, calls)
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    async with client_for(app) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.FAILED
-    assert result.status_message == "the agent's response id cannot be polled"
-    assert calls == [("POST", "/v1/responses")]
-
-
-def _polled_app(
-    status: int, body: bytes, calls: list[tuple[str, str]], kind: str
-) -> Any:
-    """An ASGI app whose POST starts ``resp_new`` queued, and whose every GET
-    answers ``status`` with ``body`` of content type ``kind``."""
-
-    async def app(scope: Any, receive: Any, send: Any) -> None:
-        calls.append((scope["method"], scope["path"]))
-        if scope["method"] == "POST":
-            code, kind_, answer = 200, "application/json", QUEUED
-        else:
-            code, kind_, answer = status, kind, body
-        head = {"type": "http.response.start", "status": code}
-        await send({**head, "headers": [(b"content-type", kind_.encode())]})
-        await send({"type": "http.response.body", "body": answer})
-
-    return app
-
-
-QUEUED = json.dumps({"id": "resp_new", "status": "queued", "output": []}).encode()
-JSON = "application/json"
-
-
-POLLED = [("POST", "/v1/responses"), ("GET", "/v1/responses/resp_new")]
-CANCELLED = [*POLLED, ("POST", "/v1/responses/resp_new/cancel")]
+UNFOLLOWED = "the agent's response is unfinished and has no id to follow"
+# A streamed response that gave its id as it started.
+RUNNING_S = {"id": "resp_s", "status": "in_progress", "output": []}
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "kind", "message", "expected"),
+    ("chunks", "kind", "stream"),
     [
+        ([json.dumps({"status": "queued"}).encode()], "application/json", False),
         (
-            500,
-            json.dumps({"error": {"code": "server_error", "message": "boom"}}).encode(),
-            JSON,
-            "server_error: boom",
-            CANCELLED,
-        ),
-        (200, b"not json", "text/plain", "the agent's response is not JSON", CANCELLED),
-        (
-            200,
-            json.dumps(
-                {"id": "resp_new", "status": "failed", "error": {"message": "boom"}}
-            ).encode(),
-            JSON,
-            "boom",
-            POLLED,
-        ),
-        (
-            200,
-            json.dumps(
-                {
-                    "id": "resp_new",
-                    "status": "incomplete",
-                    "incomplete_details": {"reason": "max_output_tokens"},
-                }
-            ).encode(),
-            JSON,
-            "incomplete: max_output_tokens",
-            POLLED,
+            [
+                _sse({"type": "response.created", "response": RUNNING_S}),
+                _sse(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_s",
+                            "status": "in_progress",
+                            "output": [],
+                        },
+                    }
+                ),
+            ],
+            "text/event-stream",
+            True,
         ),
     ],
-    ids=["http-500", "not-json", "failed", "incomplete"],
+    ids=["no-id", "streamed"],
 )
-async def test_a_poll_that_ends_badly_fails_and_keeps_the_new_id(
-    monkeypatch,
-    status: int,
-    body: bytes,
-    kind: str,
-    message: str,
-    expected: list[tuple[str, str]],
+async def test_an_unfinished_reply_with_no_id_or_streamed_fails(
+    chunks: list[bytes], kind: str, stream: bool
 ) -> None:
-    """BCK-16, BCK-18: a response the poll could not see finish is cancelled; one
-    that finished, failed or incomplete, is not."""
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-    app = _polled_app(status, body, calls, kind)
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    task = FakeTask(backend_state={"response_id": "resp_old", "cursor": "resp_old"})
-    async with client_for(app) as client:
+    """BCK-18: nothing could check it. A previous turn's id is never taken for it."""
+    calls: list[str] = []
+    agent = worker(stream=stream, timeout=0.5)
+    task = FakeTask(backend_state={"response_id": "resp_old"})
+    async with client_for(_answering(chunks, kind, calls)) as client:
         result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
-    assert (result.state, result.status_message) == (TaskState.FAILED, message)
-    assert result.backend_state["response_id"] == "resp_new"
-    assert calls == expected
-
-
-async def test_a_poll_that_cannot_reach_the_agent_keeps_the_new_id(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-
-    def answer(request: httpx2.Request) -> httpx2.Response:
-        calls.append((request.method, request.url.path))
-        if request.method == "POST":
-            return httpx2.Response(200, content=QUEUED)
-        raise httpx2.ConnectError("connection refused", request=request)
-
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    task = FakeTask(backend_state={"response_id": "resp_old", "cursor": "resp_old"})
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
-    assert result.state is TaskState.FAILED
-    assert result.status_message.startswith("could not reach the agent: ")
-    assert result.backend_state["response_id"] == "resp_new"
-    assert calls == CANCELLED
-
-
-async def test_a_poll_that_loses_the_connection_cancels_the_response(
-    monkeypatch,
-) -> None:
-    """BCK-14, BCK-16: a gateway cutting the poll leaves the response running."""
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-
-    def answer(request: httpx2.Request) -> httpx2.Response:
-        calls.append((request.method, request.url.path))
-        if request.method == "POST":
-            return httpx2.Response(200, content=QUEUED)
-        raise httpx2.ReadError("connection reset", request=request)
-
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    task = FakeTask(backend_state={"response_id": "resp_old", "cursor": "resp_old"})
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, task, "Hi")
-    assert result.state is TaskState.FAILED
-    assert result.status_message.startswith("lost the connection to the agent: ")
-    assert result.backend_state["response_id"] == "resp_new"
-    assert calls == CANCELLED
-
-
-DONE = json.dumps({"id": "resp_new", "status": "completed", "output": []}).encode()
-
-
-def _scripted(
-    calls: list[tuple[str, str]], *polls: httpx2.Response
-) -> httpx2.MockTransport:
-    """The POST starts ``resp_new`` queued, each GET answers the next of ``polls``,
-    and a cancel is answered."""
-    answers = iter(polls)
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        calls.append((request.method, request.url.path))
-        if request.method == "GET":
-            return next(answers)
-        if request.url.path.endswith("/cancel"):
-            return httpx2.Response(200, content=b"{}")
-        return httpx2.Response(200, content=QUEUED)
-
-    return httpx2.MockTransport(handle)
-
-
-def _busy(retry_after: str | None) -> httpx2.Response:
-    headers = {} if retry_after is None else {"retry-after": retry_after}
-    return httpx2.Response(429, headers=headers, content=b"{}")
-
-
-@pytest.mark.parametrize(
-    "retry_after", ["0", "Wed, 21 Oct 2015 07:28:00 GMT", None, "soon"]
-)
-async def test_a_poll_answered_429_waits_and_polls_again(
-    monkeypatch, retry_after: str | None
-) -> None:
-    """BCK-18: a busy agent is no failure; a past date waits nothing."""
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    calls: list[tuple[str, str]] = []
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    transport = _scripted(calls, _busy(retry_after), httpx2.Response(200, content=DONE))
-    async with httpx2.AsyncClient(transport=transport) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert result.state is TaskState.COMPLETED
-    assert calls == [*POLLED, ("GET", "/v1/responses/resp_new")]
-
-
-@pytest.mark.parametrize("retry_after", ["60", "9" * 400], ids=["60", "huge"])
-async def test_a_429_wait_past_the_deadline_times_out_and_cancels(
-    monkeypatch, retry_after: str
-) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
-    monkeypatch.setattr(openai_responses, "CANCEL_TIMEOUT", 0.5)
-    calls: list[tuple[str, str]] = []
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
-    transport = _scripted(calls, _busy(retry_after))
-    async with httpx2.AsyncClient(transport=transport) as client:
-        with anyio.fail_after(5):
-            result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert (result.state, result.status_message) == (
+    assert (result.state, result.status_message, result.job) == (
         TaskState.FAILED,
-        "the agent did not answer within 0.5 s",
+        UNFOLLOWED,
+        None,
     )
-    assert result.backend_state["response_id"] == "resp_new"
-    assert calls == CANCELLED
+    assert calls == ["POST /v1/responses"]
 
 
-async def test_a_429_on_the_first_post_fails_without_polling(monkeypatch) -> None:
+async def test_a_response_id_that_cannot_be_checked_fails_the_turn() -> None:
+    calls: list[str] = []
+    answer = [json.dumps({"id": "..", "status": "queued"}).encode()]
+    app = _answering(answer, "application/json", calls)
+    async with client_for(app) as client:
+        result = await OpenAIResponsesBackend(client).send(
+            worker(timeout=0.5), FakeTask(), "Hi"
+        )
+    assert (result.state, result.job) == (TaskState.FAILED, None)
+    assert result.status_message == "the agent's response id cannot be checked"
+    assert calls == ["POST /v1/responses"]
+
+
+async def test_timeout_bounds_each_request() -> None:
+    """BCK-14: ``timeout`` is one request's limit, never the job's. A real-time
+    contract: 0.4 s a request under a 0.5 s timeout, 1.6 s in all, which no limit on
+    the whole would allow."""
+    mock = OpenAIMock()
+    mock.delay = 0.4
+    agent = worker(timeout=0.5)
+    async with client_for(mock.app) as client:
+        backend = OpenAIResponsesBackend(client)
+        sent = await backend.send(agent, FakeTask(), "Hi")
+        task = FakeTask(backend_state=sent.backend_state)
+        first = await backend.check(agent, task)
+        second = await backend.check(agent, task)
+        mock.finish("resp_1")
+        third = await backend.check(agent, task)
+    assert (sent.job, first.job, second.job) == ("resp_1", "resp_1", "resp_1")
+    assert first.backend_state["response_id"] == "resp_1"
+    assert (third.state, text(third), third.job) == (TaskState.COMPLETED, "done", None)
+
+
+async def test_check_maps_a_finished_response() -> None:
+    mock = OpenAIMock()
+    mock.finish("resp_1")
+    async with client_for(mock.app) as client:
+        result = await OpenAIResponsesBackend(client).check(
+            worker(), FakeTask(backend_state=STARTED)
+        )
+    assert (result.state, text(result)) == (TaskState.COMPLETED, "done")
+    assert (result.job, result.cursor) == (None, "resp_1")
+    (seen,) = mock.requests
+    assert (seen.method, seen.path) == ("GET", "/v1/responses/resp_1")
+    assert seen.headers["authorization"] == "Bearer sk-test"
+
+
+async def test_a_429_is_pending_with_its_retry_after() -> None:
+    mock = OpenAIMock()
+    mock.finish("resp_1")
+    mock.script(429, {"retry-after": "7"})
+    async with client_for(mock.app) as client:
+        result = await OpenAIResponsesBackend(client).check(
+            worker(), FakeTask(backend_state=STARTED)
+        )
+    assert result.state is not TaskState.FAILED
+    assert (result.job, result.check_after) == ("resp_1", 7.0)
+    assert result.backend_state == STARTED
+
+
+def _refused(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ConnectError("connection refused", request=request)
+
+
+@pytest.mark.parametrize("trouble", ["503", "connect", "timeout"])
+async def test_a_5xx_or_a_lost_connection_is_pending(trouble: str) -> None:
+    """BCK-33: checked again later, as if unfinished; the job limit bounds it."""
+    mock = OpenAIMock()
+    mock.finish("resp_1")
+    agent = worker(timeout=0.05)
+    if trouble == "503":
+        mock.script(503)
+    if trouble == "timeout":
+        mock.delay = 0.1
+    transport: Any = (
+        httpx2.MockTransport(_refused)
+        if trouble == "connect"
+        else httpx2.ASGITransport(mock.app)
+    )
+    async with httpx2.AsyncClient(transport=transport) as client:
+        result = await OpenAIResponsesBackend(client).check(
+            agent, FakeTask(backend_state=STARTED)
+        )
+    assert result.state is not TaskState.FAILED
+    assert (result.job, result.check_after) == ("resp_1", None)
+    assert result.backend_state == STARTED
+    assert mock.cancelled == []
+
+
+async def test_a_missing_response_fails_the_turn() -> None:
+    mock = OpenAIMock()
+    task = FakeTask(backend_state={"response_id": "resp_9", "cursor": "resp_9"})
+    async with client_for(mock.app) as client:
+        result = await OpenAIResponsesBackend(client).check(worker(), task)
+    assert (result.state, result.status_message, result.job) == (
+        TaskState.FAILED,
+        "response_not_found: response_not_found",
+        None,
+    )
+    assert result.backend_state["response_id"] == "resp_9"
+    assert paths(mock) == [("GET", "/v1/responses/resp_9")], "the hub cancels"
+
+
+async def test_a_redirect_on_check_is_not_followed() -> None:
+    """BCK-14: a client that would follow one is never let to."""
+    mock = OpenAIMock()
+    mock.finish("resp_1")
+    mock.script(302, {"location": "http://elsewhere.example.com/v1/responses/resp_1"})
+    transport = httpx2.ASGITransport(mock.app)
+    async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+        result = await OpenAIResponsesBackend(client).check(
+            worker(), FakeTask(backend_state=STARTED)
+        )
+    assert (result.state, result.status_message, result.job) == (
+        TaskState.FAILED,
+        "the agent answered HTTP 302; redirects are not followed",
+        None,
+    )
+    assert [(r.host, r.path) for r in mock.requests] == [
+        ("openai.example.com", "/v1/responses/resp_1")
+    ]
+
+
+async def test_a_payload_is_mapped_without_a_request() -> None:
+    """BCK-35: an event's whole response is read as a check's answer would be."""
+    mock = OpenAIMock()
+    done = {
+        "id": "resp_1",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "from the event"}],
+            }
+        ],
+    }
+    running = {"id": "resp_1", "status": "in_progress", "output": []}
+    async with client_for(mock.app) as client:
+        backend = OpenAIResponsesBackend(client)
+        task = FakeTask(backend_state=STARTED)
+        finished = await backend.check(worker(), task, payload=done)
+        unfinished = await backend.check(worker(), task, payload=running)
+    assert (finished.state, text(finished), finished.job) == (
+        TaskState.COMPLETED,
+        "from the event",
+        None,
+    )
+    assert (unfinished.state, unfinished.job) == (TaskState.WORKING, "resp_1")
+    assert mock.requests == []
+
+
+async def test_a_429_on_the_first_post_fails_and_is_not_pending() -> None:
     """Nothing runs yet, so there is nothing to wait for (BCK-17)."""
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
     calls: list[tuple[str, str]] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         calls.append((request.method, request.url.path))
-        return _busy("0")
+        return httpx2.Response(429, headers={"retry-after": "0"}, content=b"{}")
 
-    agent = openai_agent(model="gpt-5", body=BACKGROUND, timeout=0.5)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
-        result = await OpenAIResponsesBackend(client).send(agent, FakeTask(), "Hi")
-    assert (result.state, result.status_message) == (
+        result = await OpenAIResponsesBackend(client).send(
+            worker(timeout=0.5), FakeTask(), "Hi"
+        )
+    assert (result.state, result.status_message, result.job) == (
         TaskState.FAILED,
         "the agent answered HTTP 429",
+        None,
     )
     assert calls == [("POST", "/v1/responses")]
 
 
-async def test_a_429_on_an_approval_answer_fails_without_polling(monkeypatch) -> None:
-    """BCK-17/BCK-18: only a poll's 429 is a busy agent; an answer is a POST, so it
-    fails and nothing is polled."""
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 0)
+async def test_a_429_on_an_approval_answer_fails_and_is_not_pending() -> None:
+    """BCK-17: only a check's 429 is a busy agent; an answer is a POST, so it
+    fails."""
     agent = n8n_agent(body=BACKGROUND)
     mock = N8nMock()
     async with client_for(mock.app) as client:
@@ -368,7 +316,7 @@ async def test_a_429_on_an_approval_answer_fails_without_polling(monkeypatch) ->
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         calls.append((request.method, request.url.path))
-        return _busy("0")
+        return httpx2.Response(429, headers={"retry-after": "0"}, content=b"{}")
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
         result = await OpenAIResponsesBackend(client).answer(
@@ -389,23 +337,22 @@ async def test_a_429_on_an_approval_answer_fails_without_polling(monkeypatch) ->
         ("9" * 400, float("inf")),
         (" 7 ", 7),
         ("Wed, 21 Oct 2015 07:28:00 GMT", 0),
-        ("Wed, 21 Oct 99999999999999999999 07:28:00 GMT", 3),  # 3.11: Overflow
-        (None, 3),
-        ("", 3),
-        ("-1", 3),
-        ("1.5", 3),
-        ("soon", 3),
-        ("٣", 3),  # a digit, but not an ASCII one
+        ("Wed, 21 Oct 99999999999999999999 07:28:00 GMT", None),  # 3.11: Overflow
+        (None, None),
+        ("", None),
+        ("-1", None),
+        ("1.5", None),
+        ("soon", None),
+        ("٣", None),  # a digit, but not an ASCII one
     ],
 )
-def test_retry_after_is_seconds_or_a_date_else_the_poll_interval(
-    monkeypatch, value: str | None, wait: float
+def test_retry_after_is_seconds_or_a_date_else_none(
+    value: str | None, wait: float | None
 ) -> None:
-    monkeypatch.setattr(openai_responses, "POLL_INTERVAL", 3)
     assert openai_responses._retry_after(value) == wait
 
 
 def test_a_future_retry_after_date_waits_until_then() -> None:
     later = datetime.now(UTC) + timedelta(seconds=30)
     wait = openai_responses._retry_after(format_datetime(later, usegmt=True))
-    assert 25 < wait <= 30
+    assert wait is not None and 25 < wait <= 30

@@ -7,8 +7,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from .wakes import WakeView
-
 STRICT = ConfigDict(extra="forbid")
 
 AgentStatus = Literal["online", "busy", "offline"]
@@ -43,21 +41,13 @@ class AgentCard(BaseModel):
     name: str
     title: str
     description: str
-    kind: str = Field(description="The backend's kind, or member for a live session.")
+    kind: str = Field(description="The backend's kind, or inbox for an inbox.")
     status: AgentStatus
     skills: list[AgentSkill]
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
-    labels: dict[str, str] = Field(
-        default_factory=dict,
-        description="A member's labels, shown and never a credential; none for a "
-        "configured agent.",
-    )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Display only: never a credential or an internal URL.",
-    )
-    wake: WakeView | None = Field(
-        None, description="A member's wake state (MAIL-8); null when its box has none."
     )
     # Who may send to the agent (TNT-12). Never dumped, never in a schema: no door
     # shows it.
@@ -65,3 +55,6 @@ class AgentCard(BaseModel):
     # The title as given, ``""`` when none: ``title`` falls back to the name. The
     # agents index shows it (MCP-7); never dumped, never in a schema.
     given_title: SkipJsonSchema[str] = Field("", exclude=True)
+    # An inbox's identity (STA-1), the address its mail goes to (MAIL-25); None for
+    # a configured agent. Never dumped, never in a schema.
+    inbox: SkipJsonSchema[str | None] = Field(None, exclude=True)

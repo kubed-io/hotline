@@ -31,9 +31,15 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from ..caller import A2A_ANONYMOUS, Caller, agent_of, tenant_of
-from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
-from ..hub import Directory
+from ..caller import Caller, a2a_caller, tenant_of
+from ..domain import (
+    DEFAULT_TENANT,
+    HotlineError,
+    InvalidRequest,
+    NotAccepted,
+    UnknownAgent,
+)
+from ..hub import Directory, Hub
 from .errors import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -164,14 +170,30 @@ def _hinted_tenant(request: Request, payload: Any) -> str:
     return DEFAULT_TENANT
 
 
-async def _exists(mcp: QuickMCP, tenant: str, agent: str) -> bool:
+async def _exists(mcp: QuickMCP, tenant: str, agent: str, caller: str | None) -> bool:
     """Whether the directory has the agent in the tenant at any status: a disabled
-    agent's endpoint still reads its tasks."""
+    agent's endpoint still reads its tasks. ``agent`` may be a full address; a shared
+    plain name is the inbox of ``caller``'s (an identity) subject, when that settles
+    it (MAIL-25)."""
     try:
-        await (await mcp.resolve(Directory)).card(tenant, agent)
+        await (await mcp.resolve(Directory)).card(tenant, agent, caller=caller)
     except UnknownAgent:
         return False
     return True
+
+
+async def _read_caller(
+    mcp: QuickMCP, request: Request, payload: Any
+) -> Caller | HotlineError:
+    """The request's caller, read once and owned once (``Directory.own``), or the
+    refusal reading it gave: ``serve`` raises that in its place in the order, so a
+    bad header or tenant never refuses the agent's 404 check."""
+    params = _mapping(payload.get("params")) if isinstance(payload, dict) else None
+    try:
+        hub = await mcp.resolve(Hub)
+        return await hub.directory.own(a2a_caller(request, params=params))
+    except HotlineError as refused:
+        return refused
 
 
 async def serve(
@@ -193,7 +215,9 @@ async def serve(
         agent = await (await mcp.resolve(A2A)).default_agent(hinted)
     if agent is None:
         return not_found(NO_DEFAULT)
-    if not await _exists(mcp, hinted, agent):
+    caller = await _read_caller(mcp, request, payload)
+    identity = None if isinstance(caller, HotlineError) else caller.agent
+    if not await _exists(mcp, hinted, agent, identity):
         return not_found(NO_RPC_AGENT)
 
     if not parsed:
@@ -224,10 +248,11 @@ async def serve(
         with refusals():
             # The agent and the tenant only: A2A routes by its URL, never by
             # Hotline-Agents (A2A-8). The tenant's own refusal is -32602 (TNT-6).
-            caller = Caller(
-                agent=agent_of(request, default=A2A_ANONYMOUS),
-                tenant=tenant_of(request, params=_mapping(payload.get("params"))),
-            )
+            if isinstance(caller, HotlineError):
+                raise caller
+            hub = await mcp.resolve(Hub)
+            # A request with a name makes its inbox (MAIL-23); A2A's default has none.
+            await hub.touch(caller.tenant, caller)
             params = _params(method.params, payload.get("params"))
             handler = getattr(a2a, method.handler)
             if not method.streams:

@@ -9,26 +9,26 @@ answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from typing import NamedTuple
 
 from pydantic import BaseModel, ValidationError
 
 from ..caller import Caller
-from ..config import A2ASettings, canonical, display
+from ..config import A2ASettings, canonical
 from ..domain import (
     EVERY,
     TERMINAL_STATES,
-    AgentOffline,
     InvalidRequest,
     Selection,
     SendRequest,
     TaskQuery,
     TaskRecord,
+    UnknownAgent,
     WatchStopped,
 )
-from ..hub import Hub, Mail
+from ..hub import Hub
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
@@ -124,12 +124,15 @@ async def frames(
     record: TaskRecord,
     *,
     history_length: int | None = None,
+    shown: Callable[[TaskRecord], None] | None = None,
 ) -> AsyncIterator[wire.StreamResponse | None]:
     """The task as ``record`` holds it, then each change to it, read from its record:
     a new artifact, then a new status. ``history_length`` trims the first ``task``
     frame's history as ``task_of`` does; an update carries none. Ends after a terminal
     or ``input_required`` status. A None is a keep-alive: nothing changed for
-    ``KEEPALIVE`` seconds.
+    ``KEEPALIVE`` seconds. ``shown`` is called with each record whose state a frame
+    shows, just before that frame: the first ``task`` frame's and each status
+    update's, never an artifact's, which shows no state.
 
     Nothing here writes: a client that stops reading ends only its stream.
 
@@ -138,6 +141,8 @@ async def frames(
         A2AError: the bus closed under the wait (the server stopping), so no change
             would reach the stream again: ``POLL_STOPPED`` names the task to poll.
     """
+    if shown is not None:
+        shown(record)
     yield wire.StreamResponse(task=task_of(record, history_length=history_length))
     while record.state not in SETTLED:
         try:
@@ -169,6 +174,8 @@ async def frames(
                 )
             )
         if _shown(woken) != _shown(record):
+            if shown is not None:
+                shown(woken)
             yield wire.StreamResponse(
                 status_update=wire.TaskStatusUpdateEvent(
                     task_id=woken.task_id,
@@ -212,45 +219,42 @@ UNSUPPORTED = frozenset({"GetExtendedAgentCard"})
 class A2A:
     """Every method takes the agent the URL named and the request's caller."""
 
-    def __init__(self, hub: Hub, settings: A2ASettings, mail: Mail) -> None:
+    def __init__(self, hub: Hub, settings: A2ASettings) -> None:
         self._hub = hub
-        self._mail = mail
         self.settings = settings
 
     async def card(
-        self, tenant: str, agent: str, *, base_url: str, scope: Selection = EVERY
+        self,
+        tenant: str,
+        agent: str,
+        *,
+        base_url: str,
+        scope: Selection = EVERY,
+        caller: str | None = None,
     ) -> wire.AgentCard:
         """The card of the agent at the address ``agent`` in ``tenant``, its interface
-        under ``base_url``; outside ``default`` it declares the tenant (A2A-5).
+        under ``base_url``; outside ``default`` it declares the tenant (A2A-5). An
+        inbox's is served whether or not it is live (A2A-18). ``agent`` may be a full
+        address; a shared plain name is the inbox of ``caller``'s (an identity)
+        subject, when it settles it (MAIL-25). Discovery reads no ``accepts``.
 
         Raises:
-            UnknownAgent: no such agent, or none in ``scope``.
+            UnknownAgent: no such agent, none in ``scope``, or a shared plain name
+                ``caller`` doesn't settle.
             AgentOffline: the agent is disabled.
         """
-        card = await self._hub.directory.require(tenant, agent, scope=scope)
-        if card.status == "offline":
-            # ``require`` lets an offline member through, to take mail (MAIL-3); its
-            # card stays a 404 here (A2A-5).
-            raise AgentOffline(
-                f"Agent '{display(card.namespace, card.name)}' is currently offline."
-            )
-        waiting = (
-            await self._mail.waiting(tenant, card.namespace, card.name)
-            if card.kind == "member"
-            else None
+        directory = self._hub.directory
+        card = directory.online(
+            await directory.card(tenant, agent, scope=scope, caller=caller)
         )
         return card_of(
-            card,
-            base_url=base_url,
-            version=package_version(),
-            tenant=tenant,
-            waiting=waiting,
+            card, base_url=base_url, version=package_version(), tenant=tenant
         )
 
     async def default_agent(self, tenant: str) -> str | None:
         """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of
         the sole configured agent of ``tenant`` whatever its status, or None (A2A-6)."""
-        cards = await self._hub.directory.cards(tenant, status="all", members=False)
+        cards = await self._hub.directory.cards(tenant, status="all", inboxes=False)
         if self.settings.default_agent is not None:
             chosen = canonical(self.settings.default_agent)
             held = {canonical(f"{c.namespace}/{c.name}") for c in cards}
@@ -264,10 +268,12 @@ class A2A:
     ) -> wire.SendMessageResponse:
         """The task, once it is terminal or waiting on an input, or as it is after
         ``hub.max_wait``; with ``configuration.returnImmediately``, as the hub read it
-        once the turn was queued, which may already be settled (A2A-9).
+        once the turn was queued, which may already be settled (A2A-9). Mail to an
+        inbox that isn't live is returned at once, ``submitted`` (A2A-18).
 
         A failure once the hub accepted the send names the task to poll with
-        GetTask, never "try again", which would start a second one.
+        GetTask, never "try again", which would start a second one. The task returned
+        is recorded as returned to the caller (``Hub.returned``, MAIL-34).
 
         Raises:
             InvalidRequest: as ``request_of``, or a negative ``historyLength``.
@@ -285,8 +291,15 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.tenant, caller.agent, request, wait=wait, accepted=accepted
+                caller.tenant,
+                caller.agent,
+                request,
+                wait=wait,
+                accepted=accepted,
+                early=True,
+                sender=caller.sender,
             )
+        await self._hub.returned(caller.tenant, caller.agent, record)
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)
         )
@@ -305,6 +318,10 @@ class A2A:
         ``configuration.historyLength`` trims the first ``task`` frame's history, as
         ``send_message``'s; the updates carry none.
 
+        The last record a frame showed is recorded as returned to the caller when the
+        stream ends, however it ends (``Hub.returned``, MAIL-34): a client that hung
+        up was given that much.
+
         Raises:
             InvalidRequest: as ``request_of``, or a negative ``historyLength``.
             A2AError: the hub's refusal or failure, as ``refusals`` maps it.
@@ -318,16 +335,48 @@ class A2A:
             nonlocal taken
             taken = record.task_id
 
-        with refusals(lambda: taken):
-            record = await self._hub.send(
-                caller.tenant, caller.agent, request, wait=0, accepted=accepted
+        given: list[TaskRecord] = []
+
+        def shown(record: TaskRecord) -> None:
+            given[:] = [record]
+
+        try:
+            with refusals(lambda: taken):
+                record = await self._hub.send(
+                    caller.tenant,
+                    caller.agent,
+                    request,
+                    wait=0,
+                    accepted=accepted,
+                    sender=caller.sender,
+                )
+                # The task's own agent: an inbox's identity, not the route's text.
+                first = frames(
+                    self._hub,
+                    caller,
+                    record.agent,
+                    record,
+                    history_length=history_length,
+                    shown=shown,
+                )
+                async with aclosing(first) as stream:
+                    async for frame in stream:
+                        yield frame
+        finally:
+            # What the client was given, even when it hung up (MAIL-34).
+            if given:
+                await self._hub.returned(caller.tenant, caller.agent, given[-1])
+
+    async def _routed(self, agent: str, caller: Caller) -> str:
+        """The address a task on the endpoint of ``agent`` holds: an inbox's identity
+        (MAIL-25, resolved for ``caller``), else ``agent`` canonical; a name that
+        resolves to none is left as it is, so its task is not found."""
+        try:
+            return await self._hub.directory.resolve(
+                caller.tenant, agent, caller=caller.agent
             )
-            first = frames(
-                self._hub, caller, agent, record, history_length=history_length
-            )
-            async with aclosing(first) as stream:
-                async for frame in stream:
-                    yield frame
+        except UnknownAgent:
+            return canonical(agent)
 
     async def get_task(
         self, agent: str, caller: Caller, params: wire.GetTaskRequest
@@ -340,7 +389,10 @@ class A2A:
         """
         history_length = _history(params.history_length)
         record = await self._hub.get(
-            caller.tenant, caller.agent, params.id, agent=agent
+            caller.tenant,
+            caller.agent,
+            params.id,
+            agent=await self._routed(agent, caller),
         )
         return task_of(record, history_length=history_length)
 
@@ -368,7 +420,7 @@ class A2A:
             caller.tenant,
             caller.agent,
             TaskQuery(
-                agent=canonical(agent),
+                agent=await self._routed(agent, caller),
                 # As in A2A's protobuf, an empty string is unset.
                 context_id=params.context_id or None,
                 state=state,
@@ -400,8 +452,9 @@ class A2A:
             TaskNotFound: as ``get_task``; nothing is cancelled.
             TaskNotCancelable: it is already terminal.
         """
+        routed = await self._routed(agent, caller)
         return task_of(
-            await self._hub.cancel(caller.tenant, caller.agent, params.id, agent=agent)
+            await self._hub.cancel(caller.tenant, caller.agent, params.id, agent=routed)
         )
 
     async def subscribe_to_task(
@@ -417,6 +470,7 @@ class A2A:
         """
         taken: str | None = None
         with refusals(lambda: taken):
+            agent = await self._routed(agent, caller)
             record = await self._hub.get(
                 caller.tenant, caller.agent, params.id, agent=agent
             )
@@ -424,6 +478,8 @@ class A2A:
                 text = SETTLED_TASK.format(task_id=record.task_id, state=record.state)
                 raise A2AError(UNSUPPORTED_OPERATION, text)
             taken = record.task_id
-            async with aclosing(frames(self._hub, caller, agent, record)) as stream:
+            async with aclosing(
+                frames(self._hub, caller, record.agent, record)
+            ) as stream:
                 async for frame in stream:
                     yield frame

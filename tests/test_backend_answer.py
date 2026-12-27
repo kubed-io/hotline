@@ -122,6 +122,7 @@ async def test_openai_answers_resend_tools_and_continue_the_response() -> None:
     sent = mock.requests[-1].json
     assert sent["previous_response_id"] == asked.backend_state["response_id"]
     assert (sent["tools"], sent["model"]) == ([TOOL], "gpt-5")
+    assert sent["metadata"]["hotline_task_id"] == "tsk_1", "an answer carries it too"
     assert sent["input"] == [
         {
             "type": "mcp_approval_response",

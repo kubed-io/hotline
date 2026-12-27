@@ -163,7 +163,7 @@
             }
           ],
           "default": null,
-          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address and labels. Every caller in its tenant when unset; an answer always passes.",
+          "description": "Who may send to the agent (TNT-12): a selection in Hotline-Agents' grammar, matched against the caller's address. Every caller in its tenant when unset; an answer always passes.",
           "title": "Accepts"
         },
         "params": {
@@ -216,6 +216,20 @@
           "description": "Merged into every request body (BCK-3).",
           "title": "Body",
           "type": "object"
+        },
+        "timeout": {
+          "default": 300,
+          "description": "Seconds per HTTP request.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
         }
       },
       "required": [
@@ -255,6 +269,31 @@
         "description"
       ],
       "title": "AgentSkill",
+      "type": "object"
+    },
+    "AuthSettings": {
+      "additionalProperties": false,
+      "description": "The server's sign-in: the one token that makes every caller an admin.",
+      "properties": {
+        "token": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--auth-token",
+          "description": "The bearer token an admin caller sends; none leaves the server open.",
+          "env": "AUTH_TOKEN",
+          "sensitive": true,
+          "title": "Token"
+        }
+      },
+      "title": "AuthSettings",
       "type": "object"
     },
     "DeliverySettings": {
@@ -418,6 +457,15 @@
           "maximum": 3000,
           "title": "Input Timeout",
           "type": "integer"
+        },
+        "max_running_turns": {
+          "arg": "--hub-max-running-turns",
+          "default": 20,
+          "description": "The most backend exchanges a replica runs at once: a turn's send or answer, or a job's check.",
+          "env": "HUB_MAX_RUNNING_TURNS",
+          "exclusiveMinimum": 0,
+          "title": "Max Running Turns",
+          "type": "integer"
         }
       },
       "title": "HubSettings",
@@ -496,105 +544,101 @@
       "title": "LoggingSettings",
       "type": "object"
     },
-    "MembersSettings": {
+    "MailSettings": {
       "additionalProperties": false,
-      "description": "How long a member's presence and records live (CFG-13).",
+      "description": "How long a mail task waits for its answer, and an inbox for a reader (CFG-20).",
       "properties": {
-        "ttl": {
-          "arg": "--members-ttl",
-          "default": 300,
-          "description": "Seconds a member's presence lasts after its last heartbeat.",
-          "env": "MEMBERS_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Ttl",
-          "type": "integer"
-        },
-        "join_ttl": {
-          "arg": "--members-join-ttl",
-          "default": 3600,
-          "description": "Seconds a joined member stays present after it joins, before a heartbeat.",
-          "env": "MEMBERS_JOIN_TTL",
-          "exclusiveMinimum": 0,
-          "title": "Join Ttl",
-          "type": "integer"
-        },
         "answer_timeout": {
-          "arg": "--members-answer-timeout",
+          "arg": "--mail-answer-timeout",
           "default": 3600,
-          "description": "Seconds a mail task waits for an answer before it fails; less than hub.task_ttl.",
-          "env": "MEMBERS_ANSWER_TIMEOUT",
+          "description": "Seconds a mail task waits for an answer before it fails, and its message for a reader; less than hub.task_ttl.",
+          "env": "MAIL_ANSWER_TIMEOUT",
           "exclusiveMinimum": 0,
           "title": "Answer Timeout",
           "type": "integer"
         },
-        "record_ttl": {
-          "arg": "--members-record-ttl",
+        "inbox_ttl": {
+          "arg": "--mail-inbox-ttl",
           "default": 604800,
-          "description": "Seconds a member's record lives after its last write: an idle open chat stays addressable this long.",
-          "env": "MEMBERS_RECORD_TTL",
+          "description": "Seconds an inbox is kept after its last read or mail, with what it holds; at least answer_timeout.",
+          "env": "MAIL_INBOX_TTL",
           "exclusiveMinimum": 0,
-          "title": "Record Ttl",
+          "title": "Inbox Ttl",
           "type": "integer"
-        },
-        "message_ttl": {
+        }
+      },
+      "title": "MailSettings",
+      "type": "object"
+    },
+    "OidcSettings": {
+      "additionalProperties": false,
+      "description": "The issuer whose JWTs a server lets in, on when its three are set (AUTH-4).",
+      "properties": {
+        "issuer": {
           "anyOf": [
             {
-              "exclusiveMinimum": 0,
-              "type": "integer"
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
-          "arg": "--members-message-ttl",
+          "arg": "--oidc-issuer",
           "default": null,
-          "description": "Seconds a message waits in a member's inbox, whatever became of its task; unset, record_ttl.",
-          "env": "MEMBERS_MESSAGE_TTL",
-          "title": "Message Ttl"
+          "description": "The issuer a JWT must name; with audience and jwks_uri, turns OIDC on.",
+          "env": "OIDC_ISSUER",
+          "title": "Issuer"
         },
-        "namespaces": {
-          "arg": "--members-namespaces",
-          "description": "The listed namespaces, as a YAML list or a JSON array.",
-          "env": "MEMBERS_NAMESPACES",
-          "items": {
-            "$ref": "#/$defs/NamespaceEntry"
-          },
-          "title": "Namespaces",
-          "type": "array"
-        }
-      },
-      "title": "MembersSettings",
-      "type": "object"
-    },
-    "NamespaceEntry": {
-      "additionalProperties": false,
-      "description": "One listed namespace of ``members.namespaces``.",
-      "properties": {
-        "name": {
-          "description": "The namespace's name, a slug.",
-          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
-          "title": "Name",
-          "type": "string"
-        },
-        "mailbox": {
-          "default": "registered",
-          "description": "Whose name has a mailbox: a registered member's only, or any well-formed name's (open).",
-          "enum": [
-            "registered",
-            "open"
+        "audience": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ],
-          "title": "Mailbox",
-          "type": "string"
+          "arg": "--oidc-audience",
+          "default": null,
+          "description": "The audience a JWT must include.",
+          "env": "OIDC_AUDIENCE",
+          "title": "Audience"
         },
-        "wake": {
-          "$ref": "#/$defs/WakeSettings",
-          "description": "How mail to an absent member wakes it."
+        "jwks_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--oidc-jwks-uri",
+          "default": null,
+          "description": "Where the issuer publishes its signing keys.",
+          "env": "OIDC_JWKS_URI",
+          "title": "Jwks Uri"
+        },
+        "roles": {
+          "arg": "--oidc-roles",
+          "description": "A JWT must hold one of these roles; empty checks none.",
+          "env": "OIDC_ROLES",
+          "items": {
+            "type": "string"
+          },
+          "title": "Roles",
+          "type": "array"
+        },
+        "roles_claim": {
+          "arg": "--oidc-roles-claim",
+          "default": "roles",
+          "description": "The claim holding the roles; dots walk into objects.",
+          "env": "OIDC_ROLES_CLAIM",
+          "title": "Roles Claim",
+          "type": "string"
         }
       },
-      "required": [
-        "name"
-      ],
-      "title": "NamespaceEntry",
+      "title": "OidcSettings",
       "type": "object"
     },
     "OpenAIResponsesConfig": {
@@ -612,6 +656,37 @@
           "title": "Kind",
           "type": "string"
         },
+        "queue": {
+          "default": true,
+          "description": "Whether a second message in a conversation waits for the tasks before it (BCK-31); false sends it at once.",
+          "title": "Queue",
+          "type": "boolean"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
+        },
+        "events_secret": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+          "sensitive": true,
+          "title": "Events Secret"
+        },
         "url": {
           "description": "The agent's endpoint.",
           "title": "Url",
@@ -622,7 +697,7 @@
         },
         "timeout": {
           "default": 300,
-          "description": "Seconds per outbound exchange.",
+          "description": "Seconds per HTTP request.",
           "exclusiveMinimum": 0,
           "title": "Timeout",
           "type": "number"
@@ -686,6 +761,12 @@
           "default": false,
           "description": "Consume the endpoint's SSE (BCK-5).",
           "title": "Stream",
+          "type": "boolean"
+        },
+        "metadata": {
+          "default": true,
+          "description": "Send Hotline's context id, task id, sender and tenant in each request's metadata (BCK-3).",
+          "title": "Metadata",
           "type": "boolean"
         }
       },
@@ -905,45 +986,35 @@
       "title": "TelemetrySettings",
       "type": "object"
     },
-    "WakeSettings": {
+    "WebhookConfig": {
       "additionalProperties": false,
-      "description": "How a namespace wakes an absent member (CFG-13).",
+      "description": "A ``webhook`` entry of ``notifiers`` (CFG-19).",
       "properties": {
-        "stuck_after": {
-          "default": 900,
-          "description": "Seconds a wake may go unclaimed before the box is stuck.",
-          "exclusiveMinimum": 0,
-          "title": "Stuck After",
-          "type": "integer"
+        "kind": {
+          "const": "webhook",
+          "title": "Kind",
+          "type": "string"
         },
-        "max_attempts": {
-          "default": 5,
-          "description": "Wakes sent for one box before mail stops redriving it.",
-          "exclusiveMinimum": 0,
-          "title": "Max Attempts",
-          "type": "integer"
+        "addresses": {
+          "description": "The names it covers (MAIL-41): a selection in Hotline-Agents' grammar, names and globs, with no alias, no label: item and no full address. An exact name of a configured agent fails the load; a glob passes over one.",
+          "title": "Addresses",
+          "type": "string"
         },
-        "webhook": {
+        "listener": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WakeWebhook"
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
-          "description": "A URL to POST each wake to; none means the bus alone."
-        }
-      },
-      "title": "WakeSettings",
-      "type": "object"
-    },
-    "WakeWebhook": {
-      "additionalProperties": false,
-      "description": "Where Hotline POSTs a wake (CFG-13, MAIL-10).",
-      "properties": {
+          "default": null,
+          "description": "The subject (a JWT's sub, never its user name) that reads the names it covers (MAIL-26); admin is the server token's admin, never a JWT. Required when oidc.issuer is set, and left out without it: without OIDC every caller is the listener.",
+          "title": "Listener"
+        },
         "url": {
-          "description": "The endpoint a wake is POSTed to: an http or https URL.",
+          "description": "Where the notification is POSTed: http or https, no userinfo and no {placeholder} (CFG-3). A credential goes in auth.",
           "title": "Url",
           "type": "string"
         },
@@ -959,9 +1030,11 @@
         }
       },
       "required": [
+        "kind",
+        "addresses",
         "url"
       ],
-      "title": "WakeWebhook",
+      "title": "WebhookConfig",
       "type": "object"
     }
   },
@@ -1005,6 +1078,16 @@
       "title": "Agents",
       "type": "array"
     },
+    "notifiers": {
+      "arg": "--notifiers",
+      "description": "Who is told that mail waits in an inbox nobody reads, as a YAML list or a JSON array. An entry's kind names an installed notifier, which adds its own fields; its addresses are the names it covers.",
+      "env": "HOTLINE_NOTIFIERS",
+      "items": {
+        "$ref": "#/$defs/WebhookConfig"
+      },
+      "title": "Notifiers",
+      "type": "array"
+    },
     "server": {
       "$ref": "#/$defs/ServerSettings"
     },
@@ -1023,14 +1106,20 @@
     "store": {
       "$ref": "#/$defs/StoreSettings"
     },
+    "mail": {
+      "$ref": "#/$defs/MailSettings"
+    },
     "hub": {
       "$ref": "#/$defs/HubSettings"
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
     },
-    "members": {
-      "$ref": "#/$defs/MembersSettings"
+    "auth": {
+      "$ref": "#/$defs/AuthSettings"
+    },
+    "oidc": {
+      "$ref": "#/$defs/OidcSettings"
     }
   },
   "title": "Config",

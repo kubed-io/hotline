@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
 
 import httpx2
 import pytest
@@ -55,35 +54,6 @@ async def test_a_configured_agent_takes_a_turn_and_an_answer() -> None:
     assert all(r.headers["authorization"] == "Bearer n8n-token" for r in mock.requests)
 
 
-@pytest.fixture
-def debug_logging() -> Iterator[Callable[..., None]]:
-    """Sets the process's logging up at DEBUG, as ``hotline --log-level debug`` does,
-    and puts it back after. kubed-mcp applies a component's holds only at this setup,
-    which a test that never serves doesn't reach otherwise."""
-    from kubed.mcp.logs import LOGS, LoggingSettings
-
-    saved = {
-        key: value.copy() if isinstance(value, (dict, list, set)) else value
-        for key, value in vars(LOGS).items()
-    }
-    root = logging.getLogger()
-    level, handlers = root.level, list(root.handlers)
-
-    def setup(**levels: str) -> None:
-        settings = LoggingSettings(level="DEBUG", levels=levels)
-        LOGS._setup(settings, replace_root=False)
-
-    yield setup
-    for name in LOGS._touched:
-        logging.getLogger(name).setLevel(logging.NOTSET)
-    vars(LOGS).clear()
-    vars(LOGS).update(saved)
-    LOGS._apply()
-    root.setLevel(level)
-    for handler in set(root.handlers) - set(handlers):
-        root.removeHandler(handler)
-
-
 @pytest.mark.parametrize(
     "levels",
     [{}, {"httpx2": "DEBUG", "httpcore2": "DEBUG"}],
@@ -121,3 +91,12 @@ async def test_a_query_secret_is_in_no_log_record_at_debug(
     assert logging.getLogger("kubed.hotline").isEnabledFor(logging.DEBUG)
     leaked = [r for r in caplog.records if "sv-secret-sig" in r.getMessage()]
     assert leaked == []
+
+
+async def test_an_agent_sets_its_own_timeout_and_job_timeout() -> None:
+    slow = {**ASSISTANT, "timeout": 900, "job_timeout": 7200}
+    mcp = create_app({"backends": [N8N], "agents": [slow, OPS]})
+    registry = await mcp.resolve(BackendRegistry)
+    own, neighbour = registry.resolved("assistant"), registry.resolved("ops")
+    assert (own.timeout, own.job_timeout) == (900, 7200)
+    assert (neighbour.timeout, neighbour.job_timeout) == (300, 3600)
