@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+- Cancelling a held `send_message` MCP task ends it within a minute on Python 3.11 too, where the cancel could be lost and the hold kept a worker.
 
 ## [0.7.3] - 2026-12-19
 
