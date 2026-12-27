@@ -268,3 +268,41 @@ async def test_an_expired_bearer_keeps_the_workers_identity(
         record = await stored(app, out["task_id"], f"default/docs@{DANA}.claude")
     assert (out["state"], record.state) == ("completed", TaskState.COMPLETED)
     assert record.sender is not None and record.sender.username == "dana"
+
+
+async def test_a_full_item_names_its_tool_by_what_is_shown(
+    engine, issuer: Issuer
+) -> None:
+    """MCP-25, MAIL-25: an exact full item selects the only inbox of ``docs`` under
+    the plain tool ``docs``, whose call reaches it; once a second person shares the
+    name, each inbox's tool is named by its full address."""
+    app = create_app({**config(engine), "oidc": issuer.oidc()})
+
+    def selecting(agents: str) -> dict[str, str]:
+        return {
+            "Hotline-Agent": "alice",
+            "Hotline-Tools": "agents",
+            "Hotline-Agents": agents,
+            **jwt(issuer, "erin"),
+        }
+
+    async def tools(served: Served, agents: str) -> list[str]:
+        async with served.mcp(selecting(agents), mode="legacy") as client:
+            return [tool.name for tool in await client.list_tools()]
+
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(docs("claude", **jwt(issuer, "dana")), mode="legacy") as dana,
+    ):
+        alone = await tools(served, "docs@dana.claude")
+        async with served.mcp(selecting("docs@dana.claude"), mode="legacy") as alice:
+            sent = await alice.call_tool("docs", {"message": "hi", "wait_seconds": 0})
+        assert await inbox(dana) == [sent.structured_content["task_id"]]
+        async with served.mcp(docs("claude", **jwt(issuer, "erin")), mode="legacy"):
+            shared = {a: await tools(served, a) for a in ("docs", "docs@dana.claude")}
+    assert alone == ["docs", "cancel_task"]
+    assert shared == {
+        "docs": ["docs_erin_claude", "docs_dana_claude", "cancel_task"],
+        "docs@dana.claude": ["docs_dana_claude", "cancel_task"],
+    }

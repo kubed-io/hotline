@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The outcome of a send nobody waited for (its answer, refusal or failure) reaches the sender's inbox once; the inbox lists outcomes first, and `a2a://inbox/next` gives them first.
 - Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
 - While a name has two inboxes, the directory, `GET /agents`, `_me`, a message's or an outcome's `from`, a notification and a refusal show each by its full address, as in `docs@claude`; with one, the plain name.
+- `Hotline-Agents` and `accepts` take a full address, as in `docs@claude`, to select or accept one inbox of a name; in the `agents` mode, each inbox of a shared name gets its own tool, as in `docs_claude`.
 
 ### Changed
 

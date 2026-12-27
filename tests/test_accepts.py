@@ -169,3 +169,33 @@ async def test_a_stale_agent_tool_lists_only_accepting_agents(app) -> None:
             await client.call_tool("nobody", {"message": "hi"})
     assert "guarded" not in str(refused.value)
     assert "Unknown agent 'nobody'" in str(refused.value)
+
+
+async def test_an_accept_list_with_a_full_address_takes_only_that_caller(
+    engine,
+) -> None:
+    """MAIL-25, TNT-12: a full entry takes its caller while its name has one inbox,
+    and still only that one once the name is shared; a plain entry takes both."""
+    agents = [
+        {
+            "name": "full",
+            "description": "F.",
+            "backend": "main",
+            "accepts": "docs@claude",
+        },
+        {"name": "plain", "description": "P.", "backend": "main", "accepts": "docs"},
+    ]
+    app = create_app({**engine, "backends": BACKENDS, "agents": agents})
+    directory, inboxes = await app.resolve(Directory), await app.resolve(Inboxes)
+    claude, codex = "default/docs@.claude", "default/docs@.codex"
+    await inboxes.touch(DEFAULT_TENANT, claude)
+    alone = await directory.require(DEFAULT_TENANT, "full", caller=claude)
+    await inboxes.touch(DEFAULT_TENANT, codex)
+    plain = [
+        (await directory.require(DEFAULT_TENANT, "plain", caller=c)).name
+        for c in (claude, codex)
+    ]
+    shared = await directory.require(DEFAULT_TENANT, "full", caller=claude)
+    with pytest.raises(NotAccepted):
+        await directory.require(DEFAULT_TENANT, "full", caller=codex)
+    assert (alone.name, shared.name, plain) == ("full", "full", ["plain", "plain"])

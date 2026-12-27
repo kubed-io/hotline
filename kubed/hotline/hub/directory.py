@@ -52,6 +52,12 @@ INBOX = "An inbox; mail to it waits until it is read."
 # The longest name a tool may have.
 MAX_TOOL = 64
 
+# Hotline's own tools and kubed-mcp's resource tools the agents mode lists (MCP-4):
+# an agent tool of one of these names is left out (MCP-25).
+OWN_TOOLS = frozenset(
+    {"send_message", "cancel_task", "list_resources", "read_resource"}
+)
+
 
 class Directory:
     def __init__(
@@ -185,51 +191,54 @@ class Directory:
 
     async def _chosen(
         self, tenant: str, scope: Selection, *, inboxes: bool = True
-    ) -> list[tuple[AgentCard, list[SelectionItem]]]:
+    ) -> tuple[list[tuple[AgentCard, list[SelectionItem]]], dict[str, str]]:
         """The candidates ``scope`` selects, each with the items that select it, in
-        item order (MCP-23, MCP-24). With no selection, only the configured agents,
-        and no item. With items: the configured agents in config order, then the
-        tenant's inboxes, most recently kept first, whatever their liveness; then the
-        inbox of each exact item that is neither and has one, or that a notifier
-        covers (MAIL-41). A glob reaches only the inboxes there are."""
+        item order (MCP-23, MCP-24), and each inbox's canonical full address by
+        identity. With no selection, only the configured agents, and no item. With
+        items: the configured agents in config order, then the tenant's inboxes, most
+        recently kept first, whatever their liveness; then the inbox of each exact
+        item that is neither and has one, or that a notifier covers (MAIL-41). A glob
+        reaches only the inboxes there are. A full address matches an inbox by its
+        own full address, never the shown one (MAIL-25)."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
-            return [(card, []) for card in cards]
-        if inboxes:
-            cards += await self._inbox_cards(
-                tenant, await self._inboxes.listing(tenant)
-            )
-        chosen = []
-        for card in cards:
-            given = [item for item in scope.items if item.matches(*_plain(card))]
-            if given:
-                chosen.append((card, given))
+            return [(card, []) for card in cards], {}
         if not inboxes:
-            return chosen
+            return _given([(card, list(scope.items)) for card in cards], {}), {}
+        cards += await self._inbox_cards(tenant, await self._inboxes.listing(tenant))
+        candidates = [(card, list(scope.items)) for card in cards]
         known = {_plain(c) for c in cards}
         reached: dict[tuple[str, str], list[SelectionItem]] = {}
         for item in scope.items:
-            if item.exact is None:
+            if item.name is None:
                 continue
-            where = address(item.exact)
+            where = address(item.name)
             if where in reached:
                 reached[where].append(item)
             elif where not in known:
                 reached[where] = [item]
         for where, items in reached.items():
             found = await self._reaches(tenant, *where)
-            chosen += [(card, items) for card in await self._inbox_cards(tenant, found)]
-        return chosen
+            candidates += [
+                (card, items) for card in await self._inbox_cards(tenant, found)
+            ]
+        found = [card.inbox for card, _ in candidates if card.inbox is not None]
+        fulls = {
+            identity: canonical(full)
+            for identity, full in (await self._inboxes.full(tenant, found)).items()
+        }
+        return _given(candidates, fulls), fulls
 
     async def _candidates(
         self, tenant: str, scope: Selection, *, inboxes: bool = True
     ) -> list[AgentCard]:
         """The cards ``scope`` selects (``_chosen``), without their items. Under a
-        selection, an agent ``select`` leaves out of the listing (its renamed tool is
-        over 64 characters) is out here too (MCP-25). A clash is not refused here:
-        only ``select`` refuses one, and a door that must (MCP-23) calls it first."""
-        chosen = await self._chosen(tenant, scope, inboxes=inboxes)
+        selection, an agent ``select`` leaves out of the listing (its tool is over 64
+        characters or one of Hotline's own) is out here too (MCP-25). A clash is not
+        refused here: only ``select`` refuses one, and a door that must (MCP-23) calls
+        it first."""
+        chosen, _ = await self._chosen(tenant, scope, inboxes=inboxes)
         if scope.items is None:
             return [card for card, _ in chosen]
         listed = {i for i, _, _ in self._named(chosen, strict=False)}
@@ -240,28 +249,33 @@ class Directory:
         (MCP-23 to MCP-25). Whatever their status counts. With no selection, the
         configured agents only; any item reaches the inboxes too.
 
-        A tool is its alias, else its name. A non-aliased tool another shares a name
-        with, or that an alias takes, is ``<namespace>__<name>`` when a glob gives it,
-        so an inbox appearing never breaks a selection.
+        A tool is its alias, else its name; an inbox shown by its full address, that
+        address with ``/`` written ``__`` and ``@`` and ``.`` written ``_`` (MCP-25).
+        A non-aliased tool another shares a name with, or that an alias takes, is
+        ``<namespace>__<name>`` when a glob gives it, so an inbox appearing never
+        breaks a selection. An inbox's tool sends to its full address (MCP-26).
 
         Raises:
             InvalidSelection: two items name one agent's tool differently, or two
                 exact items give two agents one tool name.
         """
-        chosen = await self._chosen(tenant, scope)
-        return [
-            AgentTool(tool=tool, card=chosen[i][0])
-            for i, tool, _ in self._named(chosen, strict=True)
-        ]
+        chosen, fulls = await self._chosen(tenant, scope)
+        tools = []
+        for i, tool, _ in self._named(chosen, strict=True):
+            card = chosen[i][0]
+            to = fulls.get(card.inbox or "") or f"{card.namespace}/{card.name}"
+            tools.append(AgentTool(tool=tool, card=card, to=to))
+        return tools
 
     @staticmethod
     def _named(
         chosen: list[tuple[AgentCard, list[SelectionItem]]], *, strict: bool
     ) -> list[tuple[int, str, SelectionItem | None]]:
         """Each listed agent's index in ``chosen``, tool name and giving item. An
-        agent whose renamed tool is over 64 characters is left out. ``strict``
-        refuses the clashes ``select`` documents; otherwise the first alias and
-        first giver stand."""
+        agent whose tool is over 64 characters, or is one of Hotline's own
+        (``OWN_TOOLS``), is left out (MCP-25). ``strict`` refuses the clashes
+        ``select`` documents, and logs what it leaves out; otherwise the first alias
+        and first giver stand."""
         aliases: dict[int, SelectionItem] = {}
         for i, (card, given) in enumerate(chosen):
             for item in given:
@@ -276,10 +290,9 @@ class Directory:
                     )
                 aliases.setdefault(i, item)
         taken = {item.alias for item in aliases.values()}
-        # A tool is named by the plain name, an inbox's too: MCP-25's names for a
-        # full address are #154's Task 4.
+        # Agents share a name when their tool names are equal (MCP-25).
         shared = Counter(
-            _plain(card)[1] for i, (card, _) in enumerate(chosen) if i not in aliases
+            _tool(card) for i, (card, _) in enumerate(chosen) if i not in aliases
         )
         # Each tool name, with the item that gives it (None for every agent). An
         # exact item gives its agent's name whatever else shares it.
@@ -288,25 +301,19 @@ class Directory:
             giver = aliases.get(i) or next(
                 (g for g in given if g.exact), given[0] if given else None
             )
-            name = _plain(card)[1]
+            name = _tool(card)
             if i in aliases:
                 tool = aliases[i].alias or name
             elif (shared[name] > 1 or name in taken) and (
                 giver is None or giver.exact is None
             ):
-                tool = f"{card.namespace}__{name}"
-                if len(tool) > MAX_TOOL:
-                    if strict:
-                        logger.warning(
-                            "agent %s shares its name with another selected agent, "
-                            "and %s is over 64 characters: give it an alias in "
-                            "Hotline-Agents",
-                            display(card.namespace, card.name),
-                            tool,
-                        )
-                    continue
+                tool = f"{card.namespace}__{_written(card.name)}"
             else:
                 tool = name
+            if i not in aliases and (len(tool) > MAX_TOOL or tool in OWN_TOOLS):
+                if strict:
+                    _left_out(card, tool)
+                continue
             tools.append((i, tool, giver))
         if strict:
             given_by: dict[str, SelectionItem | None] = {}
@@ -323,15 +330,21 @@ class Directory:
                 given_by.setdefault(tool, giver)
         return tools
 
-    @staticmethod
-    def _accepting(cards: list[AgentCard], caller: str) -> list[AgentCard]:
-        """The cards whose ``accepts`` take ``caller``, by its plain address alone
-        (TNT-12, TNT-13)."""
+    async def _accepting(
+        self, tenant: str, cards: list[AgentCard], caller: str
+    ) -> list[AgentCard]:
+        """The cards whose ``accepts`` take ``caller`` (an identity), by its plain
+        address, or by its own full address (``Inboxes.full``, MAIL-25), read only
+        when a card has ``accepts`` (TNT-12, TNT-13)."""
+        if all(card.accepts is None for card in cards):
+            return cards
         namespace, name = address(plain(caller))
+        full = canonical((await self._inboxes.full(tenant, [caller]))[caller])
         return [
             card
             for card in cards
-            if card.accepts is None or accepts_of(card.accepts).matches(namespace, name)
+            if card.accepts is None
+            or accepts_of(card.accepts).matches(namespace, name, full)
         ]
 
     async def unknown(
@@ -351,7 +364,7 @@ class Directory:
         # Under a selection, the selected inboxes are agents too (MCP-24).
         cards = await self.cards(tenant, scope=scope, inboxes=scope.items is not None)
         if caller is not None:
-            cards = self._accepting(cards, caller)
+            cards = await self._accepting(tenant, cards, caller)
         online = [display(card.namespace, card.name) for card in cards]
         listed = ", ".join(online) or "none"
         if scope.items is None:
@@ -440,7 +453,7 @@ class Directory:
             AgentOffline: a configured agent is disabled.
         """
         card = await self.card(tenant, agent, scope=scope, caller=caller)
-        if caller is not None and not self._accepting([card], caller):
+        if caller is not None and not await self._accepting(tenant, [card], caller):
             raise await self.unknown(
                 tenant, agent, scope, caller=caller, error=NotAccepted
             )
@@ -455,3 +468,59 @@ def _plain(card: AgentCard) -> tuple[str, str]:
     """The ``(namespace, name)`` a card is selected and named by: an inbox's plain
     name, whatever it is shown as (MAIL-25)."""
     return address(plain(card.inbox)) if card.inbox else (card.namespace, card.name)
+
+
+def _written(name: str) -> str:
+    """A shown name part as a tool name: ``@`` and ``.`` written ``_`` (MCP-25)."""
+    return name.replace("@", "_").replace(".", "_")
+
+
+def _tool(card: AgentCard) -> str:
+    """The tool name a card is given before any clash (MCP-25): an inbox shown by its
+    full address is named by that address, ``/`` written ``__``; any other agent by
+    its name."""
+    if "@" not in card.name:
+        return card.name
+    return _written(display(card.namespace, card.name).replace("/", "__"))
+
+
+def _given(
+    candidates: list[tuple[AgentCard, list[SelectionItem]]], fulls: dict[str, str]
+) -> list[tuple[AgentCard, list[SelectionItem]]]:
+    """Each candidate with the items that match it, ``fulls`` giving an inbox's
+    canonical full address (MAIL-25); one no item matches is dropped."""
+    chosen = []
+    for card, items in candidates:
+        full = fulls.get(card.inbox) if card.inbox else None
+        given = [item for item in items if item.matches(*_plain(card), full)]
+        if given:
+            chosen.append((card, given))
+    return chosen
+
+
+def _left_out(card: AgentCard, tool: str) -> None:
+    """Logs an agent ``Directory._named`` leaves out (MCP-25). Hotline's own tool
+    names have one ``_``, so an inbox that takes one shows no user part; one over 64
+    characters is named by its plain name, as its user part may be a ``sub``."""
+    shown = display(card.namespace, card.name)
+    if tool in OWN_TOOLS:
+        logger.warning(
+            "agent %s's tool would be %s, one of Hotline's own: give it an alias in "
+            "Hotline-Agents",
+            shown,
+            tool,
+        )
+    elif "@" in card.name:
+        logger.warning(
+            "an inbox of %s has a tool name over 64 characters: give it an alias in "
+            "Hotline-Agents",
+            display(*_plain(card)),
+        )
+    else:
+        # Only a rename passes 64 characters: names are slugs (CFG-8).
+        logger.warning(
+            "agent %s shares its name with another selected agent, and %s is over "
+            "64 characters: give it an alias in Hotline-Agents",
+            shown,
+            tool,
+        )

@@ -46,7 +46,7 @@ from pydantic import Field, StrictBool, StrictStr
 from ..backends import Answer
 from ..backends.sanitize import redact
 from ..caller import Caller, caller_of, carried_task
-from ..config import HubSettings, address, display
+from ..config import HubSettings, address, canonical, display
 from ..domain import (
     HotlineError,
     InvalidRequest,
@@ -467,14 +467,16 @@ async def via_of(hub: Hub, caller: Caller, to: str) -> str:
     """The tool a task result tells the model to answer an input with (MCP-11).
 
     In the ``agents`` mode, the tool of the selected agent ``to`` names: the one the
-    model sees, even when it sent by name. Otherwise, and for an agent with no tool,
+    model sees, even when it sent by name. ``to`` is an address as shown, an inbox's
+    full address (MAIL-25) or an identity. Otherwise, and for an agent with no tool,
     ``send_message``. Derived on every call, never stored.
     """
     if caller.tools != "agents":
         return "send_message"
-    wanted = address(to)
+    wanted = canonical(to)
     for chosen in await hub.directory.select(caller.tenant, caller.agents):
-        if (chosen.card.namespace, chosen.card.name) == wanted:
+        card = chosen.card
+        if wanted in (chosen.to, card.inbox, f"{card.namespace}/{card.name}"):
             return chosen.tool
     return "send_message"
 

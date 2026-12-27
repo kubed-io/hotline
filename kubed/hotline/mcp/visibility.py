@@ -44,7 +44,6 @@ from kubed.mcp.protocol import (
 from starlette.requests import Request
 
 from ..caller import Caller, caller_of, touching_of
-from ..config import canonical
 from ..domain import (
     NOT_JOINED,
     AgentTool,
@@ -170,7 +169,7 @@ async def _registered(context: Any, name: str) -> bool:
 async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     """The call as Hotline runs it (MCP-27). A registered name is left alone. Any
     other is looked up among the selected agents' tools, in every mode, and becomes
-    ``send_message`` with ``to`` bound to the agent's address.
+    ``send_message`` with ``to`` bound to the agent's address, an inbox's full one.
 
     Raises:
         ToolError: an agent tool was passed ``to``, or, in the ``agents`` mode, the
@@ -199,7 +198,9 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     arguments = dict(message.arguments or {})
     if "to" in arguments:
         raise ToolError(f"{name} sends only to its own agent; it takes no 'to'.")
-    arguments["to"] = canonical(f"{found.card.namespace}/{found.card.name}")
+    # An inbox's own full address, which reaches it however its name is shown
+    # (MCP-26, MAIL-25).
+    arguments["to"] = found.to
     return context.copy(
         message=message.model_copy(update={"name": SEND, "arguments": arguments})
     )

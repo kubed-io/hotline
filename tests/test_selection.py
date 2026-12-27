@@ -120,6 +120,14 @@ def test_a_glob_never_backtracks_exponentially(glob, name):
         "label:team=party",
         "label:team",
         "*/x;label:k=v",
+        # A glob never matches a user or client part (MAIL-25).
+        "docs@*",
+        "*@claude",
+        "*/docs@claude",
+        "docs@dana.*",
+        "docs@",
+        "docs@a.b.c",
+        "docs@Dana.claude",
     ],
 )
 def test_a_bad_item_is_refused_naming_it(bad):
@@ -133,6 +141,24 @@ def test_a_name_part_ending_in_a_newline_is_refused():
     with pytest.raises(InvalidSelection) as raised:
         Selection.parse("ops\n/x")
     assert str(raised.value) == f"Hotline-Agents item 1 {SHAPE}"
+
+
+def test_a_full_address_is_an_exact_item():
+    """MAIL-25: it matches by its full address alone, never a name's coverage."""
+    parsed = Selection.parse("docs@dana.claude, r=web/docs@claude")
+    assert parsed.items is not None
+    assert [(i.alias, i.exact) for i in parsed.items] == [
+        (None, "default/docs@dana.claude"),
+        ("r", "web/docs@claude"),
+    ]
+    full, aliased = parsed.items
+    assert full.matches("default", "docs") is False
+    assert full.matches("default", "docs", full="default/docs@dana.claude") is True
+    assert full.matches("default", "docs", full="default/docs@erin.claude") is False
+    assert aliased.matches("web", "docs", full="web/docs@claude") is True
+    assert Selection.parse("docs").matches("default", "docs", full="docs@x") is True
+    assert accepts_of("docs@claude").matches("default", "docs") is False
+    assert selection.addresses_of("docs@claude").matches("default", "docs") is False
 
 
 @pytest.mark.parametrize("item", ["r=ns/*", "r=*/x", "r=x;y"])
