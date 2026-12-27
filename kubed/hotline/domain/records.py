@@ -1,7 +1,9 @@
-"""What the hub keeps: a task, a conversation's cursor and an inbox (DOM-8, DOM-9)."""
+"""What the hub keeps: a task, a conversation's cursor, an inbox and a listen grant
+(DOM-8, DOM-9, MCP-43)."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -99,6 +101,20 @@ class InboxRecord(BaseModel):
         "a value, never a key.",
     )
     client: str | None = Field(None, description="Its client (AUTH-4).")
+
+
+class ListenGrant(BaseModel):
+    """A listen address's grant, kept by its SHA-256 until it is taken or lapses
+    (MCP-43, STA-1): whose inbox it opens, and the prefix of the read that made it."""
+
+    model_config = STRICT
+
+    tenant: str = Field(description="The tenant it lives in (TNT-4).")
+    identity: str = Field(description="The inbox it opens, an identity (STA-1).")
+    prefix: str | None = Field(
+        description="The resource prefix of the read that made it (GW-11), if any."
+    )
+    expires_at: datetime
 
 
 class TaskPage(BaseModel):

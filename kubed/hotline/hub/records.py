@@ -29,6 +29,7 @@ from ..domain import (
     ContextRecord,
     InboxRecord,
     InvalidRequest,
+    ListenGrant,
     NotificationSeries,
     TaskPage,
     TaskQuery,
@@ -63,6 +64,8 @@ INBOX_INDEX_MAX = 1000  # most addresses a tenant's inbox index keeps, newest fi
 INBOX_MAIL_MAX = 1000  # most ids an inbox's open mail list keeps, the oldest dropped
 # Seconds a delivered event's note lives, so its repeat is ignored (BCK-35, STA-1).
 DELIVERY_TTL = 24 * 60 * 60
+# Seconds a listen grant lives untaken (MCP-43, STA-1).
+GRANT_FOR = 60
 
 
 # A waiter returns on these whatever the version: the task needs nothing more from
@@ -206,6 +209,12 @@ def live_key(tenant: str, inbox: str) -> str:
     """The key that is present while ``inbox`` is live; its value is its expiry
     (STA-1, MAIL-30)."""
     return tenant_key(tenant, f"live:{inbox}")
+
+
+def listen_key(tenant: str, digest: str) -> str:
+    """The key of a listen grant, by its SHA-256 ``digest`` (STA-1, MCP-43): never
+    the grant itself."""
+    return tenant_key(tenant, f"listen:{digest}")
 
 
 def box_name(tenant: str, inbox: str) -> str:
@@ -1362,8 +1371,9 @@ def _owned(stored: dict[str, Any], owner: InboxOwner | None) -> Any:
 
 
 class InboxRecords:
-    """Inbox records, the tenant's inbox index and liveness (STA-1, MAIL-23,
-    MAIL-30). Every write is a ``Store.update``. No method lists keys."""
+    """Inbox records, the tenant's inbox index, liveness and listen grants (STA-1,
+    MAIL-23, MAIL-30, MCP-43). Every write is a ``Store.update``. No method lists
+    keys."""
 
     def __init__(self, store: Store, settings: MailSettings) -> None:
         self._store = store
@@ -1499,6 +1509,35 @@ class InboxRecords:
             for a, stored in zip(addresses, found, strict=True)
             if stored is not None
         ]
+
+    async def grant_listen(self, digest: str, grant: ListenGrant) -> None:
+        """Keeps ``grant`` by its ``digest`` for ``GRANT_FOR`` seconds (MCP-43). A key
+        that is there already is left as it is."""
+        await self._store.update(
+            listen_key(grant.tenant, digest),
+            lambda stored: (
+                grant.model_dump(mode="json") if stored is None else Store.KEEP
+            ),
+            create=True,
+            ttl=GRANT_FOR,
+        )
+
+    async def take_listen(self, tenant: str, digest: str) -> ListenGrant | None:
+        """The grant kept by ``digest``, deleted as it is read, so only one take gets
+        it (MCP-43); None when there is none, a racing take's included."""
+        taken: list[Any] = []
+
+        def write(stored: Any) -> Any:
+            # Called on every try, ``create`` making it so for a key a racing take
+            # deleted: only the read whose delete wins counts.
+            taken.clear()
+            if stored is None:
+                return Store.KEEP
+            taken.append(stored)
+            return Store.DELETE
+
+        await self._store.update(listen_key(tenant, digest), write, create=True)
+        return ListenGrant.model_validate(taken[0]) if taken else None
 
     async def set_live(self, tenant: str, address: str, until: datetime) -> datetime:
         """Keeps ``address`` live until the later of its stored expiry and ``until``,

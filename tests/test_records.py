@@ -7,7 +7,7 @@ import base64
 import hashlib
 import re
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from kubed.hotline.domain import (
     DEFAULT_TENANT,
     ContextRecord,
     InvalidRequest,
+    ListenGrant,
     TaskQuery,
     TaskRecord,
     TaskState,
@@ -26,11 +27,13 @@ from kubed.hotline.domain import (
     new_id,
     utc_now,
 )
+from kubed.hotline.hub import InboxRecords
 from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import (
     caller_index_key,
     context_index_key,
     is_key_safe,
+    listen_key,
     task_key,
 )
 from kubed.hotline.hub.turns import turn_key
@@ -1554,3 +1557,41 @@ async def test_a_racing_end_and_return_mail_once(app, records) -> None:
                 posts.append(message)
     assert posts == ids
     assert await outcome_ids(records) == ids
+
+
+# --- Listen grants (MCP-43, STA-1) ---
+
+
+def grant_of(identity: str = "default/docs@.other") -> ListenGrant:
+    when = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    return ListenGrant(
+        tenant=DEFAULT_TENANT, identity=identity, prefix="hl+", expires_at=when
+    )
+
+
+async def test_a_listen_grant_is_taken_once(app) -> None:
+    inbox_records = await app.resolve(InboxRecords)
+    given = grant_of()
+    await inbox_records.grant_listen("ab" * 32, given)
+    assert await inbox_records.take_listen(DEFAULT_TENANT, "ab" * 32) == given
+    assert await inbox_records.take_listen(DEFAULT_TENANT, "ab" * 32) is None
+
+
+@pytest.mark.usefixtures("racy")
+async def test_two_takes_of_one_grant_race_to_one(app) -> None:
+    inbox_records = await app.resolve(InboxRecords)
+    await inbox_records.grant_listen("cd" * 32, grant_of())
+    taken = await asyncio.gather(
+        *(inbox_records.take_listen(DEFAULT_TENANT, "cd" * 32) for _ in range(2))
+    )
+    assert sorted(t is None for t in taken) == [False, True]
+
+
+async def test_a_listen_key_is_per_tenant(app) -> None:
+    inbox_records = await app.resolve(InboxRecords)
+    digest = "ef" * 32
+    assert listen_key("acme", digest) == f"t:acme:listen:{digest}"
+    assert listen_key(DEFAULT_TENANT, digest) == f"t:default:listen:{digest}"
+    await inbox_records.grant_listen(digest, grant_of())
+    assert await inbox_records.take_listen("acme", digest) is None
+    assert await inbox_records.take_listen(DEFAULT_TENANT, digest) is not None

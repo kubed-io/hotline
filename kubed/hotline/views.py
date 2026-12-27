@@ -5,6 +5,7 @@ it, so a tool's output schema and a route's response never drift apart.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -266,3 +267,13 @@ def _takes(pending: PendingInput) -> str:
     if "enum" in schema:
         return "|".join(f"'{option}'" for option in schema["enum"])
     return "'<text>'"
+
+
+class ListenAddress(BaseModel):
+    """A one-use WebSocket address for the reader's inbox (MCP-43): ``a2a://inbox/
+    _listen``'s answer."""
+
+    model_config = STRICT
+
+    url: str = Field(description="The address to open, once.")
+    expires_at: datetime = Field(description="When it can no longer be opened.")
