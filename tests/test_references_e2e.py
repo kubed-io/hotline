@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,11 @@ import pytest
 from fastmcp import Client
 from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import MCPError
+from kubed.mcp.tasks import Docket
 
 from kubed.hotline.domain import DEFAULT_TENANT, PendingInput, TaskRecord, TaskState
-from kubed.hotline.hub import TaskRecords
+from kubed.hotline.hub import Hub, Jobs, TaskRecords, check_key
+from kubed.hotline.hub import jobs as jobs_module
 from kubed.hotline.main import build
 from tests.a2a_client import rpc
 from tests.fakes import load_file, until
@@ -35,6 +38,7 @@ pytestmark = pytest.mark.unit
 
 NO_CREDENTIAL = "the agent's backend has no credential"
 TOKEN = "sk-from-the-file"
+LATER = timedelta(minutes=5)
 
 
 def backend(name: str, token: str, host: str | None = None) -> dict[str, Any]:
@@ -350,3 +354,41 @@ async def test_the_sole_agent_whose_param_breaks_its_url_still_serves(
         "until a restart"
     ]
     assert not [r for r in logged(caplog) if "user:pw" in r.getMessage()]
+
+
+async def test_the_pending_tasks_of_an_unresolved_agent_fail(
+    engine, tmp_path, fast_checks, monkeypatch
+) -> None:
+    """``bad``'s two working tasks, each holding a job: one's ``check:`` fires on the
+    Docket, the other's job limit is fired as the hub's timer does (BCK-33, BCK-34)."""
+    app = deployed(engine, tmp_path, {"bad": "env://MISSING"})
+    async with serving(app, OpenAIMock()):
+        records, jobs = await app.resolve(TaskRecords), await app.resolve(Jobs)
+        for task_id in ("tsk_check", "tsk_limit"):
+            held = ASK.model_copy(
+                update={
+                    "task_id": task_id,
+                    "state": TaskState.WORKING,
+                    "job": "resp_1",
+                    "turn": 1,
+                }
+            )
+            await records.create(held.model_copy(update={"pending_inputs": []}))
+        async with asyncio.timeout(ENDS):
+            await jobs.arm(DEFAULT_TENANT, "tsk_check", 1, datetime.now(UTC) + LATER)
+            monkeypatch.setattr(jobs_module, "PAUSES", (30.0,))  # a re-arm would last
+            limit = await (await app.resolve(Hub)).job_lapsed(
+                DEFAULT_TENANT, "tsk_limit", 1
+            )
+
+            async def failed() -> bool:
+                return (
+                    await stored(app, "tsk_check", "default/a2a")
+                ).state == TaskState.FAILED
+
+            await until(failed, timeout=ENDS)
+            checked = await stored(app, "tsk_check", "default/a2a")
+            waiting = (await (await app.resolve(Docket)).snapshot()).future
+    assert limit is not None
+    assert check_key(DEFAULT_TENANT, "tsk_check", 1) not in [e.key for e in waiting]
+    assert (checked.status_message, limit.status_message) == (NO_CREDENTIAL,) * 2

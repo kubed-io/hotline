@@ -1684,8 +1684,10 @@ class Hub:
         unfinished job, or a check that failed, arms check ``attempt + 1`` under the
         same key. A task still under its runner, its pending write not landed yet, is
         armed again without a call while ``attempt < EARLY_CHECKS``. A task whose
-        agent left the config is failed with ``AGENT_GONE`` and its job limit
-        dropped. Anything else ends the chain."""
+        agent left the config is failed with ``AGENT_GONE``, and one that is
+        unresolved with ``NO_CREDENTIAL`` (CFG-23), its job limit dropped. A token that
+        can't be read on a resolved agent is a failed check: armed again. Anything else
+        ends the chain."""
         after: float | None = None
         try:
             record = await self._records.get(tenant, task_id)
@@ -1703,6 +1705,9 @@ class Hub:
                     line = await self._line(record.agent)
                 except KeyError:
                     await self._fail_job(record, AGENT_GONE, limit=True)
+                    return
+                except NoCredential:
+                    await self._fail_job(record, NO_CREDENTIAL, limit=True)
                     return
                 async with self._slots:
                     result = await line.check(record)
@@ -1750,8 +1755,9 @@ class Hub:
     ) -> TaskRecord | None:
         """``job:<task_id>:<turn>`` fired: a pending job outlived the agent's
         ``job_timeout`` (BCK-34). A task still ``working`` at ``turn`` on the job it
-        was read with is failed (``_fail_job``) with ``JOB_LATE``, or ``AGENT_GONE``
-        when its agent left the config. Then its ``check:`` timer is dropped, never
+        was read with is failed (``_fail_job``) with ``JOB_LATE``, ``AGENT_GONE``
+        when its agent left the config, or ``NO_CREDENTIAL`` when it is unresolved
+        (CFG-23). Then its ``check:`` timer is dropped, never
         this ``job:``: cancelling it would cut this run (BCK-32). A task that moved
         on, or is missing, is left as it is. Returns the task as written, or None
         when nothing was."""
@@ -1762,6 +1768,8 @@ class Hub:
             line = await self._line(record.agent)
         except KeyError:
             late = AGENT_GONE
+        except NoCredential:
+            late = NO_CREDENTIAL
         else:
             late = JOB_LATE.format(seconds=f"{line.agent.job_timeout:g}")
         return await self._fail_job(record, late, check=True)
