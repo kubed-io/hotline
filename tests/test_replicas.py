@@ -54,7 +54,9 @@ from tests.a2a_sdk import a2a_client, a2a_send, status_of
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
 from tests.served import BASE, ENDS, Served, config, posts, serving, stored
+from tests.sockets import socket
 from tests.streaming_asgi import StreamingASGITransport
+from tests.test_listen import listened, mail
 
 pytestmark = pytest.mark.unit
 
@@ -726,3 +728,26 @@ async def test_one_subscriber_per_running_path_a_turn(
     assert len(ids) == turns
     assert during_subscribers == [1] * turns
     assert [r["state"] for r in results] == ["completed"] * turns
+
+
+async def test_a_listen_grant_is_taken_once_across_replicas(shared) -> None:
+    """MCP-43: a grant read on A opens on B, whose socket hears a send through A;
+    the same grant on A is then used."""
+    mock = OpenAIMock()
+    async with (
+        replicas(shared, mock) as (a, b),
+        a.mcp({"Hotline-Agent": "docs"}, mode="legacy") as docs,
+        a.mcp(mode="legacy") as alice,
+    ):
+        async with asyncio.timeout(ENDS):
+            path = await listened(docs)
+            async with socket(b.asgi, path) as ws:
+                await ws.accepted()
+                await ws.silent(0.2)
+                task_id = await mail(alice)
+                frame = await ws.text()
+            async with socket(a.asgi, path) as again:
+                await again.accepted()
+                closed = await again.closed()
+    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert closed == (4001, "expired or used: read a2a://inbox/_listen again")

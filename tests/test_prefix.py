@@ -245,6 +245,7 @@ async def test_every_written_text_carries_the_prefix(served) -> None:
     assert f"{PREFIX}a2a://inbox/next" in texts["directory inbox index"]
     assert f"{PREFIX}a2a://agents/" in texts["directory agents index"]
     assert f"{PREFIX}a2a://agents/_index.md" in texts["directory send_message"]
+    assert f"{PREFIX}a2a://inbox/_listen" in texts["directory skill"]
     for name, text in texts.items():
         assert PLAIN.search(text) is None, name
         assert "hl+hl+" not in text, name

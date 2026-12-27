@@ -23,7 +23,9 @@ from tests.fakes import CALLER
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, Served, config, posts, serving
 from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
+from tests.sockets import socket
 from tests.test_a2a_stream import events
+from tests.test_listen import listened, mail
 
 pytestmark = pytest.mark.unit
 
@@ -42,7 +44,9 @@ INITIALIZE = {
 GET_TASK = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": MISSING}}
 CARD = "/.well-known/agent-card.json"
 
-# Every door AUTH-2 puts behind the bearer: (method, path, JSON body).
+# Every door AUTH-2 puts behind the bearer: (method, path, JSON body). The listen
+# socket is outside sign-in, its grant its proof (MCP-43):
+# ``test_the_listen_socket_needs_no_bearer`` holds it.
 DOORS: list[tuple[str, str, dict[str, Any] | None]] = [
     ("POST", "/mcp", INITIALIZE),
     ("GET", CARD, None),
@@ -340,3 +344,33 @@ async def test_no_bearer_reaches_a_task_a_backend_or_a_log(
     assert any(r.name.startswith("kubed.") for r in caplog.records)  # captured
     assert good not in logged
     assert refused not in logged
+
+
+@pytest.mark.parametrize("sign_in", SIGN_INS)
+async def test_the_listen_socket_needs_no_bearer(
+    sign_in: str, engine: dict[str, Any], issuer: Issuer
+) -> None:
+    """AUTH-2, MCP-43: the socket opens with no bearer under every sign-in; only a
+    live grant, read through sign-in, gets past its ``4001``."""
+    signed = {
+        k: v for k, v in _config(sign_in, issuer).items() if k in ("auth", "oidc")
+    }
+    app = create_app({**config(engine), **signed})
+    good = bearer(_bearers(sign_in, issuer)[0])
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp({"Hotline-Agent": "docs", **good}, mode="legacy") as docs,
+        served.mcp({"Hotline-Agent": "alice", **good}, mode="legacy") as alice,
+    ):
+        async with socket(served.asgi, "/inbox/listen/default/lsn_" + "0" * 64) as ws:
+            await ws.accepted()
+            refused = await ws.closed()
+        path = await listened(docs)
+        async with socket(served.asgi, path) as ws:
+            await ws.accepted()
+            await ws.silent(0.2)
+            task_id = await mail(alice)
+            frame = await ws.text()
+    assert refused[0] == 4001
+    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"

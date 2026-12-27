@@ -43,7 +43,14 @@ from .errors import (
 from .ids import new_id, utc_now
 from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES, NOT_JOINED, NOT_LISTENER
 from .notifications import Notification, NotificationSeries, Sender
-from .records import ContextRecord, InboxRecord, Person, TaskPage, TaskRecord
+from .records import (
+    ContextRecord,
+    InboxRecord,
+    ListenGrant,
+    Person,
+    TaskPage,
+    TaskRecord,
+)
 from .selection import (
     EVERY,
     AgentTool,
@@ -102,6 +109,7 @@ __all__ = [
     "InboxRecord",
     "InvalidRequest",
     "InvalidSelection",
+    "ListenGrant",
     "Message",
     "NameCondition",
     "NoScheduler",

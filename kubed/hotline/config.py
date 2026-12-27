@@ -166,6 +166,12 @@ class A2ASettings(BaseModel):
     )
 
 
+def public_base(settings: A2ASettings, own: str) -> str:
+    """The server's base URL as a client reaches it: ``a2a.public_url``, else ``own``
+    (the request's), without a trailing slash (A2A-2, MCP-43)."""
+    return (settings.public_url or own).rstrip("/")
+
+
 @config("mail")
 class MailSettings(BaseModel):
     """How long a mail task waits for its answer, and an inbox for a reader (CFG-20)."""

@@ -146,6 +146,7 @@ class HubComponent(Component):
             InboxRecords,
             InputTimers,
             Jobs,
+            Listening,
             Mail,
             MailTimers,
             Notifications,
@@ -167,6 +168,7 @@ class HubComponent(Component):
         mcp.singleton(Jobs, lambda: Jobs(lambda: mcp.resolve(Docket)))
         mcp.singleton(Notifications)
         mcp.singleton(Mail)
+        mcp.singleton(Listening)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
 
@@ -183,7 +185,7 @@ class McpComponent(Component):
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from .a2a.service import A2A
         from .caller import Caller, caller_of
-        from .hub import Directory, Hub, Mail
+        from .hub import Directory, Hub, Listening, Mail
         from .mcp import tools
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions
@@ -205,6 +207,7 @@ class McpComponent(Component):
                 lambda: mcp.resolve(Hub),
                 (lambda: mcp.resolve(A2A)) if a2a_on else None,
                 lambda: mcp.resolve(Mail),
+                lambda: mcp.resolve(Listening),
             )
         )
         # The directory resolves on use, as ``Turns``'s Docket does: the container

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A chat can listen for its mail: `a2a://inbox/_listen` gives a one-use WebSocket address that sends one line for each message or outcome that lands, never its text.
 - An `inbox` prompt reads your waiting mail and answers each message, and "check your mail" does the same.
 - `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.

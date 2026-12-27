@@ -23,7 +23,9 @@ The inbox is the caller's own name (MCP-39): ``own_inbox`` reads it, and a calle
 no name gets the plain miss. ``Mail`` reads the inbox, its outcomes first (MAIL-34);
 nothing here touches the ``Inbox``. ``next``'s ``?wait=`` is its waits hook,
 ``arrival``. ``_me`` reads ``Mail.waiting``, never an inbox read, so it keeps no name
-live (MAIL-30).
+live (MAIL-30). ``inbox/_listen`` is an inbox read that answers a one-use WebSocket
+address (``Listening.grant``, MCP-43), and only over HTTP: off it there is no server
+address to give.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from kubed.mcp import gateway
+from kubed.mcp.request import get_http_request
 from kubed.mcp.resources import Entry, Library, NotFound, collection, item, special
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
@@ -62,7 +66,7 @@ from .tools import STORE_BUSY, STORE_DOWN, via_of
 
 if TYPE_CHECKING:
     from ..a2a.service import A2A
-    from ..hub import Hub, Mail
+    from ..hub import Hub, Listening, Mail
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +123,10 @@ NEXT_DESCRIPTION = (
     "waiting}, message null when none is left, waiting how many messages still "
     "wait. ?wait=30 waits up to 30 seconds (at most the server's hub.max_wait) for "
     "one; a fraction is written in ms."
+)
+LISTEN_DESCRIPTION = (
+    "A one-use WebSocket address for your inbox, {url, expires_at}: good for one "
+    "minute; give url to your monitor."
 )
 # A message's address, by its task's id.
 INBOX = "a2a://inbox"
@@ -282,10 +290,12 @@ class A2ALibrary(Library):
         hub: Callable[[], Awaitable[Hub]],
         a2a: Callable[[], Awaitable[A2A]] | None,
         mail: Callable[[], Awaitable[Mail]],
+        listening: Callable[[], Awaitable[Listening]],
     ) -> None:
         self._hub = hub
         self._a2a = a2a
         self._mail = mail
+        self._listening = listening
 
     @collection("agents", name="Agents", description=AGENTS_DESCRIPTION)
     async def agents(self, caller: Any) -> list[Entry]:
@@ -430,6 +440,36 @@ class A2ALibrary(Library):
             if found is None:
                 raise NotFound()
             return found.model_dump(mode="json", by_alias=True)
+
+        return await answered(read())
+
+    @special(
+        "inbox/_listen",
+        name="Listen",
+        description=LISTEN_DESCRIPTION,
+        mime_type=JSON,
+        listed=False,
+    )
+    async def listen(self, caller: Any) -> dict[str, Any]:
+        """A one-use WebSocket address for the caller's own inbox (MCP-43), in the
+        server's public base; the grant keeps the request's prefix for the socket's
+        frames. It is an inbox read, so it keeps the name live (MAIL-30). Read off
+        HTTP (stdio), it is the plain miss: there is no address to give."""
+
+        async def read() -> dict[str, Any]:
+            hub = await self._hub()
+            who = await own_inbox(hub)
+            try:
+                request = get_http_request()
+            except RuntimeError:
+                raise NotFound() from None
+            address = await (await self._listening()).grant(
+                who.tenant,
+                who.agent,
+                prefix=gateway.prefix(),
+                base=str(request.base_url),
+            )
+            return address.model_dump(mode="json")
 
         return await answered(read())
 

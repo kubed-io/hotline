@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from ..caller import A2A_CLIENT, tenant_of, touching_of
-from ..config import A2ASettings
+from ..config import A2ASettings, public_base
 from ..domain import AgentOffline, InvalidRequest, NotListener, UnknownAgent
 from ..http.params import (
     A2A_TENANT,
@@ -70,9 +70,7 @@ class CardRequest(NamedTuple):
 
 def base_url(request: Request, settings: A2ASettings) -> str:
     """``a2a.public_url`` without a trailing slash, or the request's own (A2A-2)."""
-    if settings.public_url:
-        return settings.public_url.rstrip("/")
-    return str(request.base_url).rstrip("/")
+    return public_base(settings, str(request.base_url))
 
 
 def register(mcp: QuickMCP) -> None:

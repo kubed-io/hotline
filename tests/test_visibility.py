@@ -587,6 +587,28 @@ async def test_check_inbox_is_gone(mcp) -> None:
     assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
 
 
+def test_the_skill_teaches_listening() -> None:
+    """MCP-21: the skill's Listening section holds every fact the row lists."""
+    import pathlib
+
+    from kubed.hotline.mcp import tools
+
+    skill = (
+        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
+    ).read_text()
+    flat = " ".join(skill.split())
+    for fact in (
+        "`a2a://inbox/_listen`",
+        "Monitor",
+        "one minute",
+        "one use",
+        "30 minutes",
+        "again",
+        "claude -p",
+    ):
+        assert fact in flat, fact
+
+
 async def test_no_text_names_check_inbox(mcp) -> None:
     """MCP-20, MCP-21: the directory mode keeps its answer line and the agents mode
     has none; the skill names the inbox and its next message. No text names
