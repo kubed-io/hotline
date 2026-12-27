@@ -27,12 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected` (A2A `TASK_STATE_REJECTED`, MCP tasks `failed`).
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 - `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
+- Sign-in: set `auth.token`, or `oidc`, and every door asks for a bearer.
 
 ### Changed
 
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
-- Requires `kubed-mcp` 0.16.
+- Requires `kubed-mcp` 0.17.
 - A connection's name is its inbox: any request with a `Hotline-Agent` name makes it, and mail to the name waits there. An MCP connection needs a name to send.
 - Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.

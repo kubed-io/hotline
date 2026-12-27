@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from kubed.mcp import Cli, Component, LoadedConfig, load_config
+from kubed.mcp.auth import OidcAuth, TokenAuth
 
 from .components import (
     A2AComponent,
@@ -37,6 +38,9 @@ def components() -> tuple[Component, ...]:
         McpComponent(),
         A2AComponent(),
         HttpComponent(),
+        # Sign-in (CFG-17, AUTH-1).
+        TokenAuth(),
+        OidcAuth(),
         # Last, so HotlineVisibility's middleware runs before the carry (a bad
         # Hotline-Agent is refused with its own text, not as an internal error).
         TasksComponent(),
