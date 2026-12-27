@@ -33,12 +33,12 @@ from kubed.hotline.hub import Directory, Hub, Inboxes, Turns
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.agent_tools import agent_tool, describe
 from tests.conftest import BACKENDS
-from tests.fakes import CALLER, Scripted, completed, naming, pending
+from tests.fakes import CALLER, CALLER_ID, Scripted, completed, naming, pending
 
 pytestmark = pytest.mark.unit
 
 ENDS = 5.0
-TESTER = f"default/{CALLER}"  # every client's caller (``tests.fakes.naming``)
+TESTER = CALLER_ID  # every client's caller (``tests.fakes.naming``)
 SKILLS = [
     {"id": "review", "name": "Review", "description": "Reviews a change."},
     {"id": "test", "name": "Test", "description": "Tests a change."},
@@ -418,14 +418,16 @@ async def test_the_query_form_survives_path_a(app, scripted) -> None:
         task = await call_tool_task(client, "r", {"message": "deploy"})
         status = await task.wait(state="input_required", timeout=ENDS)
         hub = await app.resolve(Hub)
-        page = await hub.list_tasks(DEFAULT_TENANT, "default/foo", TaskQuery(agent="a"))
+        page = await hub.list_tasks(
+            DEFAULT_TENANT, "default/foo@.other", TaskQuery(agent="a")
+        )
         [mine] = page.tasks
     [form] = status.input_requests.values()
     assert names == ["r"]
     assert form["params"]["message"] == (
         f"a asks: {mine.pending_inputs[0].prompt}. (task {mine.task_id})"
     )
-    assert mine.caller == "default/foo"
+    assert mine.caller == "default/foo@.other"
     assert mine.agent == "default/a"
 
 

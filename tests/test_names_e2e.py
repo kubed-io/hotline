@@ -26,6 +26,9 @@ from tests.served import AGENTS, ENDS, TOOL, config, serving, stored
 pytestmark = pytest.mark.unit
 
 RUNNER = {"Hotline-Agent": "runner"}
+# Its identity: every connection here is one client, ``other``, with no sign-in
+# (AUTH-3), so one caller.
+RUNNER_ID = "default/runner@.other"
 # An agent that asks an approval of every "deploy", so its task waits on an answer.
 ECHO = {
     "name": "echo",
@@ -65,9 +68,7 @@ async def test_runner_sends_from_many_connections(app) -> None:
                 async with served.mcp(RUNNER, mode="legacy") as client:
                     done = await client.call_tool("send_message", answer)
                 answered.append(done.structured_content)
-                later = [
-                    (await stored(app, i, "default/runner")).state for i in ids[n + 1 :]
-                ]
+                later = [(await stored(app, i, RUNNER_ID)).state for i in ids[n + 1 :]]
                 assert later == [TaskState.INPUT_REQUIRED] * len(later)
     assert len(set(ids)) == 3
     assert [a["state"] for a in asked] == ["input_required"] * 3
@@ -86,9 +87,9 @@ async def test_a_lapsed_sender_sends_again_at_once(
         async with asyncio.timeout(ENDS):
             async with served.mcp(RUNNER, mode="legacy") as client:
                 first = await client.call_tool("send_message", hello)
-            assert await inboxes.exists(DEFAULT_TENANT, "runner")
+            assert await inboxes.exists(DEFAULT_TENANT, RUNNER_ID)
             # The record lapses while this replica's throttle still holds it written.
-            await store.delete(inbox_record_key(DEFAULT_TENANT, "default/runner"))
+            await store.delete(inbox_record_key(DEFAULT_TENANT, RUNNER_ID))
             async with served.mcp(RUNNER, mode="legacy") as client:
                 again = await client.call_tool("send_message", hello)
 
@@ -103,6 +104,6 @@ async def test_a_lapsed_sender_sends_again_at_once(
                 patched.setattr(store, "update", update)
                 async with served.mcp({"Hotline-Agent": "ci"}, mode="legacy") as c:
                     failed = await c.call_tool("send_message", hello)
-            assert not await inboxes.exists(DEFAULT_TENANT, "ci")
+            assert not await inboxes.exists(DEFAULT_TENANT, "default/ci@.other")
     for sent in (first, again, failed):
         assert sent.structured_content["state"] == "completed"

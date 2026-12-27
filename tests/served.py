@@ -22,7 +22,7 @@ from kubed.mcp import QuickMCP
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord
 from kubed.hotline.hub import Hub
-from tests.fakes import CALLER, naming
+from tests.fakes import CALLER_ID, naming
 from tests.mock_backends import N8nMock, OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
 
@@ -248,7 +248,7 @@ def slow_checks(monkeypatch: pytest.MonkeyPatch) -> None:
 async def stored(
     app: QuickMCP,
     task_id: str,
-    caller: str = f"default/{CALLER}",
+    caller: str = CALLER_ID,
     *,
     tenant: str = DEFAULT_TENANT,
 ) -> TaskRecord:

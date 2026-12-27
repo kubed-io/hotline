@@ -29,7 +29,7 @@ from kubed.hotline.domain.tenant import SLUG
 from kubed.hotline.hub import Inboxes, Mail, TaskRecords
 from kubed.hotline.hub.hub import SERVER_STOPPED
 from kubed.hotline.hub.turns import turn_key
-from tests.fakes import CALLER, Scripted, completed, until, wire
+from tests.fakes import CALLER_ID, Scripted, completed, until, wire
 from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
@@ -118,7 +118,7 @@ def test_a_request_never_reads_the_processs_tenant(monkeypatch) -> None:
     assert caller_of(_request()).tenant == DEFAULT_TENANT
     assert caller_of(_request({"Hotline-Tenant": "acme"})).tenant == "acme"
     assert caller_of(_request()).agent == "default/anonymous"
-    assert caller_of(_request({"Hotline-Agent": "bob"})).agent == "default/bob"
+    assert caller_of(_request({"Hotline-Agent": "bob"})).name == "default/bob"
 
 
 def test_the_processs_name_is_the_caller_off_http(monkeypatch) -> None:
@@ -132,10 +132,10 @@ def test_the_processs_name_is_the_caller_off_http(monkeypatch) -> None:
         assert caller_of().agent == "default/anonymous"
         assert not caller_of().named
     monkeypatch.setenv("HOTLINE_AGENT", "ops/cron")
-    assert caller_of().agent == "ops/cron"
+    assert caller_of().agent == "ops/cron@.other"
     assert caller_of().named
     monkeypatch.setenv("HOTLINE_AGENT", "cron")
-    assert caller_of().agent == "default/cron"
+    assert caller_of().name == "default/cron"
     for bad in ("Bad Name", "a:b"):
         monkeypatch.setenv("HOTLINE_AGENT", bad)
         with pytest.raises(InvalidRequest, match="HOTLINE_AGENT") as refused:
@@ -506,9 +506,7 @@ async def test_a_path_a_task_runs_in_the_carried_tenant(
         stored = await records.get(WORK, out["task_id"])
         assert stored is not None and stored.runner_key is None
         assert stored.tenant == WORK and out["message"] == "hi"
-        ours = await records.context(
-            WORK, f"default/{CALLER}", "assistant", stored.context_id
-        )
+        ours = await records.context(WORK, CALLER_ID, "assistant", stored.context_id)
         assert ours is not None and ours.backend_cursor == "r1"
         assert await records.get(PERSONAL, out["task_id"]) is None
         assert await records.get(DEFAULT_TENANT, out["task_id"]) is None

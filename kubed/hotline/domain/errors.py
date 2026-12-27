@@ -106,6 +106,11 @@ class NotAccepted(UnknownAgent):
     tell the two apart tests for it."""
 
 
+class NotListener(HotlineError):
+    """A request under a name a notifier covers, from a caller that isn't its
+    ``listener`` (MAIL-26). Its text is MCP-41's ``NOT_LISTENER``."""
+
+
 class AgentOffline(HotlineError):
     """The agent is disabled, or its session is gone."""
 

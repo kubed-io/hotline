@@ -1,7 +1,8 @@
 """The model every backend is normalized into, shaped on A2A 1.0.
 
-Pure pydantic: no I/O, no ``kubed.mcp``. How a type is stored is the hub's, and how
-it is written on a wire is each surface's.
+Pure pydantic: no I/O, no ``kubed.mcp``, but for ``identity``, which imports
+``config`` for its addresses and so isn't re-exported here. How a type is stored is
+the hub's, and how it is written on a wire is each surface's.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from .errors import (
     InvalidSelection,
     NoScheduler,
     NotAccepted,
+    NotListener,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
@@ -39,7 +41,7 @@ from .errors import (
     Words,
 )
 from .ids import new_id, utc_now
-from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES, NOT_JOINED
+from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES, NOT_JOINED, NOT_LISTENER
 from .notifications import Notification, NotificationSeries, Sender
 from .records import ContextRecord, InboxRecord, Person, TaskPage, TaskRecord
 from .selection import (
@@ -78,6 +80,7 @@ __all__ = [
     "MCP_TASK_STATUS",
     "MCP_WORDS",
     "NOT_JOINED",
+    "NOT_LISTENER",
     "NO_NAMES",
     "TERMINAL_STATES",
     "AgentCapabilities",
@@ -103,6 +106,7 @@ __all__ = [
     "NameCondition",
     "NoScheduler",
     "NotAccepted",
+    "NotListener",
     "Notification",
     "NotificationSeries",
     "Part",

@@ -18,6 +18,9 @@ from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Inboxes
 from kubed.hotline.hub.records import box_name
+from kubed.hotline.main import create_app
+from tests.conftest import AGENTS as CONFIGURED
+from tests.conftest import BACKENDS
 from tests.fakes import CALLER, until
 from tests.test_agent_tools import over_http
 
@@ -34,17 +37,18 @@ def app(state):
     return state()
 
 
-async def opened(app, namespace: str, name: str) -> str:
-    """The name's inbox, made; its address."""
+async def opened(app, namespace: str, name: str, client: str = "other") -> str:
+    """The name's inbox, as a test client of that name with no sign-in makes it
+    (AUTH-3); its address."""
     address = f"{namespace}/{name}"
-    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, f"{address}@.{client}")
     return address
 
 
-async def mail_of(app, address: str) -> list[dict[str, Any]]:
+async def mail_of(app, address: str, client: str = "other") -> list[dict[str, Any]]:
     inbox = await app.resolve(Inbox)
     taken = await inbox.take(
-        box_name(DEFAULT_TENANT, address), reader="the-test", count=10
+        box_name(DEFAULT_TENANT, f"{address}@.{client}"), reader="the-test", count=10
     )
     return [message for _, message in taken]
 
@@ -204,7 +208,7 @@ async def test_an_answer_outside_the_selection_lands(app) -> None:
             "send_message",
             {"to": message["from"], "message": "back", "wait_seconds": 0},
         )
-    task = await (await app.resolve(Hub)).get(DEFAULT_TENANT, "ops/bob", task_id)
+    task = await (await app.resolve(Hub)).get(DEFAULT_TENANT, "ops/bob@.other", task_id)
     assert task.state == TaskState.COMPLETED
 
 
@@ -232,3 +236,83 @@ async def test_an_inbox_appearing_leaves_an_exact_tool_as_it_is(app) -> None:
     assert before == ["reviewer", "cancel_task"]
     assert after == ["reviewer", "ops__reviewer", "cancel_task"]
     assert text == "Agent 'reviewer' is currently offline."
+
+
+async def test_a_plain_item_selects_every_inbox_of_the_name(app) -> None:
+    """MAIL-25, MCP-25: a plain item or a glob gives each inbox of a shared name a
+    tool named by its full address, never a refused clash; a stale tool's refusal
+    lists the full addresses."""
+    inboxes = await app.resolve(Inboxes)
+    for client in ("claude", "codex"):
+        await opened(app, "default", "docs", client)
+        await inboxes.read(DEFAULT_TENANT, f"default/docs@.{client}")  # live
+    listed = {}
+    for agents in ("docs", "*", "default/*"):
+        headers = {MODE: "agents", AGENTS: agents}
+        async with over_http(app, headers, mode="legacy") as client:
+            listed[agents] = [tool.name for tool in await client.list_tools()]
+            if agents == "docs":
+                text = await refusal(client, "ghost", {"message": "hi"})
+    every = ["assistant", "reviewer", CALLER, "docs_codex", "docs_claude"]
+    assert listed == {
+        "docs": ["docs_codex", "docs_claude", "cancel_task"],
+        "*": [*every, "cancel_task"],
+        "default/*": [*every, "cancel_task"],
+    }
+    assert text == (
+        "Unknown agent 'ghost'. Available agents in this session's Hotline-Agents "
+        "selection: docs@codex, docs@claude. Read a2a://agents/_index.md to inspect."
+    )
+
+
+async def test_a_full_item_selects_one(app) -> None:
+    """MAIL-25: its tool sends to that inbox alone."""
+    await opened(app, "default", "docs", "claude")
+    await opened(app, "default", "docs", "codex")
+    headers = {MODE: "agents", AGENTS: "docs@claude"}
+    async with over_http(app, headers, mode="legacy") as client:
+        names = [tool.name for tool in await client.list_tools()]
+        sent = await client.call_tool(
+            "docs_claude", {"message": "hi", "wait_seconds": 0}
+        )
+    assert names == ["docs_claude", "cancel_task"]
+    assert sent.structured_content["agent"] == "docs@claude"
+    [message] = await mail_of(app, "default/docs", "claude")
+    assert "hi" in str(message)
+    assert await mail_of(app, "default/docs", "codex") == []
+
+
+async def test_full_address_tool_names_keep_their_names_under_the_clash_rule(
+    engine,
+) -> None:
+    """MCP-25: the two plain ``docs`` are renamed by the glob rule; the full
+    addresses keep theirs."""
+    ops = {"name": "docs", "namespace": "ops", "description": "D.", "backend": "main"}
+    app = create_app({**engine, "backends": BACKENDS, "agents": [*CONFIGURED, ops]})
+    await opened(app, "default", "docs", "claude")
+    await opened(app, "default", "docs", "codex")
+    await opened(app, "web", "docs")
+    headers = {MODE: "agents", AGENTS: "*/*"}
+    async with over_http(app, headers, mode="legacy") as client:
+        names = [tool.name for tool in await client.list_tools()]
+    assert names == [
+        "assistant",
+        "reviewer",
+        "ops__docs",
+        CALLER,
+        "web__docs",
+        "docs_codex",
+        "docs_claude",
+        "cancel_task",
+    ]
+
+
+async def test_a_tool_name_that_is_hotlines_own_is_left_out(app, caplog) -> None:
+    """MCP-25: ``send@message``'s tool would be ``send_message``."""
+    await opened(app, "default", "send", "message")
+    await opened(app, "default", "send", "other")
+    headers = {MODE: "agents", AGENTS: "send"}
+    async with over_http(app, headers, mode="legacy") as client:
+        names = [tool.name for tool in await client.list_tools()]
+    assert names == ["send_other", "cancel_task"]
+    assert "send@message" in caplog.text

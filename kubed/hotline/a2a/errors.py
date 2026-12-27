@@ -17,6 +17,7 @@ from ..domain import (
     HotlineError,
     InvalidRequest,
     NotAccepted,
+    NotListener,
     TaskNotAcceptingInput,
     TaskNotCancelable,
     TaskNotFound,
@@ -69,6 +70,7 @@ CODES: tuple[tuple[type[HotlineError], int], ...] = (
     (TaskNotFound, TASK_NOT_FOUND),
     (TaskNotCancelable, TASK_NOT_CANCELABLE),
     (UnknownAgent, INVALID_PARAMS),
+    (NotListener, INVALID_PARAMS),  # MCP-41's covered name (MAIL-26)
     (AgentOffline, INVALID_PARAMS),
     (ContextNotFound, INVALID_PARAMS),
     (TaskTerminal, UNSUPPORTED_OPERATION),

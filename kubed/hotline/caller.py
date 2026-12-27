@@ -2,7 +2,8 @@
 
 ``Caller`` is built once per call from the request's headers and query, a header
 beating a query parameter. A tool takes it as ``Inject[Caller]`` and a route builds
-it from its own request, so no tool has an identity argument.
+it from its own request, so no tool has an identity argument. Its ``agent`` is the
+caller's identity (AUTH-3, STA-1): its name, who signed in and its client.
 """
 
 from __future__ import annotations
@@ -10,16 +11,16 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.requests import Request
 
 from .backends.base import SLUG
 from .config import address, canonical
 from .domain import (
-    A2A_ANONYMOUS,  # noqa: F401 - the doors read both defaults from here
+    A2A_ANONYMOUS,  # the doors read both defaults from here
     ANONYMOUS,
     DEFAULT_TENANT,
     EVERY,
@@ -30,6 +31,16 @@ from .domain import (
     new_id,
     slug_refusal,
     tenant_slug,
+)
+from .domain.identity import (
+    A2A_CLIENT,
+    OTHER,
+    client_slug,
+    identity_of,
+    is_identity,
+    parts,
+    plain,
+    subject_part,
 )
 
 # MCP-1's refusal of a bad ``Hotline-Agent`` or ``?agent=``: it names the header and has
@@ -62,9 +73,11 @@ CARRIED_TENANT = "hotline-carried-tenant"
 
 
 class Caller(BaseModel):
-    """One request's caller. The name is self-asserted: a deployment that keeps
-    callers apart has its gateway set ``Hotline-Agent`` from a verified claim. The
-    ``sender`` is who signed in (``sender_of``), None with no sign-in."""
+    """One request's caller. ``agent`` is its identity (AUTH-3, STA-1), a no name's
+    plain. The name is self-asserted: a deployment that keeps callers apart has its
+    gateway set ``Hotline-Agent`` from a verified claim. The ``sender`` is who signed
+    in (``sender_of``), None with no sign-in; ``client`` and ``subject`` are the
+    identity's parts (AUTH-4)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -74,22 +87,49 @@ class Caller(BaseModel):
     agents: Selection = EVERY
     tenant: str
     sender: Person | None = None
+    client: str = OTHER
+    subject: str = ""
 
     @field_validator("agent")
     @classmethod
     def _an_address(cls, value: str) -> str:
-        """The caller as ``namespace/name``, a bare name in ``default``. A door has
-        refused anything else, so a part that is no slug is a programming error."""
+        """An identity as it is, or a plain address as ``namespace/name``, a bare
+        name in ``default``. A door has refused anything else, so a part that is no
+        slug is a programming error."""
+        if is_identity(value):
+            return value
         if not _is_address(value):
             raise ValueError("a caller is an address")
         return canonical(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _parts_of(cls, data: object) -> object:
+        """An identity given alone gives its ``client`` and ``subject``."""
+        if isinstance(data, dict) and is_identity(str(data.get("agent", ""))):
+            _, subject, client = parts(data["agent"])
+            data = {"client": client, "subject": subject, **data}
+        return data
+
+    @model_validator(mode="after")
+    def _its_parts(self) -> Caller:
+        """An identity's ``client`` and ``subject`` are its own."""
+        _, subject, client = parts(self.agent)
+        if client is not None and (client, subject) != (self.client, self.subject):
+            raise ValueError("a caller's client and subject are its identity's")
+        return self
+
+    @property
+    def name(self) -> str:
+        """The caller's plain ``<namespace>/<name>`` (MCP-37)."""
+        return plain(self.agent)
 
     @property
     def named(self) -> bool:
         """Whether the caller has a name (MCP-37): the two default callers,
         ``anonymous`` and ``a2a``, have none, whether by default or by header. On a
         worker the agent is the carried one, so this is too."""
-        return self.agent not in NO_NAMES
+        return self.name not in NO_NAMES
 
 
 def _is_address(value: str) -> bool:
@@ -163,25 +203,35 @@ def agent_of(request: Request, *, default: str = ANONYMOUS) -> str:
     return _agent(_read(query, headers, AGENT), default)
 
 
-def name_of(request: Request) -> str | None:
-    """The name ``request`` gives, read as ``agent_of`` reads it, or None when it
-    gives none (MCP-37's no names) or a bad one: what a door touches an inbox with
-    (MAIL-23), which never refuses."""
-    try:
-        agent = agent_of(request)
-    except InvalidRequest:
-        return None
-    return None if agent in NO_NAMES else agent
+def a2a_caller(
+    request: Request, *, params: Mapping[str, object] | None = None
+) -> Caller:
+    """An A2A request's caller: its name alone, read as ``agent_of`` reads it, else
+    ``a2a`` (A2A-8), with its tenant (``tenant_of``); its client is always ``a2a``
+    (AUTH-4)."""
+    name = agent_of(request, default=A2A_ANONYMOUS)
+    return _caller(name, tenant_of(request, params=params), A2A_CLIENT)
 
 
-def process_name() -> str | None:
-    """The name of a call with no request, as ``name_of`` reads a request's: the
-    process's ``HOTLINE_AGENT``, or None when it gives none or a bad one."""
+def touching_of(request: Request | None, *, client: str | None = None) -> Caller | None:
+    """The caller a door touches an inbox for (MAIL-23): ``request``'s, read as
+    ``caller_of`` reads its name and tenant, or the process's with no request; None
+    for a no name (MCP-37) or a bad name or tenant. Never raises. ``client`` is A2A's
+    (``A2A_CLIENT``), else kubed-mcp's (AUTH-4)."""
+    from kubed.mcp.request import request_values
+
     try:
-        agent = _process_agent()
+        if request is None:
+            name = _process_agent()
+        else:
+            values = request_values(request)
+            query, headers = values if values is not None else ({}, {})
+            name = _agent(_read(query, headers, AGENT), ANONYMOUS)
+        if name in NO_NAMES:
+            return None
+        return _caller(name, tenant_of(request), client or _client())
     except InvalidRequest:
         return None
-    return None if agent in NO_NAMES else agent
 
 
 def _process_tenant() -> str:
@@ -219,16 +269,9 @@ def _process_agent() -> str:
         raise InvalidRequest(BAD_PROCESS_AGENT) from None
 
 
-def sender_of() -> Person | None:
-    """Who signed in to make the request being served (AUTH-1): the one reader of
-    kubed-mcp's ``principal()``, never of a header. On an MCP task's worker it is the
-    carried principal. None with no sign-in (anonymous), outside a request to a
-    QuickMCP, on a server without the sign-in components, and in Docket work, which
-    reads the sender from its task instead.
-
-    A JWT's user name is its ``preferred_username``, else its subject; the server
-    token's admin has none, so it is ``{admin, admin}``.
-    """
+def _principal() -> Any:
+    """kubed-mcp's ``principal()`` when someone signed in, None for anonymous, no
+    sign-in, Docket work, or outside a request to a QuickMCP."""
     from kubed.mcp.auth import principal
 
     try:
@@ -237,7 +280,64 @@ def sender_of() -> Person | None:
         return None
     if who is None or who.kind == "anonymous":
         return None
+    return who
+
+
+def sender_of() -> Person | None:
+    """Who signed in to make the request being served (AUTH-1), as ``_principal``
+    reads it from kubed-mcp's ``principal()``, never from a header. On an MCP task's
+    worker it is the carried principal. None with no sign-in (anonymous), outside a
+    request to a QuickMCP, on a server without the sign-in components, and in Docket
+    work, which reads the sender from its task instead.
+
+    A JWT's user name is its ``preferred_username``, else its subject; the server
+    token's admin has none, so it is ``{admin, admin}``.
+    """
+    who = _principal()
+    if who is None:
+        return None
     return Person(subject=who.subject, username=who.username or who.subject)
+
+
+def subject_of() -> str:
+    """The subject part of who signed in (STA-1), as ``_principal`` reads it: empty
+    with no sign-in. What a refusal is judged by (MAIL-35), with ``sender_of``."""
+    who = _principal()
+    return "" if who is None else subject_part(who.kind, who.subject)
+
+
+def _client() -> str:
+    """The request's client as kubed-mcp works it out (AUTH-4), ``other`` when it
+    can't."""
+    from kubed.mcp import client
+
+    try:
+        return client_slug(client.current().name)
+    except (LookupError, RuntimeError):
+        return OTHER
+
+
+def _caller(name: str, tenant: str, client: str, **values: Any) -> Caller:
+    """The caller named ``name`` (canonical): its identity from who signed in and
+    ``client``, a no name's plain (AUTH-3)."""
+    subject = subject_of()
+    agent = name if name in NO_NAMES else identity_of(name, subject, client)
+    return Caller(
+        agent=agent,
+        tenant=tenant,
+        sender=sender_of(),
+        client=client,
+        subject=subject,
+        **values,
+    )
+
+
+def _carried_agent(value: str) -> str:
+    """A worker's carried caller: an identity, or a plain address as given; anything
+    else is refused as a bad header is."""
+    if is_identity(value):
+        return value
+    return _agent(value, ANONYMOUS)
 
 
 def tenant_of(
@@ -297,58 +397,68 @@ def selection_of(request: Request | None = None) -> Selection:
 
 
 def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Caller:
-    """The caller of ``request``, or of the current MCP call when None.
+    """The caller of ``request``, or of the current MCP call when None: its identity
+    (AUTH-3) from its name, who signed in and its client (AUTH-4).
 
     A header beats a query parameter. A bad value is refused with the header named,
-    never quoted. On a worker the agent, the tools mode and the selection are the ones
-    the carry snapshotted (the query is lost there); on a live request
-    ``hotline-carried-*`` is ignored. Off HTTP the agent is the process's
-    ``HOTLINE_AGENT`` and every other value is its default.
+    never quoted, and so is a full address in ``Hotline-Agent`` (MAIL-25). On a
+    worker the identity, the tools mode and the selection are the ones the carry
+    snapshotted (the query is lost there); on a live request ``hotline-carried-*`` is
+    ignored. Off HTTP the name is the process's ``HOTLINE_AGENT`` and every other
+    value is its default.
     """
     from kubed.mcp.request import request_values
 
     values = request_values(request)
     if values is None:
-        agent = _process_agent() if request is None else canonical(default)
-        return Caller(agent=agent, tenant=tenant_of(request), sender=sender_of())
+        name = _process_agent() if request is None else canonical(default)
+        return _caller(name, tenant_of(request), _client())
     query, headers = values
 
     agent = _read(query, headers, AGENT)
     tools = _read(query, headers, TOOLS)
+    carried_agent: str | None = None
     if request is None and on_worker():
-        agent = _read({}, headers, (CARRIED_AGENT, "")) or agent
+        carried_agent = _read({}, headers, (CARRIED_AGENT, ""))
         tools = _read({}, headers, (CARRIED_TOOLS, ""))
-    agent = _agent(agent, default)
+    name = _agent(agent, default)
     tasks = _read(query, headers, TASKS) or "auto"
     if tasks not in ("auto", "off"):
         raise InvalidRequest("Hotline-Tasks must be auto or off.")
     tools = tools or "directory"
     if tools not in ("directory", "agents", "off"):
         raise InvalidRequest("Hotline-Tools must be directory, agents or off.")
-    return Caller(
-        agent=agent,
-        tasks=tasks,  # type: ignore[arg-type]
-        tools=tools,  # type: ignore[arg-type]
-        agents=selection_of(request),
-        tenant=tenant_of(request),
-        sender=sender_of(),
-    )
+    shaped = {
+        "tasks": tasks,
+        "tools": tools,
+        "agents": selection_of(request),
+    }
+    if carried_agent is not None:
+        return Caller(
+            agent=_carried_agent(carried_agent),
+            tenant=tenant_of(request),
+            sender=sender_of(),
+            **shaped,
+        )
+    return _caller(name, tenant_of(request), _client(), **shaped)
 
 
 def carried(request: Request) -> Mapping[str, str | None]:
     """What kubed-mcp's carry snapshots for a tasked call's worker (MCP-16): the
-    caller, the mode and selection (a worker has no query), and the task id the hub
-    will use. Overwrites any value the client sent; None deletes it."""
+    caller's identity (AUTH-3), so a worker whose bearer has expired keeps it, the
+    mode and selection (a worker has no query), and the task id the hub will use.
+    Overwrites any value the client sent; None deletes it."""
     from kubed.mcp.request import request_values
 
     values = request_values(request)
     query, headers = values if values is not None else ({}, {})
 
+    caller = caller_of(request)
     return {
-        CARRIED_AGENT: caller_of(request).agent,
+        CARRIED_AGENT: caller.agent,
         CARRIED_TOOLS: _read(query, headers, TOOLS),
         CARRIED_AGENTS: _ascii(_read_all(query, headers, AGENTS)),
-        CARRIED_TENANT: caller_of(request).tenant,
+        CARRIED_TENANT: caller.tenant,
         CARRIED_TASK: new_id("tsk"),
     }
 

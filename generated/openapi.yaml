@@ -193,19 +193,6 @@ paths:
         description: The tenant, where a header can't be sent. Defaults to default.
         schema:
           type: string
-      - name: Hotline-Agent
-        in: header
-        required: false
-        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
-          makes its inbox.'
-        schema:
-          type: string
-      - name: agent
-        in: query
-        required: false
-        description: The caller's name, where a header can't be sent.
-        schema:
-          type: string
       responses:
         '200':
           description: Every agent's card, filtered by selection, namespace and status.
@@ -600,7 +587,9 @@ paths:
       summary: 'Refuses a mail message: its task ends `rejected` with `reason`.'
       description: 'The sender is told the reason as it is told an answer. Only a mail task that
 
-        has not ended can be refused.'
+        has not ended can be refused, by the inbox''s own subject from any client, a
+
+        covered inbox''s listener, or the admin.'
       tags:
       - inbox
       parameters:
@@ -615,19 +604,6 @@ paths:
         in: query
         required: false
         description: The tenant, where a header can't be sent. Defaults to default.
-        schema:
-          type: string
-      - name: Hotline-Agent
-        in: header
-        required: false
-        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
-          makes its inbox.'
-        schema:
-          type: string
-      - name: agent
-        in: query
-        required: false
-        description: The caller's name, where a header can't be sent.
         schema:
           type: string
       requestBody:
@@ -650,7 +626,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such mail task.
+          description: No such mail task, or one the caller may not refuse.
           content:
             application/json:
               schema: *id001

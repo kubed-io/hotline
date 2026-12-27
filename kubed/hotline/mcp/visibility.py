@@ -43,15 +43,15 @@ from kubed.mcp.protocol import (
 )
 from starlette.requests import Request
 
-from ..caller import Caller, caller_of, name_of, process_name, tenant_of
-from ..config import canonical
+from ..caller import Caller, caller_of, touching_of
 from ..domain import (
     NOT_JOINED,
     AgentTool,
-    InvalidRequest,
     InvalidSelection,
+    NotListener,
     Selection,
 )
+from . import hints
 from .agent_tools import agent_tool
 from .tools import TOOLS, refusals
 
@@ -171,7 +171,7 @@ async def _registered(context: Any, name: str) -> bool:
 async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     """The call as Hotline runs it (MCP-27). A registered name is left alone. Any
     other is looked up among the selected agents' tools, in every mode, and becomes
-    ``send_message`` with ``to`` bound to the agent's address.
+    ``send_message`` with ``to`` bound to the agent's address, an inbox's full one.
 
     Raises:
         ToolError: an agent tool was passed ``to``, or, in the ``agents`` mode, the
@@ -200,7 +200,9 @@ async def _rewrite(context: Any, caller: Caller, directory: Directory) -> Any:
     arguments = dict(message.arguments or {})
     if "to" in arguments:
         raise ToolError(f"{name} sends only to its own agent; it takes no 'to'.")
-    arguments["to"] = canonical(f"{found.card.namespace}/{found.card.name}")
+    # An inbox's own full address, which reaches it however its name is shown
+    # (MCP-26, MAIL-25).
+    arguments["to"] = found.to
     return context.copy(
         message=message.model_copy(update={"name": SEND, "arguments": arguments})
     )
@@ -223,8 +225,9 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def _touch(self) -> None:
-        """A live request with a name makes that name's inbox (MAIL-23), whatever
-        it asks. The name and the tenant are read as the caller's are; a bad one is
+        """A live request with a name makes its caller's inbox (MAIL-23), whatever
+        it asks (``touching_of``, then ``Directory.own``). The name and the tenant are
+        read as the caller's are; a bad one is
         no touch, never a refusal here: the request's own handling refuses it. A
         path A worker has no live request and touches nothing; stdio's is the
         process's ``HOTLINE_AGENT``, when it names one."""
@@ -238,14 +241,15 @@ class HotlineVisibility(Middleware):
         except RuntimeError:  # no live HTTP request
             if request_values() is not None:  # a worker's carry
                 return
-        try:
-            agent = name_of(request) if request is not None else process_name()
-            if agent is None:
-                return
-            tenant = tenant_of(request)
-        except InvalidRequest:
+        caller = touching_of(request)
+        if caller is None:
             return
-        await (await self._hub()).touch(tenant, agent)
+        hub = await self._hub()
+        try:
+            caller = await hub.directory.own(caller)
+        except NotListener:
+            return  # MAIL-26: a refused caller touches no inbox
+        await hub.touch(caller.tenant, caller)
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
         ctx = context.fastmcp_context
@@ -287,18 +291,27 @@ class HotlineVisibility(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-        caller = _caller(refusals)
         directory = await self._directory()
+        caller = _caller(refusals)
+        try:
+            caller, unheard = await directory.own(caller), None
+        except NotListener as refused:
+            # MCP-41, MAIL-26: refused below if it sends; cancel_task's body and the
+            # library refuse the rest.
+            unheard = str(refused)
         if caller.agents.items is not None:
             # The whole selection, before anything runs: a clash is the same refusal
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
-        # MCP-41: a send needs a name, an agent tool's included now that it is a
-        # send_message call. The first refusal of a send once it is one, and before
-        # the tasks extension, so nothing is written on either path.
+        # MCP-41: a send needs a name, and a covered one its listener (MAIL-26), an
+        # agent tool's included now that it is a send_message call. The first
+        # refusals of a send once it is one, and before the tasks extension, so
+        # nothing is written on either path.
         if context.message.name == SEND and not caller.named:
             raise ToolError(NOT_JOINED)
+        if context.message.name == SEND and unheard is not None:
+            raise ToolError(hints.written(unheard))  # names _me (GW-11)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None

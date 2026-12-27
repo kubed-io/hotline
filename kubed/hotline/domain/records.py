@@ -90,6 +90,15 @@ class InboxRecord(BaseModel):
     tenant: str = Field(description="The tenant it lives in (TNT-4).")
     address: str = Field(description="The inbox's address, `<namespace>/<name>`.")
     created_at: str
+    user: str | None = Field(
+        None, description="Its user part (MAIL-24); None for a plain identity."
+    )
+    sub: str | None = Field(
+        None,
+        description="Its subject's `sub` as a slug, for MAIL-24's collision rule; "
+        "a value, never a key.",
+    )
+    client: str | None = Field(None, description="Its client (AUTH-4).")
 
 
 class TaskPage(BaseModel):

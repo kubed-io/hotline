@@ -996,9 +996,22 @@
           "type": "string"
         },
         "addresses": {
-          "description": "The names it covers (MAIL-41): a selection in Hotline-Agents' grammar, names and globs, with no alias and no label: item. An exact name of a configured agent fails the load; a glob passes over one.",
+          "description": "The names it covers (MAIL-41): a selection in Hotline-Agents' grammar, names and globs, with no alias, no label: item and no full address. An exact name of a configured agent fails the load; a glob passes over one.",
           "title": "Addresses",
           "type": "string"
+        },
+        "listener": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The subject (a JWT's sub, never its user name) that reads the names it covers (MAIL-26); admin is the server token's admin, never a JWT. Required when oidc.issuer is set, and left out without it: without OIDC every caller is the listener.",
+          "title": "Listener"
         },
         "url": {
           "description": "Where the notification is POSTed: http or https, no userinfo and no {placeholder} (CFG-3). A credential goes in auth.",

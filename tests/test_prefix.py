@@ -57,8 +57,9 @@ def blocks_of(result: Any) -> list[str]:
 
 
 async def inbox_x(served: QuickMCP) -> None:
-    """``ops/x``'s inbox, which mail is sent to."""
-    await (await served.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    """``ops/x``'s inbox, as a test client of that name with no sign-in makes it
+    (AUTH-3), which mail is sent to."""
+    await (await served.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x@.other")
 
 
 async def still_working(

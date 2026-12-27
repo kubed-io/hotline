@@ -41,17 +41,20 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from ..backends.base import SLUG
 from ..backends.sanitize import redact
 from ..caller import Caller, caller_of
-from ..config import address, display
+from ..config import display
 from ..domain import (
     TERMINAL_STATES,
     AgentCard,
     HotlineError,
     InvalidRequest,
+    NotListener,
     TaskNotFound,
     TaskRecord,
     UnknownAgent,
     WatchStopped,
 )
+from ..domain.identity import shown_name
+from ..domain.selection import is_name_part
 from ..hub.records import SETTLED
 from ..views import MeView, TaskView
 from . import hints
@@ -142,7 +145,7 @@ async def answered(read: Awaitable[T]) -> T:
         raise
     except InvalidRequest as refused:
         raise NotFound(str(refused)) from None
-    except (UnknownAgent, TaskNotFound):
+    except (UnknownAgent, TaskNotFound, NotListener):
         raise NotFound() from None
     except HotlineError as refused:
         raise NotFound(str(refused)) from None
@@ -163,11 +166,13 @@ async def answered(read: Awaitable[T]) -> T:
     raise HookFailed
 
 
-async def scoped(hub: Hub) -> Caller:
-    """The request's caller, its selection checked whole when it has items (MCP-23):
-    a folder read and a completion run no ``HotlineVisibility``. A bad header or
-    selection raises its refusal, for ``answered`` to make the miss."""
-    who = caller_of()
+async def scoped(hub: Hub, read: Caller | None = None) -> Caller:
+    """The request's caller (``read``, else ``caller_of()``), owned, its selection
+    checked whole when it has items (MCP-23): a folder read and a completion run no
+    ``HotlineVisibility``. A bad header or selection, or a covered name's caller that
+    isn't its listener (``NotListener``, MAIL-26), raises its refusal, for
+    ``answered`` to make the miss."""
+    who = await hub.directory.own(caller_of() if read is None else read)
     if who.agents.items is not None:
         await hub.directory.select(who.tenant, who.agents)
     return who
@@ -182,11 +187,10 @@ async def own_inbox(hub: Hub) -> Caller:
     return who
 
 
-def inbox_entry(record: TaskRecord) -> Entry:
-    """One ``a2a://inbox`` row: an open mail task's sender, with the user name it
-    signed in as (MCP-39), its task and state, never its text, which only a read of
-    the message gives."""
-    sender = display(*address(record.caller))
+def inbox_entry(record: TaskRecord, sender: str) -> Entry:
+    """One ``a2a://inbox`` row: an open mail task's sender, shown as ``sender``
+    (MAIL-24), with the user name it signed in as (MCP-39), its task and state,
+    never its text, which only a read of the message gives."""
     state = record.state.value
     signed = "" if record.sender is None else f", signed in as {record.sender.username}"
     return Entry(
@@ -203,10 +207,9 @@ def inbox_entry(record: TaskRecord) -> Entry:
     )
 
 
-def outcome_entry(record: TaskRecord) -> Entry:
+def outcome_entry(record: TaskRecord, agent: str) -> Entry:
     """One ``a2a://inbox`` row of an outcome (MAIL-34): named by the agent the task
-    went to, with its end, never its text."""
-    agent = display(*address(record.agent))
+    went to, shown as ``agent`` (MAIL-24), with its end, never its text."""
     state = record.state.value
     return Entry(
         f"inbox/{record.task_id}",
@@ -306,13 +309,24 @@ class A2ALibrary(Library):
 
         async def read() -> dict[str, Any]:
             hub = await self._hub()
-            who = await scoped(hub)
-            agent, waiting = None, 0
-            if who.named:
-                agent = who.agent
+            asked = caller_of()
+            try:
+                who, unnamed = await scoped(hub, asked), None
+            except NotListener as refused:
+                # MAIL-26: as a caller with no name, with the covered name's words.
+                who, unnamed = asked, str(refused)
+            name, shown, waiting = None, None, 0
+            if who.named and unnamed is None:
+                name = shown_name(who.agent)
+                shown = (await hub.shown(who.tenant, who.agent))[who.agent]
                 waiting = await (await self._mail()).waiting(who.tenant, who.agent)
             view = MeView.of(
-                tenant=who.tenant, agent=agent, sender=who.sender, waiting=waiting
+                tenant=who.tenant,
+                name=name,
+                address=shown,
+                sender=who.sender,
+                waiting=waiting,
+                **({} if unnamed is None else {"unnamed": unnamed}),
             )
             return view.model_dump(mode="json", exclude_unset=True)
 
@@ -332,8 +346,9 @@ class A2ALibrary(Library):
             who = await scoped(hub)
             if resolve is None:
                 raise NotFound(hints.written(NO_A2A))
-            # A part that is no slug names no agent: the directory isn't asked.
-            if not (_slug(namespace) and _slug(name)):
+            # A part that is no slug names no agent: the directory isn't asked. The
+            # name may be a full address's (MAIL-25).
+            if not (_slug(namespace) and is_name_part(name)):
                 raise NotFound()
             a2a = await resolve()
             found = await a2a.card(
@@ -341,6 +356,7 @@ class A2ALibrary(Library):
                 f"{namespace}/{name}",
                 base_url=(a2a.settings.public_url or "").rstrip("/"),
                 scope=who.agents,
+                caller=who.agent,
             )
             return found.model_dump(mode="json", by_alias=True, exclude_none=True)
 
@@ -359,7 +375,9 @@ class A2ALibrary(Library):
             who = await scoped(hub)
             record = await hub.get(who.tenant, who.agent, task_id)
             via = await via_of(hub, who, record.agent)
-            return TaskView.of(record, via=via).model_dump(mode="json")
+            shown = await hub.shown(who.tenant, record.agent)
+            view = TaskView.of(record, agent=shown[record.agent], via=via)
+            return view.model_dump(mode="json")
 
         return await answered(read())
 
@@ -380,17 +398,22 @@ class A2ALibrary(Library):
 
     @collection("inbox", name="Inbox", description=INBOX_DESCRIPTION)
     async def inbox(self, caller: Any) -> list[Entry]:
-        async def listed() -> list[TaskRecord]:
+        async def listed() -> list[Entry]:
             hub, mail = await self._hub(), await self._mail()
             who = await own_inbox(hub)
-            return await mail.listing(who.tenant, who.agent)
+            found = await mail.listing(who.tenant, who.agent)
+            # An outcome is from its agent, a message from its sender (MAIL-24).
+            ends = {r.task_id for r in found if r.state in TERMINAL_STATES}
+            named = [r.agent if r.task_id in ends else r.caller for r in found]
+            shown = await hub.shown(who.tenant, *named)
+            return [
+                outcome_entry(r, shown[n])
+                if r.task_id in ends
+                else inbox_entry(r, shown[n])
+                for r, n in zip(found, named, strict=True)
+            ]
 
-        return [
-            outcome_entry(record)
-            if record.state in TERMINAL_STATES
-            else inbox_entry(record)
-            for record in await answered(listed())
-        ]
+        return await answered(listed())
 
     @item(
         "inbox/{message_id}",

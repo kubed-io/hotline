@@ -55,3 +55,6 @@ class AgentCard(BaseModel):
     # The title as given, ``""`` when none: ``title`` falls back to the name. The
     # agents index shows it (MCP-7); never dumped, never in a schema.
     given_title: SkipJsonSchema[str] = Field("", exclude=True)
+    # An inbox's identity (STA-1), the address its mail goes to (MAIL-25); None for
+    # a configured agent. Never dumped, never in a schema.
+    inbox: SkipJsonSchema[str | None] = Field(None, exclude=True)

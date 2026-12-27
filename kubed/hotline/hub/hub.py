@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from kubed.mcp.bus import Bus
@@ -50,7 +50,6 @@ from ..backends.sanitize import redact, redact_data, secrets_of
 from ..config import HubSettings, address, canonical, display
 from ..domain import (
     EVERY,
-    NO_NAMES,
     TERMINAL_STATES,
     ContextNotFound,
     ContextRecord,
@@ -80,6 +79,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
+from ..domain.identity import ADMIN_SUBJECT, parts, plain, shown_name
 from ..domain.tenant import SLUG
 from . import cleanup, jobs
 from .directory import Directory
@@ -98,6 +98,9 @@ from .records import (
     pending_at,
 )
 from .turns import Turns
+
+if TYPE_CHECKING:
+    from ..caller import Caller
 
 log = logging.getLogger(__name__)
 
@@ -534,11 +537,12 @@ class Hub:
                 tenant, request.to, scope=scope, caller=caller
             )
         except UnknownAgent:
-            if answers:
+            asker = await self._asker(tenant, request.to, caller) if answers else None
+            if asker is not None:
                 answered = await self._answered(
                     tenant,
                     caller,
-                    request.to,
+                    asker,
                     request.message or "",
                     message_id,
                     refuse_several=True,
@@ -546,13 +550,14 @@ class Hub:
                 if answered is not None:
                     return answered
             raise
-        if answers and card.kind == "inbox":
+        if answers and card.inbox is not None:
             answered = await self._answered(
-                tenant, caller, request.to, request.message or "", message_id
+                tenant, caller, card.inbox, request.message or "", message_id
             )
             if answered is not None:
                 return answered
-        agent = canonical(request.to)
+        # An inbox's address is the identity ``to`` resolved to (MAIL-25).
+        agent = card.inbox or canonical(request.to)
         shown = display(card.namespace, card.name)
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
@@ -651,13 +656,13 @@ class Hub:
         if (
             record is None
             or record.box is None
-            or canonical(record.caller) != canonical(request.to)
             or canonical(record.agent) != canonical(caller)
+            or not await self._names_asker(tenant, request.to, record.caller, caller)
         ):
             return None
         if record.state in _UNANSWERED:
             done = await self._complete(
-                tenant, task_id, request.to, caller, request.message, message_id
+                tenant, task_id, record.caller, caller, request.message, message_id
             )
             if done is not None:
                 return Accepted(done, 1)
@@ -672,39 +677,58 @@ class Hub:
             return Accepted(record, 1)  # a redelivery of an answer made
         raise TaskTerminal.worded(ANSWERED, task=task_id, state=f"{record.state}")
 
+    async def _names_asker(self, tenant: str, to: str, asker: str, caller: str) -> bool:
+        """Whether ``to`` names the asker ``asker`` of a mail task (MAIL-33): a plain
+        ``to`` that is its name, or one that resolves to it (MAIL-25), so a
+        ``task_id`` given out before the asker's name was shared still works
+        (MAIL-24)."""
+        if "@" not in to:
+            return canonical(to) == plain(asker)
+        try:
+            return await self.directory.resolve(tenant, to, caller=caller) == asker
+        except UnknownAgent:
+            return False
+
+    async def _asker(self, tenant: str, to: str, caller: str) -> str | None:
+        """The identity ``to`` resolves to (MAIL-25), or None when it names none."""
+        try:
+            return await self.directory.resolve(tenant, to, caller=caller)
+        except UnknownAgent:
+            return None
+
     async def _answered(
         self,
         tenant: str,
         caller: str,
-        to: str,
+        asker: str,
         text: str,
         message_id: str,
         refuse_several: bool = False,
     ) -> Accepted | None:
-        """The one open mail task from ``to`` to ``caller``, completed with ``text``
-        as its answer, or None when there is none, or several (MAIL-33). With
-        ``refuse_several``, which is for a ``to`` the lookup refuses, several open
-        are ``InvalidRequest`` naming their ids, oldest first: a new message could
-        only be an unknown agent. Of two answers one wins and the other finds nothing
-        open (``_complete``). Nothing is posted and no task is made. Only mail is ever
-        answered: a backend's task is left as it is."""
-        asker = canonical(to)
+        """The one open mail task from ``asker`` (the identity a ``to`` resolved to)
+        to ``caller``, completed with ``text`` as its answer, or None when there is
+        none, or several (MAIL-33). With ``refuse_several``, which is for a ``to`` the
+        lookup refuses, several open are ``InvalidRequest`` naming their ids, oldest
+        first: a new message could only be an unknown agent. Of two answers one wins
+        and the other finds nothing open (``_complete``). Nothing is posted and no task
+        is made. Only mail is ever answered: a backend's task is left as it is."""
         done = await self._records.answered(tenant, message_id)
         if done is not None and is_key_safe(done):
             again = await self._records.get(tenant, done)
-            if again is not None and canonical(again.caller) == asker:
+            if again is not None and canonical(again.caller) == canonical(asker):
                 return Accepted(again, 1)  # a redelivery of an answer made
-        open_ = await self._records.open_tasks(tenant, to, caller)
+        open_ = await self._records.open_tasks(tenant, asker, caller)
         if len(open_) > 1 and refuse_several:
+            shown = await self.shown(tenant, asker)
             raise InvalidRequest.worded(
                 SEVERAL_OPEN,
-                agent=display(*address(to)),
+                agent=shown[asker],
                 ids=", ".join(r.task_id for r in open_),
             )
         if len(open_) != 1:
             return None
         record = await self._complete(
-            tenant, open_[0].task_id, to, caller, text, message_id
+            tenant, open_[0].task_id, asker, caller, text, message_id
         )
         return None if record is None else Accepted(record, 1)
 
@@ -765,23 +789,35 @@ class Hub:
         await self._mail.disarm(tenant, task_id)
         return record
 
-    async def refuse(self, tenant: str, request: RefuseRequest) -> TaskRecord:
-        """Refuses the mail task ``request.task_id`` (MAIL-35): its message leaves
-        its box, taken or not, and it ends ``rejected`` with the reason as its status
-        message, by compare-and-set. Its expiry is disarmed.
+    async def refuse(
+        self,
+        tenant: str,
+        request: RefuseRequest,
+        *,
+        subject: str,
+    ) -> TaskRecord:
+        """Refuses the mail task ``request.task_id`` (MAIL-35) for who signed in, by
+        its subject part ``subject`` (``_may_refuse``): its message leaves its box,
+        taken or not, and it ends ``rejected`` with the reason as its status message,
+        by compare-and-set. Its expiry is disarmed.
 
         The message goes first, so no take after the refusal gets it. A crash before
         the write leaves a task with no message, which ``expire:`` fails.
 
         Raises:
-            TaskNotFound: no such task in ``tenant``, or it is no mail task.
+            TaskNotFound: no such task in ``tenant``, it is no mail task, or the
+                caller may not refuse it, whether or not it has ended (HTTP-6).
             TaskTerminal: it has ended, or ended while this ran.
         """
         task_id = request.task_id
         if not is_key_safe(task_id):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         record = await self._records.get(tenant, task_id)
-        if record is None or record.box is None:
+        if (
+            record is None
+            or record.box is None
+            or not self._may_refuse(record.box, subject)
+        ):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         if record.state not in _UNANSWERED:
             raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{record.state}")
@@ -808,6 +844,19 @@ class Hub:
             raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{written.state}")
         await self._mail.disarm(tenant, task_id)
         return written
+
+    def _may_refuse(self, box: str, subject: str) -> bool:
+        """Who may refuse mail in ``box`` (MAIL-35, AUTH-5, AUTH-6): the admin; else
+        the box's own subject, from any client; a covered name's plain box
+        (MAIL-26), its listener. Judged by who signed in alone: no name."""
+        if subject == ADMIN_SUBJECT:
+            return True
+        owner = parts(box).subject
+        if owner is None:
+            # One no notifier covers any more has no listener: with OIDC, only the
+            # admin refuses it, and its mail still ends at ``mail.answer_timeout``.
+            return self.directory.listens(box, subject)
+        return owner == subject
 
     async def _answer(
         self,
@@ -1935,12 +1984,30 @@ class Hub:
         namespace, name = address(agent)
         return await self._backends.line(name, namespace)
 
-    async def touch(self, tenant: str, agent: str) -> None:
-        """A request named ``agent``: its inbox is made when it has none (MAIL-23).
-        No name (``NO_NAMES``) has one, so a door that forgets to check is safe.
-        Never raises, cancellation aside: ``Inboxes.touch`` logs a failure by type."""
-        if canonical(agent) not in NO_NAMES:
-            await self._inboxes.touch(tenant, agent)
+    async def shown(
+        self, tenant: str, *identities: str, soft: bool = False
+    ) -> dict[str, str]:
+        """What is shown for each identity (``Inboxes.shown``, MAIL-24): its plain
+        name while it is its name's only inbox, its full address beside another.
+
+        ``soft`` is for a view built after a write, which must not fail it: a failure
+        is one WARNING naming its type, and each identity shows its plain name,
+        cancellation aside."""
+        if not soft:
+            return await self._inboxes.shown(tenant, identities)
+        try:
+            return await self._inboxes.shown(tenant, identities)
+        except Exception as exc:  # noqa: BLE001 - what was written stands
+            log.warning("a view shows plain names (%s)", type(exc).__name__)
+            return {i: shown_name(i) for i in identities}
+
+    async def touch(self, tenant: str, caller: Caller) -> None:
+        """A request by ``caller``: its identity's inbox is made when it has none
+        (MAIL-23), with who it is (MAIL-24). No name (``NO_NAMES``) has one, so a
+        door that forgets to check is safe. Never raises, cancellation aside:
+        ``Inboxes.touch`` logs a failure by type."""
+        if caller.named:
+            await self._inboxes.touch(tenant, caller)
 
     @staticmethod
     def _found(task_id: str, record: TaskRecord | None) -> TaskRecord:

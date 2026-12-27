@@ -728,9 +728,13 @@ async def test_a2a_sends_to_an_unread_inbox_post_mail(
 async def test_a2a_streaming_send_to_an_unread_inbox_posts_mail(
     app, hub: Hub, docket, inbox, service
 ) -> None:
+    """The stream reads past its first frame: it waits on the task the inbox's
+    identity holds, and ends with the answer's frame (A2A-10, MAIL-25)."""
     from tests.streaming_asgi import StreamingASGITransport
 
-    box = await inboxed(service)
+    # ``ops/x`` as a test client with no sign-in makes it (AUTH-3).
+    box = "ops/x@.other"
+    await service.touch(DEFAULT_TENANT, box)
     body = {
         "jsonrpc": "2.0",
         "id": 2,
@@ -755,12 +759,32 @@ async def test_a2a_streaming_send_to_an_unread_inbox_posts_mail(
             ) as stream,
         ):
             assert stream.status_code == 200
-            async for line in stream.aiter_lines():
-                if line.startswith("data:"):
-                    assert "TASK_STATE_SUBMITTED" in line
-                    break
+            frames = [
+                json.loads(line.removeprefix("data:"))
+                async for line in stream.aiter_lines()
+                if line.startswith("data:")
+                and await _answered_after_the_first(hub, line, box)
+            ]
     assert len(await waiting(inbox, box)) == 1
     assert not any(":turn:" in k for k, _ in docket.added)
+    states = [
+        f["result"]["task"]["status"]["state"]
+        if "task" in f["result"]
+        else f["result"]["statusUpdate"]["status"]["state"]
+        for f in frames
+    ]
+    assert states == ["TASK_STATE_SUBMITTED", "TASK_STATE_COMPLETED"]
+
+
+async def _answered_after_the_first(hub: Hub, line: str, box: str) -> bool:
+    """Keeps every frame; the first, the submitted task, is answered by ``box``'s
+    owner, so the stream's wait sees it end."""
+    frame = json.loads(line.removeprefix("data:"))
+    task = frame.get("result", {}).get("task")
+    if task is not None and task["status"]["state"] == "TASK_STATE_SUBMITTED":
+        answer = SendRequest(to="a2a", task_id=task["id"], message="done")
+        await hub.accept(DEFAULT_TENANT, box, answer)
+    return True
 
 
 async def test_a_redelivered_send_posts_once(hub: Hub, docket, inbox, service) -> None:

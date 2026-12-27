@@ -10,15 +10,24 @@ and ``read`` never fail what called them: a failure is one warning naming its ty
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from datetime import timedelta
 from time import monotonic
+from typing import TYPE_CHECKING
+
+from kubed.mcp.auth import OidcSettings
 
 from ..backends.registry import BackendRegistry
 from ..config import canonical
 from ..domain import NO_NAMES
+from ..domain.identity import parts, plain, user_slug
 from . import records
+from .addresses import Addresses
 from .notifications import Notifications
-from .records import InboxRecords
+from .records import InboxOwner, InboxRecords
+
+if TYPE_CHECKING:
+    from ..caller import Caller
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +48,13 @@ class Inboxes:
         records: InboxRecords,
         backends: BackendRegistry,
         notifications: Notifications,
+        oidc: OidcSettings,
+        addresses: Addresses,
     ) -> None:
         self._records = records
+        self._addresses = addresses
+        # Beside OIDC the token's admin has the user part ``admin`` (MAIL-24).
+        self._oidc = oidc.issuer is not None
         # The names that have no inbox: the configured agents' and the no names.
         self._configured = backends.addresses | NO_NAMES
         self._notifications = notifications
@@ -57,14 +71,34 @@ class Inboxes:
             self._touched.clear()
         self._touched[(tenant, address)] = monotonic()
 
-    async def touch(self, tenant: str, address: str) -> None:
-        """Makes ``address``'s inbox when it has none. Never raises, cancellation
+    def _owner(self, caller: Caller) -> InboxOwner:
+        """Who ``caller``'s inbox is (MAIL-24): all None for a plain identity; else
+        its user part (``admin`` for the token's admin beside OIDC, none without
+        OIDC), its subject's ``sub`` as a slug, and its client."""
+        if parts(caller.agent).subject is None:
+            return InboxOwner()
+        sender = caller.sender
+        if sender is None:
+            return InboxOwner(None, None, caller.client)
+        # kubed-mcp refuses a JWT whose ``sub`` is ``admin``: only the token's is.
+        admin = sender.subject == "admin"
+        user = None
+        if self._oidc:
+            user = "admin" if admin else user_slug(sender.username)
+        return InboxOwner(user, user_slug(sender.subject), caller.client)
+
+    async def touch(self, tenant: str, caller: Caller | str) -> None:
+        """Makes ``caller``'s inbox when it has none, with who it is written in; an
+        address alone (a test's seed) writes no owner. Never raises, cancellation
         aside."""
-        address = canonical(address)
-        if address in self._configured or self._written(tenant, address):
+        if isinstance(caller, str):
+            address, owner = canonical(caller), None
+        else:
+            address, owner = caller.agent, self._owner(caller)
+        if plain(address) in self._configured or self._written(tenant, address):
             return
         try:
-            await self._records.touch(tenant, address)
+            await self._records.touch(tenant, address, owner=owner)
         except Exception as exc:  # noqa: BLE001 - what touched it went well
             log.warning("an inbox wasn't touched (%s)", type(exc).__name__)
             return
@@ -84,7 +118,7 @@ class Inboxes:
         """Mail landed in ``address``'s inbox: its record is written again, which
         resets its TTL. Never raises, cancellation aside."""
         address = canonical(address)
-        if address not in self._configured:
+        if plain(address) not in self._configured:
             await self._refresh(tenant, address)
 
     async def read(self, tenant: str, address: str) -> None:
@@ -92,7 +126,7 @@ class Inboxes:
         for ``LIVE_FOR`` seconds from now, or longer if it already was; its ``lapse:``
         timer follows the expiry kept. Never raises, cancellation aside."""
         address = canonical(address)
-        if address in self._configured:
+        if plain(address) in self._configured:
             return
         await self._refresh(tenant, address)
         until = records.clock() + timedelta(seconds=LIVE_FOR)
@@ -116,5 +150,22 @@ class Inboxes:
         """The tenant's inboxes, most recently made or kept first, without a
         configured agent's name or a no name."""
         return [
-            a for a in await self._records.listing(tenant) if a not in self._configured
+            a
+            for a in await self._records.listing(tenant)
+            if plain(a) not in self._configured
         ]
+
+    async def named(self, tenant: str, name: str) -> list[str]:
+        """The identities of ``name``'s inboxes, most recently made or kept first;
+        none for a configured agent's name or a no name."""
+        if canonical(name) in self._configured:
+            return []
+        return [r.address for r in await self._records.named(tenant, name)]
+
+    async def full(self, tenant: str, identities: Iterable[str]) -> dict[str, str]:
+        """Each identity's own full address (``Addresses.full``, MAIL-24)."""
+        return await self._addresses.full(tenant, identities)
+
+    async def shown(self, tenant: str, identities: Iterable[str]) -> dict[str, str]:
+        """What is shown for each identity (``Addresses.shown``, MAIL-24)."""
+        return await self._addresses.shown(tenant, identities)

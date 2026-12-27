@@ -314,14 +314,14 @@ async def test_a_namespaced_caller_is_read(http, hub, docket, scripted) -> None:
         http, "SendMessage", HELLO, headers={"Hotline-Agent": "cluster/cluster-15"}
     )
     task_id = result_of(answer)["task"]["id"]
-    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15", task_id)
-    assert record.caller == "cluster/cluster-15"
+    record = await hub.get(DEFAULT_TENANT, "cluster/cluster-15@.a2a", task_id)
+    assert record.caller == "cluster/cluster-15@.a2a"
 
 
 async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
     """A2A routes by its URL: ``Hotline-Agents``, ``Hotline-Tools`` and
     ``Hotline-Tasks`` are never read, so never refused and never quoted."""
-    record = await accepted(hub, caller="default/alice")
+    record = await accepted(hub, caller="default/alice@.a2a")
     ignored = {
         "Hotline-Agents": "UPPER",
         "Hotline-Tools": "bogus",
@@ -348,7 +348,7 @@ async def test_a2a_reads_only_the_callers_agent(http, hub) -> None:
 
 
 async def test_the_caller_is_the_header_then_the_query_then_a2a(http, hub) -> None:
-    record = await accepted(hub, caller="default/alice")
+    record = await accepted(hub, caller="default/alice@.a2a")
     params = {"id": record.task_id}
 
     by_header = await rpc(http, "GetTask", params, headers={"Hotline-Agent": "alice"})
@@ -382,7 +382,7 @@ async def test_an_a2a_request_with_a_name_makes_its_inbox(app, http) -> None:
         http, "GetTask", {"id": "tsk_1"}, headers={"Hotline-Agent": "ops/bot"}
     )
     assert error_of(named) == (-32001, "Task 'tsk_1' not found.")
-    assert await inboxes.exists(DEFAULT_TENANT, "ops/bot")
+    assert await inboxes.exists(DEFAULT_TENANT, "ops/bot@.a2a")
 
 
 async def test_the_answer_echoes_a_string_id(http) -> None:

@@ -14,14 +14,14 @@ import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
-from kubed.hotline.hub import Hub, Inboxes
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import CALLER
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, Served, config, posts, serving, stored
+from tests.served import ENDS, Served, config, posts, serving
 from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
 from tests.test_a2a_stream import events
 
@@ -48,9 +48,11 @@ DOORS: list[tuple[str, str, dict[str, Any] | None]] = [
     ("GET", CARD, None),
     ("GET", f"/agents/assistant{CARD}", None),
     ("GET", f"/agents/default/assistant{CARD}", None),
+    ("GET", f"/agents/default/docs@claude{CARD}", None),
     ("POST", "/a2a", GET_TASK),
     ("POST", "/agents/assistant/a2a", GET_TASK),
     ("POST", "/agents/default/assistant/a2a", GET_TASK),
+    ("POST", "/agents/default/docs@claude/a2a", GET_TASK),
     ("GET", "/agents", None),
     ("POST", "/inbox/refuse", {"task_id": MISSING, "reason": "not for me"}),
 ]
@@ -160,30 +162,15 @@ async def test_a_refused_card_fetch_makes_no_inbox(issuer: Issuer) -> None:
     async with _web(app) as web:
         refused = await web.get(path, headers={"Hotline-Agent": "docs"})
         assert refused.status_code == 401
-        assert not await inboxes.exists(DEFAULT_TENANT, "default/docs")
+        assert await inboxes.listing(DEFAULT_TENANT) == []
         admitted = await web.get(
             path, headers={"Hotline-Agent": "docs"} | bearer(TOKEN)
         )
         assert admitted.status_code == 200
-        assert await inboxes.exists(DEFAULT_TENANT, "default/docs")
-
-
-async def test_admin_refuses_any_message(issuer: Issuer) -> None:
-    """AUTH-6: the token's admin refuses mail sent to a name that isn't its own."""
-    app = create_app(_config("token", issuer))
-    async with _web(app) as web:
-        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
-        hub = await app.resolve(Hub)
-        mail = await hub.send(
-            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
-        )
-        reply = await web.post(
-            "/inbox/refuse",
-            json={"task_id": mail.task_id, "reason": "not for me"},
-            headers=bearer(TOKEN),
-        )
-    assert reply.status_code == 200
-    assert reply.json()["state"] == "rejected"
+        # The admin's identity on a card route: its subject part, client a2a.
+        assert await inboxes.listing(DEFAULT_TENANT) == [
+            "default/docs@6a36bdbf412c0c4c.a2a"
+        ]
 
 
 # The person on the task (AUTH-1, AUTH-7, DOM-8): each door that sends passes it.
@@ -230,8 +217,15 @@ async def _sent(
     return out["task_id"]
 
 
+async def _record(app: QuickMCP, task_id: str) -> Any:
+    """The task as the store holds it, whoever its caller."""
+    record = await (await app.resolve(TaskRecords)).get(DEFAULT_TENANT, task_id)
+    assert record is not None
+    return record
+
+
 async def _sender(app: QuickMCP, task_id: str) -> dict[str, str] | None:
-    record = await stored(app, task_id)
+    record = await _record(app, task_id)
     return None if record.sender is None else record.sender.model_dump()
 
 
@@ -244,7 +238,15 @@ async def test_each_door_records_the_sender(
         by_token = await _sent(served, door, bearer(TOKEN))
         by_jwt = await _sent(served, door, bearer(issuer.mint()))
         got = [await _sender(app, by_token), await _sender(app, by_jwt)]
+        callers = [(await _record(app, t)).caller for t in (by_token, by_jwt)]
     assert got == [ADMIN, ALICE]
+    # The caller's identity (AUTH-3): the subject part of token:admin and of
+    # oidc:6b0f, and the door's client (AUTH-4).
+    client = "a2a" if door in A2A_SENDS else "other"
+    assert callers == [
+        f"default/{CALLER}@6a36bdbf412c0c4c.{client}",
+        f"default/{CALLER}@4ada5ef49103e1ba.{client}",
+    ]
 
 
 async def test_a_jwt_without_a_user_name_records_its_sub(
@@ -322,11 +324,11 @@ async def test_no_bearer_reaches_a_task_a_backend_or_a_log(
         # Refused by its backend (a wrong key): a send that fails there.
         failed = await _sent(served, "mcp", bearer(good), to="broken")
         out = await served.http.get("/agents", headers=bearer(refused))
-        records = [await stored(app, task_id) for task_id in sent]
+        records = [await _record(app, task_id) for task_id in sent]
         seen = posts(mock)
 
     assert out.status_code == 401
-    assert (await stored(app, failed)).state == "failed"
+    assert (await _record(app, failed)).state == "failed"
     for record in records:
         assert good not in record.model_dump_json()
     # The four sends reach their backend with its own key; the last, the wrong one.

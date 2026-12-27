@@ -29,8 +29,9 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
-from ..config import HubSettings, MailSettings, address, canonical, display
+from ..config import HubSettings, MailSettings, canonical
 from ..domain import TERMINAL_STATES, NoScheduler, TaskRecord, TaskState, tenant_key
+from ..domain.identity import shown_name
 from ..views import MessageView, OutcomeView, sent_text
 from .inboxes import LIVE_FOR, Inboxes
 from .records import TaskRecords, box_name, is_key_safe, landed_topic
@@ -68,8 +69,8 @@ def expire_key(tenant: str, task_id: str) -> str:
 
 def no_answer(agent: str) -> str:
     """The reason of a mail task nobody answered (MAIL-27): ``agent`` is the
-    record's."""
-    return f"no answer from {display(*address(agent))}"
+    record's agent as it is shown (MAIL-24)."""
+    return f"no answer from {agent}"
 
 
 class MailTimers:
@@ -145,7 +146,9 @@ class Mail:
         """Puts the mail task ``record`` in its box (``arm`` came first, then the
         record) (MAIL-23, MAIL-27): the box expires ``inbox_ttl`` after its latest
         message, and the message is never taken once it is ``answer_timeout`` old,
-        however busy the box. The message is ``{task_id, context_id, from, text}``.
+        however busy the box. The message is ``{task_id, context_id, from, text}``,
+        ``from`` the sender's plain name: a read shows the task, never the entry
+        (MAIL-24).
         Then the inbox is kept (``Inboxes.landed``, which never raises), and the
         landing is published on ``landed_topic``, for a ``next`` read that waits.
 
@@ -161,7 +164,7 @@ class Mail:
             {
                 "task_id": record.task_id,
                 "context_id": record.context_id,
-                "from": display(*address(record.caller)),
+                "from": shown_name(record.caller),
                 "text": sent_text(record),
             },
             max_len=BOX_MAX,
@@ -190,6 +193,9 @@ class Mail:
         or not, and nothing here acks or removes it.
         """
 
+        # The box is the task's agent, read before the write (MAIL-24).
+        shown = (await self._inboxes.shown(tenant, [box]))[box]
+
         def fail(old: TaskRecord) -> TaskRecord | None:
             if old.box != box or old.state not in (
                 TaskState.SUBMITTED,
@@ -200,7 +206,7 @@ class Mail:
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
-                    "status_message": no_answer(old.agent),
+                    "status_message": no_answer(shown),
                     "pending_inputs": [],
                 }
             )
@@ -251,12 +257,35 @@ class Mail:
         if record is None:
             return None
         if record.box == inbox and record.state in OPEN:
-            return MessageView.of(record)
+            return await self._message(record)
         if record.state not in TERMINAL_STATES or canonical(record.caller) != inbox:
             return None
         if task_id not in await self._records.outcome_ids(tenant, inbox):
             return None
-        return OutcomeView.of(record)
+        return await self._outcome(record)
+
+    async def _message(self, record: TaskRecord, *, taken: bool = False) -> MessageView:
+        """``record``'s message, from its sender as shown (MAIL-24)."""
+        sender = await self._shown(record.tenant, record.caller, taken=taken)
+        return MessageView.of(record, from_=sender)
+
+    async def _outcome(self, record: TaskRecord, *, taken: bool = False) -> OutcomeView:
+        """``record``'s outcome, from its agent as shown (MAIL-24)."""
+        agent = await self._shown(record.tenant, record.agent, taken=taken)
+        return OutcomeView.of(record, from_=agent)
+
+    async def _shown(self, tenant: str, identity: str, *, taken: bool) -> str:
+        """``identity`` as shown (MAIL-24). After a take that won (``taken``), a
+        failure is logged by type and the plain name shown, cancellation aside."""
+        if not taken:
+            return (await self._inboxes.shown(tenant, [identity]))[identity]
+        try:
+            return (await self._inboxes.shown(tenant, [identity]))[identity]
+        except Exception as exc:  # noqa: BLE001 - the message goes out all the same
+            log.warning(
+                "an a2a://inbox/next read shows a plain name (%s)", type(exc).__name__
+            )
+            return shown_name(identity)
 
     async def waiting(self, tenant: str, inbox: str) -> int:
         """How many of the inbox's mail tasks are still ``submitted``."""
@@ -284,7 +313,8 @@ class Mail:
         inbox = canonical(inbox)
         outcome = await self._records.take_outcome(tenant, inbox)
         if outcome is not None:
-            return OutcomeView.of(outcome), await self._waiting_after(tenant, inbox)
+            given = await self._outcome(outcome, taken=True)
+            return given, await self._waiting_after(tenant, inbox)
         box = box_name(tenant, inbox)
         for _ in range(await self._inbox.size(box)):
             given = await self._inbox.retake(
@@ -299,7 +329,8 @@ class Mail:
             if started is None:
                 await self._inbox.ack(box, [entry])
                 continue
-            return MessageView.of(started), await self._after(tenant, inbox, box, entry)
+            message = await self._message(started, taken=True)
+            return message, await self._after(tenant, inbox, box, entry)
         return None, await self.waiting(tenant, inbox)
 
     async def _start(self, tenant: str, inbox: str, body: Any) -> TaskRecord | None:

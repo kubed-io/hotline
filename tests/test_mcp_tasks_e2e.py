@@ -32,7 +32,7 @@ from kubed.mcp.protocol import types
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
 from kubed.hotline.hub import Hub, Inboxes, TaskRecords, Turns
 from kubed.hotline.main import create_app
-from tests.fakes import CALLER, until
+from tests.fakes import CALLER_ID, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
 from tests.served import (
     AGENTS,
@@ -144,7 +144,7 @@ async def test_send_message_answers_with_inputs(engine) -> None:
             done = (await client.call_tool("send_message", answer)).structured_content
             record = await stored(app, asked["task_id"])
             mailed = await (await app.resolve(TaskRecords)).outcomes(
-                DEFAULT_TENANT, f"default/{CALLER}"
+                DEFAULT_TENANT, CALLER_ID
             )
         seen = posts(mock)
     # Review Focus 1: the answering call returned the end, so nothing is mailed.
@@ -499,7 +499,7 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
             out = result.structured_content
             record = await stored(app, out["task_id"])
             mailed = await (await app.resolve(TaskRecords)).outcomes(
-                DEFAULT_TENANT, f"default/{CALLER}"
+                DEFAULT_TENANT, CALLER_ID
             )
         sent_approvals = approvals(mock)
     # Review Focus 1 on path A: the resumed leg returned the end of the answer's
@@ -519,7 +519,7 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
         ("call-2", {"approved": False}),
     ]
     assert out["state"] == "completed" and queued == []
-    assert record.caller == f"default/{CALLER}"  # Found 4, pinned
+    assert record.caller == CALLER_ID  # Found 4, pinned
     # What the person answered, beside the agent's reply.
     assert told(result) == ["Answered: inputs={'call-1': true, 'call-2': false}."]
 
@@ -859,9 +859,7 @@ async def _tasks(app: QuickMCP, agent: str = "assistant") -> list[TaskRecord]:
     from kubed.hotline.hub import Hub
 
     hub = await app.resolve(Hub)
-    page = await hub.list_tasks(
-        DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent=agent)
-    )
+    page = await hub.list_tasks(DEFAULT_TENANT, CALLER_ID, TaskQuery(agent=agent))
     return page.tasks
 
 
@@ -1040,7 +1038,7 @@ async def second(app: QuickMCP, head_id: str) -> TaskRecord:
 
     async def waits() -> bool:
         page = await hub.list_tasks(
-            DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="assistant")
+            DEFAULT_TENANT, CALLER_ID, TaskQuery(agent="assistant")
         )
         found[:] = [t for t in page.tasks if t.task_id != head_id]
         return bool(found) and found[0].status_message is not None
@@ -1210,7 +1208,7 @@ async def test_cancelling_a_held_background_job_cancels_once(
             await until(cancelled, timeout=ENDS)
             [hotline] = (
                 await (await app.resolve(Hub)).list_tasks(
-                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="worker")
+                    DEFAULT_TENANT, CALLER_ID, TaskQuery(agent="worker")
                 )
             ).tasks
             ended = await settles(app, hotline.task_id, TaskState.CANCELLED)
@@ -1242,7 +1240,7 @@ async def test_twenty_held_sends_leave_room_for_a_turn(engine) -> None:
 
             async def all_sent() -> bool:
                 page = await hub.list_tasks(
-                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                    DEFAULT_TENANT, CALLER_ID, TaskQuery(agent="docs")
                 )
                 return len(page.tasks) == 20
 
@@ -1286,7 +1284,7 @@ async def test_a_stop_ends_twenty_held_sends_and_a_turn_on_the_cap(engine) -> No
 
             async def all_sent() -> bool:
                 page = await hub.list_tasks(
-                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                    DEFAULT_TENANT, CALLER_ID, TaskQuery(agent="docs")
                 )
                 return len(page.tasks) == 20
 

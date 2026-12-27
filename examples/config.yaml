@@ -89,6 +89,9 @@ agents:
 # notifiers:
 # - kind: webhook
 #   addresses: web/*          # names and globs; no alias, no label:, no configured agent
+#   # Who reads them: a JWT's sub, never its user name (admin: the server token).
+#   # With oidc.issuer only, and required there.
+#   listener: 3f9a2c1e-5b7d-4e8a-9c0f-1d2e3f4a5b6c
 #   url: https://ci.example.com/hooks/agent-mail
 #   auth:
 #     type: bearer

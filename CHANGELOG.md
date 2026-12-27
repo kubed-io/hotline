@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `a2a://agents/_me` tells a connection its name, who signed in and how many messages wait for it.
 - `hub.max_running_turns` caps the backend turns a replica runs at once (20).
 - The outcome of a send nobody waited for (its answer, refusal or failure) reaches the sender's inbox once; the inbox lists outcomes first, and `a2a://inbox/next` gives them first.
+- Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
+- While a name has two inboxes, the directory, `GET /agents`, `_me`, a message's or an outcome's `from`, a notification and a refusal show each by its full address, as in `docs@claude`; with one, the plain name.
+- `Hotline-Agents` and `accepts` take a full address, as in `docs@claude`, to select or accept one inbox of a name; in the `agents` mode, each inbox of a shared name gets its own tool, as in `docs_claude`.
+- A2A reaches one inbox of a shared name by its full address: its card and endpoint, as in `/agents/default/docs@claude/a2a`, and `a2a://agents/default/docs@claude`.
+- A `notifiers` entry's `listener` names who reads the names it covers, by its OIDC `sub` (never its user name; `admin` for the server token); with OIDC it is required, and anyone else under a covered name, the admin included, is refused.
+- `POST /inbox/refuse`: only the inbox's own subject, its listener, or the admin can refuse a message.
 
 ### Changed
 
@@ -41,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.17.
 - The task workers rise to 256, so waiting sends never delay a turn.
-- A connection's name is its inbox: any request with a `Hotline-Agent` name makes it, and mail to the name waits there. An MCP connection needs a name to send.
+- A connection's name is its inbox: any MCP or A2A request with a name makes it, and mail to the name waits there. An MCP connection needs a name to send.
 - Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
 - A second message in a conversation is no longer refused: it waits for the tasks before it, or, with `queue: false` on the backend entry, goes at once.
 - `mail.answer_timeout` and `mail.inbox_ttl` replace `members.answer_timeout`, `members.message_ttl` and `members.record_ttl` for mail.

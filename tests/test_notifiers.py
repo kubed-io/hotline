@@ -123,6 +123,52 @@ def test_an_exact_address_of_a_configured_agent_fails_and_a_glob_passes() -> Non
     assert config.notifiers[0].addresses == "*"
 
 
+def test_a_full_address_in_addresses_fails_naming_the_entry_by_position() -> None:
+    """CFG-19: a full address names one inbox, and a notifier covers names."""
+    full = {**WEBHOOK, "addresses": "web/*, web/docs@dana.claude"}
+    with pytest.raises(
+        ValueError, match=r"notifiers\[1\]\.addresses .*item 2 is a full address"
+    ) as refused:
+        create_app({"notifiers": [WEBHOOK, full]})
+    assert "dana" not in str(refused.value)
+    for joined in ("web/docs;web/docs@claude", "x;docs@claude"):
+        with pytest.raises(
+            ValueError, match=r"notifiers\[0\]\.addresses .*item 1 is a full address"
+        ):
+            create_app({"notifiers": [{**WEBHOOK, "addresses": joined}]})
+
+
+OIDC = {
+    "issuer": "https://id.example.com",
+    "audience": "hotline",
+    "jwks_uri": "https://id.example.com/jwks",
+}
+
+
+def test_listener_is_required_with_oidc() -> None:
+    """CFG-19, MAIL-26: with OIDC a covered name is its listener's."""
+    listening = {**WEBHOOK, "listener": "ci-runner"}
+    loaded = create_app({"oidc": OIDC, "notifiers": [listening]}).config
+    assert loaded.notifiers[0].listener == "ci-runner"
+    with pytest.raises(
+        ValueError, match=r"notifiers\[1\]\.listener is required while oidc\.issuer"
+    ):
+        create_app({"oidc": OIDC, "notifiers": [listening, WEBHOOK]})
+    with pytest.raises(ValueError, match=r"notifiers\[0\]\.listener"):
+        create_app({"oidc": OIDC, "notifiers": [{**WEBHOOK, "listener": " "}]})
+
+
+def test_listener_is_refused_without_oidc() -> None:
+    """CFG-19: without OIDC every caller is the listener, so none is named."""
+    listening = {**WEBHOOK, "listener": "ci-runner"}
+    assert create_app({"notifiers": [WEBHOOK]}).config.notifiers[0].listener is None
+    with pytest.raises(
+        ValueError, match=r"notifiers\[1\]\.listener is set but oidc\.issuer is not"
+    ) as refused:
+        create_app({"notifiers": [WEBHOOK, listening]})
+    assert "ci-runner" not in str(refused.value)
+
+
 def test_a_webhook_url_with_userinfo_or_a_placeholder_fails() -> None:
     with pytest.raises(
         ValueError, match=r"notifiers\[0\]\.url .*must not embed a credential"

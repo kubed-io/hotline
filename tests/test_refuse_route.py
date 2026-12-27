@@ -4,12 +4,19 @@ to the task and its box is ``tests/test_refuse.py``'s."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx2
 import pytest
 
-from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
+from kubed.hotline.caller import Caller
+from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskState
 from kubed.hotline.hub import Hub, Inboxes
+from kubed.hotline.main import create_app
+from tests.conftest import AGENTS, BACKENDS, covering
+from tests.fakes import docketed
+from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -93,19 +100,163 @@ async def test_refuse_is_in_the_request_tenant(web, app, hub) -> None:
     assert own.status_code == 200
 
 
-async def test_any_admitted_caller_may_refuse(web, app, hub) -> None:
-    first = await mailed(app, hub)
-    anonymous = await web.post(
-        "/inbox/refuse", json={"task_id": first, "reason": REASON}
+async def test_without_auth_anyone_refuses(web, app, hub) -> None:
+    """With no auth there is one subject (AUTH-3): any name, any client, or none."""
+    await hub.touch(
+        DEFAULT_TENANT, Caller(agent="ops/x@.claude", tenant=DEFAULT_TENANT)
     )
-    assert anonymous.status_code == 200
-    # A second message to the same box, refused by another agent's name.
+    tasks = [await sent(hub, "ops/x") for _ in range(3)]
+    asks = [
+        {},
+        {"Hotline-Agent": "ops/mallory", "Hotline-Client": "codex"},
+        {"Hotline-Agent": "Not A Name!"},
+    ]
+    statuses = [
+        (await refuse(web, task_id, headers)).status_code
+        for task_id, headers in zip(tasks, asks, strict=True)
+    ]
+    assert statuses == [200, 200, 200]
+
+
+# Who may refuse (MAIL-35, HTTP-6, AUTH-5, AUTH-6), signed in: dana (sub 6b0f) and
+# erin (sub 7c1e) from the issuer, the admin from the server token.
+
+NOT_FOUND = {"error": "not_found", "detail": "no such task"}
+ADMIN = bearer(TOKEN)
+
+
+def dana(issuer: Issuer) -> dict[str, str]:
+    return bearer(issuer.mint(subject="6b0f", claims={"preferred_username": "dana"}))
+
+
+def erin(issuer: Issuer) -> dict[str, str]:
+    return bearer(issuer.mint(subject="7c1e", claims={"preferred_username": "erin"}))
+
+
+@asynccontextmanager
+async def signed_in(
+    engine: dict[str, Any], issuer: Issuer | None
+) -> AsyncIterator[tuple[httpx2.AsyncClient, Hub]]:
+    """An app behind the token and the issuer, where ``jobs/*`` is covered with dana
+    (``6b0f``) its listener and ``boss/*`` with the server token's admin (MAIL-26);
+    behind the token alone with no issuer. Its web client and its hub, Docket
+    faked."""
+    signs: dict[str, Any] = {"auth": {"token": TOKEN}}
+    if issuer is not None:
+        signs |= {
+            "oidc": issuer.oidc(),
+            "notifiers": [
+                {**covering("jobs")[0], "listener": "6b0f"},
+                {**covering("boss")[0], "listener": "admin"},
+            ],
+        }
+    app = create_app({**engine, "backends": BACKENDS, "agents": AGENTS, **signs})
+    docketed(app)
+    transport = httpx2.ASGITransport(app=app.server.http_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as web:
+        yield web, await app.resolve(Hub)
+
+
+async def sent(hub: Hub, to: str) -> str:
     record = await hub.send(
-        DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="again"), wait=0
+        DEFAULT_TENANT, "alice", SendRequest(to=to, message="hi"), wait=0
     )
-    other = await web.post(
-        "/inbox/refuse",
-        json={"task_id": record.task_id, "reason": REASON},
-        headers={"Hotline-Agent": "ops/mallory"},
+    return record.task_id
+
+
+async def refuse(
+    web: httpx2.AsyncClient, task_id: str, headers: dict[str, str]
+) -> httpx2.Response:
+    return await web.post(
+        "/inbox/refuse", json={"task_id": task_id, "reason": REASON}, headers=headers
     )
-    assert other.status_code == 200
+
+
+async def danas_inbox(web: httpx2.AsyncClient, issuer: Issuer) -> None:
+    """dana's inbox under ``ops/x``, made by a card fetch: its client is ``a2a``."""
+    fetched = await web.get(
+        "/agents/assistant/.well-known/agent-card.json",
+        headers={"Hotline-Agent": "ops/x", **dana(issuer)},
+    )
+    assert fetched.status_code == 200
+
+
+async def test_another_subject_cannot_refuse(engine, issuer: Issuer) -> None:
+    """``404`` as for no task, even once the task has ended (never ``409``)."""
+    async with signed_in(engine, issuer) as (web, hub):
+        await danas_inbox(web, issuer)
+        task_id = await sent(hub, "ops/x")
+        refused = await refuse(web, task_id, erin(issuer))
+        assert (refused.status_code, refused.json()) == (404, NOT_FOUND)
+        stored = await hub.get(DEFAULT_TENANT, "alice", task_id)
+        assert stored.state == TaskState.SUBMITTED
+        await hub.cancel(DEFAULT_TENANT, "alice", task_id)
+        ended = await refuse(web, task_id, erin(issuer))
+    assert (ended.status_code, ended.json()) == (404, NOT_FOUND)
+
+
+async def test_the_inboxs_own_subject_refuses_from_any_client(
+    engine, issuer: Issuer
+) -> None:
+    """The refusal needs no name: no ``Hotline-Agent``, another client, or a bad
+    one (HTTP-6)."""
+    async with signed_in(engine, issuer) as (web, hub):
+        await danas_inbox(web, issuer)
+        tasks = [await sent(hub, "ops/x") for _ in range(2)]
+        plain = await refuse(
+            web, tasks[0], {"Hotline-Client": "claude", **dana(issuer)}
+        )
+        bad = await refuse(
+            web, tasks[1], {"Hotline-Agent": "Not A Name!", **dana(issuer)}
+        )
+    assert (plain.status_code, plain.json()["state"]) == (200, "rejected")
+    assert (bad.status_code, bad.json()["state"]) == (200, "rejected")
+
+
+async def test_the_admin_refuses_any_message(engine, issuer: Issuer) -> None:
+    """AUTH-6: the token's admin refuses mail in another subject's inbox; with the
+    token alone, in an inbox another connection made."""
+    async with signed_in(engine, issuer) as (web, hub):
+        await danas_inbox(web, issuer)
+        task_id = await sent(hub, "ops/x")
+        reply = await refuse(web, task_id, ADMIN)
+    assert (reply.status_code, reply.json()["state"]) == (200, "rejected")
+    async with signed_in(engine, None) as (web, hub):
+        made = await web.get(
+            "/agents/assistant/.well-known/agent-card.json",
+            headers={"Hotline-Agent": "ops/y", **ADMIN},
+        )
+        assert made.status_code == 200
+        task_id = await sent(hub, "ops/y")
+        reply = await refuse(web, task_id, ADMIN)
+    assert (reply.status_code, reply.json()["state"]) == (200, "rejected")
+
+
+async def test_a_covered_box_is_refused_by_its_listener_or_the_admin(
+    engine, issuer: Issuer
+) -> None:
+    """A listener is its ``sub`` (CFG-19): a JWT named ``6b0f``, dana's listener, with
+    another ``sub``, and one named ``admin`` under the token's admin's names, are
+    anyone else; one whose ``sub`` is ``admin`` never signs in (kubed-mcp reserves
+    it)."""
+    impostor = bearer(
+        issuer.mint(subject="9d2a", claims={"preferred_username": "6b0f"})
+    )
+    named_admin = {"preferred_username": "admin"}
+    jwt_admin = bearer(issuer.mint(subject="5e1d", claims=named_admin))
+    sub_admin = bearer(issuer.mint(subject="admin", claims=named_admin))
+    async with signed_in(engine, issuer) as (web, hub):
+        tasks = [await sent(hub, "jobs/x") for _ in range(2)]
+        boss = await sent(hub, "boss/x")
+        others = [
+            await refuse(web, tasks[0], erin(issuer)),
+            await refuse(web, tasks[0], impostor),
+            await refuse(web, boss, jwt_admin),
+        ]
+        unsigned = await refuse(web, boss, sub_admin)
+        listener = await refuse(web, tasks[0], dana(issuer))
+        admin = await refuse(web, tasks[1], ADMIN)
+    assert [(o.status_code, o.json()) for o in others] == [(404, NOT_FOUND)] * 3
+    assert unsigned.status_code == 401
+    assert (listener.status_code, listener.json()["state"]) == (200, "rejected")
+    assert (admin.status_code, admin.json()["state"]) == (200, "rejected")

@@ -32,7 +32,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskStat
 from kubed.hotline.hub import Hub, Turns
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, said, status_of
-from tests.fakes import CALLER, until
+from tests.fakes import CALLER_ID, until
 from tests.mock_backends import OpenAIMock
 from tests.served import BASE, ENDS, config, posts, serving, stored
 
@@ -65,9 +65,7 @@ async def only_task(app: QuickMCP, agent: str) -> TaskRecord:
 
     async def listed() -> bool:
         found[:] = (
-            await hub.list_tasks(
-                DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent=agent)
-            )
+            await hub.list_tasks(DEFAULT_TENANT, CALLER_ID, TaskQuery(agent=agent))
         ).tasks
         return bool(found)
 

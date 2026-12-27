@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal
 
 import httpx2
 import pytest
+from kubed.mcp.auth import OidcSettings
 
 from kubed.hotline.backends import (
     BACKENDS,
@@ -25,6 +26,8 @@ from kubed.hotline.domain import (
     AgentOffline,
     AgentSkill,
     InvalidSelection,
+    NotListener,
+    Person,
     Selection,
     TaskState,
     UnknownAgent,
@@ -136,9 +139,10 @@ async def test_configured_skills_replace_the_default() -> None:
 async def test_streaming_is_offered_whatever_the_kind_does() -> None:
     with BACKENDS.add("plain", PlainBackend):
         app = create_app({})
-        inboxes, notifiers = (
+        inboxes, notifiers, oidc = (
             await app.resolve(Inboxes),
             await app.resolve(NotifierRegistry),
+            await app.resolve(OidcSettings),
         )
         registry = BackendRegistry(
             [PlainConfig(name="p", kind="plain", url="http://x.example.com")],
@@ -146,7 +150,9 @@ async def test_streaming_is_offered_whatever_the_kind_does() -> None:
             discover(),
             build=never,
         )
-        card = await Directory(registry, inboxes, notifiers).card(DEFAULT_TENANT, "a")
+        card = await Directory(registry, inboxes, notifiers, oidc).card(
+            DEFAULT_TENANT, "a"
+        )
     assert card.capabilities.streaming is True
     assert card.capabilities.approvals is False
     assert card.metadata == {}
@@ -466,6 +472,7 @@ async def test_an_exact_item_reaches_a_covered_name() -> None:
         capabilities=AgentCapabilities(
             streaming=True, multi_turn=True, approvals=False
         ),
+        inbox="jobs/x",
     )
     assert [
         t.tool for t in await d.select(DEFAULT_TENANT, Selection.parse("jobs/x"))
@@ -530,3 +537,29 @@ async def test_card_require_and_select_of_an_inbox_are_per_tenant() -> None:
     scope = Selection.parse("*/w")
     assert [t.tool for t in await d.select("work", scope)] == ["w"]
     assert await d.select("personal", scope) == []
+
+
+async def test_a_caller_with_no_sign_in_is_the_listener_beside_oidc() -> None:
+    """MAIL-26, AUTH-1: stdio has no sign-in whatever the config says, so its caller
+    under a covered name is the listener, as without OIDC; one signed in as someone
+    else is refused."""
+    from kubed.hotline.caller import Caller
+
+    oidc = {
+        "issuer": "https://id.example.com",
+        "audience": "hotline",
+        "jwks_uri": "https://id.example.com/jwks",
+    }
+    notifiers = [{**covering("jobs")[0], "listener": "6b0f"}]
+    app = create_app({"oidc": oidc, "notifiers": notifiers})
+    d = await app.resolve(Directory)
+    stdio = Caller(agent="jobs/x@.other", tenant=DEFAULT_TENANT)
+    # erin's subject part: sha256("oidc:7c1e")[:16] (STA-1).
+    erin = Caller(
+        agent="jobs/x@57f63da8450456fd.other",
+        tenant=DEFAULT_TENANT,
+        sender=Person(subject="7c1e", username="erin"),
+    )
+    assert (await d.own(stdio)).agent == "jobs/x"
+    with pytest.raises(NotListener):
+        await d.own(erin)

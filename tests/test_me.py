@@ -15,6 +15,7 @@ from kubed.hotline.hub import Inboxes, Mail
 from tests.test_inbox import (
     ALICE,
     DOCS,
+    DOCS_ID,
     SECRET_URL,
     TESTER,
     VSCODE,
@@ -95,7 +96,7 @@ async def test_me_with_no_name(app) -> None:
 async def test_me_is_the_callers_own(app) -> None:
     """Only the caller's own inbox, in the request's tenant."""
     await inboxed(app)
-    await (await app.resolve(Inboxes)).touch("acme", "docs")
+    await (await app.resolve(Inboxes)).touch("acme", DOCS_ID)
     headers = (ALICE, DOCS, {**ALICE, **ACME}, {**DOCS, **ACME})
     async with connections(app, *headers) as (alice, docs, acme_alice, acme_docs):
         await send(alice, "one")
@@ -153,7 +154,7 @@ async def test_reading_me_keeps_no_name_live(app) -> None:
 
 async def test_me_through_read_resource(app) -> None:
     """DLV-6: a client with resources off reads ``_me`` through the tool."""
-    await inboxed(app)
+    # The connection makes its own inbox: its client is ``vscode`` (AUTH-4).
     async with connections(app, ALICE, DOCS, url=VSCODE) as (alice, docs):
         await send(alice, "hi")
         read = await docs.call_tool("read_resource", {"uri": ME})

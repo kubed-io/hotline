@@ -157,9 +157,9 @@ def test_told_is_never_shown() -> None:
         updated_at=now,
     )
     shown = [
-        TaskView.of(record).model_dump_json(),
+        TaskView.of(record, agent="docs").model_dump_json(),
         task_of(record).model_dump_json(by_alias=True),
-        MessageView.of(record).model_dump_json(by_alias=True),
+        MessageView.of(record, from_="alice").model_dump_json(by_alias=True),
     ]
     for text in shown:
         assert "told" not in text

@@ -37,7 +37,7 @@ from kubed.hotline.mcp.tools import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import (
-    CALLER,
+    CALLER_ID,
     Scripted,
     closed,
     completed,
@@ -50,7 +50,7 @@ from tests.test_visibility import over_http
 
 pytestmark = pytest.mark.unit
 
-TESTER = f"default/{CALLER}"  # every client's caller (``tests.fakes.naming``)
+TESTER = CALLER_ID  # every client's caller (``tests.fakes.naming``)
 # A direct server call's caller: it has no request, so no name (MCP-37).
 ANONYMOUS = "default/anonymous"
 ENDS = 5.0
@@ -113,19 +113,12 @@ def test_the_view_message_is_the_latest_agent_text() -> None:
             ),
         ]
     )
-    view = TaskView.of(answered)
+    view = TaskView.of(answered, agent="assistant")
     assert view.message == "hi back"
-    assert view.agent == "assistant", "a default-namespace agent shows its bare name"
-    assert (
-        TaskView.of(record(messages=[message("user", TextPart(text="hi"))])).message
-        is None
-    )
+    unanswered = record(messages=[message("user", TextPart(text="hi"))])
+    assert TaskView.of(unanswered, agent="assistant").message is None
     assert "backend_state" not in TaskView.model_fields
     assert "s3cr3t" not in view.model_dump_json()
-
-
-def test_the_view_shows_a_namespaced_agent_as_its_address() -> None:
-    assert TaskView.of(record(agent="ops/assistant")).agent == "ops/assistant"
 
 
 def test_the_view_tells_how_to_answer() -> None:
@@ -134,20 +127,22 @@ def test_the_view_tells_how_to_answer() -> None:
         pending_inputs=pending("in_1"),
         status_message="the backend's own text",
     )
-    assert TaskView.of(waiting).status_message == (
+    assert TaskView.of(waiting, agent="assistant").status_message == (
         "Waiting for input: call send_message(to='assistant', task_id='tsk_1', "
         "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
-    assert TaskView.of(waiting, via="reviewer").status_message == (
+    assert TaskView.of(waiting, agent="assistant", via="reviewer").status_message == (
         "Waiting for input: call reviewer(task_id='tsk_1', "
         "inputs={'in_1': true|false}); a reply without inputs accepts them all."
     )
-    assert [p.input_id for p in TaskView.of(waiting).pending_inputs] == ["in_1"]
+    assert [
+        p.input_id for p in TaskView.of(waiting, agent="assistant").pending_inputs
+    ] == ["in_1"]
 
 
 def test_the_view_keeps_any_other_status_message() -> None:
     failed = record(state=TaskState.FAILED, status_message="send again")
-    assert TaskView.of(failed).status_message == "send again"
+    assert TaskView.of(failed, agent="assistant").status_message == "send again"
 
 
 # send_message, path B: a plain call.
@@ -798,9 +793,9 @@ async def test_path_a_runs_as_the_carried_caller(served, scripted) -> None:
         )
         out = (await asyncio.wait_for(task.result(), ENDS)).structured_content
         hub = await app.resolve(Hub)
-        mine = await hub.get(DEFAULT_TENANT, "default/alice", out["task_id"])
+        mine = await hub.get(DEFAULT_TENANT, "default/alice@.other", out["task_id"])
     assert out["message"] == "hi alice"
-    assert mine.caller == "default/alice"
+    assert mine.caller == "default/alice@.other"
     assert mine.messages[0].message_id == "msg_" + out["task_id"].removeprefix("tsk_")
     assert enqueued == []
 
