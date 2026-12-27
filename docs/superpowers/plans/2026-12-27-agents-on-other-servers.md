@@ -13,7 +13,8 @@
 
 - The design holds: Dr K took the three recommendations and asked for two additions, both in the
   rows (BCK-37's IPv4-in-IPv6 forms and site-local; BCK-38). No question waits for him.
-- Filed here: #168 (wave 1, started), the outbound guard (wave 1), #24, #158 and #159. Dr K closed
+- Filed here: #168 (wave 1, building), #183 the outbound guard (wave 1, approved and merged into
+  `issue-169` through #185), #24, #158 and #159. Dr K closed
   #174. "Agents that come and go" is ticked with wave 2, once #168 has merged.
 - The epic's rows are written: CFG-21 to CFG-23, BCK-36 to BCK-38 and MAIL-42 *(proposed)*, and CFG-2
   *(to go)*. Notes marked Unsettled under BCK-26 and BCK-30 say what #24's facts have to be checked
@@ -149,3 +150,7 @@ None open.
   `StrangerRefused` is a plain exception.
 - 2026-12-27: #183's plan and #168's plan are approved. A `params` value is read as the server
   starts, and a missing `headers` reference acts as a missing token does (#24).
+- 2026-12-27: #183's pull request (#185) is approved. BCK-36 and BCK-37 are built, each with a
+  Mismatch note that #24 and #159 take off as they build their parts. They resolve `StrangerClient`
+  from the container, send credentials only where `carries_credentials` says, and catch
+  `StrangerRefused` beside `httpx2.HTTPError`.
