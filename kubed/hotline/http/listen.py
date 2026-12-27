@@ -17,7 +17,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..domain import ListenGrant
 from ..hub import Listening
-from ..hub.listening import EXPIRED, Ended, failed, stopping
+from ..hub.listening import EXPIRED, Ended, failed, stopping, time_up
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -29,6 +29,7 @@ PATH = "/inbox/listen/{tenant}/{grant}"
 UNKNOWN_GRANT = 4001
 GOING_AWAY = 1001
 INTERNAL_ERROR = 1011
+TIME_IS_UP = 4002
 
 
 def register(mcp: QuickMCP) -> None:
@@ -73,6 +74,8 @@ async def _listened(
         else:
             if ended is Ended.STOPPED:
                 closing.append((GOING_AWAY, stopping(grant.prefix)))
+            elif ended is Ended.TIME_UP:
+                closing.append((TIME_IS_UP, time_up(grant.prefix)))
         group.cancel_scope.cancel()
 
     async def read() -> None:

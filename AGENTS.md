@@ -107,7 +107,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   asked for upstream, never stood in for here.
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp's
   default); the container serves http.
-- **Every route is behind sign-in unless it says `public=True`** (AUTH-2), and only `POST /backends/{name}/events` does: its sender signs instead. kubed-mcp serves the probes and its documents open, and FastMCP checks `/mcp`. The 401 comes before any Hotline code, so a refused request touches no inbox. `tests/test_signin.py` knocks on every door; a new route joins its `DOORS`.
+- **Every route is behind sign-in unless it says `public=True`** (AUTH-2), and only `POST /backends/{name}/events` and the listen socket do: the first's sender signs instead, and the socket's one-use grant is its proof, for an hour at most (`tests/test_signin.py`'s `test_the_listen_socket_needs_no_bearer`, not `DOORS`). kubed-mcp serves the probes and its documents open, and FastMCP checks `/mcp`. The 401 comes before any Hotline code, so a refused request touches no inbox. `tests/test_signin.py` knocks on every door; a new route joins its `DOORS`.
 - **Who signed in is read only in `caller.py`**, from kubed-mcp's `principal()` (`caller._principal`), never from a header: `sender_of()` gives the `Person` and `subject_of()` the identity's subject part. The token's admin is `{admin, admin}`, a JWT its `sub` and `preferred_username` (else its `sub`), anonymous none. `Caller.sender` carries it, and every door that sends passes it to `Hub.accept` or `Hub.send` as `sender=` (MCP's `deliver`, both paths; A2A's two sends), whose default None would silently drop it; that door's case in `tests/test_signin.py`'s `test_each_door_records_the_sender` checks the stored task's `sender`. Those doors also call `Hub.returned` with the record they return (MAIL-34), a stream with its last frame's, in a `finally`. Only `_open` writes `sender`, when it makes the task: no answer changes it (DOM-8), and Docket work reads it from the task.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
 - **A config check is a validator that quotes no value.** It goes on the model that owns the field and raises `ValueError`; kubed-mcp keeps its text as written. A check that reads two sections or two entries goes on the root section, which the composed config subclasses, and stays idempotent: kubed-mcp may validate it twice. An `{env: NAME}` reference reads `os.environ`, so a test sets it with `monkeypatch.setenv`.
@@ -204,6 +204,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   only its SHA-256. No Hotline log, frame or close reason quotes a grant. A frame's words live
   only in `hub/listening.py`; a frame is a whole event to a harness, so none is a keep-alive. A
   listen's address is written as `<prefix>a2a://`, because `gateway.prefixed` off a request
-  skips `a2a`. A socket test drives the app with `tests/sockets.py` in the test's own loop; a
+  skips `a2a`. A socket lasts at most `LISTEN_FOR`, an hour on `records.clock()`, checked at each
+  renewal, because its grant is its only check. A socket test drives the app with `tests/sockets.py` in the test's own loop; a
   test that sends right after the open waits `silent(0.2)` first, since the open count may also
   count it.

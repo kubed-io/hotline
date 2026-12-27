@@ -7,6 +7,7 @@ sent over MCP."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -616,3 +617,80 @@ async def test_a_closing_bus_closes_1001(engine) -> None:
                 await stack.aclose()
                 closed = await ws.closed()
     assert closed == (1001, f"server stopping: read {PREFIX}a2a://inbox/_listen again")
+
+
+async def test_a_socket_ends_after_an_hour(engine, monkeypatch) -> None:
+    """The epic's: Hotline closes a socket at its first renewal past the hour, and
+    its renewals end with it, so the name lapses 90 s after the last one."""
+    now = renewing_fast(monkeypatch)
+
+    def at(seconds: int) -> None:
+        then = now + timedelta(seconds=seconds)
+        monkeypatch.setattr(records_module, "clock", lambda: then)
+
+    app = create_app(config(engine))
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(DOCS, mode="legacy") as docs,
+        served.mcp(ALICE, mode="legacy") as alice,
+    ):
+        async with socket(served.asgi, await listened(docs)) as ws:
+            await ws.accepted()
+            await ws.silent(0.2)
+            at(3590)
+            await ws.silent(0.2)
+            at(3601)
+            closed = await ws.closed()
+        held = await status(alice)
+        at(3601 + 91)
+        lapsed = await status(alice)
+        await asyncio.sleep(0.2)
+        still = await status(alice)
+        task_id = await mail(alice)
+        taken = json.loads(await read_text(docs, "a2a://inbox/next"))
+    assert closed == (4002, "time is up: read a2a://inbox/_listen again")
+    assert (held, lapsed, still) == ("online", "offline", "offline")
+    assert taken["message"]["task_id"] == task_id
+
+
+async def test_no_log_quotes_a_grant(engine, monkeypatch, caplog) -> None:
+    """A read, an open, a frame, a used grant's and a changed grant's ``4001`` and a
+    store failure's ``1011``, every logger at DEBUG: no record of Hotline's or
+    kubed-mcp's quotes a grant, its digits or its SHA-256."""
+    caplog.set_level(logging.DEBUG)
+    app = create_app(config(engine))
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(DOCS, mode="legacy") as docs,
+        served.mcp(ALICE, mode="legacy") as alice,
+    ):
+        path, failed_path = await listened(docs), await listened(docs)
+        async with socket(served.asgi, path) as ws:
+            await ws.accepted()
+            await ws.silent(0.2)
+            await mail(alice)
+            await ws.text()
+        async with socket(served.asgi, path) as used:
+            await used.accepted()
+            await used.closed()
+        async with socket(served.asgi, path[:-1] + "x") as changed:
+            await changed.accepted()
+            await changed.closed()
+        failing(monkeypatch, await app.resolve(Store), "update")
+        async with socket(served.asgi, failed_path) as down:
+            await down.accepted()
+            closed = await down.closed()
+    assert closed == (1011, FAILED)
+    secrets = set()
+    for grant in (path.rsplit("/", 1)[1], failed_path.rsplit("/", 1)[1]):
+        secrets |= {grant, grant[4:], hashlib.sha256(grant.encode()).hexdigest()}
+    # Hotline's and kubed-mcp's loggers (MCP-43): a third party's DEBUG, such as
+    # the SSE transport's, logs the whole answer that carries the grant.
+    logged = [
+        r.getMessage() + (r.exc_text or "")
+        for r in caplog.records
+        if r.name.startswith("kubed.")
+    ]
+    assert not [line for line in logged if any(s in line for s in secrets)]

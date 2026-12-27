@@ -40,11 +40,15 @@ INBOX = "a2a://inbox"
 # The close of a socket whose grant is unknown, used or expired: no grant was taken,
 # so there is no prefix to write.
 EXPIRED = f"expired or used: read {INBOX}/_listen again"
+# Seconds a listen lasts at most, on ``records.clock()``: the grant is its only
+# check (MCP-43's hour). No setting.
+LISTEN_FOR = 3600
 
 __all__ = [
     "EXPIRED",
     "GRANT",
     "GRANT_FOR",
+    "LISTEN_FOR",
     "Ended",
     "Listening",
     "failed",
@@ -52,6 +56,7 @@ __all__ = [
     "open_frame",
     "outcome_frame",
     "stopping",
+    "time_up",
 ]
 
 
@@ -59,6 +64,7 @@ class Ended(enum.Enum):
     """How a listen ended, short of a failure or its client leaving."""
 
     STOPPED = "stopped"  # the bus closed under it: the server is stopping
+    TIME_UP = "time_up"  # it was open ``LISTEN_FOR``
 
 
 def _at(prefix: str | None) -> str:
@@ -96,6 +102,11 @@ def stopping(prefix: str | None) -> str:
 def failed(prefix: str | None) -> str:
     """The close of a listen that failed."""
     return f"listening failed: read {_at(prefix)}/_listen again"
+
+
+def time_up(prefix: str | None) -> str:
+    """The close of a listen open ``LISTEN_FOR``."""
+    return f"time is up: read {_at(prefix)}/_listen again"
 
 
 def _digest(grant: str) -> str:
@@ -163,15 +174,21 @@ class Listening:
         """Runs a listen to ``grant``'s inbox until it ends, and says how. It
         subscribes first, so nothing lands unheard; then sends what waits, if
         anything does, then one frame per landing. Beside it the name is kept live:
-        ``Inboxes.read`` at once and every ``RENEW_LIVE`` seconds (MAIL-30).
-        Cancellation ends both, and the subscription with them. A failure, a
-        ``send``'s included, is raised bare, never as an ``ExceptionGroup``."""
+        ``Inboxes.read`` at once and every ``RENEW_LIVE`` seconds (MAIL-30). The
+        first renewal due ``LISTEN_FOR`` or more after the open ends the listen
+        (``TIME_UP``) instead. Cancellation ends both, and the subscription with
+        them. A failure, a ``send``'s included, is raised bare, never as an
+        ``ExceptionGroup``."""
         tenant, inbox, prefix = grant.tenant, grant.identity, grant.prefix
+        until = records.clock() + timedelta(seconds=LISTEN_FOR)
+        ended = [Ended.STOPPED]
 
         async def renew() -> None:
-            while True:
+            while records.clock() < until:
                 await self._inboxes.read(tenant, inbox)
                 await anyio.sleep(mail.RENEW_LIVE)
+            ended[0] = Ended.TIME_UP
+            group.cancel_scope.cancel()
 
         failure: list[Exception] = []
         async with (
@@ -192,7 +209,7 @@ class Listening:
             group.cancel_scope.cancel()
         if failure:
             raise failure[0]
-        return Ended.STOPPED
+        return ended[0]
 
     async def _frame(self, grant: ListenGrant, task_id: object) -> str | None:
         """The frame of a landing: None when it is no message or outcome of the
