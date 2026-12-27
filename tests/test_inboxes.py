@@ -242,6 +242,11 @@ async def test_names_index_lists_each_inbox_of_a_name(
     await inbox_records.refresh(T, DANA)
     assert await store.get(names_key(T, "docs")) == [DANA]
 
+    # A touch that writes a new owner in joins again too.
+    await store.delete(names_key(T, "default/docs"))
+    await inbox_records.touch(T, DANA, owner=InboxOwner("dana-s", "d-1", "claude"))
+    assert await store.get(names_key(T, "docs")) == [DANA]
+
 
 async def test_names_index_drops_a_forgotten_inbox(
     inboxes: Inboxes, inbox_records: InboxRecords, store: Store
@@ -352,3 +357,27 @@ async def test_a_bare_record_gets_its_owner_back(
     assert await inboxes.full(T, [DANA]) == {DANA: "docs@dana.claude"}
     await inbox_records.refresh(T, DANA, owner=InboxOwner("dana-s", "d-1", "claude"))
     assert await inboxes.full(T, [DANA]) == {DANA: "docs@dana-s.claude"}
+
+
+async def test_a_bare_record_beside_oidc_shows_its_client_alone(
+    engine: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAIL-24: a record mail made without its owner has no known owner, so beside
+    OIDC it shows ``<name>@<client>``, never its subject part: that is for a
+    collision."""
+    app = create_app({**engine, "oidc": OIDC, "backends": BACKENDS, "agents": AGENTS})
+    inboxes, inbox_records = await app.resolve(Inboxes), await app.resolve(InboxRecords)
+    monkeypatch.setattr(inboxes_module, "TOUCH_EVERY", 0)
+    await inboxes.landed(T, DANA)
+    await inbox_records.touch(T, ERIN, owner=InboxOwner("erin", "e-1", "claude"))
+    assert await inboxes.shown(T, [DANA, ERIN]) == {
+        DANA: "docs@claude",
+        ERIN: "docs@erin.claude",
+    }
+    # Two such records would share ``docs@claude``: a full address never names two
+    # inboxes, so each falls to its subject part.
+    await inbox_records.refresh(T, ADMIN)
+    assert await inboxes.shown(T, [DANA, ADMIN]) == {
+        DANA: "docs@aaaaaaaaaaaaaaaa.claude",
+        ADMIN: "docs@6a36bdbf412c0c4c.claude",
+    }

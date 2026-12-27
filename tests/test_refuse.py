@@ -54,7 +54,9 @@ async def test_a_refused_message_ends_rejected_with_its_reason(
 ) -> None:
     await enrol(app)
     asked = await mailed(hub)
-    refused = await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
+    refused = await hub.refuse(
+        T, RefuseRequest(task_id=asked.task_id, reason=REASON), subject="", sender=None
+    )
     assert refused.state == TaskState.REJECTED
     assert refused.status_message == REASON
     assert refused.pending_inputs == []
@@ -75,7 +77,9 @@ async def test_a_refused_message_leaves_its_box_taken_or_not(
     assert await in_box(app, box) == (
         [asked.task_id] if taken else [kept.task_id, asked.task_id]
     )
-    await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
+    await hub.refuse(
+        T, RefuseRequest(task_id=asked.task_id, reason=REASON), subject="", sender=None
+    )
     assert await in_box(app, box) == ([] if taken else [kept.task_id])
     given, _ = await mail.next(T, box)
     assert given is None if taken else given.task_id == kept.task_id
@@ -84,7 +88,9 @@ async def test_a_refused_message_leaves_its_box_taken_or_not(
 async def test_refusing_disarms_the_expiry(app, hub: Hub, docket) -> None:
     await enrol(app)
     asked = await mailed(hub)
-    await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
+    await hub.refuse(
+        T, RefuseRequest(task_id=asked.task_id, reason=REASON), subject="", sender=None
+    )
     assert docket.cancelled == [expire_key(T, asked.task_id)]
 
 
@@ -94,7 +100,9 @@ async def test_a_refused_task_leaves_its_open_list(app, hub: Hub, records) -> No
     assert [r.task_id for r in await records.open_tasks(T, "alice", "ops/x")] == [
         asked.task_id
     ]
-    await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
+    await hub.refuse(
+        T, RefuseRequest(task_id=asked.task_id, reason=REASON), subject="", sender=None
+    )
     assert await records.open_tasks(T, "alice", "ops/x") == []
     fresh = await mailed(hub, "again")
     assert fresh.task_id != asked.task_id and fresh.state == TaskState.SUBMITTED
@@ -106,15 +114,20 @@ async def test_an_ended_task_or_a_second_refusal_is_task_terminal(
     await enrol(app)
     asked = await mailed(hub)
     request = RefuseRequest(task_id=asked.task_id, reason=REASON)
-    await hub.refuse(T, request)
+    await hub.refuse(T, request, subject="", sender=None)
     with pytest.raises(TaskTerminal):
-        await hub.refuse(T, request)
+        await hub.refuse(T, request, subject="", sender=None)
     stored = await records.get(T, asked.task_id)
     assert stored is not None and stored.status_message == REASON
     expired = await mailed(hub, "late")
     await hub.cancel(T, "alice", expired.task_id)
     with pytest.raises(TaskTerminal):
-        await hub.refuse(T, RefuseRequest(task_id=expired.task_id, reason=REASON))
+        await hub.refuse(
+            T,
+            RefuseRequest(task_id=expired.task_id, reason=REASON),
+            subject="",
+            sender=None,
+        )
 
 
 async def test_an_ended_task_keeps_its_message_when_refused(app, hub: Hub) -> None:
@@ -122,7 +135,12 @@ async def test_an_ended_task_keeps_its_message_when_refused(app, hub: Hub) -> No
     asked = await mailed(hub)
     await hub.cancel(T, "alice", asked.task_id)
     with pytest.raises(TaskTerminal):
-        await hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON))
+        await hub.refuse(
+            T,
+            RefuseRequest(task_id=asked.task_id, reason=REASON),
+            subject="",
+            sender=None,
+        )
     assert await in_box(app, box) == [asked.task_id]
 
 
@@ -133,7 +151,12 @@ async def test_an_unknown_id_a_key_unsafe_id_or_a_turn_task_is_not_found(
     turn = await hub.send(T, "alice", SendRequest(to="assistant", message="hi"), wait=0)
     for task_id in (turn.task_id, "tsk_nothing", "a b/../c"):
         with pytest.raises(TaskNotFound) as seen:
-            await hub.refuse(T, RefuseRequest(task_id=task_id, reason=REASON))
+            await hub.refuse(
+                T,
+                RefuseRequest(task_id=task_id, reason=REASON),
+                subject="",
+                sender=None,
+            )
         assert str(seen.value) == f"Task '{task_id}' not found."
     assert docket.cancelled == []
 
@@ -145,7 +168,12 @@ async def test_a_refusal_racing_an_answer_ends_one_way(
     await enrol(app)
     asked = await mailed(hub)
     results = await asyncio.gather(
-        hub.refuse(T, RefuseRequest(task_id=asked.task_id, reason=REASON)),
+        hub.refuse(
+            T,
+            RefuseRequest(task_id=asked.task_id, reason=REASON),
+            subject="",
+            sender=None,
+        ),
         hub.send(
             T,
             "ops/x",

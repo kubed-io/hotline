@@ -587,7 +587,9 @@ paths:
       summary: 'Refuses a mail message: its task ends `rejected` with `reason`.'
       description: 'The sender is told the reason as it is told an answer. Only a mail task that
 
-        has not ended can be refused.'
+        has not ended can be refused, by the inbox''s own subject from any client, a
+
+        covered inbox''s listener, or the admin.'
       tags:
       - inbox
       parameters:
@@ -624,7 +626,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such mail task.
+          description: No such mail task, or one the caller may not refuse.
           content:
             application/json:
               schema: *id001

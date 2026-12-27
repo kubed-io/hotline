@@ -372,7 +372,12 @@ async def taken(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
 
 
 async def refused(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:
-    await hub.refuse(T, RefuseRequest(task_id=task.task_id, reason="not for me"))
+    await hub.refuse(
+        T,
+        RefuseRequest(task_id=task.task_id, reason="not for me"),
+        subject="",
+        sender=None,
+    )
 
 
 async def expired(app: Any, hub: Hub, docket: FakeDocket, task: Any) -> None:

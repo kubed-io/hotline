@@ -299,8 +299,9 @@ def sender_of() -> Person | None:
     return Person(subject=who.subject, username=who.username or who.subject)
 
 
-def _subject() -> str:
-    """The subject part of who signed in (STA-1): empty with no sign-in."""
+def subject_of() -> str:
+    """The subject part of who signed in (STA-1), as ``_principal`` reads it: empty
+    with no sign-in. What a refusal is judged by (MAIL-35), with ``sender_of``."""
     who = _principal()
     return "" if who is None else subject_part(who.kind, who.subject)
 
@@ -319,7 +320,7 @@ def _client() -> str:
 def _caller(name: str, tenant: str, client: str, **values: Any) -> Caller:
     """The caller named ``name`` (canonical): its identity from who signed in and
     ``client``, a no name's plain (AUTH-3)."""
-    subject = _subject()
+    subject = subject_of()
     agent = name if name in NO_NAMES else identity_of(name, subject, client)
     return Caller(
         agent=agent,

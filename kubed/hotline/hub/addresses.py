@@ -66,10 +66,14 @@ class Addresses:
                 groups.setdefault((name, client), []).append(r)
         fulls: dict[str, str] = {}
         for group in groups.values():
-            users = Counter(r.user for r in group)
+            # A record mail recreated without its owner (no ``client``) has none
+            # known: it shows ``<name>@<client>``, as a forgotten one does, unless
+            # another candidate of the group is that too.
+            known = [r for r in group if r.client is not None]
+            users = Counter(r.user for r in known)
             subbed = {
                 r.address
-                for r in group
+                for r in known
                 if (r.user is None and self._oidc) or users[r.user] > 1
             }
             picked = {
@@ -78,7 +82,10 @@ class Addresses:
             counts = Counter(picked.values())
             for r in group:
                 part = picked[r.address]
-                if r.address in subbed and (part is None or counts[part] > 1):
+                shared = counts[part] > 1
+                if (r.address in subbed and (part is None or shared)) or (
+                    r.client is None and shared
+                ):
                     part = parts(r.address).subject
                 fulls[r.address] = full_address(
                     shown_name(r.address), part, parts(r.address).client or ""

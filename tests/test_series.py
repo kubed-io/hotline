@@ -142,7 +142,9 @@ async def answer(app, hub: Hub, task_id: str) -> None:
 
 
 async def refuse(app, hub: Hub, task_id: str) -> None:
-    await hub.refuse(T, RefuseRequest(task_id=task_id, reason="not for me"))
+    await hub.refuse(
+        T, RefuseRequest(task_id=task_id, reason="not for me"), subject="", sender=None
+    )
 
 
 async def cancel(app, hub: Hub, task_id: str) -> None:

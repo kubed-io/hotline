@@ -79,7 +79,7 @@ from ..domain import (
     new_id,
     utc_now,
 )
-from ..domain.identity import plain, shown_name
+from ..domain.identity import ADMIN_SUBJECT, parts, plain, shown_name
 from ..domain.tenant import SLUG
 from . import cleanup, jobs
 from .directory import Directory
@@ -789,23 +789,36 @@ class Hub:
         await self._mail.disarm(tenant, task_id)
         return record
 
-    async def refuse(self, tenant: str, request: RefuseRequest) -> TaskRecord:
-        """Refuses the mail task ``request.task_id`` (MAIL-35): its message leaves
-        its box, taken or not, and it ends ``rejected`` with the reason as its status
-        message, by compare-and-set. Its expiry is disarmed.
+    async def refuse(
+        self,
+        tenant: str,
+        request: RefuseRequest,
+        *,
+        subject: str,
+        sender: Person | None,
+    ) -> TaskRecord:
+        """Refuses the mail task ``request.task_id`` (MAIL-35) for who signed in, by
+        its subject part ``subject`` and its ``sender`` (``_may_refuse``): its
+        message leaves its box, taken or not, and it ends ``rejected`` with the
+        reason as its status message, by compare-and-set. Its expiry is disarmed.
 
         The message goes first, so no take after the refusal gets it. A crash before
         the write leaves a task with no message, which ``expire:`` fails.
 
         Raises:
-            TaskNotFound: no such task in ``tenant``, or it is no mail task.
+            TaskNotFound: no such task in ``tenant``, it is no mail task, or the
+                caller may not refuse it, whether or not it has ended (HTTP-6).
             TaskTerminal: it has ended, or ended while this ran.
         """
         task_id = request.task_id
         if not is_key_safe(task_id):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         record = await self._records.get(tenant, task_id)
-        if record is None or record.box is None:
+        if (
+            record is None
+            or record.box is None
+            or not self._may_refuse(record.box, subject, sender)
+        ):
             raise TaskNotFound(f"Task '{task_id}' not found.")
         if record.state not in _UNANSWERED:
             raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{record.state}")
@@ -832,6 +845,19 @@ class Hub:
             raise TaskTerminal.worded(REFUSED, task=task_id, state=f"{written.state}")
         await self._mail.disarm(tenant, task_id)
         return written
+
+    def _may_refuse(self, box: str, subject: str, sender: Person | None) -> bool:
+        """Who may refuse mail in ``box`` (MAIL-35, AUTH-5, AUTH-6): the admin; else
+        the box's own subject, from any client; a covered name's plain box
+        (MAIL-26), its listener. Judged by who signed in alone: no name."""
+        if subject == ADMIN_SUBJECT:
+            return True
+        owner = parts(box).subject
+        if owner is None:
+            # One no notifier covers any more has no listener: with OIDC, only the
+            # admin refuses it, and its mail still ends at ``mail.answer_timeout``.
+            return self.directory.listens(box, sender)
+        return owner == subject
 
     async def _answer(
         self,

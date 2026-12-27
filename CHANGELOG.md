@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Hotline-Agents` and `accepts` take a full address, as in `docs@claude`, to select or accept one inbox of a name; in the `agents` mode, each inbox of a shared name gets its own tool, as in `docs_claude`.
 - A2A reaches one inbox of a shared name by its full address: its card and endpoint, as in `/agents/default/docs@claude/a2a`, and `a2a://agents/default/docs@claude`.
 - A `notifiers` entry's `listener` names who reads the names it covers; with OIDC it is required, and anyone else under a covered name, the admin included, is refused.
+- `POST /inbox/refuse`: only the inbox's own subject, its listener, or the admin can refuse a message.
 
 ### Changed
 

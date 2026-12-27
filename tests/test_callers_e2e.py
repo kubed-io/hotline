@@ -171,6 +171,23 @@ async def test_a_shared_plain_name_is_refused_with_the_full_addresses(engine) ->
     )
 
 
+async def test_a_shared_plain_name_reaches_the_one_inbox_in_scope(engine) -> None:
+    """MAIL-25 within the selection (MCP-24): under ``Hotline-Agents: docs@claude``,
+    ``docs`` names the one inbox the session sees, not the one it hides."""
+    app = create_app(config(engine))
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(docs("antigravity"), mode="legacy") as hidden,
+        served.mcp(docs("claude"), mode="legacy") as claude,
+        served.mcp(
+            {"Hotline-Agent": "alice", "Hotline-Agents": "docs@claude"}, mode="legacy"
+        ) as alice,
+    ):
+        sent = await mail(alice, "docs", "hi")
+        assert (await inbox(claude), await inbox(hidden)) == ([sent], [])
+
+
 async def test_an_answer_by_task_id_survives_a_second_inbox(engine) -> None:
     """Review Focus 4: the asker's name became shared after it asked; an answer by
     ``task_id`` to its plain name, or to its full address, still completes its task

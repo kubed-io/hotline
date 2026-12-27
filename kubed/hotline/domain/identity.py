@@ -43,6 +43,9 @@ def subject_part(kind: str | None, subject: str | None) -> str:
     return hashlib.sha256(f"{kind}:{subject}".encode()).hexdigest()[:16]
 
 
+ADMIN_SUBJECT = subject_part("token", "admin")  # the token's admin's (AUTH-6)
+
+
 def client_slug(name: str | None) -> str:
     """A client's name as a slug (AUTH-4): ``OTHER`` when there is none."""
     slug = (name or "").lower().replace(".", "-").replace("_", "-").strip("-")

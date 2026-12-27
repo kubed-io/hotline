@@ -14,8 +14,8 @@ import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
-from kubed.hotline.hub import Hub, Inboxes, TaskRecords
+from kubed.hotline.domain import DEFAULT_TENANT
+from kubed.hotline.hub import Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
@@ -171,24 +171,6 @@ async def test_a_refused_card_fetch_makes_no_inbox(issuer: Issuer) -> None:
         assert await inboxes.listing(DEFAULT_TENANT) == [
             "default/docs@6a36bdbf412c0c4c.a2a"
         ]
-
-
-async def test_admin_refuses_any_message(issuer: Issuer) -> None:
-    """AUTH-6: the token's admin refuses mail sent to a name that isn't its own."""
-    app = create_app(_config("token", issuer))
-    async with _web(app) as web:
-        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
-        hub = await app.resolve(Hub)
-        mail = await hub.send(
-            DEFAULT_TENANT, "alice", SendRequest(to="ops/x", message="hi"), wait=0
-        )
-        reply = await web.post(
-            "/inbox/refuse",
-            json={"task_id": mail.task_id, "reason": "not for me"},
-            headers=bearer(TOKEN),
-        )
-    assert reply.status_code == 200
-    assert reply.json()["state"] == "rejected"
 
 
 # The person on the task (AUTH-1, AUTH-7, DOM-8): each door that sends passes it.

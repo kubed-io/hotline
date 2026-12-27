@@ -1384,15 +1384,21 @@ class InboxRecords:
     ) -> bool:
         """Makes ``address``'s inbox record when it is absent, with ``mail.inbox_ttl``,
         and leaves one that is there as it is but for an ``owner`` that differs, which
-        it writes in. True when it made it; the address then joins the index and its
-        name's ``names:``."""
+        it writes in. True when it made it. Whenever it wrote, the address joins the
+        index and its name's ``names:`` again, so a join that failed is made again."""
         made: list[bool] = []
+        wrote: list[bool] = []
 
         def write(stored: Any) -> Any:
             made.clear()
+            wrote.clear()
             if stored is not None:
-                return _owned(stored, owner)
+                owned = _owned(stored, owner)
+                if owned is not Store.KEEP:
+                    wrote.append(True)
+                return owned
             made.append(True)
+            wrote.append(True)
             return self._record(tenant, address, owner)
 
         await self._store.update(
@@ -1401,7 +1407,7 @@ class InboxRecords:
             create=True,
             ttl=self._settings.inbox_ttl,
         )
-        if made:
+        if wrote:
             await self._join(tenant, address)
         return bool(made)
 

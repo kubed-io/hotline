@@ -29,6 +29,7 @@ from ..domain import (
     InvalidSelection,
     NotAccepted,
     NotListener,
+    Person,
     Selection,
     SelectionItem,
     UnknownAgent,
@@ -137,14 +138,20 @@ class Directory:
         where = address(caller.name)
         if not self._notifiers.covers(*where):
             return caller
-        sender = caller.sender
+        if not self.listens(caller.name, caller.sender):
+            raise NotListener(NOT_LISTENER)
+        return caller.model_copy(update={"agent": caller.name})
+
+    def listens(self, name: str, sender: Person | None) -> bool:
+        """Whether ``sender`` is the listener of the plain ``name`` (MAIL-26,
+        CFG-19): its subject or user name is a covering entry's ``listener``. The
+        one listener test, of ``own`` and a refusal (MAIL-35)."""
         # Without OIDC, or with no sign-in (stdio, AUTH-1), every caller is the
         # listener: over HTTP with OIDC on, an unsigned request is a 401 first.
-        if self._oidc and sender is not None:
-            signed = {sender.subject, sender.username}
-            if not signed & self._notifiers.listeners(*where):
-                raise NotListener(NOT_LISTENER)
-        return caller.model_copy(update={"agent": caller.name})
+        if not self._oidc or sender is None:
+            return True
+        signed = {sender.subject, sender.username}
+        return bool(signed & self._notifiers.listeners(*address(name)))
 
     async def resolve(
         self,
@@ -159,7 +166,8 @@ class Directory:
         own full address it is (MAIL-24); a plain name is its only inbox, or, of
         several, the one of ``caller``'s (an identity) subject when that subject has
         exactly one; a plain name with none is itself, for ``card`` to judge.
-        ``scope`` only words a refusal (``unknown``).
+        Under a selection a plain name counts only the inboxes ``scope`` reaches
+        (MCP-24); otherwise ``scope`` only words a refusal (``unknown``).
 
         Raises:
             UnknownAgent: a full address that names no inbox, or a plain name of
@@ -177,6 +185,15 @@ class Directory:
                     return identity
             raise await self.unknown(tenant, to, scope, caller=caller)
         found = await self._reaches(tenant, namespace, bare) if slugs else []
+        if found and scope.items is not None:
+            # Only the inboxes the selection shows count (MCP-24), as ``_given``
+            # matches them.
+            fulls = await self._inboxes.full(tenant, found)
+            found = [
+                i
+                for i in found
+                if scope.matches(*address(plain(i)), canonical(fulls[i]))
+            ]
         if len(found) <= 1:
             return found[0] if found else canonical(to)
         subject = None if caller is None else parts(caller).subject
