@@ -26,6 +26,7 @@ from kubed.mcp.queue import Inbox
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     NotificationSeries,
+    Person,
     SendRequest,
     TaskRecord,
 )
@@ -220,6 +221,20 @@ async def test_repeat_0_carries_mail_37s_payload(
         }
     ]
     assert NOTIFICATION_ID.fullmatch(nid)
+
+
+async def test_repeat_0_carries_the_senders_sign_in(
+    app, hub, docket, notifications, hook
+) -> None:
+    """MAIL-37: ``from`` names the oldest waiting message's signed-in sender."""
+    dana = Person(subject="u-1", username="dana")
+    await hub.send(
+        T, "default/alice", SendRequest(to=WEB, message="hi"), wait=0, sender=dana
+    )
+    _, first = await first_repeat(app)
+    await docket.fire(first)
+    [sent] = hook.sent
+    assert sent["from"] == {"name": "alice", "subject": "u-1", "username": "dana"}
 
 
 async def test_repeats_pause_30_60_120_240_then_300(

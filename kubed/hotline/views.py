@@ -17,6 +17,7 @@ from .domain import (
     AgentStatus,
     Artifact,
     PendingInput,
+    Person,
     TaskRecord,
     TaskState,
     TextPart,
@@ -146,6 +147,9 @@ class MessageView(BaseModel):
 
     id: str = Field(description="The message's id, its task's id.")
     from_: str = Field(alias="from", description="The sender, to answer to.")
+    sender: Person | None = Field(
+        description="Who signed in to send it (AUTH-7); null with no sign-in."
+    )
     task_id: str
     context_id: str
     text: str
@@ -157,6 +161,7 @@ class MessageView(BaseModel):
         return cls(
             id=record.task_id,
             from_=display(*address(record.caller)),
+            sender=record.sender,
             task_id=record.task_id,
             context_id=record.context_id,
             text=sent_text(record),

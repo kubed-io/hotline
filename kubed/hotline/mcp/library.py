@@ -171,14 +171,16 @@ async def own_inbox(hub: Hub) -> Caller:
 
 
 def inbox_entry(record: TaskRecord) -> Entry:
-    """One ``a2a://inbox`` row: an open mail task's sender, task and state, never its
-    text, which only a read of the message gives."""
+    """One ``a2a://inbox`` row: an open mail task's sender, with the user name it
+    signed in as (MCP-39), its task and state, never its text, which only a read of
+    the message gives."""
     sender = display(*address(record.caller))
     state = record.state.value
+    signed = "" if record.sender is None else f", signed in as {record.sender.username}"
     return Entry(
         f"inbox/{record.task_id}",
         name=sender,
-        description=f"From {sender} (task {record.task_id}, {state}).",
+        description=f"From {sender}{signed} (task {record.task_id}, {state}).",
         mime_type=JSON,
         meta={
             f"{META}/from": sender,
