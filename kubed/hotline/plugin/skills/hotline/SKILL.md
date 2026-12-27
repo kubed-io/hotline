@@ -88,6 +88,15 @@ that sender waits, so pass it. Anonymous callers share one identity; their messa
 answered by `task_id` like any other, and a connection with no name can't send (over stdio, set `HOTLINE_AGENT` to name it).
 Read `a2a://agents/_me` for your own name and how many messages wait for you.
 
+## Listen for mail
+
+To be woken when mail lands, read `a2a://inbox/_listen` and give its `url` to your
+harness's monitor, such as Claude Code's `Monitor`. Each line names a message or an outcome
+that landed; read it at the address the line gives. The address is good for one minute and
+one use, and a monitor lives at most 30 minutes, so read `_listen` again whenever the socket
+closes. Listen only in a chat that waits for mail, because an open monitor keeps a one-shot
+run such as `claude -p` going.
+
 ## When it fails
 
 A `failed` task's `status_message` says why. Send again only when it says to.
