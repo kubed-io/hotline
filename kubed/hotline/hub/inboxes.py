@@ -114,7 +114,7 @@ class Inboxes:
 
     async def listing(self, tenant: str) -> list[str]:
         """The tenant's inboxes, most recently made or kept first, without a
-        configured agent's name."""
+        configured agent's name or a no name."""
         return [
             a for a in await self._records.listing(tenant) if a not in self._configured
         ]
