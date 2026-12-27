@@ -103,6 +103,7 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   asked for upstream, never stood in for here.
 - **The image sets `ENV TRANSPORT=http`.** A plain `hotline` serves stdio (kubed-mcp's
   default); the container serves http.
+- **Every route is behind sign-in unless it says `public=True`** (AUTH-2), and only `POST /backends/{name}/events` does: its sender signs instead. kubed-mcp serves the probes and its documents open, and FastMCP checks `/mcp`. The 401 comes before any Hotline code, so a refused request touches no inbox. `tests/test_signin.py` knocks on every door; a new route joins its `DOORS`.
 - Never serve `/started`, `/health` or `/ready` yourself: kubed-mcp's health built-in owns them, and a duplicate route fails the boot.
 - **A config check is a validator that quotes no value.** It goes on the model that owns the field and raises `ValueError`; kubed-mcp keeps its text as written. A check that reads two sections or two entries goes on the root section, which the composed config subclasses, and stays idempotent: kubed-mcp may validate it twice. An `{env: NAME}` reference reads `os.environ`, so a test sets it with `monkeypatch.setenv`.
 - **A backend's methods get the resolved config, never an entry.** `resolve(entry, backend)` (BCK-27) fills the placeholders and applies the agent's `agent_fields`; the root validator runs it at load, so an unresolvable agent never boots.
