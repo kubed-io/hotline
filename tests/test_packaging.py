@@ -57,10 +57,10 @@ def test_kubed_is_pep420_namespace() -> None:
 
 
 def _plugin_data_packages() -> set[str]:
-    """Dotted names of the directories under ``plugin/`` that directly hold a file."""
-    plugin = REPO / "kubed" / "hotline" / "plugin"
+    """The packages that the directories under ``plugin/`` holding a file install as."""
+    plugin = REPO / "plugin"
     return {
-        ".".join(d.relative_to(REPO).parts)
+        ".".join(("kubed", "hotline", *d.relative_to(REPO).parts))
         for d in [plugin, *plugin.rglob("*")]
         if d.is_dir() and any(f.is_file() for f in d.iterdir())
     }
@@ -202,7 +202,7 @@ def test_the_plugin_is_data_listed_with_its_package_data() -> None:
     setuptools = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"][
         "setuptools"
     ]
-    plugin = REPO / "kubed" / "hotline" / "plugin"
+    plugin = REPO / "plugin"
     assert (plugin / "skills" / "hotline" / "SKILL.md").is_file()
     assert not list(plugin.rglob("*.py")), "plugin/ is data: no Python, no package"
     data_dirs = _plugin_data_packages()

@@ -122,13 +122,10 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
 async def test_no_text_names_a_removed_tool(mcp) -> None:
     """MCP-13, MCP-20, MCP-21, MCP-22: every text a model reads names a2a://
     addresses, never list_agents or get_task."""
-    import pathlib
-
+    from kubed.hotline.components import plugin_path
     from kubed.hotline.mcp import tools
 
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     written = {mode: write() for mode, write in INSTRUCTIONS.items()}
     send = await mcp.get_tool("send_message")
     texts = {
@@ -589,13 +586,9 @@ async def test_check_inbox_is_gone(mcp) -> None:
 
 def test_the_skill_teaches_listening() -> None:
     """MCP-21: the skill's Listening section holds every fact the row lists."""
-    import pathlib
+    from kubed.hotline.components import plugin_path
 
-    from kubed.hotline.mcp import tools
-
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     flat = " ".join(skill.split())
     for fact in (
         "`a2a://inbox/_listen`",
@@ -613,13 +606,9 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     """MCP-20, MCP-21: the directory mode keeps its answer line and the agents mode
     has none; the skill names the inbox and its next message. No text names
     check_inbox."""
-    import pathlib
+    from kubed.hotline.components import plugin_path
 
-    from kubed.hotline.mcp import tools
-
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     send = await mcp.get_tool("send_message")
     told: dict[str, str | None] = {}
     for mode in ("directory", "agents", "off"):

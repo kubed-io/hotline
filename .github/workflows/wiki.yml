@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
     - kubed/**
+    - plugin/**
     - wiki
     - scripts/generate_wiki.py
     - .github/workflows/wiki.yml
