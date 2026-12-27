@@ -36,7 +36,7 @@ is the overview.
 | `kubed/hotline/hub/notifications.py` | `Notifications` (an inbox's `lapse:` timer, `seen` and `lapsed`, and the notification series: `landed`, `repeat`, and the resume at a liveness's lapse) and `NotificationTimers` (the `lapse:` and repeat timers), with the Docket key `lapse_key` (by inbox) and `PAUSES` |
 | `kubed/hotline/hub/inboxes.py` | `Inboxes` (MAIL-15, MAIL-23, MAIL-30): `touch` makes a name's inbox, `landed` and `read` keep it, throttled per replica (`TOUCH_EVERY`, `TOUCHED_MAX`), and `read` keeps it live for `LIVE_FOR` and moves its `lapse:` timer (`Notifications.seen`); a configured agent's name (`BackendRegistry.addresses`, any tenant) has none, nor has a no name (`NO_NAMES`), and `Directory` reaches neither; over `records.InboxRecords` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
-| `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
+| `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21) and the `inbox` prompt (`commands/inbox.md`, MCP-42), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
 | `scripts/requirements.py` | Exports runtime/build requirements from `pyproject.toml` for Docker |
 | `scripts/generate_wiki.py` | A thin wrapper over `kubed.mcp.docs`: renders the wiki's `Tools`, `Resources`, `Configuration` and `Endpoints` pages from the live server |
 | `generated/` | The config's JSON Schema and the OpenAPI document, written by `python -m kubed.mcp.generate kubed.hotline.main:create_app --write`. A test fails when they are stale |
