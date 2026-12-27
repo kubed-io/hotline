@@ -5,6 +5,7 @@ inside Hotline is faked, and no backend is reached: mail runs no turn."""
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -16,6 +17,8 @@ from kubed.mcp.queue import Inbox
 from kubed.hotline.caller import A2A_ANONYMOUS
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
 from kubed.hotline.hub import Hub, Inboxes, Mail, TaskRecords
+from kubed.hotline.hub import hub as hub_module
+from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
@@ -24,6 +27,7 @@ from tests.fakes import CALLER, CALLER_ID, until
 from tests.mock_backends import OpenAIMock
 from tests.served import BACKENDS, ENDS, Served, config, serving, stored
 from tests.test_inbox import mail_rows
+from tests.test_listen import renewing_fast
 
 pytestmark = pytest.mark.unit
 
@@ -328,15 +332,26 @@ async def sent_to_docs(app: QuickMCP, client: Any) -> tuple[ToolTask, str]:
     return task, found[0]
 
 
-async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
+async def test_a_held_send_gets_its_answer_after_the_old_bound(
+    engine, monkeypatch
+) -> None:
     """MCP-12: an MCP task's wait on mail has no deadline, ``wait_seconds`` 0 and
-    ``max_wait`` 0.2 s notwithstanding."""
+    ``max_wait`` 0.2 s notwithstanding. The epic's ten minutes (R18): the answer comes
+    600 s on ``records.clock`` after the send, past many of the hold's wake-ups, and
+    reaches the chat that asked, as its result and never as mail."""
+    monkeypatch.setattr(hub_module, "HOLD_EVERY", 0.05)
+    now = renewing_fast(monkeypatch)
     app = build(engine, {"answer_timeout": 30}, default_wait=0.1, max_wait=0.2)
     async with serving(app, OpenAIMock()) as served, served.mcp() as client:
         async with asyncio.timeout(ENDS):
             task, task_id = await sent_to_docs(app, client)
             await still_waits(task)
             [message] = await take(app, DOCS)
+            later = now + timedelta(minutes=10)
+            monkeypatch.setattr(records_module, "clock", lambda: later)
+            # The real-time contract: the hold wakes every HOLD_EVERY on the real
+            # clock, so 0.5 s is ten wake-ups, each a fresh look at the task.
+            await asyncio.sleep(0.5)
             async with served.mcp({"Hotline-Agent": "default/docs"}) as docs:
                 await docs.call_tool(
                     "send_message",
@@ -345,6 +360,7 @@ async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
             out = (await task.result()).structured_content
             record = await stored(app, task_id)
             mailed = await outcomes(app, CALLER_ID)
+            listed = [r for r in await mail_rows(client) if task_id in r["uri"]]
     assert (out["task_id"], out["state"], out["message"]) == (
         task_id,
         "completed",
@@ -352,7 +368,7 @@ async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
     )
     # MAIL-34: the held call returned the answer (mail's turn is 0), so nothing is
     # mailed.
-    assert (record.told, mailed) == ("completed:0", [])
+    assert (record.told, mailed, listed) == ("completed:0", [], [])
 
 
 async def test_cancelling_a_held_send_cancels_its_task(engine) -> None:

@@ -7,17 +7,20 @@ import asyncio
 import json
 import pathlib
 import re
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from kubed.hotline.hub import notifications as notifications_module
+from kubed.hotline.hub import records as records_module
 from kubed.hotline.main import create_app
 from tests.fakes import until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, config, serving
 from tests.sockets import socket
-from tests.test_listen import ALICE, SECRET, listened
+from tests.test_inbox import DOCS, mail_rows
+from tests.test_listen import ALICE, SECRET, listened, mail, renewing_fast, status
 from tests.test_shown_e2e import read
 
 pytestmark = pytest.mark.unit
@@ -211,3 +214,50 @@ async def test_a_cold_start_is_notified_until_a_job_answers(
     )
     assert len(bodies) == counted
     assert SECRET not in json.dumps(bodies)
+
+
+# --- An answer after ten minutes (#156's Task 3) ---
+
+
+async def test_an_answer_after_ten_minutes_reaches_the_listening_chat(
+    engine, monkeypatch
+) -> None:
+    """The epic's ten minutes (R18) on path B: a chat that sent and returned at once
+    hears the answer that comes 600 s on ``records.clock`` later, once, on its socket,
+    and takes it once from its inbox (MAIL-34, MCP-43). Its open socket keeps its name
+    online through the ten minutes, still under the socket's hour."""
+    now = renewing_fast(monkeypatch)
+    app = create_app(config(engine))
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(DOCS, mode="legacy") as docs,
+        served.mcp(ALICE, mode="legacy") as alice,
+        socket(served.asgi, await listened(alice)) as ws,
+    ):
+        await ws.accepted()
+        await ws.silent(0.2)
+        task_id = await mail(alice, to="docs")
+        taken = await read(docs, "a2a://inbox/next")
+        later = now + timedelta(minutes=10)
+        monkeypatch.setattr(records_module, "clock", lambda: later)
+        await ws.silent(0.2)
+        await mail(docs, to="alice", task_id=task_id, message="pong")
+        online = await status(docs, "alice")
+        frame = await ws.text()
+        # The real-time contract: told once, so nothing more reaches the socket.
+        await ws.silent(0.5)
+        outcome = await read(alice, "a2a://inbox/next")
+        listed = [r for r in await mail_rows(alice) if task_id in r["uri"]]
+        again = await read(alice, "a2a://inbox/next?wait=0")
+    assert taken["message"]["task_id"] == task_id
+    assert online == "online"
+    assert (
+        frame == f"Your message to docs ended (completed): read a2a://inbox/{task_id}"
+    )
+    assert (outcome["message"]["task_id"], outcome["message"]["text"]) == (
+        task_id,
+        "pong",
+    )
+    assert listed == []
+    assert again["message"] is None
