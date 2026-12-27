@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -122,6 +123,32 @@ async def test_a_rows_name_is_the_address_to_send_to() -> None:
         "io.kubed.hotline/kind": "inbox",
         "io.kubed.hotline/title": "",
     }
+
+
+async def test_an_inbox_row_follows_its_liveness(monkeypatch) -> None:
+    """MCP-7, MAIL-30: an inbox read in the last 90 seconds is ``online``, and back to
+    ``offline`` once that lapses."""
+    from kubed.hotline.hub import records as records_module
+
+    app = app_of()
+    inboxes = await app.resolve(Inboxes)
+    await inboxes.touch(DEFAULT_TENANT, "docs")
+    await inboxes.read(DEFAULT_TENANT, "docs")
+
+    async def row() -> tuple[str, str, str]:
+        async with Client(app.server) as client:
+            listed = json.loads(await read_text(client, INDEX_JSON))
+        [docs] = [r for r in listed if r["uri"] == "a2a://agents/default/docs"]
+        meta = docs["_meta"]
+        status, kind = meta["io.kubed.hotline/status"], meta["io.kubed.hotline/kind"]
+        return status, kind, docs["description"].split(".")[0]
+
+    live = await row()
+    after = records_module.clock() + timedelta(seconds=91)
+    monkeypatch.setattr(records_module, "clock", lambda: after)
+    lapsed = await row()
+    assert live == ("online", "inbox", "docs (online)")
+    assert lapsed == ("offline", "inbox", "docs (offline)")
 
 
 # --- The card (MCP-19, A2A-5) ---
