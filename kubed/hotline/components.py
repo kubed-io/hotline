@@ -18,6 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +57,9 @@ class BackendsComponent(Component):
     section = HotlineConfig
     # The root section has no key, so this is what the agents report health under.
     name = "agents"
+    # Set by ``register``: the ``BackendRegistry``'s one builder, and what it built.
+    _registry: Callable[[], Any] | None = None
+    _built: list[Any] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         import httpx2
@@ -92,9 +96,20 @@ class BackendsComponent(Component):
         async def build(cls: type[Backend]) -> Backend:
             return await (await mcp.resolve(Implementations[Backend])).load(cls.kind)
 
-        mcp.singleton(
-            BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
-        )
+        # Built once, by ``start`` or the first resolve, whichever runs first: the
+        # two share this holder, so they share the instance, and the WARNINGs of an
+        # unresolved agent (CFG-23) show as the server starts.
+        built: list[BackendRegistry] = []
+
+        def registry() -> BackendRegistry:
+            if not built:
+                built.append(BackendRegistry(backends, agents, kinds, build))
+            return built[0]
+
+        self._registry, self._built = registry, built
+        # Itself: it takes no parameter, and the container never reads a factory's
+        # return annotation, a name this module doesn't have.
+        mcp.singleton(BackendRegistry, registry)
 
         # The notifiers are the root section's too (MAIL-38), and share the client.
         from .notifiers import NOTIFIERS, Notifier, NotifierRegistry
@@ -107,17 +122,32 @@ class BackendsComponent(Component):
 
         mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
 
+    async def start(self, section: BaseModel | None) -> None:
+        """Builds the ``BackendRegistry``, which reads each ``params`` reference
+        (CFG-21): an agent whose read fails is offline, and the server still starts
+        (CFG-23)."""
+        if self._registry is not None:
+            self._registry()
+
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
         keyed by its address: the bare name in ``default``, ``namespace/name``
-        otherwise (MAIL-2)."""
+        otherwise (MAIL-2). An agent is offline when disabled, or unresolved once the
+        registry is built (CFG-23); before that, by ``enabled`` alone."""
         kinds = {
             backend.name: backend.kind for backend in getattr(section, "backends", ())
         }
+        registry = self._built[0] if self._built else None
+
+        def online(agent: Any) -> bool:
+            return agent.enabled and (
+                registry is None or registry.is_resolved(agent.name, agent.namespace)
+            )
+
         return {
             display(agent.namespace, agent.name): {
                 "kind": kinds[agent.backend],
-                "status": "online" if agent.enabled else "offline",
+                "status": "online" if online(agent) else "offline",
             }
             for agent in getattr(section, "agents", ())
         }

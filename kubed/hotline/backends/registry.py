@@ -3,6 +3,7 @@ talks to."""
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,10 +20,13 @@ from .base import (
     Backend,
     BackendConfig,
     BackendTask,
+    NoCredential,
     Progress,
     TurnResult,
 )
 from .discovery import discover
+
+log = logging.getLogger(__name__)
 
 # Builds a backend class. The component passes the container's own resolver, so a
 # backend is built once, with what its __init__ asks for.
@@ -179,6 +183,10 @@ class BackendRegistry:
     """The configured agents, each resolved on its backend entry (BCK-27), with the
     backend class that entry's ``kind`` names. Looked up by namespace and name.
 
+    Built once, as the server starts: each ``params`` reference is read here. An
+    agent whose value isn't read, or leaves a URL that is refused, keeps its entry
+    with no resolved config, and is offline until a restart (CFG-23).
+
     A backend is built on the first use of an agent of its kind, so a kind nobody
     configured is never built.
     """
@@ -192,11 +200,8 @@ class BackendRegistry:
     ) -> None:
         named = {backend.name: backend for backend in backends}
         self._backends = named
-        self._agents: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {
-            (agent.namespace, agent.name): (
-                agent,
-                resolve(agent, named[agent.backend], kinds),
-            )
+        self._agents: dict[tuple[str, str], tuple[AgentEntry, BackendConfig | None]] = {
+            (agent.namespace, agent.name): (agent, _resolved(agent, named, kinds))
             for agent in agents
         }
         self._kinds = kinds
@@ -224,14 +229,27 @@ class BackendRegistry:
         )
 
     def kind(self, name: str, namespace: str = "default") -> type[Backend]:
-        """The backend class of the agent at ``namespace``/``name``, unbuilt.
-        ``KeyError``."""
-        return self._kinds[self._agents[(namespace, name)][1].kind]
+        """The backend class of the agent at ``namespace``/``name``, unbuilt, read
+        from its backends entry, so an unresolved agent has one too. ``KeyError``."""
+        entry, _ = self._agents[(namespace, name)]
+        return self._kinds[self._backends[entry.backend].kind]
+
+    def is_resolved(self, name: str, namespace: str = "default") -> bool:
+        """Whether the agent has a resolved config: False for one whose ``params``
+        weren't read, or left a URL that is refused (CFG-23). ``KeyError``."""
+        return self._agents[(namespace, name)][1] is not None
 
     def resolved(self, name: str, namespace: str = "default") -> BackendConfig:
-        """The agent's resolved config (BCK-27). Builds nothing; ``KeyError`` for an
-        unknown agent."""
-        return self._agents[(namespace, name)][1]
+        """The agent's resolved config (BCK-27). Builds nothing.
+
+        Raises:
+            KeyError: an unknown agent.
+            NoCredential: an unresolved agent (CFG-23).
+        """
+        resolved = self._agents[(namespace, name)][1]
+        if resolved is None:
+            raise NoCredential from None
+        return resolved
 
     def entry(self, name: str) -> tuple[BackendConfig, type[Backend]]:
         """The backends entry named ``name`` and its kind's class, unbuilt (BCK-1).
@@ -247,6 +265,40 @@ class BackendRegistry:
         return await self._build(self._kinds[kind])
 
     async def line(self, name: str, namespace: str = "default") -> Line:
-        """The agent at ``namespace``/``name`` and its backend, built. ``KeyError``."""
-        entry, resolved = self._agents[(namespace, name)]
+        """The agent at ``namespace``/``name`` and its backend, built.
+
+        Raises:
+            KeyError: an unknown agent.
+            NoCredential: an unresolved agent (CFG-23): nothing is built.
+        """
+        entry, _ = self._agents[(namespace, name)]
+        resolved = self.resolved(name, namespace)
         return Line(resolved, entry, await self._build(self._kinds[resolved.kind]))
+
+
+def _resolved(
+    agent: AgentEntry,
+    backends: Mapping[str, BackendConfig],
+    kinds: Mapping[str, type[Backend]],
+) -> BackendConfig | None:
+    """``agent`` resolved with its ``params`` read (BCK-27), or None when a value
+    isn't read or leaves a URL that is refused: the agent is then offline until a
+    restart (CFG-23). The WARNING names the agent and the key, never a value, the
+    reference, or ``resolve``'s own message."""
+    where = f"{agent.namespace}/{agent.name}"
+    try:
+        return resolve(agent, backends[agent.backend], kinds)
+    except UnreadParam as unread:
+        log.warning(
+            "agent %s: params key %s could not be read; it is offline until a restart",
+            where,
+            unread.key,
+        )
+    except ValueError:
+        # Its message may quote the read value's URL problem: none of it goes on.
+        log.warning(
+            "agent %s: its params leave a URL that is refused; it is offline until "
+            "a restart",
+            where,
+        )
+    return None

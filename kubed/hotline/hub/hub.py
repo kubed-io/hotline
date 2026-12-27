@@ -1921,11 +1921,12 @@ class Hub:
 
     def _on_backend(self, agent: str, backend: str) -> bool:
         """Whether the configured agent at ``agent`` is on the backends entry
-        ``backend``; never for an agent the config no longer has."""
+        ``backend``; never for an agent the config no longer has, nor for an
+        unresolved one (CFG-23), whose ``check:`` timer fails its task instead."""
         namespace, name = address(agent)
         try:
             return self._backends.resolved(name, namespace).backend == backend
-        except KeyError:
+        except (KeyError, NoCredential):
             return False
 
     async def _forget_delivery(self, backend: str, webhook_id: str) -> None:

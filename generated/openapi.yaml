@@ -261,7 +261,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such agent, or it is disabled.
+          description: No such agent, or it is offline.
           content:
             application/json:
               schema: *id001
@@ -401,7 +401,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such agent, or it is disabled.
+          description: No such agent, or it is offline.
           content:
             application/json:
               schema: *id001

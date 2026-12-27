@@ -211,27 +211,35 @@ class Directory:
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
-        """One configured agent's card (DOM-1 to DOM-3). Builds no backend."""
-        resolved = self._backends.resolved(entry.name, entry.namespace)
-        kind = self._backends.kind(entry.name, entry.namespace)
+        """One configured agent's card (DOM-1 to DOM-3). Builds no backend. An agent
+        that is disabled or unresolved (CFG-23) is ``offline``; an unresolved one's
+        ``kind`` and ``stream`` are its backends entry's."""
+        named = (entry.name, entry.namespace)
+        resolved = self._backends.is_resolved(*named)
+        config = (
+            self._backends.resolved(*named)
+            if resolved
+            else self._backends.entry(entry.backend)[0]
+        )
+        kind = self._backends.kind(*named)
         title = entry.title or entry.name
         skills = entry.skills or [
             AgentSkill(id="default", name=title, description=entry.description)
         ]
-        fields = type(resolved).model_fields
+        fields = type(config).model_fields
         return AgentCard(
             namespace=entry.namespace,
             name=entry.name,
             title=title,
             description=entry.description,
-            kind=resolved.kind,
-            status="online" if entry.enabled else "offline",
+            kind=config.kind,
+            status="online" if entry.enabled and resolved else "offline",
             skills=list(skills),
             capabilities=kind.capabilities.model_copy(update={"streaming": True}),
             accepts=entry.accepts,
             given_title=title,
             metadata=(
-                {"backend_streaming": resolved.stream} if "stream" in fields else {}
+                {"backend_streaming": config.stream} if "stream" in fields else {}
             ),
         )
 

@@ -28,7 +28,7 @@ pytestmark = pytest.mark.unit
 PUBLIC = "https://hub.example.com"
 OPS_A = {"name": "a", "namespace": "ops", "description": "Runs ops.", "backend": "main"}
 ROSTER = [*AGENTS, OPS_A]
-NO_AGENT = {"error": "not_found", "detail": "No such agent, or it is disabled."}
+NO_AGENT = {"error": "not_found", "detail": "No such agent, or it is offline."}
 NO_DEFAULT = {"error": "not_found", "detail": "No default agent."}
 
 

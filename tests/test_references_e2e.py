@@ -1,5 +1,7 @@
-"""End to end: a backend's token that finds nothing stops only what needs it
-(CFG-21, CFG-23). Two backends share one ``OpenAIMock``: ``a``, whose token is a
+"""End to end: a credential that finds nothing stops only what needs it (CFG-21,
+CFG-23): a backend's token its backend's requests, a ``params`` value its agent.
+
+For a token, two backends share one ``OpenAIMock``: ``a``, whose token is a
 reference, at ``a.example.com``, and ``b``, whose token is written out, at
 ``b.example.com``. A request is told apart by its host.
 
@@ -18,10 +20,13 @@ import h11
 import httpx2
 import pytest
 from fastmcp import Client
-from kubed.mcp import QuickMCP
+from kubed.mcp import QuickMCP, ToolError
+from kubed.mcp.protocol import MCPError
 
-from kubed.hotline.domain import TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, PendingInput, TaskRecord, TaskState
+from kubed.hotline.hub import TaskRecords
 from kubed.hotline.main import build
+from tests.a2a_client import rpc
 from tests.fakes import load_file, until
 from tests.mock_backends import OpenAIMock
 from tests.served import ENDS, serving, stored
@@ -32,41 +37,51 @@ NO_CREDENTIAL = "the agent's backend has no credential"
 TOKEN = "sk-from-the-file"
 
 
+def backend(name: str, token: str, host: str | None = None) -> dict[str, Any]:
+    """An ``openai_responses`` entry at ``http://<host>.example.com``, ``host``
+    being ``name`` unless given."""
+    return {
+        "name": name,
+        "kind": "openai_responses",
+        "url": f"http://{host or name}.example.com/v1/responses",
+        "auth": {"type": "bearer", "token": token},
+    }
+
+
+def agent(name: str, on: str, **more: Any) -> dict[str, Any]:
+    return {"name": name, "description": name, "backend": on, "model": "gpt-5", **more}
+
+
+def loaded(
+    engine: dict[str, Any],
+    tmp_path: Path,
+    backends: list[dict[str, Any]],
+    agents: list[dict[str, Any]],
+    **environ: str,
+) -> QuickMCP:
+    """The app of ``backends`` and ``agents``, loaded from ``tmp_path``."""
+    config = {
+        **engine,
+        "hub": {"default_wait": ENDS, "max_wait": ENDS},
+        "backends": backends,
+        "agents": agents,
+    }
+    return build(load_file(tmp_path, json.dumps(config), **environ))
+
+
 def app_of(
     engine: dict[str, Any], tmp_path: Path, token: str, **environ: str
 ) -> QuickMCP:
     """The app, loaded from ``tmp_path``, of backends ``a`` (its token ``token``)
     and ``b``: ``alpha`` and the background ``alpha-job`` on ``a``, ``beta`` on
     ``b``."""
-
-    def backend(name: str, token: str) -> dict[str, Any]:
-        return {
-            "name": name,
-            "kind": "openai_responses",
-            "url": f"http://{name}.example.com/v1/responses",
-            "auth": {"type": "bearer", "token": token},
-        }
-
-    def agent(name: str, on: str, **more: Any) -> dict[str, Any]:
-        return {
-            "name": name,
-            "description": name,
-            "backend": on,
-            "model": "gpt-5",
-            **more,
-        }
-
-    config = {
-        **engine,
-        "hub": {"default_wait": ENDS, "max_wait": ENDS},
-        "backends": [backend("a", token), backend("b", "sk-literal")],
-        "agents": [
-            agent("alpha", "a"),
-            agent("alpha-job", "a", body={"background": True}),
-            agent("beta", "b"),
-        ],
-    }
-    return build(load_file(tmp_path, json.dumps(config), **environ))
+    backends = [backend("a", token), backend("b", "sk-literal")]
+    agents = [
+        agent("alpha", "a"),
+        agent("alpha-job", "a", body={"background": True}),
+        agent("beta", "b"),
+    ]
+    return loaded(engine, tmp_path, backends, agents, **environ)
 
 
 async def send(client: Client, to: str, wait: float = ENDS) -> dict[str, Any]:
@@ -214,3 +229,124 @@ async def test_a_newline_in_an_env_token_leaks_nothing(
     assert "s3cr3t" not in record.model_dump_json()
     assert "s3cr3t" not in json.dumps(out)
     assert "s3cr3t" not in caplog.text
+
+
+# --- An unresolved agent (CFG-23, DOM-1): a params value read as the server starts ---
+
+OFFLINE = "Agent 'bad' is currently offline."
+HELLO = {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}}
+NO_CARD = {"error": "not_found", "detail": "No such agent, or it is offline."}
+ASK = TaskRecord(
+    tenant=DEFAULT_TENANT,
+    task_id="tsk_asked",
+    context_id="ctx_1",
+    agent="default/bad",
+    caller="default/a2a",
+    state=TaskState.INPUT_REQUIRED,
+    pending_inputs=[PendingInput(input_id="ok", kind="approval", prompt="May I?")],
+    created_at="2026-12-06T10:00:00Z",
+    updated_at="2026-12-06T10:00:00Z",
+)
+
+
+def deployed(
+    engine: dict[str, Any],
+    tmp_path: Path,
+    deployments: dict[str, str],
+    **environ: str,
+) -> QuickMCP:
+    """The app, loaded from ``tmp_path``, of one backend at
+    ``http://{deployment}.example.com``, and an agent per ``deployments`` entry, its
+    ``deployment`` param that entry's value."""
+    on = backend("h", "sk-literal", host="{deployment}")
+    agents = [agent(n, "h", params={"deployment": v}) for n, v in deployments.items()]
+    return loaded(engine, tmp_path, [on], agents, **environ)
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """What Hotline logged. kubed-mcp's own INFO lists where each reference points,
+    never what it reads (CON-6)."""
+    return [r for r in caplog.records if r.name.startswith("kubed.hotline")]
+
+
+def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in logged(caplog) if r.levelno == logging.WARNING]
+
+
+async def statuses(served: Any) -> dict[str, str]:
+    """``GET /agents``' status of each configured agent, by name."""
+    listed = (await served.http.get("/agents")).json()["agents"]
+    return {a["name"]: a["status"] for a in listed if a["kind"] != "inbox"}
+
+
+@pytest.mark.parametrize("environ", [{}, {"MISSING": "  "}], ids=["unset", "blank"])
+async def test_an_unread_param_takes_only_its_agent_offline(
+    engine, tmp_path, caplog, environ: dict[str, str]
+) -> None:
+    """Every door refuses ``bad`` as a disabled agent, an answer to its task
+    included, while its endpoint still reads the task (A2A-7); ``good`` works."""
+    caplog.set_level(logging.DEBUG, logger="kubed.hotline")
+    deployments = {"good": "env://GOOD", "bad": "env://MISSING"}
+    app = deployed(engine, tmp_path, deployments, GOOD="good", **environ)
+    mock = OpenAIMock(require_auth=False)
+    selected = {"Hotline-Agents": "bad,good"}
+    answer = {"message": {**HELLO["message"], "messageId": "m2", "taskId": "tsk_asked"}}
+    async with serving(app, mock) as served, served.mcp(selected) as client:
+        async with asyncio.timeout(ENDS):
+            await (await app.resolve(TaskRecords)).create(ASK)
+            with pytest.raises(ToolError) as refused:
+                await client.call_tool("send_message", {"to": "bad", "message": "hi"})
+            with pytest.raises(MCPError) as missed:
+                await client.read_resource("a2a://agents/default/bad")
+            done = await send(client, "good")
+            listed = await statuses(served)
+            health = (await served.http.get("/health")).json()
+            card = await served.http.get("/agents/bad/.well-known/agent-card.json")
+            path = "/agents/bad/a2a"
+            sent = (await rpc(served.http, "SendMessage", HELLO, path=path)).json()
+            answered = (await rpc(served.http, "SendMessage", answer, path=path)).json()
+            read = await rpc(served.http, "GetTask", {"id": "tsk_asked"}, path=path)
+        hosts = [r.host for r in mock.requests]
+    assert str(refused.value) == OFFLINE
+    assert missed.value.error.message == (
+        f"Resource not found: 'a2a://agents/default/bad': {OFFLINE}"
+    )
+    assert done["state"] == "completed"
+    assert hosts == ["good.example.com"]
+    assert listed == {"good": "online", "bad": "offline"}
+    assert health["components"]["agents"] == {
+        "good": {"kind": "openai_responses", "status": "online"},
+        "bad": {"kind": "openai_responses", "status": "offline"},
+    }
+    assert (card.status_code, card.json()) == (404, NO_CARD)
+    for refusal in (sent, answered):
+        assert refusal["error"] == {"code": -32602, "message": OFFLINE}
+    assert read.json()["result"]["id"] == "tsk_asked"
+    assert warned(caplog) == [
+        "agent default/bad: params key deployment could not be read; it is offline "
+        "until a restart"
+    ]
+    assert not [r for r in logged(caplog) if "MISSING" in r.getMessage()]
+
+
+async def test_the_sole_agent_whose_param_breaks_its_url_still_serves(
+    engine, tmp_path, caplog
+) -> None:
+    """A read value that puts userinfo in the URL leaves the agent unresolved; the
+    server serves with no agent online, and the default card is a 404. The start
+    reads the value: ``/health``, asked first, already knows."""
+    caplog.set_level(logging.DEBUG, logger="kubed.hotline")
+    app = deployed(engine, tmp_path, {"bad": "env://H"}, H="user:pw@evil")
+    async with serving(app, OpenAIMock()) as served:
+        async with asyncio.timeout(ENDS):
+            health = (await served.http.get("/health")).json()
+            card = await served.http.get("/.well-known/agent-card.json")
+            listed = await statuses(served)
+    assert health["components"]["agents"]["bad"]["status"] == "offline"
+    assert (card.status_code, card.json()) == (404, NO_CARD)
+    assert listed == {"bad": "offline"}
+    assert warned(caplog) == [
+        "agent default/bad: its params leave a URL that is refused; it is offline "
+        "until a restart"
+    ]
+    assert not [r for r in logged(caplog) if "user:pw" in r.getMessage()]
