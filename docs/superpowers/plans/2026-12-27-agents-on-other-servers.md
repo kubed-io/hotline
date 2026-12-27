@@ -11,10 +11,11 @@
 
 ## Where we are
 
-- The design is proposed, and three questions wait for Dr K (below).
-- Five sub-issues are filed: #168, #24, #158, #159 and #174. Two more are proposed: the outbound
-  guard and agents that come and go.
-- The epic's rows are written: CFG-21 to CFG-23, BCK-36, BCK-37 and MAIL-42 *(proposed)*, and CFG-2
+- The design holds: Dr K took the three recommendations and asked for two additions, both in the
+  rows (BCK-37's IPv4-in-IPv6 forms and site-local; BCK-38). No question waits for him.
+- Filed here: #168 (wave 1, started), the outbound guard (wave 1), #24, #158 and #159. Dr K closed
+  #174. "Agents that come and go" is ticked with wave 2, once #168 has merged.
+- The epic's rows are written: CFG-21 to CFG-23, BCK-36 to BCK-38 and MAIL-42 *(proposed)*, and CFG-2
   *(to go)*. Notes marked Unsettled under BCK-26 and BCK-30 say what #24's facts have to be checked
   against.
 - Hotline pins `kubed-mcp` `>=0.17.0,<0.18`. References are in 0.18.0, and PyPI's newest is 0.18.2,
@@ -35,14 +36,18 @@
    `kubed-mcp` stops the load when a validator reads a reference that may be missing. Hotline trims
    nothing itself any more: an env var's text is taken as written. Each
    refusal is specified, and tested, where `kubed-mcp` makes it: an unknown scheme at the start
-   (CON-6), and `env://` and `file://` at the load.
-2. **#174 is not worth building.** Hotline has no lookup from a URL to a credential that a
+   (CON-6), and `env://` and `file://` at the load. A secret `params` value whose reference finds
+   nothing puts that agent alone `offline` until a restart (Dr K, 2026-12-27): its resolution is
+   skipped, and every other agent loads as before. The value is read when the registry is built,
+   after the load, since `kubed-mcp` stops the load when a validator reads a reference that may be
+   missing. #168 also rewrites what ties `offline` to `enabled`: DOM's `status`, CFG-8's `enabled`,
+   MCP-9's offline text and BCK-27's "fails the load".
+2. **#174 is not worth building, and Dr K closed it.** Hotline has no lookup from a URL to a credential that a
    connection could replace. A backend's token rides on its own resolved config, in
    `base.auth_headers` (9 lines), `openai_responses.auth_headers` (3) and `_token` (6). None of the 18
    lines goes, and registering a connection per backend adds code. A backend whose host is a
    placeholder gets no connection at all. The guarantee #174 offered, that a token never reaches a
-   host its backend didn't name, is BCK-36's, and holds without connections. Recommendation: close
-   #174.
+   host its backend didn't name, is BCK-36's, and holds without connections.
 3. **A credential belongs to an origin the operator wrote** (BCK-36). Any request to that origin
    carries it: a card's interface on `card_url`'s origin, an entry on its catalog's own origin. It
    is never sent to a card's interface, a catalog's entry or a redirect on another origin, even one
@@ -51,7 +56,13 @@
    values take references as `params` values do.
 4. **A stranger's address is checked on the IP Hotline connects to** (BCK-37). Any address on an
    origin no config entry names must be `https`, carry no userinfo, and resolve only to public
-   unicast addresses. The check runs inside the connect, on the address that is dialled, so
+   unicast addresses. Site-local is refused, and an IPv6 address that carries an IPv4 address (mapped,
+   compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address too. Python's `ipaddress` calls
+   `64:ff9b::a9fe:a9fe`, `::10.0.0.1` and `fec0::1` global, so its `is_global` alone is not the
+   check (Dr K, 2026-12-27). The guard's tests take one address of each form: those three, and one
+   each in `2002::/16`, `2001::/32`, `64:ff9b:1::/48` and `::ffff:0:0/96`. TLS still checks the
+   certificate against the host's name while the guard dials the IP. The check runs inside the
+   connect, on the address that is dialled, so
    rebinding the name between the check and the connect gains nothing. A catalog may let its entries
    into networks the operator lists for it. Its own origin, being the operator's, needs no such
    listing. A card's interface on another origin falls under the same check: it gets no
@@ -66,22 +77,30 @@
 6. **The set of a catalog's agents is kept in the store, and one replica refreshes it** (my call).
    "Agents that come and go" builds the set in the store, the registry and directory reading it
    beside the configured agents, and keeps inboxes out of the namespaces the sets claim. #159 builds
-   the `catalogs` config with MAIL-42's load checks, the read and its timer, which write the set. A Docket timer per catalog reads it, and every replica reads the set from
-   the store. A turn on any replica then finds the agent its task names, and the last good set
+   the `catalogs` config with MAIL-42's load checks, the read and its timer, which write the set.
+   A Docket timer per catalog reads it, and every replica reads the set from the store. A turn on any replica then finds the agent its task names, and the last good set
    survives a restart and a catalog that is down. A catalog agent that leaves fails its open tasks'
-   next turn. It does not cancel a turn already sent.
+   next turn. It does not cancel a turn already sent. A catalog and its cards are read with limits
+   on their size, on the number of entries and on the time a read takes, so that a hostile or broken
+   one can't fill the store (Dr K, 2026-12-27; #159 sets the numbers).
 7. **Text from a catalog is a stranger's words** (my call; #159 specifies it). Its names become
    slugs, and its descriptions and skills are cut short and stripped of control characters before a
    model sees them, in the index and in the agent tools.
 8. **Hotline's own catalog** (#158) lists the enabled configured agents of the request's tenant, in
    that tenant, behind sign-in as the cards are (AUTH-2), each entry's `url` being its card with the
-   tenant it is in. Whether a catalog's agents appear in it too is question 1.
+   tenant it is in. A catalog's agents never appear in it (Dr K, 2026-12-27). Hotline isn't their
+   publisher, and two Hotlines that read each other can't go round in circles.
 9. **#24 checks its facts before its spec, and fixes BCK-26's "one-to-one"** against DOM-4.
    kagent's documentation has moved since #24 was written.
    A HITL response must list the extension in `extensions`. `ask_user` can now be answered, as
    Hotline has open questions (DOM-7). A URL elicitation is `AUTH_REQUIRED`. kagent serves cards
    only per agent and requires `A2A-Version: 1.0`. BCK-26's own polling predates background turns
    (BCK-32). The notes marked Unsettled under BCK-26 and BCK-30 list these.
+10. **A stranger learns nothing of who writes** (BCK-38, Dr K, 2026-12-27). An `a2a` request
+    carries the message and what A2A needs, and no user name, subject, identity, inbox address or
+    Hotline id, unless the entry turns the sender on. A catalog's agents have it on only when their
+    catalog does. #24 builds the row and the entry's switch (my call: off by default on every `a2a`
+    entry too), and #159 the catalog's switch.
 
 ## The sub-issues, in waves
 
@@ -90,27 +109,23 @@ A wave starts once the one before it has merged into `issue-169`.
 | Wave | Sub-issue | Rows it makes true | What it must leave working | Overtakes |
 |---|---|---|---|---|
 | 1 | #168 Tokens and secret parameters take references, and the `{env:}` type goes | CFG-21, CFG-22, CFG-23; CFG-2 goes; CFG-15's `events_secret` check, for a value written in the config; the `{env:}` texts of CFG-8, CFG-15, CFG-16, CFG-17, CFG-19 and BCK-15, and of AGENTS.md | Every config that writes a literal token; the example config, regenerated `generated/`, the wiki pages that write `{env:}`; the pin at `kubed-mcp` `>=0.18.2,<0.19` | — |
-| 1 | The outbound guard: a stranger's address is checked on the IP Hotline connects to *(proposed)* | BCK-36, BCK-37 | `openai_responses` and the `webhook` notifier unchanged for an operator's own addresses; the guarded client, for #24 and #159 | — |
-| 2 | #24 The outbound `a2a` backend over JSON-RPC | BCK-22's `card_url`, BCK-24, BCK-25, BCK-26, BCK-30, CFG-15's `a2a` table | Its credentials under BCK-36, its interface on another origin under BCK-37; an end-to-end test against Hotline's own A2A front door | — |
+| 1 | The outbound guard: a stranger's address is checked on the IP Hotline connects to | BCK-36, BCK-37 | `openai_responses` and the `webhook` notifier unchanged for an operator's own addresses; the guarded client, for #24 and #159 | — |
+| 2 | #24 The outbound `a2a` backend over JSON-RPC | BCK-22's `card_url`, BCK-24, BCK-25, BCK-26, BCK-30, BCK-38, CFG-15's `a2a` table | Its credentials under BCK-36, its interface on another origin under BCK-37; an end-to-end test against Hotline's own A2A front door | — |
 | 2 | #158 Serve an AI Catalog of the agents at `/.well-known/ai-catalog.json` | Its own rows in A2A and HTTP; A2A-6's last sentence | The cards and `GET /agents` as they are; `tests/test_signin.py`'s `DOORS` | — |
-| 2 | Agents that come and go: a live set of agents beside the configured ones *(proposed)* | Its own rows in BCK, STA and MAIL: a namespace a live set claims reaches no inbox and takes no touch, as MAIL-42 has it | Configured agents as they are; `Inboxes`, `TaskRecords._unmailed`, `Directory` and the notifier check reading the live set | — |
-| 3 | #159 Read other servers' AI Catalogs: their A2A agents appear in Hotline | MAIL-42; its own rows in CFG, BCK and MCP | A catalog that is down changes nothing else and never stops the start; one Hotline reads another's | — |
+| 2 | Agents that come and go: a live set of agents beside the configured ones (to be filed) | Its own rows in BCK, STA and MAIL: a namespace a live set claims reaches no inbox and takes no touch, as MAIL-42 has it | Configured agents as they are; `Inboxes`, `TaskRecords._unmailed`, `Directory` and the notifier check reading the live set | — |
+| 3 | #159 Read other servers' AI Catalogs: their A2A agents appear in Hotline | MAIL-42; its own rows in CFG, BCK and MCP, the catalog's switch of BCK-38 and its read limits | A catalog that is down changes nothing else and never stops the start; one Hotline reads another's | — |
 
-#174 is filed and is not in a wave: decision 2 recommends closing it. The epic's pull request is
-marked ready once every sub-issue filed here has ended, so #174 has to be closed first.
+The epic's pull request is marked ready once every sub-issue filed here has ended, #159 included.
 
 ## Questions for Dr K
 
-- **Before #158 and #159:** do agents read from another catalog appear in Hotline's own? The
-  recommendation is no. Hotline isn't their publisher, the AI Catalog's projection rules would
-  apply to their identifiers, and two Hotlines that read each other then cannot go round in
-  circles.
-- **Before #168:** a secret `params` value whose reference finds nothing at start. Either that agent
-  alone is `offline` until a restart (recommended, as decision 1), or the load fails. The first takes
-  that agent's resolution (BCK-27) out of the load's checks, a small change to the root validator.
-- **#174:** close it (recommended, decision 2), or keep it.
+None open.
 
 ## Log
 
 - 2026-12-27: the epic's rows and this plan are written. Three questions are put to Dr K. Two
   sub-issues are proposed.
+- 2026-12-27: Dr K took the three recommendations: a catalog's agents stay out of Hotline's own
+  catalog, a missing secret `params` value takes its agent alone offline, and #174 is closed. He
+  ticked the outbound guard, and added BCK-37's IPv4-in-IPv6 forms and site-local, BCK-38, and
+  #159's read limits.
