@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import tomllib
+from datetime import timedelta
 from typing import Any
 
 import httpx2
@@ -325,6 +326,35 @@ async def test_a_bad_selection_is_a_400_with_mcp_23s_text(
         assert body["detail"] == detail
     else:
         assert body["detail"].startswith("Hotline-Agents")
+
+
+async def test_get_agents_follows_an_inboxs_liveness(monkeypatch) -> None:
+    """HTTP-2, MAIL-30: an inbox read in the last 90 seconds is ``online`` in the
+    roster and its ``?status=`` filter, and ``offline`` once that lapses."""
+    from kubed.hotline.hub import Inboxes
+    from kubed.hotline.hub import records as records_module
+
+    app = await with_inboxes(("default", "docs"))
+    await (await app.resolve(Inboxes)).read("default", "docs")
+
+    async def seen() -> tuple[str, bool, bool]:
+        async with client(app) as http:
+            body = (await http.get("/agents")).json()
+            online = (await http.get("/agents?status=online")).json()
+            offline = (await http.get("/agents?status=offline")).json()
+        [docs] = [a for a in body["agents"] if a["name"] == "docs"]
+        return (
+            docs["status"],
+            "docs" in [a["name"] for a in online["agents"]],
+            "docs" in [a["name"] for a in offline["agents"]],
+        )
+
+    live = await seen()
+    after = records_module.clock() + timedelta(seconds=91)
+    monkeypatch.setattr(records_module, "clock", lambda: after)
+    lapsed = await seen()
+    assert live == ("online", True, False)
+    assert lapsed == ("offline", False, True)
 
 
 async def test_get_agents_selection_is_the_tenants() -> None:

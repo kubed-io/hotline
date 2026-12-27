@@ -1,5 +1,6 @@
-"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19, MCP-39): the
-directory, the cards, the caller's tasks and the caller's inbox.
+"""The ``a2a://`` resource library (MCP-7, MCP-11, MCP-18, MCP-19, MCP-39, MCP-40):
+the directory, the cards, who the caller is (``agents/_me``), the caller's tasks and
+the caller's inbox.
 
 ``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
 folders' indexes and writes a gateway's prefix into its addresses, so nothing here
@@ -20,7 +21,8 @@ because kubed-mcp's per-class ``wait_cap`` cannot carry a server's config.
 
 The inbox is the caller's own name (MCP-39): ``own_inbox`` reads it, and a caller with
 no name gets the plain miss. ``Mail`` reads the inbox; nothing here touches the
-``Inbox``. ``next``'s ``?wait=`` is its waits hook, ``arrival``.
+``Inbox``. ``next``'s ``?wait=`` is its waits hook, ``arrival``. ``_me`` reads
+``Mail.waiting``, never an inbox read, so it keeps no name live (MAIL-30).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from kubed.mcp.resources import Entry, Library, NotFound, collection, item
+from kubed.mcp.resources import Entry, Library, NotFound, collection, item, special
 from kubed.mcp.store import StoreConflict, StoreUnavailable
 
 from ..backends.base import SLUG
@@ -49,7 +51,7 @@ from ..domain import (
     WatchStopped,
 )
 from ..hub.records import SETTLED
-from ..views import TaskView
+from ..views import MeView, TaskView
 from . import hints
 from .tools import STORE_BUSY, STORE_DOWN, via_of
 
@@ -75,7 +77,12 @@ NO_A2A = (
 AGENTS_DESCRIPTION = (
     "The agents you can send a message to, every status: each row's name is the "
     "address send_message takes as `to`, its description '<title> (<status>). "
-    "<description>'."
+    "<description>'. Read _me in this folder for your own name and how many "
+    "messages wait for you."
+)
+ME_DESCRIPTION = (
+    "Who you are: {tenant, name, address, sender, waiting}; name null, and text "
+    "saying why, when this connection has no name. Reading it keeps no name live."
 )
 CARD_DESCRIPTION = (
     "An agent's A2A Agent Card, as GET /agents/<namespace>/<name>/.well-known/"
@@ -260,6 +267,32 @@ class A2ALibrary(Library):
             return await hub.directory.cards(who.tenant, status="all", scope=who.agents)
 
         return [agent_entry(card) for card in await answered(listed())]
+
+    @special(
+        "agents/_me",
+        name="Who am I",
+        description=ME_DESCRIPTION,
+        mime_type=JSON,
+        listed=False,
+    )
+    async def me(self, caller: Any) -> dict[str, Any]:
+        """Who the caller is (MCP-40): ``Mail.waiting`` and no inbox read, so the
+        read keeps no name live (MAIL-30). A caller with no name reads nothing from
+        the store."""
+
+        async def read() -> dict[str, Any]:
+            hub = await self._hub()
+            who = await scoped(hub)
+            agent, waiting = None, 0
+            if who.named:
+                agent = who.agent
+                waiting = await (await self._mail()).waiting(who.tenant, who.agent)
+            view = MeView.of(
+                tenant=who.tenant, agent=agent, sender=who.sender, waiting=waiting
+            )
+            return view.model_dump(mode="json", exclude_unset=True)
+
+        return await answered(read())
 
     @item(
         "agents/{namespace}/{name}",
