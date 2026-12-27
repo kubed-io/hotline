@@ -1058,7 +1058,7 @@ def enqueued(monkeypatch) -> list[str]:
     return seen
 
 
-async def test_a_waiting_mcp_task_runs_on_docket_and_returns_at_its_wait(
+async def test_a_waiting_mcp_task_runs_on_docket_and_holds_until_it_ends(
     engine, enqueued
 ) -> None:
     app, mock = create_app(config(engine)), OpenAIMock()
@@ -1070,16 +1070,16 @@ async def test_a_waiting_mcp_task_runs_on_docket_and_returns_at_its_wait(
         async with asyncio.timeout(ENDS):
             head = await held_head(plain, mock)
             task = await call_tool_task(client, "send_message", behind(head, 0))
-            out = (await task.result()).structured_content
+            await still_waits(task)
             mock.gate.set()
-            done = await settles(app, out["task_id"], TaskState.COMPLETED)
-    assert out["state"] == "submitted"
-    assert out["status_message"].startswith("Still working")
+            out = (await task.result()).structured_content
+            done = await stored(app, out["task_id"])
+    assert out["state"] == "completed"
     assert done.messages[-1].parts[0].text == "turn 2"
     assert out["task_id"] in enqueued, "its turn is Docket work"
 
 
-async def test_a_waiting_mcp_task_that_settles_in_its_wait_is_returned_whole(
+async def test_a_waiting_mcp_task_that_settles_is_returned_whole(
     engine,
 ) -> None:
     app, mock = create_app(config(engine)), OpenAIMock()
@@ -1141,13 +1141,12 @@ NIGHTLY = {
         pytest.param("nightly", "deploy", "resp_2", id="a-resumed-leg"),
     ],
 )
-async def test_a_background_job_on_path_a_returns_working_and_completes_later(
+async def test_a_background_job_on_path_a_holds_until_it_completes(
     engine, fast_checks, to: str, message: str, job: str
 ) -> None:
-    """The execution waits on a pending task only ``wait_seconds``, then returns it
-    working, as MCP-13 does, and holds no worker: the job is finished only once the
-    call's wait is long over, and its checks bring the result to a later read. A
-    resumed leg (``nightly``'s approval answered) waits the same way."""
+    """The execution holds on a pending task past ``wait_seconds`` and holds no
+    worker: it returns the completed task once the job finishes (MCP-12, STA-19).
+    A resumed leg (``nightly``'s approval answered) holds the same way."""
     app = create_app({**config(engine), "agents": [*AGENTS, NIGHTLY]})
     mock = OpenAIMock()
     sent = {"to": to, "message": message, "wait_seconds": 0}
@@ -1165,15 +1164,45 @@ async def test_a_background_job_on_path_a_returns_working_and_completes_later(
                 )
             # Checked, so pending and unfinished: only now does it finish.
             await until(checked, timeout=ENDS)
+            await still_waits(task)
             mock.finish(job)
             out = (await task.result()).structured_content
-            task_id = out["task_id"]
-            read = await client.read_resource(f"a2a://tasks/{task_id}?wait={ENDS:g}")
             cancelled = list(mock.cancelled)
-    later = json.loads(read[0].text)
-    assert (out["state"], out["status_message"]) == (
-        "working",
-        f"Still working; read a2a://tasks/{task_id}?wait=30 for completion.",
-    )
-    assert (later["state"], later["message"]) == ("completed", "done")
+    assert (out["state"], out["message"]) == ("completed", "done")
     assert cancelled == []
+
+
+async def test_cancelling_a_held_background_job_cancels_once(
+    engine, fast_checks
+) -> None:
+    """``tasks/cancel`` of a pending job's hold cancels the task, and the backend is
+    told to cancel the job once, by its ``unjob:`` (BCK-16, STA-19)."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    sent = {"to": "worker", "message": "work", "wait_seconds": 0}
+
+    def checked() -> bool:
+        return any(
+            r.method == "GET" and r.path.endswith("resp_1") for r in mock.requests
+        )
+
+    async with serving(app, mock) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(client, "send_message", sent)
+            await until(checked, timeout=ENDS)
+            await still_waits(task)
+            await task.cancel()
+
+            async def cancelled() -> bool:
+                return list(mock.cancelled) == ["resp_1"]
+
+            await until(cancelled, timeout=ENDS)
+            [hotline] = (
+                await (await app.resolve(Hub)).list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="worker")
+                )
+            ).tasks
+            ended = await settles(app, hotline.task_id, TaskState.CANCELLED)
+            await asyncio.sleep(0.2)  # a second cancel would land by now
+            told = list(mock.cancelled)
+    assert ended.state == TaskState.CANCELLED
+    assert told == ["resp_1"]

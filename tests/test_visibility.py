@@ -634,7 +634,7 @@ async def test_the_directory_and_the_inbox_are_in_the_callers_tenant(mcp) -> Non
     await inboxes.touch("work", "ops/w")
     await inboxes.touch("personal", "ops/p")
     inbox = await mcp.resolve(Inbox)
-    async with over_http(mcp, {TENANT: "work"}) as client:
+    async with over_http(mcp, {TENANT: "work"}, mode="legacy") as client:
         await client.call_tool(
             "send_message", {"to": "ops/w", "message": "hi", "wait_seconds": 0}
         )

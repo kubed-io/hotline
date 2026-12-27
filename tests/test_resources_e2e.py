@@ -78,6 +78,15 @@ async def mail_rows(seen: Seen, client: Client) -> list[dict[str, Any]]:
     return [r for r in await seen.json(client, INBOX_ROWS) if r["uri"] != NEXT]
 
 
+async def mailed(served: Any, seen: Seen, headers: dict[str, str], text: str) -> Any:
+    """``text`` mailed to ``ops/helper`` by a client without tasks, on either path:
+    a send as an MCP task holds until its mail is answered (MCP-12)."""
+    async with served.mcp(headers, mode="legacy") as client:
+        return await seen.send(
+            client, "B", {"to": "ops/helper", "message": text, "wait_seconds": 0}
+        )
+
+
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_two_names_need_only_send_message_and_resources(
     engine, path: str
@@ -109,21 +118,14 @@ async def test_two_names_need_only_send_message_and_resources(
             assert row["uri"] == f"{PREFIX}a2a://agents/ops/helper"
             assert row["uri"] in directory
             assert (await seen.json(alice, row["uri"]))["name"] == "helper"
-            asked = await seen.send(
-                alice, path, {"to": "ops/helper", "message": "ping", "wait_seconds": 0}
-            )
+            asked = await mailed(served, seen, {**gateway, AGENT: "dev/alice"}, "ping")
         task_id = asked.structured_content["task_id"]
         assert asked.structured_content["state"] == "submitted"
         [link] = links_of(asked)
         assert str(link.uri) == f"{PREFIX}a2a://tasks/{task_id}"
         # Two more messages, from two more senders (MAIL-23).
         for sender, text in (("dev/bob", "two"), ("dev/carol", "three")):
-            async with served.mcp({**gateway, AGENT: sender}) as other:
-                await seen.send(
-                    other,
-                    path,
-                    {"to": "ops/helper", "message": text, "wait_seconds": 0},
-                )
+            await mailed(served, seen, {**gateway, AGENT: sender}, text)
 
         async with served.mcp(helper_headers) as helper:
             rows = await mail_rows(seen, helper)

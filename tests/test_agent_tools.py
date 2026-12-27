@@ -255,7 +255,8 @@ async def test_a_send_to_an_inbox_outside_the_selection_is_a_ghost(
     for address in ("ops/x", "cluster/cluster-15"):
         await inboxes.read(DEFAULT_TENANT, address)
     headers = {"Hotline-Agents": "*/cluster-*"}
-    async with over_http(app, headers) as client:
+    # A plain call (path B): a send to an inbox as an MCP task holds for its answer.
+    async with over_http(app, headers, mode="legacy") as client:
         texts = []
         for to in ("ops/x", "ops/ghost"):
             with pytest.raises(ToolError) as refused:
@@ -263,7 +264,8 @@ async def test_a_send_to_an_inbox_outside_the_selection_is_a_ghost(
             texts.append(str(refused.value).replace(to, "<to>"))
         # A selected inbox takes the mail.
         sent = await client.call_tool(
-            "send_message", {"to": "cluster/cluster-15", "message": "hi"}
+            "send_message",
+            {"to": "cluster/cluster-15", "message": "hi", "wait_seconds": 0},
         )
     assert texts[0] == texts[1]
     assert texts[0].endswith(

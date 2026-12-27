@@ -9,12 +9,14 @@ from typing import Any
 
 import pytest
 from a2a.types import TaskState as A2AState
-from fastmcp_tasks.client import call_tool_task
+from fastmcp_tasks.client import ToolTask, call_tool_task
 from kubed.mcp import QuickMCP
+from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import A2A_ANONYMOUS
-from kubed.hotline.domain import DEFAULT_TENANT, TaskState
-from kubed.hotline.hub import Inboxes, Mail
+from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
+from kubed.hotline.hub import Hub, Inboxes, Mail
+from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
@@ -246,3 +248,72 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
     assert (done["task_id"], done["state"]) == (first["task_id"], "completed")
     assert record.state == TaskState.COMPLETED
     assert other.state == TaskState.WORKING
+
+
+async def still_waits(task: ToolTask) -> None:
+    """The MCP task is still working long after the wait that bounded it before
+    (MCP-12). A real-time contract: ``max_wait`` is 0.2 s, so 0.5 s is past it, and
+    a hold that ended there would read ``completed`` (or ``failed``)."""
+    await asyncio.sleep(0.5)
+    assert (await task.status()).status == "working"
+
+
+async def sent_to_docs(app: QuickMCP, client: Any) -> tuple[ToolTask, str]:
+    """``tester``'s send to ``docs`` (opened) as an MCP task with no wait, and the
+    Hotline task it made."""
+    await opened(app, "default/docs")
+    hub = await app.resolve(Hub)
+    sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+    task = await call_tool_task(client, "send_message", sent)
+    found: list[str] = []
+
+    async def made() -> bool:
+        page = await hub.list_tasks(
+            DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+        )
+        found[:] = [t.task_id for t in page.tasks]
+        return bool(found)
+
+    await until(made, timeout=ENDS)
+    return task, found[0]
+
+
+async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
+    """MCP-12: an MCP task's wait on mail has no deadline, ``wait_seconds`` 0 and
+    ``max_wait`` 0.2 s notwithstanding."""
+    app = build(engine, {"answer_timeout": 30}, default_wait=0.1, max_wait=0.2)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task, task_id = await sent_to_docs(app, client)
+            await still_waits(task)
+            [message] = await take(app, "default/docs")
+            async with served.mcp({"Hotline-Agent": "default/docs"}) as docs:
+                await docs.call_tool(
+                    "send_message",
+                    {"to": message["from"], "task_id": task_id, "message": "pong"},
+                )
+            out = (await task.result()).structured_content
+    assert (out["task_id"], out["state"], out["message"]) == (
+        task_id,
+        "completed",
+        "pong",
+    )
+
+
+async def test_cancelling_a_held_send_cancels_its_task(engine) -> None:
+    app = build(engine, {"answer_timeout": 30}, default_wait=0.1, max_wait=0.2)
+    async with serving(app, OpenAIMock()) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task, task_id = await sent_to_docs(app, client)
+            await still_waits(task)
+            await task.cancel()
+
+            async def cancelled() -> bool:
+                return (await stored(app, task_id)).state == TaskState.CANCELLED
+
+            await until(cancelled, timeout=ENDS)
+            box = box_name(DEFAULT_TENANT, "default/docs")
+            held = await (await app.resolve(Inbox)).take(
+                box, reader="the-test", count=10
+            )
+    assert len(held) == 1

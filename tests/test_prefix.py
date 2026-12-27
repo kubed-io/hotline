@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP, ToolError
+from kubed.mcp.bus import Bus
 from kubed.mcp.protocol import MCPError
 from kubed.mcp.store import StoreUnavailable
 
@@ -25,7 +26,7 @@ from kubed.hotline.hub import Inboxes, TaskRecords
 from kubed.hotline.main import create_app
 from kubed.hotline.mcp.hints import TASK_HINT
 from tests.conftest import AGENTS, BACKENDS
-from tests.fakes import Scripted
+from tests.fakes import Scripted, closed
 from tests.test_hints import ENDS, OFF, links_of
 from tests.test_inbox import SECRET_URL
 from tests.test_visibility import over_http
@@ -60,11 +61,18 @@ async def inbox_x(served: QuickMCP) -> None:
     await (await served.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
 
 
-async def still_working(served: QuickMCP, path: str, headers: dict[str, str]) -> Any:
-    """A mail send to ``ops/x`` that stays ``submitted``, on ``path``."""
+async def still_working(
+    served: QuickMCP,
+    path: str,
+    headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """A mail send to ``ops/x`` that stays ``submitted``, on ``path``: path A returns
+    it so only when the bus closes under its hold (the hub stopping)."""
     sent = {"to": "ops/x", "message": "hi", "wait_seconds": 0}
     if path == "A":
         async with over_http(served, headers) as client:
+            monkeypatch.setattr(Bus, "wait_for", closed)
             task = await call_tool_task(client, "send_message", sent)
             return await asyncio.wait_for(task.result(), ENDS)
     async with over_http(served, {**headers, **OFF}) as client:
@@ -73,12 +81,12 @@ async def still_working(served: QuickMCP, path: str, headers: dict[str, str]) ->
 
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
-    served, path: str
+    served, path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review Focus 3: kubed-mcp writes no path A result, so Hotline writes it, and
     path B's second write leaves it as it is."""
     await inbox_x(served)
-    r = await still_working(served, path, P)
+    r = await still_working(served, path, P, monkeypatch)
     task_id = r.structured_content["task_id"]
     address = f"{PREFIX}a2a://tasks/{task_id}"
     [link] = links_of(r)
@@ -93,9 +101,11 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
 
 
 @pytest.mark.parametrize("path", ["A", "B"])
-async def test_with_no_prefix_nothing_is_written(served, path: str) -> None:
+async def test_with_no_prefix_nothing_is_written(
+    served, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await inbox_x(served)
-    r = await still_working(served, path, {})
+    r = await still_working(served, path, {}, monkeypatch)
     task_id = r.structured_content["task_id"]
     [link] = links_of(r)
     assert str(link.uri) == f"a2a://tasks/{task_id}"

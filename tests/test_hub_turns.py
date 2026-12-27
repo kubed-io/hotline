@@ -894,6 +894,28 @@ async def test_a_send_on_a_closed_bus_returns_the_task_as_it_is(
     assert record.task_id in warned[0].getMessage()
 
 
+async def test_hold_returns_the_task_when_the_bus_closes(
+    hub, records, monkeypatch, caplog
+) -> None:
+    """The bus closed (the server stopping): ``hold`` returns the working task as it
+    is, never waiting out ``HOLD_EVERY`` (MCP-12)."""
+    record = await new_task(hub)
+    working = await records.update(
+        DEFAULT_TENANT,
+        record.task_id,
+        lambda r: r.model_copy(update={"state": TaskState.WORKING}),
+    )
+    assert working is not None
+    monkeypatch.setattr(Bus, "wait_for", closed)
+    with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):
+        async with asyncio.timeout(ENDS):
+            held = await hub.hold(working)
+    assert held.state == TaskState.WORKING
+    [warned] = caplog.records
+    assert warned.levelno == logging.WARNING
+    assert held.task_id in warned.getMessage()
+
+
 class QueueDown(RuntimeError):
     """Stands for Docket failing to queue a turn."""
 

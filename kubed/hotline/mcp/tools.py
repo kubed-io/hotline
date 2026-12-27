@@ -18,7 +18,8 @@ changed here changes ``tools/list``, the wiki's Tools page and nothing else.
 execution is the turn's runner: it accepts and runs the turn inline, and queues
 nothing (path A, QUE-10); at an input it parks, asking one form that ``tasks/update``
 answers (``inputs.py``, MCP-15). Called plainly, it accepts, queues the turn on Docket
-and waits up to ``wait_seconds`` (path B).
+and waits up to ``wait_seconds`` (path B). As an MCP task it waits on mail, a queued
+task or a background job with no deadline, until the task settles (``Hub.hold``).
 
 Either way its result is the ``TaskView`` JSON, then the links to what to read next
 (``hints.py``, MCP-33); ``structuredContent`` is the view alone. ``deliver`` returns
@@ -176,11 +177,11 @@ async def deliver(
     as ``mcp:<that id>``, waiting with no cap on a turn another runner holds, until
     the bus closes under the wait (the server stopping); it never queues one. Mail to
     an inbox runs no turn, a task behind its queue's head runs on Docket, and a turn
-    gone to the background (BCK-32) runs nowhere: each is waited on up to
-    ``wait_seconds``, as path B does, and a cancel of that wait cancels the task
-    (``_settled``, MCP-12). Called
-    plainly (path B) it is ``Hub.send``. Either way a turn still working after the
-    wait comes back with how to poll it, and the call reports progress every few
+    gone to the background (BCK-32) runs nowhere: each is held until its task settles,
+    with no ``wait_seconds``, and a cancel of that hold cancels the task (``_settled``,
+    MCP-12). A task still working after it means the hub stopped. Called plainly
+    (path B) it is ``Hub.send``, which returns a turn still working after
+    ``wait_seconds`` with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
 
     Path A parks at an input (MCP-15): a task that ends in ``input_required`` is
@@ -260,11 +261,11 @@ async def deliver(
                     if a.mail or a.waits:
                         # Mail runs no turn, and a task behind its queue's head
                         # runs on Docket once it is the head (STA-18): a worker is
-                        # never held for either, so the wait is bounded, as path
-                        # B's is (MCP-12). A cancel of the wait (``tasks/cancel``)
-                        # cancels the task, shielded; mail's message stays in its
-                        # box (MAIL-23).
-                        settled = await _settled(hub, caller, a.record, wait_seconds)
+                        # never held for either, so this execution holds until the
+                        # task settles (MCP-12). A cancel of the hold
+                        # (``tasks/cancel``) cancels the task, shielded; mail's
+                        # message stays in its box (MAIL-23).
+                        settled = await _settled(hub, caller, a.record)
                         if a.mail or settled.state in RUNNING:
                             return _answer(settled, via)
                         record = settled  # settled: ``_waited`` returns it as it is
@@ -272,9 +273,8 @@ async def deliver(
                 if not stopped and _pending(record):
                     # A turn gone to the background (BCK-32): its checks carry it,
                     # on any replica, so it is waited on as one behind its queue's
-                    # head is, a resumed leg's too. Still working, it is returned
-                    # as MCP-13 returns it.
-                    record = await _settled(hub, caller, record, wait_seconds)
+                    # head is, a resumed leg's too. Still working, the hub stopped.
+                    record = await _settled(hub, caller, record)
                     stopped = record.state in RUNNING
                 if stopped:
                     return _answer(record, via)
@@ -358,15 +358,13 @@ async def _run_answer(
         raise
 
 
-async def _settled(
-    hub: Hub, caller: Caller, record: TaskRecord, wait_seconds: float | None
-) -> TaskRecord:
-    """``Hub.settle``: a path A wait on a task no worker of this call runs (mail, one
-    behind its queue's head, or one pending on its job), so it is bounded by
-    ``wait_seconds``, as path B's is (MCP-12, STA-19). A cancel of the wait
-    (``tasks/cancel``) cancels the task, shielded (``Hub.withdraw``)."""
+async def _settled(hub: Hub, caller: Caller, record: TaskRecord) -> TaskRecord:
+    """``Hub.hold``: a path A wait on a task no worker of this call runs (mail, one
+    behind its queue's head, or one pending on its job), held until it settles (MCP-12,
+    STA-19). A cancel of the hold (``tasks/cancel``) cancels the task, shielded
+    (``Hub.withdraw``)."""
     try:
-        return await hub.settle(record, wait_seconds)
+        return await hub.hold(record)
     except anyio.get_cancelled_exc_class():
         what = "a cancelled wait's task wasn't cancelled"
         with shielded(what, record.task_id):
@@ -494,7 +492,8 @@ async def send_message(
         Field(
             ge=0,
             description="How long to wait for the agent's message before returning a "
-            "task that is still working. Defaults to the server's.",
+            "task that is still working. As an MCP task the call holds until the "
+            "task settles instead. Defaults to the server's.",
         ),
     ] = None,
 ) -> ToolResult | types.InputRequiredResult:

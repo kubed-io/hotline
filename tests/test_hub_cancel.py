@@ -1769,7 +1769,7 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
     from kubed.hotline.mcp.tools import deliver
 
     await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
-    reached = hang_here(monkeypatch, hub, "settle", unreachable)
+    reached = hang_here(monkeypatch, hub, "hold", unreachable)
     await hang_up_level(
         lambda: deliver(
             hub,

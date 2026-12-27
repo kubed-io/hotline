@@ -1065,7 +1065,8 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
             "anyOf": [{"minimum": 0, "type": "number"}, {"type": "null"}],
             "default": None,
             "description": "How long to wait for the agent's message before returning a task "
-            "that is still working. Defaults to the server's.",
+            "that is still working. As an MCP task the call holds until the task settles "
+            "instead. Defaults to the server's.",
         },
     },
     "required": ["to"],

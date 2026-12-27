@@ -103,6 +103,7 @@ log = logging.getLogger(__name__)
 # How many more times ``accept`` creates a task after a ``StoreConflict``, and how
 # many times a send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
+HOLD_EVERY = 60.0  # how long ``hold`` waits on the bus before it looks again
 
 # The states of a mail task nobody has answered, taken or not.
 _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
@@ -2020,6 +2021,29 @@ class Hub:
                 return record
             record = self._found(task_id, woken)
             if record.state in SETTLED or monotonic() >= deadline:
+                return record
+
+    async def hold(self, record: TaskRecord) -> TaskRecord:
+        """Waits with no deadline for ``record``'s task to settle (MCP-12, STA-19):
+        what an MCP task's execution does for mail, a queued task and a background
+        job. Only the server stopping ends it early, with the task as it is."""
+        task_id = record.task_id
+        while True:
+            try:
+                woken = await self._records.wait(
+                    record.tenant,
+                    task_id,
+                    after=record.version,
+                    timeout=HOLD_EVERY,
+                )
+            except WatchStopped:
+                log.warning(
+                    "task %s: the bus closed under a hold; returning the task as it is",
+                    task_id,
+                )
+                return record
+            record = self._found(task_id, woken)
+            if record.state in SETTLED:
                 return record
 
     async def _unqueued(self, tenant: str, task_id: str, message_id: str) -> None:
