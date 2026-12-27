@@ -73,6 +73,12 @@
    Teredo, IPv4-mapped and `64:ff9b:1::/48` forms among them, which BCK-37 allows. It judges a
    global IPv6 address by the IPv4 address it carries, in the IPv4-compatible and
    `64:ff9b::/96` forms (my call, writing the guard's issue).
+   A set of allowed networks belongs to a client and its pool, never to one request: a pooled
+   connection that one caller's allowance opened would otherwise serve another caller's request to
+   the same origin. `StrangerClient` hands out one client per network set, cached, and closes them
+   with the server. `StrangerRefused` is a plain exception with a fixed reason, not a
+   `HotlineError`: no front door renders it, as #24 turns it into a failed turn and #159 into a log
+   line. The stranger client fails a 3xx itself (#183's rulings, 2026-12-27).
 5. **A catalog's agents live in a namespace of their own** (MAIL-42). By default the namespace is
    the catalog's name. No configured agent, no other catalog and no notifier's exact item may be in
    it, and no name in it has an inbox. A catalog is never `default`, where most inboxes are. So an
@@ -135,3 +141,5 @@ None open.
   #159's read limits.
 - 2026-12-27: the outbound guard's issue is written. Its interface is in its row of the waves
   table: #24 and #159 build on it.
+- 2026-12-27: #168's spec is approved. The guard (#183) takes its allowed networks per client, and
+  `StrangerRefused` is a plain exception.
