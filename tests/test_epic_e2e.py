@@ -3,10 +3,22 @@ work together as people use them (the plan of #156)."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import pathlib
 import re
+from typing import Any
 
 import pytest
+
+from kubed.hotline.hub import notifications as notifications_module
+from kubed.hotline.main import create_app
+from tests.fakes import until
+from tests.mock_backends import OpenAIMock
+from tests.served import ENDS, config, serving
+from tests.sockets import socket
+from tests.test_listen import ALICE, SECRET, listened
+from tests.test_shown_e2e import read
 
 pytestmark = pytest.mark.unit
 
@@ -121,3 +133,81 @@ def test_nothing_of_the_old_design_is_left(root: str) -> None:
     ]
     assert unallowed == [], f"the old design is back: {unallowed}"
     assert stale == [], f"an allowance with no hit: {stale}"
+
+
+# --- A cold start (#156's Task 2) ---
+
+COLD = "web/code-12"
+COLD_HOOK = {
+    "kind": "webhook",
+    "addresses": "web/*",
+    "url": "https://hooks.example.com/notify",
+}
+
+
+async def test_a_cold_start_is_notified_until_a_job_answers(
+    engine, monkeypatch
+) -> None:
+    """Mail to a name no job has used yet is notified, again and again, until a job
+    connects under it, takes the message and answers it; then the series stops, and the
+    sender's socket hears the outcome (MAIL-23, MAIL-34, MAIL-36, MCP-43). No
+    notification carries the message's text."""
+    # Repeat 1 is otherwise due 30 s after repeat 0 (MAIL-36), on Docket's own clock.
+    monkeypatch.setattr(notifications_module, "PAUSES", (0.3,))
+    app = create_app({**config(engine), "notifiers": [COLD_HOOK]})
+    mock = OpenAIMock()
+
+    def notified() -> list[dict[str, Any]]:
+        return [s.json for s in mock.requests if s.path == "/notify"]
+
+    async with (
+        serving(app, mock) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(ALICE, mode="legacy") as alice,
+        socket(served.asgi, await listened(alice)) as ws,
+    ):
+        await ws.accepted()
+        await ws.silent(0.2)
+        sent = await alice.call_tool(
+            "send_message", {"to": COLD, "message": SECRET, "wait_seconds": 0}
+        )
+        task_id = sent.structured_content["task_id"]
+        await until(lambda: len(notified()) >= 2, timeout=ENDS)
+        async with served.mcp({"Hotline-Agent": COLD}, mode="legacy") as job:
+            taken = await read(job, "a2a://inbox/next")
+            await job.call_tool(
+                "send_message",
+                {
+                    "to": taken["message"]["from"],
+                    "task_id": taken["message"]["task_id"],
+                    "message": "done",
+                    "wait_seconds": 0,
+                },
+            )
+        task = await read(alice, f"a2a://tasks/{task_id}")
+        frame = await ws.text()
+        outcome = await read(alice, "a2a://inbox/next")
+        # The real-time contract: the series repeats on Docket's own clock. A repeat
+        # already on its way at the answer lands within a pause; after it, more than
+        # three pauses with none sent, and the socket says nothing more.
+        await ws.silent(0.5)
+        counted = len(notified())
+        await ws.silent(1.0)
+        bodies = notified()
+    assert sent.structured_content["state"] == "submitted"
+    first, second = bodies[:2]
+    assert (first["address"], first["repeat"]) == (COLD, 0)
+    assert (second["address"], second["repeat"]) == (COLD, 1)
+    assert second["notification_id"] == first["notification_id"]
+    assert (taken["message"]["text"], taken["message"]["from"]) == (SECRET, "alice")
+    assert taken["message"]["task_id"] == task_id
+    assert (task["state"], task["message"]) == ("completed", "done")
+    assert (
+        frame == f"Your message to {COLD} ended (completed): read a2a://inbox/{task_id}"
+    )
+    assert (outcome["message"]["task_id"], outcome["message"]["text"]) == (
+        task_id,
+        "done",
+    )
+    assert len(bodies) == counted
+    assert SECRET not in json.dumps(bodies)
