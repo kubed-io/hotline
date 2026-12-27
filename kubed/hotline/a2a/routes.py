@@ -1,6 +1,7 @@
-"""The A2A routes: an Agent Card and a JSON-RPC endpoint per agent, and the default
-agent's at the root (A2A-5 to A2A-8). Registered only when ``a2a.enabled``, so with
-it off each path answers 404 (A2A-1).
+"""The A2A routes: an Agent Card and a JSON-RPC endpoint per agent, the default
+agent's at the root (A2A-5 to A2A-8), and the AI Catalog of a tenant's agents
+(A2A-24). Registered only when ``a2a.enabled``, so with it off each path answers 404
+(A2A-1).
 """
 
 from __future__ import annotations
@@ -24,13 +25,13 @@ from ..http.params import (
 )
 from ..hub import Hub
 from . import rpc, wire
+from .mapping import CARD, CATALOG_TYPE
 from .rpc import NO_DEFAULT, not_found
 from .service import A2A
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
 
-CARD = "/.well-known/agent-card.json"
 _VERSION_DOC = "1.0 or 1.0.x; one of the header or the query is required."
 VERSION = Param("A2A-Version", in_="header", description=_VERSION_DOC)
 VERSION_QUERY = Param("A2A-Version", in_="query", description=_VERSION_DOC)
@@ -162,6 +163,28 @@ def register(mcp: QuickMCP) -> None:
         if agent is None:
             return not_found(NO_DEFAULT)
         return await serve_card(request, agent, read)
+
+    @mcp.route(
+        "GET",
+        "/.well-known/ai-catalog.json",
+        response=wire.AiCatalog,
+        errors={400: BAD_TENANT_CARD},
+        parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
+        tags=["a2a"],
+    )
+    async def ai_catalog(request: Request) -> Response:
+        """The tenant's configured agents as an AI Catalog, each a link to its card."""
+        read = await card_request_or_400(request)
+        if isinstance(read, Response):
+            return read
+        a2a = await mcp.resolve(A2A)
+        catalog = await a2a.catalog(
+            read.tenant, base_url=base_url(request, a2a.settings)
+        )
+        return JSONResponse(
+            catalog.model_dump(mode="json", by_alias=True, exclude_none=True),
+            media_type=CATALOG_TYPE,
+        )
 
     @mcp.route(
         "POST",
