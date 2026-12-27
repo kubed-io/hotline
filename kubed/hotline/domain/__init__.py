@@ -39,7 +39,7 @@ from .errors import (
     Words,
 )
 from .ids import new_id, utc_now
-from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES
+from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES, NOT_JOINED
 from .notifications import Notification, NotificationSeries, Sender
 from .records import ContextRecord, InboxRecord, Person, TaskPage, TaskRecord
 from .selection import (
@@ -77,6 +77,7 @@ __all__ = [
     "INTERRUPTED_STATES",
     "MCP_TASK_STATUS",
     "MCP_WORDS",
+    "NOT_JOINED",
     "NO_NAMES",
     "TERMINAL_STATES",
     "AgentCapabilities",

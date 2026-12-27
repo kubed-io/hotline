@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import address, display
 from .domain import (
+    NOT_JOINED,
     AgentCapabilities,
     AgentCard,
     AgentSkill,
@@ -165,6 +166,42 @@ class MessageView(BaseModel):
             task_id=record.task_id,
             context_id=record.context_id,
             text=sent_text(record),
+        )
+
+
+class MeView(BaseModel):
+    """Who the caller is (MCP-40): its keys are an interface the plugin reads. Dumped
+    with ``exclude_unset``, so ``text`` is there only for a connection with no
+    name."""
+
+    model_config = STRICT
+
+    tenant: str
+    name: str | None = Field(description="The caller's name; null with no name.")
+    address: str | None = Field(description="The address send_message takes for it.")
+    sender: Person | None = Field(
+        description="Who signed in (AUTH-7); null with no sign-in."
+    )
+    waiting: int = Field(description="How many of its inbox's messages still wait.")
+    text: str | None = None
+
+    @classmethod
+    def of(
+        cls, *, tenant: str, agent: str | None, sender: Person | None, waiting: int
+    ) -> MeView:
+        """The caller with the address ``agent``, or None for no name."""
+        if agent is None:
+            return cls(
+                tenant=tenant,
+                name=None,
+                address=None,
+                sender=sender,
+                waiting=0,
+                text=NOT_JOINED,
+            )
+        shown = display(*address(agent))
+        return cls(
+            tenant=tenant, name=shown, address=shown, sender=sender, waiting=waiting
         )
 
 

@@ -261,7 +261,31 @@ async def test_no_sign_in_records_no_sender(engine: dict[str, Any]) -> None:
     app = create_app(config(engine))
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
         got = await _sender(app, await _sent(served, "mcp", {}))
+        async with served.mcp({"Hotline-Agent": "docs"}) as client:
+            me = json.loads((await client.read_resource(ME))[0].text)
     assert got is None
+    assert me["sender"] is None
+
+
+ME = "a2a://agents/_me"
+
+
+async def test_me_shows_who_signed_in(engine: dict[str, Any], issuer: Issuer) -> None:
+    """MCP-40: ``_me``'s ``sender`` is who signed in, with a name or without one."""
+    app = _signed_in(engine, issuer)
+    reads = (
+        {**bearer(TOKEN), "Hotline-Agent": "docs"},
+        {**bearer(issuer.mint()), "Hotline-Agent": "docs"},
+        {**bearer(TOKEN), "Hotline-Agent": None},
+    )
+    got = []
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        for headers in reads:
+            async with served.mcp(headers) as client:
+                got.append(json.loads((await client.read_resource(ME))[0].text))
+    assert [me["sender"] for me in got] == [ADMIN, ALICE, ADMIN]
+    assert (got[0]["name"], "text" in got[0]) == ("docs", False)
+    assert (got[2]["name"], "text" in got[2]) == (None, True)
 
 
 # No token anywhere (AUTH-7): not stored, not sent to a backend, not logged.
