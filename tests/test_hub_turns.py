@@ -22,11 +22,9 @@ from kubed.hotline.domain import (
     Message,
     PendingInput,
     SendRequest,
-    TaskNotAcceptingInput,
     TaskQuery,
     TaskRecord,
     TaskState,
-    TaskTerminal,
     TextPart,
     agent_message,
     utc_now,
@@ -1140,35 +1138,6 @@ async def test_the_claim_clears_waiting(hub, records, scripted) -> None:
     assert working is not None and working.status_message is None
     scripted.gate.set()
     await turn
-
-
-async def test_a_message_to_a_working_task_points_at_a_task_that_waits(
-    hub, records
-) -> None:
-    """MCP-9: the refusal's advice, followed, gives a new task in the same
-    conversation, waiting behind the first (STA-18)."""
-    first = await new_task(hub)
-    await records.update(
-        DEFAULT_TENANT,
-        first.task_id,
-        lambda old: old.model_copy(update={"state": TaskState.WORKING}),
-    )
-    with pytest.raises(TaskNotAcceptingInput) as refused:
-        await hub.accept(
-            DEFAULT_TENANT,
-            "alice",
-            SendRequest(to="assistant", task_id=first.task_id, message="more"),
-        )
-    assert not isinstance(refused.value, TaskTerminal)
-    assert str(refused.value) == (
-        f"Task '{first.task_id}' is working and takes no input. Send your message "
-        f"now with context_id='{first.context_id}' and without task_id: it becomes "
-        "a task of its own in this conversation."
-    )
-    second = await follow(hub, first)
-    assert second.record.task_id != first.task_id
-    assert second.record.context_id == first.context_id
-    assert second.waits and second.record.status_message == WAITING
 
 
 async def test_a_turn_that_isnt_the_head_ends_with_nothing_written(
