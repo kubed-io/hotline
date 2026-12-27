@@ -22,8 +22,11 @@
 > opened, with `4002`, since the grant is its only check (MCP-43's "The hour", AUTH-2's clause).
 > It is Task 3's, with one test.
 >
-> MCP-43's `Unsettled:` note holds the one open question, how a stop closes a socket under uvicorn
-> (`stop-close`, below). All of it stays *(proposed)* until the task that builds it.
+> The epic's agent then settled how a stop closes a socket (`stop-close`: `uvicorn-1012`): under
+> uvicorn a stop closes it with `1012` and no reason, and Hotline's `1001` comes only when the bus
+> closes under a listen first. It added one test: after a stop, whichever close the client saw,
+> the handler has ended and its renewals and subscription have stopped (Decided 11, Task 2). All
+> of it stays *(proposed)* until the task that builds it.
 > The approved sketch had seven tasks. This plan has five: each spec row, its docs and its checks go
 > with the task that builds it. Line numbers were checked against the branch at planning time.
 
@@ -122,6 +125,8 @@ Each task is one build turn. The plan is small enough to build without subagents
    - None means close `4001` with `EXPIRED`.
    - Otherwise one task group runs `Listening.listen(grant, websocket.send_text)` and a reader that
      awaits `websocket.receive()` until `websocket.disconnect`.
+   - Once Hotline has sent a close, the handler returns at once: the reader is cancelled, and no
+     `websocket.disconnect` is awaited.
    - The client leaving cancels the listen. `STOPPED` means close `1001` with `STOPPING`, and
      `TIME_UP` close `4002` with `time_up` (Task 3). A failure in `listen` means close `1011` with
      `FAILED`, logged as one WARNING naming its type.
@@ -149,19 +154,18 @@ Each task is one build turn. The plan is small enough to build without subagents
 
     Leaving the block sends `websocket.disconnect` and waits, up to `ENDS`, for the app call to
     return. It fails if the call doesn't return, which is the test that nothing runs on.
-
-### Open
-
-- **`stop-close`: how a stop closes a socket** (MCP-43's `Unsettled:` note). In uvicorn 0.58,
-  installed with kubed-mcp 0.17, `Server.shutdown` calls each connection's `shutdown()`. That
-  closes an open WebSocket with `1012` and no reason (`protocols/websockets/*_impl.py`), before
-  `lifespan.shutdown()`, where Hotline's bus and hub stop. So under uvicorn, Hotline's `1001` never
-  reaches a client. This plan builds the `1001` for a bus that closes under a listen, which a test
-  shows, and the skill says to read `_listen` again after any close. If the answer is uvicorn's
-  `1012`, the note becomes a sentence of MCP-43 in Task 2. If it is a stop signal from kubed-mcp
-  (it has a private one, `_shutdown._Stop`, for `subscriptions/listen`), it is asked for in
-  quick-mcp, and the `1001` under uvicorn waits for that release: it can't be stood in for here
-  (AGENTS.md, #8).
+    `await ws.disconnect(code)` sends `websocket.disconnect` with `code` before the block ends,
+    as uvicorn does at a stop. Leaving the block then sends no second one, and only waits for the
+    app call.
+11. **A stop is uvicorn's `1012`, or Hotline's `1001` when the bus closes first** (MCP-43). In
+    uvicorn 0.58, installed with kubed-mcp 0.17, `Server.shutdown` calls each connection's
+    `shutdown()`. That queues `websocket.disconnect` with `1012` and sends the close
+    (`protocols/websockets/*_impl.py`), before `lifespan.shutdown()`, where Hotline's bus and hub
+    stop. So under uvicorn the handler meets the client's leaving, which cancels the listen as any
+    disconnect does, and sends nothing more. Hotline adds no handling of uvicorn's `1012`, and
+    nothing upstream is asked for. Its `STOPPED` and `1001` (Decided 4, 7) are for a bus that
+    closes under a listen first, as in the tests' `serving` and under a server that leaves its
+    sockets open until the app's shutdown.
 
 ### Global Constraints
 
@@ -341,16 +345,23 @@ Each task is one build turn. The plan is small enough to build without subagents
     0.05. Leaving the block returns within `ENDS` (the harness's check). Then the clock is moved
     91 s on and `docs`'s row reads `offline`. After `sleep(0.2)` it still reads `offline`, since
     no renewal ran on. A send after the close is taken by `a2a://inbox/next` as usual.
-  - `test_a_stop_closes_1001`: an open socket, then the `serving` block is left: the socket's
+  - `test_a_closing_bus_closes_1001`: an open socket, then the `serving` block is left: the socket's
     close is `(1001, "server stopping: read a2a://inbox/_listen again")`. With the grant read
     under `P`, the reason reads `<PREFIX>a2a://inbox/_listen`.
+  - `test_a_stop_leaves_nothing_running` (the epic's), for both stops of Decided 11, with
+    `RENEW_LIVE` patched to 0.05. The renewals, the subscription and the frames all run inside the
+    handler's task group, so the app call returning shows that all of them ended.
+    - uvicorn's: `ws.disconnect(1012)` while still serving. The app call returns within `ENDS`.
+      Then `records.clock()` is moved 91 s on: `docs`'s row reads `offline`, and after
+      `sleep(0.2)` it still does, since no renewal ran on.
+    - the bus's: the `serving` block is left with the socket open. The app call returns within
+      `ENDS`, after its `1001` (`test_a_closing_bus_closes_1001`).
 - [ ] **Step 2: Run them:** `pytest tests/test_listen.py`. They fail: no route.
 - [ ] **Step 3: Implement Decided 4 (`listen`, frames) and 7, and `tests/sockets.py`.**
 - [ ] **Step 4: Spec and docs.**
   - Take the *(proposed)* off MCP-43's first mark (its hour's stays, for Task 3), MAIL-30's
     listen clause, MCP-19's table row and STA-1's
-    `listen:` row and `live:` renewal. With `stop-close` answered, MCP-43's `Unsettled:` note
-    becomes what was decided.
+    `listen:` row and `live:` renewal.
   - AGENTS.md:
     - the Layout gains `kubed/hotline/http/listen.py` (the listen socket, HTTP-8, public) and
       `kubed/hotline/hub/listening.py` (`Listening`: grants, frames, one listen);
