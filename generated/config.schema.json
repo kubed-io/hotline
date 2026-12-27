@@ -74,13 +74,11 @@
               "writeOnly": true
             },
             {
-              "$ref": "#/$defs/EnvRef"
-            },
-            {
               "type": "null"
             }
           ],
-          "description": "Required unless type is none. A SecretStr once loaded.",
+          "description": "Required unless type is none: the token as written, or a reference (env://NAME, file://PATH) read each time it is sent.",
+          "references": "optional",
           "sensitive": true,
           "title": "Token"
         }
@@ -186,6 +184,7 @@
           "propertyNames": {
             "pattern": "^\\w+$"
           },
+          "references": true,
           "sensitive": true,
           "title": "Params",
           "type": "object"
@@ -289,6 +288,7 @@
           "arg": "--auth-token",
           "description": "The bearer token an admin caller sends; none leaves the server open.",
           "env": "AUTH_TOKEN",
+          "references": true,
           "sensitive": true,
           "title": "Token"
         }
@@ -684,6 +684,7 @@
             }
           ],
           "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+          "references": true,
           "sensitive": true,
           "title": "Events Secret"
         },
@@ -839,6 +840,7 @@
           "arg": "--redis-password",
           "description": "The password.",
           "env": "REDIS_PASSWORD",
+          "references": true,
           "sensitive": true,
           "title": "Password"
         },

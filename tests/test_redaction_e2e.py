@@ -2,11 +2,11 @@
 the agent's replies never show a caller the agent's secrets or a URL's userinfo
 (#103, BCK-15).
 
-The agent is n8n behind ``N8nMock``, its token and its URL's ``sig`` given as
-``{env: …}``; the gated call's arguments and every reply quote all three secrets. Every surface a
-caller reads is collected and searched: ``send_message``'s result and a read of
-``a2a://tasks/`` (path B), the form and the task status of a parked MCP task (path
-A), and the JSON-RPC answers of ``SendMessage`` and ``GetTask`` on A2A.
+The agent is n8n behind ``N8nMock``, its token given as written and its URL's ``sig``
+as ``{env: …}``; the gated call's arguments and every reply quote all three secrets.
+Every surface a caller reads is collected and searched: ``send_message``'s result and
+a read of ``a2a://tasks/`` (path B), the form and the task status of a parked MCP
+task (path A), and the JSON-RPC answers of ``SendMessage`` and ``GetTask`` on A2A.
 
 Nothing inside Hotline is faked: the only override is the backend's HTTP client.
 """
@@ -29,7 +29,7 @@ from tests.served import ENDS, N8N_AGENTS, N8N_BACKENDS, config, serving
 
 pytestmark = pytest.mark.unit
 
-TOKEN = "n8n-token"  # what N8nMock requires: the agent's token, given as an env
+TOKEN = "n8n-token"  # what N8nMock requires: the agent's token
 SIG = "sv-n8n-sig"  # the agent's params credential, given as an env
 PASSWORD = "hunter2"  # a URL's userinfo in the arguments
 SECRETS = (TOKEN, SIG, PASSWORD)
@@ -56,8 +56,7 @@ PATH = "/agents/default/assistant/a2a"
 
 @pytest.fixture
 def secret_config(engine, monkeypatch) -> dict[str, Any]:
-    """``n8n_config`` with the token and a ``sig`` in the URL given as envs."""
-    monkeypatch.setenv("HOTLINE_TEST_N8N_TOKEN", TOKEN)
+    """``n8n_config`` with the token, and a ``sig`` in the URL given as an env."""
     monkeypatch.setenv("HOTLINE_TEST_N8N_SIG", SIG)
     [backend], [agent] = N8N_BACKENDS, N8N_AGENTS
     return {
@@ -66,7 +65,7 @@ def secret_config(engine, monkeypatch) -> dict[str, Any]:
             {
                 **backend,
                 "url": f"{backend['url']}?sig={{sig}}",
-                "auth": {"type": "bearer", "token": {"env": "HOTLINE_TEST_N8N_TOKEN"}},
+                "auth": {"type": "bearer", "token": TOKEN},
             }
         ],
         "agents": [{**agent, "params": {"sig": {"env": "HOTLINE_TEST_N8N_SIG"}}}],

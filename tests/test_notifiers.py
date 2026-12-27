@@ -184,9 +184,8 @@ def test_a_webhook_url_with_userinfo_or_a_placeholder_fails() -> None:
 # The webhook (MAIL-39).
 
 
-async def test_the_webhook_posts_the_notification_with_its_auth(monkeypatch) -> None:
-    monkeypatch.setenv("NOTIFY_TOKEN", "tok-1")
-    entry = webhook(auth={"type": "bearer", "token": {"env": "NOTIFY_TOKEN"}})
+async def test_the_webhook_posts_the_notification_with_its_auth() -> None:
+    entry = webhook(auth={"type": "bearer", "token": "tok-1"})
     sent: list[httpx2.Request] = []
 
     def answer(request: httpx2.Request) -> httpx2.Response:
@@ -274,14 +273,11 @@ async def test_a_webhook_that_hangs_past_its_timeout_raises_in_time() -> None:
     assert str(failed.value) == "TimeoutError"
 
 
-async def test_no_log_holds_the_url_or_the_token(
-    monkeypatch, caplog, debug_logging
-) -> None:
-    monkeypatch.setenv("NOTIFY_TOKEN", "tok-secret")
+async def test_no_log_holds_the_url_or_the_token(caplog, debug_logging) -> None:
     entry = {
         **WEBHOOK,
         "url": "https://hooks.example.com/notify?key=secret",
-        "auth": {"type": "bearer", "token": {"env": "NOTIFY_TOKEN"}},
+        "auth": {"type": "bearer", "token": "tok-secret"},
     }
     # Built and logging as the server does at --log-level debug.
     mcp = create_app({"notifiers": [entry]})

@@ -41,6 +41,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from kubed.mcp import Field as Item
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -108,6 +109,9 @@ def _no_placeholder(value: str) -> str:
 
 
 NOT_A_SECRET = "events_secret is not a Standard Webhooks secret"
+
+# CFG-22: the old way to name a variable, refused where it is still written.
+ENV_GONE = "{env: NAME} is no longer read: write env://NAME in its place"
 
 
 class BackendConfig(BaseModel):
@@ -223,32 +227,42 @@ class AgentAuth(BaseModel):
 
     type: AuthType = "none"
     header: str = "Authorization"
-    token: SecretStr | EnvRef | None = Field(
-        None, description="Required unless type is none. A SecretStr once loaded."
+    token: SecretStr | None = Item(
+        None,
+        doc="Required unless type is none: the token as written, or a reference "
+        "(env://NAME, file://PATH) read each time it is sent.",
+        references="optional",
     )
 
-    @field_validator("token")
+    @field_validator("token", mode="before")
     @classmethod
-    def _resolve(cls, token: SecretStr | EnvRef | None) -> SecretStr | None:
-        """CFG-2: an ``EnvRef`` becomes the variable's value. A ``SecretStr`` (a
-        literal, or an earlier validation) is returned unchanged."""
-        return read_env(token) if isinstance(token, EnvRef) else token
+    def _no_env_form(cls, token: Any) -> Any:
+        """CFG-22: ``{env: NAME}`` is refused, quoting nothing of it."""
+        if isinstance(token, Mapping):
+            raise ValueError(ENV_GONE)
+        return token
 
-    @model_validator(mode="after")
-    def _a_type_needs_its_token(self) -> AgentAuth:
-        if self.type != "none" and (
-            self.token is None or not self.token.get_secret_value().strip()
-        ):
-            raise ValueError(f"auth type {self.type} needs a token")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _a_type_needs_its_token(cls, data: Any) -> Any:
+        """Only a literal is checked: a reference arrives as a ``SecretStr``, and is
+        never read here (CFG-21). The token kept is the token as written."""
+        if not isinstance(data, Mapping):
+            return data
+        kind = data.get("type", "none")
+        if kind not in ("bearer", "header"):
+            return data  # none needs no token; an unknown type fails at its field
+        token = data.get("token")
+        if token is None or (isinstance(token, str) and not token.strip()):
+            raise ValueError(f"auth type {kind} needs a token")
+        return data
 
 
 def auth_headers(auth: AgentAuth) -> dict[str, str]:
-    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. An
-    ``EnvRef`` is resolved at load (CFG-2), so a token that isn't a ``SecretStr`` is no
-    token."""
+    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. A
+    reference is read here, on each call, so a rotated secret is seen (CFG-21)."""
     token = auth.token
-    if auth.type == "none" or not isinstance(token, SecretStr):
+    if auth.type == "none" or token is None:
         return {}
     secret = token.get_secret_value()
     return {auth.header: f"Bearer {secret}" if auth.type == "bearer" else secret}
