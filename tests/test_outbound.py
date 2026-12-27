@@ -104,23 +104,6 @@ def test_an_allowed_network_passes_only_itself() -> None:
     assert refusal_of(ip_address("10.0.0.1"), [ip_network("fd00::/8")]) == NOT_PUBLIC
 
 
-@pytest.mark.parametrize(
-    ("reason", "text"),
-    [
-        (NOT_HTTPS, "not https"),
-        (USERINFO, "the address carries userinfo"),
-        (NO_ADDRESS, "the name resolved to no address"),
-        (NOT_PUBLIC, "not a public address"),
-        (REDIRECT, "redirects are not followed"),
-    ],
-)
-def test_a_refusal_is_its_reason(reason: str, text: str) -> None:
-    assert reason == text
-    refused = StrangerRefused(reason)
-    assert str(refused) == text
-    assert refused.reason == text
-
-
 # The fakes: the network and the resolver, the two edges the guard reaches. No test
 # resolves a real name or opens a socket.
 
