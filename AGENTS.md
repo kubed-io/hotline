@@ -23,11 +23,12 @@ is the overview.
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals; `notifications.py` (`Notification`, `Sender`); `names.py` (`NO_NAMES`, the callers that are no name, and `NOT_JOINED`, MCP-41's words); `identity.py` (the caller's identity: its parts, slugs and subject hash, STA-1, AUTH-3; imported directly, not from `domain`) |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses` |
 | `kubed/hotline/notifiers/` | The `Notifier` interface, its entry-point group, `webhook`, the registry |
-| `kubed/hotline/hub/` | `Hub` (the one service every front door calls), directory, records, turns |
+| `kubed/hotline/hub/` | `Hub` (the one service every front door calls, beside `Mail` from the library and `Listening` from the library and the listen socket), directory, records, turns |
 | `kubed/hotline/mcp/` | The MCP front door: tools, the `a2a://` library (`library.py`: agents, `agents/_me`, tasks and the inbox), visibility, instructions, `hints.py` (a result's links, and Hotline's own writes of the gateway prefix) |
 | `kubed/hotline/a2a/` | The A2A front door: wire models, the method table, routes |
 | `kubed/hotline/http/` | The plain HTTP front door: `/agents` |
 | `kubed/hotline/http/inbox.py` | `POST /inbox/refuse` (HTTP-6) |
+| `kubed/hotline/http/listen.py` | The listen socket, `/inbox/listen/{tenant}/{grant}` (HTTP-8, MCP-43), public: it takes the grant and hands its sends to `Listening.listen` |
 | `kubed/hotline/http/events.py` | `POST /backends/{name}/events` (HTTP-7), public: a backend's signed events, handed to `Hub.job_event` |
 | `kubed/hotline/backends/webhooks.py` | The Standard Webhooks signature (`verify`, `key_of`), pure (BCK-35) |
 | `kubed/hotline/http/errors.py` | The plain routes' refusals: `refusals()`, the table of a refusal's type to its status, and `read_body` |
@@ -35,7 +36,7 @@ is the overview.
 | `kubed/hotline/hub/jobs.py` | `Jobs`: a pending task's `check:`, `job:` and `unjob:` Docket timers (BCK-32), and their keys |
 | `kubed/hotline/hub/notifications.py` | `Notifications` (an inbox's `lapse:` timer, `seen` and `lapsed`, and the notification series: `landed`, `repeat`, and the resume at a liveness's lapse) and `NotificationTimers` (the `lapse:` and repeat timers), with the Docket key `lapse_key` (by inbox) and `PAUSES` |
 | `kubed/hotline/hub/addresses.py` | `Addresses` (MAIL-24): an identity's `full` address and what is `shown` for it, the one writer of both; `Inboxes.full`/`shown` and `Hub.shown` read it |
-| `kubed/hotline/hub/listening.py` | `Listening` (MCP-43): `grant` makes a one-use listen grant (`lsn_` and 64 hex, `GRANT`) and its `ws`/`wss` address under `config.public_base`, as an inbox read; `take` takes it once. The store keeps only its SHA-256 (`records.listen_key`, `InboxRecords.grant_listen`/`take_listen`), for `GRANT_FOR` seconds |
+| `kubed/hotline/hub/listening.py` | `Listening` (MCP-43): `grant` makes a one-use listen grant (`lsn_` and 64 hex, `GRANT`) and its `ws`/`wss` address under `config.public_base`, as an inbox read; `take` takes it once; `listen` runs one listen (`Ended`). The store keeps only the grant's SHA-256 (`records.listen_key`, `InboxRecords.grant_listen`/`take_listen`), for `GRANT_FOR` seconds. The frames' and close reasons' words live here |
 | `kubed/hotline/hub/inboxes.py` | `Inboxes` (MAIL-15, MAIL-23, MAIL-30): `touch` makes a name's inbox, `landed` and `read` keep it, throttled per replica (`TOUCH_EVERY`, `TOUCHED_MAX`), and `read` keeps it live for `LIVE_FOR` and moves its `lapse:` timer (`Notifications.seen`); a configured agent's name (`BackendRegistry.addresses`, any tenant) has none, nor has a no name (`NO_NAMES`), and `Directory` reaches neither; over `records.InboxRecords` |
 | `kubed/hotline/caller.py`, `views.py` | The request's caller; the JSON every front door returns |
 | `kubed/hotline/plugin/` | The bundled `hotline` skill (MCP-21) and the `inbox` prompt (`commands/inbox.md`, MCP-42), served by `mcp.add_plugin` and shipped as package data: no `__init__.py` |
@@ -90,7 +91,8 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   parameters and the container builds it. A tool takes `Inject[T]`. A test swaps a part with
   `mcp.override(T, fake)`.
 - **Front doors hold no rules.** MCP tools, A2A methods and HTTP routes translate their wire
-  to a `domain` command, call `Hub`, and translate the answer. A refusal is a
+  to a `domain` command, call `Hub`, and translate the answer. Beside `Hub`, the library calls
+  `Mail`, and the library and the listen socket call `Listening`. A refusal is a
   `domain.HotlineError` subclass, mapped per front door.
 - **A backend is an entry point.** It subclasses `backends.Backend`, and its distribution
   names it in `[project.entry-points."backends.hotline.kubed.io"]`. Entry points exist only
@@ -139,11 +141,11 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A library hook reads `caller_of()`, goes through `answered`, and misses with `NotFound()` for anything out of scope.** It never lets a store error's text out, and it applies the tenant and the selection itself (`scoped`), because folder reads and completions skip `on_read_resource` (quick-mcp#202).
 - **A text that sends a model to the directory names `a2a://agents/_index.md`**, never `a2a://agents`: a folder's own address is a miss (RES-9). `HotlineVisibility` matches the `a2a` scheme in any case (`_a2a_path`), as kubed-mcp serves it.
 - **A2A refusals go through `a2a/errors.py`.** `CODES` maps a `HotlineError` to its JSON-RPC code, `refusals(taken)` renders a refusal with `text_for(WORDS)`, and it gives a store failure #35's fixed texts: "try again" before a task exists, "poll GetTask with id …" after. No JSON-RPC text quotes a header, the version, an unknown method's name, or a params value other than a task or context id, which a refusal names as on MCP. An agent or a method a text names is one the server knows: the configured agent the URL matched, or a method in `UNSUPPORTED`.
-- **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
+- **A route is `mcp.route`, one handler per path**: its `operationId` is the handler's name. A WebSocket is `mcp.websocket_route`, in no OpenAPI document, so `tests/test_routes.py` doesn't see it. A 400 with a JSON-RPC body is documented with `responses=`, and `errors=` documents kubed-mcp's `{error, detail}`.
 - **A request body model with a required field carries an example that validates**, in its
   `json_schema_extra`: kubed-mcp's Endpoints page sends it in the `curl` line, and leaves
   `--json` out when a required field has no value. `tests/test_routes.py` holds it.
-- **`tests/test_routes.py` requires a 4xx on every route Hotline declares.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
+- **`tests/test_routes.py` requires a 4xx on every route in the OpenAPI document.** `KUBED_MCP_PATHS` lists kubed-mcp's own routes, which answer none: `redocly.yaml`'s `operation-4xx-response: off` is for them.
 - **A hub text that names an argument or a tool is a template:** `HotlineError.worded(template, **values)` with `Words`' placeholders, never an f-string. `str()` is MCP's words, and each door renders its own (`a2a.errors.WORDS`). A client's id is a value, never part of the template.
 - **A message to a terminal task is `TaskTerminal`** (-32004 on A2A). A `submitted` or `working` task stays `TaskNotAcceptingInput` (-32602).
 - **A2A reads only the caller's agent:** `caller.agent_of(request, default=A2A_ANONYMOUS)`. No other Hotline header is read or refused on A2A, which routes by its URL.
@@ -197,3 +199,11 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A pending task is carried by its timers** (`check:`, `job:`, `unjob:`; STA-19), never by a worker. Only `_store_pending` writes `job` (`records.pending_at`), after it arms `job:` and the first `check:`; a result clears it (`records.finished`). The job's one backend cancel is the `unjob:` that `TaskRecords._end_job` queues when a write ends a task with `job` still set, so no ender of such a task calls `line.cancel` itself (`_cancel_backend` and `_cancelled` skip it).
 - **A check stores its result only through `_store_result`**, guarded by `working` at that turn with that `job` (BCK-33), and an applied one drops only `job:` (`Jobs.drop(..., limit=True)`): never the `check:` it runs under, as Docket's cancel cuts a running execution (BCK-32). A check whose write lost tells the backend no cancel: whoever ended the task tells it. Its pauses are `jobs.pause`, which clamps a `check_after` (inf included) to 2–60 s.
 - **An event acts only on a task of an agent on its backend, `working` on its `job`** (`Hub._event_task`: the `b:` index, else a whole response's `hotline_tenant` and `hotline_task_id`; BCK-35). A whole response goes through `Line.check(payload=)` and `_store_checked(event=True)`, the check's guard, so the first write wins; an applied one drops `check:` and `job:`, as an event runs under neither. An id-only or unfinished one arms `Jobs.check_now`. A delivery forgets only a note it wrote (`noted`), on any failure after it, a cancellation too.
+- **A listen grant is taken once, by compare-and-delete** (`InboxRecords.take_listen`, with
+  `create=True`, so a retry that finds the key gone keeps no stale read), and the store keeps
+  only its SHA-256. No Hotline log, frame or close reason quotes a grant. A frame's words live
+  only in `hub/listening.py`; a frame is a whole event to a harness, so none is a keep-alive. A
+  listen's address is written as `<prefix>a2a://`, because `gateway.prefixed` off a request
+  skips `a2a`. A socket test drives the app with `tests/sockets.py` in the test's own loop; a
+  test that sends right after the open waits `silent(0.2)` first, since the open count may also
+  count it.

@@ -1,7 +1,8 @@
 """The plain HTTP routes, for callers that speak neither MCP nor A2A (HTTP-2).
 
 ``/health`` is kubed-mcp's, from what the components report. A backend's signed
-events are ``events``' (HTTP-7), and the inbox's refusal ``inbox``'s (HTTP-6).
+events are ``events``' (HTTP-7), the inbox's refusal ``inbox``'s (HTTP-6), and the
+listen socket ``listen``'s (HTTP-8).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from ..caller import selection_of, tenant_of
 from ..domain import InvalidRequest
 from ..hub import Hub
 from ..views import AgentList, AgentView
-from . import events, inbox
+from . import events, inbox, listen
 from .params import TENANT, TENANT_QUERY
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ STATUS = Param(
 
 def register(mcp: QuickMCP) -> None:
     events.register(mcp)
+    listen.register(mcp)
 
     @mcp.route(
         "GET",
