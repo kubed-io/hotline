@@ -208,3 +208,6 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   renewal, because its grant is its only check. A socket test drives the app with `tests/sockets.py` in the test's own loop; a
   test that sends right after the open waits `silent(0.2)` first, since the open count may also
   count it.
+- **Nothing of the old design comes back.** `tests/test_epic_e2e.py`'s guard scans the shipped
+  texts for the tokens of epic #142's table of what goes away; a hit that must stay goes in its
+  `ALLOWED` with its reason.
