@@ -41,7 +41,7 @@ from .errors import (
 from .ids import new_id, utc_now
 from .names import A2A_ANONYMOUS, ANONYMOUS, NO_NAMES
 from .notifications import Notification, NotificationSeries, Sender
-from .records import ContextRecord, InboxRecord, TaskPage, TaskRecord
+from .records import ContextRecord, InboxRecord, Person, TaskPage, TaskRecord
 from .selection import (
     EVERY,
     AgentTool,
@@ -106,6 +106,7 @@ __all__ = [
     "NotificationSeries",
     "Part",
     "PendingInput",
+    "Person",
     "RefuseRequest",
     "Selection",
     "SelectionItem",

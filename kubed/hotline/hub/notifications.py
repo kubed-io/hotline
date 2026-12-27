@@ -282,15 +282,20 @@ def _notification(
     series: NotificationSeries, waiting: list[TaskRecord], n: int
 ) -> Notification:
     """MAIL-37's payload of repeat ``n``: the oldest waiting task and its sender,
-    each address as ``display`` writes it (MAIL-2). No caller is signed in, so the
-    sender's ``subject`` and ``username`` are null."""
+    each address as ``display`` writes it (MAIL-2), with the sender's sign-in, null
+    for a sender with none."""
     oldest = waiting[0]
+    person = oldest.sender
     return Notification(
         tenant=series.tenant,
         address=display(*address(series.address)),
         waiting=len(waiting),
         task_id=oldest.task_id,
-        from_=Sender(name=display(*address(oldest.caller))),
+        from_=Sender(
+            name=display(*address(oldest.caller)),
+            subject=None if person is None else person.subject,
+            username=None if person is None else person.username,
+        ),
         notification_id=series.notification_id,
         repeat=n,
     )

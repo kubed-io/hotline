@@ -62,6 +62,7 @@ from ..domain import (
     Message,
     Part,
     PendingInput,
+    Person,
     RefuseRequest,
     Selection,
     SendRequest,
@@ -444,8 +445,12 @@ class Hub:
         task_id: str | None = None,
         scope: Selection = EVERY,
         queued: bool = False,
+        sender: Person | None = None,
     ) -> Accepted:
         """Validates ``request`` and records it: a new task, or an answer on one.
+
+        ``sender`` is who signed in to send it (``caller.sender_of``): a new task
+        records it, and an answer changes no task's (DOM-8).
 
         ``task_id`` is the id minted before the work was deferred (STA-10). For a
         new task it is the task's id, and a record already under it is returned as
@@ -541,7 +546,14 @@ class Hub:
             return await self._answer(tenant, caller, agent, request, message_id)
         if card.kind != "inbox":
             opened, _ = await self._open(
-                tenant, caller, agent, shown, request, message_id, task_id
+                tenant,
+                caller,
+                agent,
+                shown,
+                request,
+                message_id,
+                task_id,
+                sender=sender,
             )
             return opened
         # The box is the address (MAIL-23).
@@ -552,7 +564,15 @@ class Hub:
         await self._mail.arm(tenant, new, box)
         try:
             opened, fresh = await self._open(
-                tenant, caller, agent, shown, request, message_id, new, box
+                tenant,
+                caller,
+                agent,
+                shown,
+                request,
+                message_id,
+                new,
+                box,
+                sender=sender,
             )
         except BaseException:
             with cleanup.shielded("an unused expiry wasn't cleaned up", new):
@@ -836,6 +856,8 @@ class Hub:
         message_id: str,
         task_id: str | None,
         box: str | None = None,
+        *,
+        sender: Person | None = None,
     ) -> tuple[Accepted, bool]:
         """A request naming no task: a new task, on a new or a given conversation.
         ``box`` is mail's inbox, its address (MAIL-23). Also says whether this call made
@@ -863,6 +885,7 @@ class Hub:
             context_id=context_id,
             agent=agent,
             caller=caller,
+            sender=sender,
             state=TaskState.SUBMITTED,
             turn=0,
             messages=[
@@ -1897,6 +1920,7 @@ class Hub:
         accepted: Callable[[TaskRecord], None] | None = None,
         scope: Selection = EVERY,
         early: bool = False,
+        sender: Person | None = None,
     ) -> TaskRecord:
         """Accepts, starts and waits up to ``wait`` seconds for the task to settle:
         terminal, or waiting on an input. A task still working then is returned as
@@ -1909,6 +1933,7 @@ class Hub:
         waits as usual.
 
         ``accepted`` is called with the accepted task before its turn is queued.
+        ``sender`` is ``accept``'s.
 
         A turn that can't be queued would never run, and its task would hold the
         conversation until it expired: the task is failed, best effort, and the
@@ -1932,6 +1957,7 @@ class Hub:
                 task_id=request_id,
                 scope=scope,
                 queued=True,
+                sender=sender,
             )
             if accepted is not None:
                 accepted(a.record)

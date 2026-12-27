@@ -17,7 +17,7 @@ from kubed.mcp.bus import Bus
 from kubed.mcp.queue import Inbox
 from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 
-from kubed.hotline.domain import DEFAULT_TENANT, SendRequest, TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, Person, SendRequest, TaskState
 from kubed.hotline.hub import Hub, Inboxes, Mail, TaskRecords
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.records import box_name, clock, live_key, task_key
@@ -115,8 +115,34 @@ async def test_a_taken_message_stays_readable_until_its_task_ends(app) -> None:
         "task_id": task_id,
         "context_id": record.context_id,
         "text": "hello docs",
+        "sender": None,
     }
     assert error.message == plain(uri)
+
+
+async def test_a_message_and_its_row_show_who_signed_in(app, hub: Hub) -> None:
+    """MCP-39: a message names its sender's sign-in, and its row the user name; a
+    sender with none has a null ``sender`` and a row as before."""
+    await inboxed(app)
+    dana = Person(subject="u-1", username="dana")
+    signed, unsigned = [
+        (
+            await hub.accept(
+                T, "default/alice", SendRequest(to="docs", message="hi"), sender=who
+            )
+        ).record.task_id
+        for who in (dana, None)
+    ]
+    async with connections(app, DOCS) as (docs,):
+        rows = await mail_rows(docs)
+        read = await read_json(docs, f"a2a://inbox/{unsigned}")
+        taken = (await read_json(docs, NEXT))["message"]
+    assert [row["description"] for row in rows] == [
+        f"From alice, signed in as dana (task {signed}, submitted).",
+        f"From alice (task {unsigned}, submitted).",
+    ]
+    assert (taken["task_id"], taken["sender"]) == (signed, dana.model_dump())
+    assert read["sender"] is None
 
 
 async def test_two_readers_never_get_one_message(app, hub: Hub, racy) -> None:

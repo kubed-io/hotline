@@ -36,6 +36,11 @@ from kubed.hotline.domain import (
 pytestmark = pytest.mark.unit
 
 
+class _Worker:
+    """What ``WORKER`` holds on a worker, for ``on_worker()``: kubed-mcp's sign-in
+    looks it up in a weak map, so it must take a weak reference."""
+
+
 def _request(
     headers: dict[str, str] | list[tuple[str, str]] | None = None, query: str = ""
 ) -> Request:
@@ -149,7 +154,7 @@ def test_a_worker_reads_the_carried_agent(monkeypatch: pytest.MonkeyPatch) -> No
     # Not on a worker: the carried agent is ignored, the client's header is read.
     assert caller_of().agent == "default/mallory"
     assert carried_task() is None
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().agent == "default/alice"
         assert carried_task() == "tsk_carried"
@@ -231,7 +236,7 @@ def test_the_carry_keeps_every_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     headers = {CARRIED_AGENTS: held[CARRIED_AGENTS]}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert _items(selection_of()) == A_AND_B
         assert _items(caller_of().agents) == A_AND_B
@@ -278,7 +283,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
 
     headers = {CARRIED_TOOLS: "agents", CARRIED_AGENTS: "x"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: headers)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert caller.tools == "agents"
@@ -287,7 +292,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
         WORKER.reset(token)
     # An absent carried value is the default.
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: {})
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert (caller.tools, caller.agents) == ("directory", EVERY)
@@ -296,7 +301,7 @@ def test_a_worker_reads_the_carried_mode_and_selection(
     # The plain headers are the request's, not the worker's: ignored there.
     plain = {"hotline-tools": "off", "hotline-agents": "x"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         caller = caller_of()
         assert (caller.tools, caller.agents) == ("directory", EVERY)
@@ -371,7 +376,7 @@ def test_a_worker_reads_the_carried_tenant_and_a_live_request_ignores_it(
     # Not on a worker: the carry is the client's own, ignored.
     assert caller_of().tenant == "mallory"
     assert caller_of(_request({CARRIED_TENANT: "work"})).tenant == "default"
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().tenant == "work"
         assert tenant_of() == "work"
@@ -380,7 +385,7 @@ def test_a_worker_reads_the_carried_tenant_and_a_live_request_ignores_it(
     # A worker with none is default; the plain header is the request's, ignored.
     plain = {"hotline-tenant": "mallory"}
     monkeypatch.setattr(request_module, "get_http_headers", lambda **_: plain)
-    token = WORKER.set(object())  # type: ignore[arg-type]
+    token = WORKER.set(_Worker())  # type: ignore[arg-type]
     try:
         assert caller_of().tenant == "default"
     finally:
@@ -539,7 +544,7 @@ def test_a_worker_reads_a_namespaced_carried_agent(
         monkeypatch.setattr(
             request_module, "get_http_headers", lambda _h=headers, **_: _h
         )
-        token = WORKER.set(object())  # type: ignore[arg-type]
+        token = WORKER.set(_Worker())  # type: ignore[arg-type]
         try:
             assert caller_of().agent == expected
         finally:

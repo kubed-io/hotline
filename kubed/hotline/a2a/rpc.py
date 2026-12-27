@@ -31,7 +31,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from ..caller import A2A_ANONYMOUS, Caller, agent_of, tenant_of
+from ..caller import A2A_ANONYMOUS, Caller, agent_of, sender_of, tenant_of
 from ..domain import DEFAULT_TENANT, InvalidRequest, NotAccepted, UnknownAgent
 from ..hub import Directory, Hub
 from .errors import (
@@ -227,6 +227,7 @@ async def serve(
             caller = Caller(
                 agent=agent_of(request, default=A2A_ANONYMOUS),
                 tenant=tenant_of(request, params=_mapping(payload.get("params"))),
+                sender=sender_of(),
             )
             # A request with a name makes its inbox (MAIL-23); A2A's default has none.
             if caller.named:

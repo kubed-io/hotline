@@ -1128,6 +1128,22 @@ components:
           - type: 'null'
           default: null
           title: Httpcomponent
+        auth:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Auth
+        oidc:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - $ref: '#/components/schemas/ComponentFailed'
+          - type: 'null'
+          default: null
+          title: Oidc
         TasksComponent:
           anyOf:
           - additionalProperties: true

@@ -1,6 +1,6 @@
 """The inbox over plain HTTP: refusing a message (HTTP-6, MAIL-35).
 
-The caller is whoever the gateway admits. The tenant is the request's (TNT-1).
+The caller is whoever sign-in lets in (AUTH-2). The tenant is the request's (TNT-1).
 """
 
 from __future__ import annotations

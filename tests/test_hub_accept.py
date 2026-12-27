@@ -23,6 +23,7 @@ from kubed.hotline.domain import (
     InvalidRequest,
     Message,
     PendingInput,
+    Person,
     Selection,
     SendRequest,
     TaskNotAcceptingInput,
@@ -883,3 +884,43 @@ async def test_an_ended_mail_task_leaves_its_inbox_list(app, hub, records) -> No
     )
     assert done.record.state == TaskState.COMPLETED
     assert await records.inbox_mail(DEFAULT_TENANT, "default/docs") == []
+
+
+async def test_an_answer_keeps_the_first_sender(app, hub, records) -> None:
+    """DOM-8: the sender is written when the task is made, never by an answer."""
+    dana, eve = (
+        Person(subject="u-1", username="dana"),
+        Person(subject="u-2", username="eve"),
+    )
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "docs")
+    mail = await hub.accept(
+        DEFAULT_TENANT,
+        "default/alice",
+        SendRequest(to="docs", message="hi"),
+        sender=dana,
+    )
+    answered = await hub.accept(
+        DEFAULT_TENANT,
+        "default/docs",
+        SendRequest(to="alice", message="pong", task_id=mail.record.task_id),
+        sender=eve,
+    )
+    await records.create(
+        task(
+            state=TaskState.INPUT_REQUIRED,
+            pending_inputs=pending("call-1"),
+            sender=dana,
+        )
+    )
+    resumed = await hub.accept(
+        DEFAULT_TENANT,
+        "alice",
+        SendRequest(to="assistant", task_id="tsk_x", inputs={"call-1": True}),
+        sender=eve,
+    )
+    assert answered.record.state == TaskState.COMPLETED
+    assert (mail.record.sender, answered.record.sender, resumed.record.sender) == (
+        dana,
+        dana,
+        dana,
+    )

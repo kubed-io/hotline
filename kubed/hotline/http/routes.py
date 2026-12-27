@@ -69,7 +69,6 @@ def register(mcp: QuickMCP) -> None:
             )
         },
         tags=["agents"],
-        public=True,
     )
     async def agents(request: Request) -> Response:
         """Every agent's card, filtered by selection, namespace and status.

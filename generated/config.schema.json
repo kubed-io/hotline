@@ -271,6 +271,31 @@
       "title": "AgentSkill",
       "type": "object"
     },
+    "AuthSettings": {
+      "additionalProperties": false,
+      "description": "The server's sign-in: the one token that makes every caller an admin.",
+      "properties": {
+        "token": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--auth-token",
+          "description": "The bearer token an admin caller sends; none leaves the server open.",
+          "env": "AUTH_TOKEN",
+          "sensitive": true,
+          "title": "Token"
+        }
+      },
+      "title": "AuthSettings",
+      "type": "object"
+    },
     "DeliverySettings": {
       "additionalProperties": false,
       "description": "The config's defaults for the delivery inputs: None leaves the built-in one.\n\nEach is a lax string, and ``max`` may be a whole number too, checked when the server\nis built: a value its input doesn't take is warned once and ignored, and the next\nlevel answers.",
@@ -534,6 +559,77 @@
         }
       },
       "title": "MailSettings",
+      "type": "object"
+    },
+    "OidcSettings": {
+      "additionalProperties": false,
+      "description": "The issuer whose JWTs a server lets in, on when its three are set (AUTH-4).",
+      "properties": {
+        "issuer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--oidc-issuer",
+          "default": null,
+          "description": "The issuer a JWT must name; with audience and jwks_uri, turns OIDC on.",
+          "env": "OIDC_ISSUER",
+          "title": "Issuer"
+        },
+        "audience": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--oidc-audience",
+          "default": null,
+          "description": "The audience a JWT must include.",
+          "env": "OIDC_AUDIENCE",
+          "title": "Audience"
+        },
+        "jwks_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arg": "--oidc-jwks-uri",
+          "default": null,
+          "description": "Where the issuer publishes its signing keys.",
+          "env": "OIDC_JWKS_URI",
+          "title": "Jwks Uri"
+        },
+        "roles": {
+          "arg": "--oidc-roles",
+          "description": "A JWT must hold one of these roles; empty checks none.",
+          "env": "OIDC_ROLES",
+          "items": {
+            "type": "string"
+          },
+          "title": "Roles",
+          "type": "array"
+        },
+        "roles_claim": {
+          "arg": "--oidc-roles-claim",
+          "default": "roles",
+          "description": "The claim holding the roles; dots walk into objects.",
+          "env": "OIDC_ROLES_CLAIM",
+          "title": "Roles Claim",
+          "type": "string"
+        }
+      },
+      "title": "OidcSettings",
       "type": "object"
     },
     "OpenAIResponsesConfig": {
@@ -996,6 +1092,12 @@
     },
     "a2a": {
       "$ref": "#/$defs/A2ASettings"
+    },
+    "auth": {
+      "$ref": "#/$defs/AuthSettings"
+    },
+    "oidc": {
+      "$ref": "#/$defs/OidcSettings"
     }
   },
   "title": "Config",

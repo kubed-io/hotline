@@ -209,6 +209,36 @@ def test_join_and_leave_are_names() -> None:
     assert item.exact == "default/join"
 
 
+OIDC = {
+    "issuer": "https://id.example.com",
+    "audience": "hotline",
+    "jwks_uri": "https://id.example.com/jwks",
+}
+
+
+def test_sign_in_takes_the_auth_and_oidc_sections() -> None:
+    """CFG-17: kubed-mcp's two sign-in sections, each alone or both."""
+    token = create_app({"auth": {"token": "s3cret"}}).config
+    assert token.auth.token.get_secret_value() == "s3cret"
+    assert create_app({"oidc": OIDC}).config.oidc.audience == "hotline"
+    both = create_app({"auth": {"token": "s3cret"}, "oidc": OIDC}).config
+    assert (both.auth.token is not None, both.oidc.issuer) == (True, OIDC["issuer"])
+
+
+def test_an_oidc_section_short_of_its_three_fails_naming_the_missing() -> None:
+    with pytest.raises(ValueError) as info:
+        create_app({"oidc": {"issuer": "https://id.example.com"}})
+    assert "oidc.audience" in str(info.value)
+    assert "oidc.jwks_uri" in str(info.value)
+
+
+def test_a_bad_token_fails_the_load_without_echoing_it() -> None:
+    with pytest.raises(ValueError) as info:
+        create_app({"auth": {"token": ["s3cret-list"]}})
+    assert "auth.token" in str(info.value)
+    assert "s3cret-list" not in str(info.value)
+
+
 def test_a_members_section_fails_the_load(tmp_path) -> None:
     """The section is gone: kubed-mcp refuses it as any unknown section (CFG-4)."""
     file = tmp_path / "config.yaml"

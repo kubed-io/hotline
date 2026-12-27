@@ -101,7 +101,6 @@ def register(mcp: QuickMCP) -> None:
         parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         mcp_resource="a2a://agents/{namespace}/{name}",
         tags=["a2a"],
-        public=True,
     )
     async def namespaced_agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, by namespace and name."""
@@ -118,7 +117,6 @@ def register(mcp: QuickMCP) -> None:
         errors={400: BAD_TENANT_CARD, 404: NO_AGENT},
         parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         tags=["a2a"],
-        public=True,
     )
     async def agent_card(request: Request) -> Response:
         """An agent's A2A Agent Card, in the default namespace."""
@@ -134,7 +132,6 @@ def register(mcp: QuickMCP) -> None:
         errors={400: BAD_TENANT_CARD, 404: NO_DEFAULT},
         parameters=[TENANT, TENANT_QUERY, NAME, NAME_QUERY],
         tags=["a2a"],
-        public=True,
     )
     async def default_agent_card(request: Request) -> Response:
         """The default agent's A2A Agent Card."""
