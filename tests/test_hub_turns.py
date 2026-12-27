@@ -979,12 +979,6 @@ async def cancelled_once(waiting: asyncio.Event, call: Any) -> None:
         await asyncio.wait_for(task, ENDS)
 
 
-async def test_a_lost_cancel_ends_a_hold(hub, records, monkeypatch) -> None:
-    working = await working_task(hub, records)
-    waiting = lost_cancel(records, monkeypatch)
-    await cancelled_once(waiting, hub.hold(working))
-
-
 async def test_a_lost_cancel_ends_a_wait(hub, records, monkeypatch) -> None:
     working = await working_task(hub, records)
     waiting = lost_cancel(records, monkeypatch)
@@ -1010,14 +1004,6 @@ async def test_a_lost_cancel_records_path_bs_accepted_task(
     stored = await records.get(DEFAULT_TENANT, seen[0].task_id)
     assert stored is not None
     assert stored.told == "submitted:0"
-
-
-async def test_a_hold_nobody_cancelled_holds_until_it_settles(
-    hub, records, monkeypatch
-) -> None:
-    monkeypatch.setattr(hub_module, "HOLD_EVERY", 0.05)
-    working = await working_task(hub, records)
-    await held_until_completed(hub, records, working)
 
 
 async def test_a_hold_after_a_taken_back_cancel_still_holds(

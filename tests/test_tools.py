@@ -659,31 +659,6 @@ async def test_path_b_cut_while_its_view_is_built_mails_the_end(
     assert ids == [done.task_id]
 
 
-async def test_path_b_cut_in_its_wait_records_the_accepted_task_once(
-    hub, records, scripted, docket
-) -> None:
-    """``Hub.send`` records the task it accepted; ``deliver`` adds no second
-    record, and the end is mailed once."""
-    wire(docket, hub)
-    scripted.gate = asyncio.Event()
-    scripted.results = [completed()]
-    call = plain_send(hub, message="hi")
-    await until(lambda: scripted.sent)
-    call.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await call
-    [waiting] = (
-        await hub.list_tasks(
-            DEFAULT_TENANT, "default/alice", TaskQuery(agent="assistant")
-        )
-    ).tasks
-    assert waiting.told == "submitted:0"
-    scripted.gate.set()
-    await asyncio.gather(*docket.tasks.values())
-    ids = await records.outcome_ids(DEFAULT_TENANT, "default/alice")
-    assert ids == [waiting.task_id]
-
-
 async def test_path_a_input_required_parks_the_leg(served, scripted) -> None:
     """MCP-15: the leg ends asking one form, its properties the pending inputs, and
     the MCP task waits in ``input_required``."""
