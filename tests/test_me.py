@@ -16,9 +16,12 @@ from tests.test_inbox import (
     ALICE,
     DOCS,
     SECRET_URL,
+    TESTER,
     VSCODE,
     connections,
     inboxed,
+    mail_rows,
+    outcome,
     plain,
     read_json,
     send,
@@ -63,6 +66,17 @@ async def test_me_counts_only_waiting_mail(app) -> None:
         rows = await read_json(docs, "a2a://inbox/_index.json")
     assert me["waiting"] == 1
     assert f"a2a://inbox/{taken}" in [row["uri"] for row in rows]
+
+
+async def test_me_does_not_count_an_outcome(app) -> None:
+    """MAIL-34: an outcome is listed in the inbox, and never waits."""
+    await inboxed(app)
+    async with connections(app, TESTER, DOCS) as (tester, docs):
+        task_id = (await outcome(tester, docs))["task_id"]
+        me = await read_json(tester, ME)
+        rows = await mail_rows(tester)
+    assert me["waiting"] == 0
+    assert [row["uri"] for row in rows] == [f"a2a://inbox/{task_id}"]
 
 
 async def test_me_with_no_name(app) -> None:

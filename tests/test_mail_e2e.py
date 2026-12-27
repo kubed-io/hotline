@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from a2a.types import TaskState as A2AState
 from fastmcp_tasks.client import ToolTask, call_tool_task
-from kubed.mcp import QuickMCP
+from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import A2A_ANONYMOUS
@@ -23,6 +23,7 @@ from tests.conftest import covering
 from tests.fakes import CALLER, until
 from tests.mock_backends import OpenAIMock
 from tests.served import BACKENDS, ENDS, Served, config, serving, stored
+from tests.test_inbox import mail_rows
 
 pytestmark = pytest.mark.unit
 
@@ -230,6 +231,28 @@ async def test_a_name_answers_each_message_by_its_task_id(engine) -> None:
         (asked[1], TaskState.COMPLETED),
         (asked[0], TaskState.COMPLETED),
     ]
+
+
+async def test_an_outcome_is_never_answered(engine) -> None:
+    """MAIL-34: an outcome is an end. A send to its task is refused as one to an
+    ended task, and the outcome stays listed."""
+    app = build(engine, {"answer_timeout": 30})
+    async with serving(app, OpenAIMock()) as served, served.mcp(mode="legacy") as c:
+        docs = await opened(app, "default/docs")
+        async with asyncio.timeout(ENDS):
+            sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+            out = (await c.call_tool("send_message", sent)).structured_content
+            task_id, context_id = out["task_id"], out["context_id"]
+            await answer(served, docs, CALLER, "pong")
+            thanks = {"to": "docs", "task_id": task_id, "message": "thanks"}
+            with pytest.raises(ToolError) as refused:
+                await c.call_tool("send_message", thanks)
+            rows = await mail_rows(c)
+    assert str(refused.value) == (
+        f"Task '{task_id}' is completed and takes no input. Send with "
+        f"context_id='{context_id}' to start a new turn."
+    )
+    assert [row["uri"] for row in rows] == [f"a2a://inbox/{task_id}"]
 
 
 async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(

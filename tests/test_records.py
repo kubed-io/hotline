@@ -1400,6 +1400,41 @@ async def test_an_answers_turn_is_not_mailed_until_returned(records) -> None:
     assert await told(records, left.task_id) == "completed:2"
 
 
+async def claimed(records, task_id: str, turn: int = 1) -> None:
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": turn}),
+    )
+
+
+async def test_a_submitted_return_covers_the_turn_it_waits_to_run(records) -> None:
+    """A task returned ``submitted`` at turn 0, before its claim moved it to turn 1,
+    is mailed once its end at turn 1 is, the return before or after that end; a
+    ``submitted`` return covers no later turn than that."""
+    early = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await returned(records, early.task_id, TaskState.SUBMITTED, 0)
+    await claimed(records, early.task_id)
+    await end_as(records, early.task_id)
+    assert await outcome_ids(records) == [early.task_id]
+    assert await told(records, early.task_id) == "completed:1"
+
+    late = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await claimed(records, late.task_id)
+    await end_as(records, late.task_id)
+    await returned(records, late.task_id, TaskState.SUBMITTED, 0)
+    await returned(records, late.task_id, TaskState.SUBMITTED, 0)
+    assert await outcome_ids(records) == [early.task_id, late.task_id]
+    assert await told(records, late.task_id) == "completed:1"
+
+    answered = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await claimed(records, answered.task_id, turn=2)
+    await end_as(records, answered.task_id)
+    await returned(records, answered.task_id, TaskState.SUBMITTED, 0)
+    assert await outcome_ids(records) == [early.task_id, late.task_id]
+    assert await told(records, answered.task_id) is None
+
+
 async def test_another_callers_return_changes_nothing(records) -> None:
     t = await sent(records)
     await returned(records, t.task_id, TaskState.WORKING, 1, caller="default/docs")

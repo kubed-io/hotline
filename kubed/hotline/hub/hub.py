@@ -1966,7 +1966,8 @@ class Hub:
         ``_ended`` says (cancelled by the caller, or failed while the server stops),
         and the cancellation goes on. A turn a worker has claimed runs on, and one
         queued anyway finds its task ended and sends nothing. Once the turn is queued,
-        a hang-up ends only the wait (A2A-10).
+        a hang-up ends only the wait (A2A-10), and records the accepted task as
+        returned (``returned``), so its end is mailed (MAIL-34).
         """
         # Minted first, as path A's carried id: a cancel inside ``accept`` still
         # knows its task, and its own message.
@@ -2000,7 +2001,13 @@ class Hub:
                 live = True
             if not live:
                 return a.record
-        return await self.settle(a.record, wait)
+        try:
+            return await self.settle(a.record, wait)
+        except anyio.get_cancelled_exc_class():
+            # Nobody waits any more: what the caller was given is the accepted task,
+            # so its end is mailed (MAIL-34). Shielded, and never raises.
+            await self.returned(tenant, caller, a.record)
+            raise
 
     async def enqueue(self, a: Accepted, message_id: str) -> None:
         """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for

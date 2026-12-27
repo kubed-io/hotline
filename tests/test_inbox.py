@@ -20,8 +20,14 @@ from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
 from kubed.hotline.domain import DEFAULT_TENANT, Person, SendRequest, TaskState
 from kubed.hotline.hub import Hub, Inboxes, Mail, TaskRecords
 from kubed.hotline.hub import mail as mail_module
-from kubed.hotline.hub.records import box_name, clock, live_key, task_key
-from tests.fakes import naming
+from kubed.hotline.hub.records import (
+    box_name,
+    clock,
+    live_key,
+    outcomes_key,
+    task_key,
+)
+from tests.fakes import naming, until
 from tests.test_library import ext_request, miss, read_text, two_connections
 
 pytestmark = pytest.mark.unit
@@ -35,6 +41,8 @@ NEXT = "a2a://inbox/next"
 TEMPLATE = "a2a://inbox/{message_id}"
 DOCS = {"Hotline-Agent": "docs"}
 ALICE = {"Hotline-Agent": "alice"}
+TESTER = {"Hotline-Agent": "tester"}
+BOB = {"Hotline-Agent": "bob"}
 SECRET_URL = "redis://user:pass@db:6379"
 ENDS = 10.0
 
@@ -50,6 +58,30 @@ async def send(client: Client, text: str, to: str = "docs") -> str:
         "send_message", {"to": to, "message": text, "wait_seconds": 0}
     )
     return done.structured_content["task_id"]
+
+
+async def mailed(client: Client, text: str = "ping") -> dict[str, Any]:
+    """A send by ``client`` to ``docs``'s inbox that returns at once: its result."""
+    done = await client.call_tool(
+        "send_message", {"to": "docs", "message": text, "wait_seconds": 0}
+    )
+    return done.structured_content
+
+
+async def answer(docs: Client, task_id: str, text: str = "done") -> None:
+    """``docs`` answers ``tester``'s mail ``task_id`` (MAIL-33)."""
+    await docs.call_tool(
+        "send_message",
+        {"to": "tester", "task_id": task_id, "message": text, "wait_seconds": 0},
+    )
+
+
+async def outcome(tester: Client, docs: Client) -> dict[str, Any]:
+    """``tester``'s send to ``docs``, answered ``done`` after the send returned, so
+    its end waits in ``tester``'s inbox (MAIL-34): the send's result."""
+    sent = await mailed(tester)
+    await answer(docs, sent["task_id"])
+    return sent
 
 
 async def read_json(client: Client, uri: str) -> Any:
@@ -366,3 +398,161 @@ async def test_a_failure_after_the_take_still_gives_the_message(
     [line] = [r for r in caplog.records if r.name == "kubed.hotline.hub.mail"]
     assert given["message"]["task_id"] == task_id
     assert line.getMessage() == "an a2a://inbox/next read didn't ack (StoreConflict)"
+
+
+# -- outcomes: the ends of the caller's own sends that no call returned (MAIL-34) --
+
+
+def an_outcome(sent: dict[str, Any], state: str, text: str) -> dict[str, Any]:
+    """The outcome of ``tester``'s send ``sent`` to ``docs`` (MCP-39)."""
+    task_id = sent["task_id"]
+    return {
+        "id": task_id,
+        "from": "docs",
+        "task_id": task_id,
+        "context_id": sent["context_id"],
+        "state": state,
+        "text": text,
+    }
+
+
+async def test_an_outcome_is_listed_before_the_messages(app) -> None:
+    await inboxed(app)
+    await inboxed(app, "tester")
+    async with connections(app, TESTER, DOCS, BOB) as (tester, docs, bob):
+        message = await send(bob, "hi", to="tester")
+        task_id = (await outcome(tester, docs))["task_id"]
+        rows = await mail_rows(tester)
+    assert [(row["uri"], row["name"], row["description"]) for row in rows] == [
+        (
+            f"a2a://inbox/{task_id}",
+            "docs",
+            f"Outcome from docs (task {task_id}, completed).",
+        ),
+        (f"a2a://inbox/{message}", "bob", f"From bob (task {message}, submitted)."),
+    ]
+    assert rows[0]["_meta"]["io.kubed.hotline/state"] == "completed"
+
+
+async def test_an_outcome_reads_as_its_end(app) -> None:
+    """Completed, it reads the answer; refused, the reason; expired, the failure."""
+    import httpx2
+
+    await inboxed(app)
+    async with connections(app, TESTER, DOCS) as (tester, docs):
+        done = await outcome(tester, docs)
+        refused, expired = await mailed(tester, "refuse"), await mailed(tester, "lapse")
+        web = httpx2.ASGITransport(app=app.server.http_app())
+        async with httpx2.AsyncClient(transport=web, base_url="http://test") as http:
+            reply = await http.post(
+                "/inbox/refuse",
+                json={"task_id": refused["task_id"], "reason": "not mine"},
+                headers=DOCS,
+            )
+            assert reply.status_code == 200
+        await (await app.resolve(Mail)).expire(T, expired["task_id"], "default/docs")
+        got = [
+            await read_json(tester, f"a2a://inbox/{sent['task_id']}")
+            for sent in (done, refused, expired)
+        ]
+    assert got == [
+        an_outcome(done, "completed", "done"),
+        an_outcome(refused, "rejected", "not mine"),
+        an_outcome(expired, "failed", "no answer from docs"),
+    ]
+
+
+async def test_next_gives_an_outcome_once_and_first(app) -> None:
+    await inboxed(app)
+    await inboxed(app, "tester")
+    async with connections(app, TESTER, DOCS, BOB) as (tester, docs, bob):
+        message = await send(bob, "hi", to="tester")
+        sent = await outcome(tester, docs)
+        given = [await read_json(tester, NEXT) for _ in range(3)]
+        rows = await mail_rows(tester)
+        uri = f"a2a://inbox/{sent['task_id']}"
+        error = await miss(tester, uri)
+    record = await (await app.resolve(TaskRecords)).get(T, message)
+    assert given[0] == {
+        "message": an_outcome(sent, "completed", "done"),
+        "uri": uri,
+        "waiting": 1,
+    }
+    assert [(g["uri"], g["waiting"]) for g in given[1:]] == [
+        (f"a2a://inbox/{message}", 0),
+        (None, 0),
+    ]
+    assert [row["uri"] for row in rows] == [f"a2a://inbox/{message}"]
+    assert error.message == plain(uri)
+    assert record is not None and record.state == TaskState.WORKING
+
+
+async def test_two_reads_of_next_never_share_an_outcome(app, racy) -> None:
+    await inboxed(app)
+    async with connections(app, TESTER, TESTER, DOCS) as (one, two, docs):
+        task_id = (await outcome(one, docs))["task_id"]
+        got = await asyncio.gather(read_json(one, NEXT), read_json(two, NEXT))
+    assert sorted(g["uri"] or "" for g in got) == ["", f"a2a://inbox/{task_id}"]
+
+
+async def test_a_waiting_next_wakes_for_an_outcome(app) -> None:
+    await inboxed(app)
+    inboxes = await app.resolve(Inboxes)
+    async with connections(app, TESTER, DOCS) as (tester, docs):
+        sent = await mailed(tester)
+        reading = asyncio.create_task(read_json(tester, f"{NEXT}?wait=5"))
+
+        async def waits() -> bool:
+            # A send keeps no name live: only the wait's renewal (``Mail._arriving``)
+            # makes ``tester`` live before the read answers.
+            return await inboxes.live(T, ["tester"]) == [True]
+
+        await until(waits, timeout=ENDS)
+        assert not reading.done()
+        await answer(docs, sent["task_id"])
+        # A real-time contract: the read answers well under its 5 seconds.
+        async with asyncio.timeout(2):
+            given = await reading
+    assert given == {
+        "message": an_outcome(sent, "completed", "done"),
+        "uri": f"a2a://inbox/{sent['task_id']}",
+        "waiting": 0,
+    }
+
+
+async def test_an_expired_outcomes_task_is_neither_listed_nor_given(app) -> None:
+    """Review Focus 4: ``hub.task_ttl`` took the task; its id goes from the list."""
+    await inboxed(app)
+    store = await app.resolve(Store)
+    async with connections(app, TESTER, DOCS) as (tester, docs):
+        task_id = (await outcome(tester, docs))["task_id"]
+        await store.delete(task_key(T, task_id))
+        rows = await mail_rows(tester)
+        given = await read_json(tester, NEXT)
+    assert rows == []
+    assert given == {"message": None, "uri": None, "waiting": 0}
+    assert await store.get(outcomes_key(T, "default/tester")) is None
+
+
+async def test_a_name_that_mails_itself(app) -> None:
+    """Review Focus 5: its message reads as a message while open, and its end as an
+    outcome after."""
+    await inboxed(app)
+    async with connections(app, DOCS) as (docs,):
+        sent = await mailed(docs, "note to self")
+        uri = f"a2a://inbox/{sent['task_id']}"
+        before = await read_json(docs, uri)
+        await docs.call_tool(
+            "send_message",
+            {"to": "docs", "task_id": sent["task_id"], "message": "noted"},
+        )
+        after = await read_json(docs, uri)
+    assert before == {
+        "id": sent["task_id"],
+        "from": "docs",
+        "task_id": sent["task_id"],
+        "context_id": sent["context_id"],
+        "text": "note to self",
+        "sender": None,
+    }
+    assert after == an_outcome(sent, "completed", "noted")

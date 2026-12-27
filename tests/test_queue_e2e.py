@@ -14,8 +14,8 @@ from fastmcp import Client
 from kubed.mcp import QuickMCP
 
 from kubed.hotline import components
-from kubed.hotline.domain import TaskState
-from kubed.hotline.hub import Turns
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import TaskRecords, Turns
 from kubed.hotline.hub import turns as turns_module
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client
@@ -62,7 +62,19 @@ async def test_a_second_message_runs_after_the_first(app) -> None:
             mock.gate.set()
             await ends(app, second["task_id"], TaskState.COMPLETED)
             head = await stored(app, first["task_id"])
+            # MAIL-34: each call returned before its turn ran, the second ``submitted``
+            # at turn 0, which names the turn it waited to run: both ends are mailed.
+            records = await app.resolve(TaskRecords)
+            mailed: list[str] = []
+
+            async def both() -> bool:
+                mailed[:] = await records.outcome_ids(DEFAULT_TENANT, MCP)
+                return len(mailed) == 2
+
+            await until(both, timeout=ENDS)
         seen = posts(mock)
+    assert (second["state"], waiting.turn) == ("submitted", 0)
+    assert mailed == [first["task_id"], second["task_id"]]
     assert (waiting.state, waiting.status_message) == (TaskState.SUBMITTED, WAITING)
     assert second["context_id"] == first["context_id"]
     assert held == 1, "the second waits: nothing is sent beside the first"

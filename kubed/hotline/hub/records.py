@@ -113,9 +113,12 @@ def told_of(state: TaskState, turn: int) -> str:
     return f"{state}:{turn}"
 
 
-def told_turn(told: str) -> int:
-    """The turn a ``told`` names."""
-    return int(told.rpartition(":")[2])
+def covers(told: str, turn: int) -> bool:
+    """Whether ``told`` names ``turn`` (DOM-8): its own turn, and a ``submitted``
+    one's the turn after, which it waits to run (a configured agent's task is made
+    at turn 0, and its claim moves it to turn 1)."""
+    state, _, at = told.rpartition(":")
+    return turn == int(at) or (state == TaskState.SUBMITTED and turn == int(at) + 1)
 
 
 def own_end(record: TaskRecord) -> TaskRecord:
@@ -534,6 +537,62 @@ class TaskRecords:
         records = (None if value is None else _ours(tenant, value) for value in found)
         return [r for r in records if r is not None and canonical(r.caller) == inbox]
 
+    async def outcome_ids(self, tenant: str, inbox: str) -> list[str]:
+        """The ids on ``inbox``'s outcome list, an address, oldest first, as stored:
+        an id whose task is gone is still there until a write drops it (MAIL-34)."""
+        ids = await self._store.get(outcomes_key(tenant, canonical(inbox))) or []
+        return [i for i in ids if isinstance(i, str)]
+
+    async def take_outcome(self, tenant: str, inbox: str) -> TaskRecord | None:
+        """Takes the oldest outcome of ``inbox``, an address, whose task still exists
+        off its list by compare-and-set, dropping the gone ids before it, and returns
+        that task; None when none is left (MAIL-34). An emptied list is deleted. Of
+        two takes at once, one gets the task and the other takes the next."""
+        inbox = canonical(inbox)
+        # A take that loses had its id taken by another, so a list of at most
+        # ``OPEN_MAX`` ids is through in that many rounds.
+        for _ in range(OPEN_MAX + 1):
+            first, won = await self._take_oldest(tenant, inbox)
+            if first is None or won:
+                return first
+        return None
+
+    async def _take_oldest(
+        self, tenant: str, inbox: str
+    ) -> tuple[TaskRecord | None, bool]:
+        """One round of ``take_outcome``: the oldest listed task that still exists,
+        and whether this round took its id off the list. The gone ids before it are
+        dropped in the same write."""
+        key = outcomes_key(tenant, inbox)
+        ids = await self._store.get(key) or []
+        found = await self._store.get_many(task_key(tenant, i) for i in ids)
+        gone: set[str] = set()
+        first: TaskRecord | None = None
+        for i, value in zip(ids, found, strict=True):
+            record = None if value is None else _ours(tenant, value)
+            if record is not None and canonical(record.caller) == inbox:
+                first = record
+                break
+            gone.add(i)
+        taken = None if first is None else first.task_id
+        won: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            won.clear()
+            stored = stored or []
+            if taken is not None and taken not in stored:
+                return Store.KEEP  # another take had it: this round lost
+            won.append(True)
+            kept = [i for i in stored if i not in gone and i != taken]
+            if len(kept) == len(stored):
+                return Store.KEEP
+            return kept or Store.DELETE
+
+        # ``create``, so ``write`` runs on every attempt, a key gone since the read
+        # included, and ``won`` is the last attempt's.
+        await self._store.update(key, write, create=True, ttl=self._mail.inbox_ttl)
+        return first, bool(won)
+
     async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
         """The queue at ``key`` as stored, and the ids in it whose task has ended or
         gone, which a reader skips and a write drops (STA-17)."""
@@ -791,10 +850,11 @@ class TaskRecords:
         notification series. A write that ends a task still waiting on a job queues
         the job's one cancel (``_end_job``, BCK-16).
 
-        A write that ends a task at the turn its ``told`` names, leaving ``told`` as
-        it was, in a state not told, sets ``told`` to that end and mails it
-        (``_post_outcome``, MAIL-34): no call is waiting to return it. With ``told``
-        empty or naming an earlier turn, a call waits, and nothing is mailed."""
+        A write that ends a task at a turn its ``told`` names (``covers``), leaving
+        ``told`` as it was, in a state not told, sets ``told`` to that end and mails
+        it (``_post_outcome``, MAIL-34): no call is waiting to return it. With
+        ``told`` empty or naming only earlier turns, a call waits, and nothing is
+        mailed."""
         return await self._update(tenant, task_id, change)
 
     async def _update(
@@ -843,7 +903,7 @@ class TaskRecords:
                 if (
                     old.told is not None
                     and new.told == old.told
-                    and told_turn(old.told) == new.turn
+                    and covers(old.told, new.turn)
                     and old.told != end
                 ):
                     new = new.model_copy(update={"told": end})
@@ -910,27 +970,30 @@ class TaskRecords:
         """Records that a door returned the task ``task_id`` to its sender ``caller``
         in ``state`` at ``turn`` (MAIL-34), by compare-and-set.
 
-        Another caller's return writes nothing, as does one older than the task's
-        turn (a later call waits), one for a task whose end was already told or
-        mailed, and one that ``told`` already names. A return at the turn the task
-        ended at, in a state other than its end, mails that end. Any other return
-        sets ``told`` to what was returned."""
+        Another caller's return writes nothing, as does one that names no turn at or
+        after the task's (``covers``: a later call waits), one for a task whose end
+        was already told or mailed, and one that ``told`` already names. A return
+        that names the turn the task ended at, in a state other than its end, mails
+        that end. Any other return sets ``told`` to what was returned."""
         caller = canonical(caller)
+        given = told_of(state, turn)
         mailed: list[bool] = []
 
         def change(old: TaskRecord) -> TaskRecord | None:
             mailed.clear()
             ended = old.state in TERMINAL_STATES
-            if canonical(old.caller) != caller or turn < old.turn:
+            if canonical(old.caller) != caller:
+                return None
+            if turn < old.turn and not covers(given, old.turn):
                 return None
             if ended and old.told == told_of(old.state, old.turn):
                 return None
-            if ended and old.turn == turn and old.state != state:
+            if ended and covers(given, old.turn) and old.state != state:
                 mailed.append(True)
                 return old.model_copy(update={"told": told_of(old.state, old.turn)})
-            if old.told == told_of(state, turn):
+            if old.told == given:
                 return None  # told already: no write, no waiter woken
-            return old.model_copy(update={"told": told_of(state, turn)})
+            return old.model_copy(update={"told": given})
 
         # ``told`` is never shown (DOM-8): the task's ``updated_at``, A2A's status
         # timestamp, stays the one the door returned.

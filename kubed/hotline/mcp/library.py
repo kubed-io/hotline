@@ -20,9 +20,10 @@ A task's ``?wait=`` is its waits hook, ``changes``: the task's bus watch
 because kubed-mcp's per-class ``wait_cap`` cannot carry a server's config.
 
 The inbox is the caller's own name (MCP-39): ``own_inbox`` reads it, and a caller with
-no name gets the plain miss. ``Mail`` reads the inbox; nothing here touches the
-``Inbox``. ``next``'s ``?wait=`` is its waits hook, ``arrival``. ``_me`` reads
-``Mail.waiting``, never an inbox read, so it keeps no name live (MAIL-30).
+no name gets the plain miss. ``Mail`` reads the inbox, its outcomes first (MAIL-34);
+nothing here touches the ``Inbox``. ``next``'s ``?wait=`` is its waits hook,
+``arrival``. ``_me`` reads ``Mail.waiting``, never an inbox read, so it keeps no name
+live (MAIL-30).
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from ..backends.sanitize import redact
 from ..caller import Caller, caller_of
 from ..config import address, display
 from ..domain import (
+    TERMINAL_STATES,
     AgentCard,
     HotlineError,
     InvalidRequest,
@@ -97,19 +99,22 @@ TASK_DESCRIPTION = (
 # Relative: kubed-mcp serves a ``resources/list`` description unwritten, so an
 # absolute address here would miss behind a gateway.
 INBOX_DESCRIPTION = (
-    "Your mail, oldest first, at most 100 rows: each row is a message waiting or "
-    "taken and not answered, its sender, task and state, never its text. Read a row "
-    "for one message, or next in this folder to take the next one."
+    "Your mail, oldest first, at most 100 rows: first the outcomes of your own sends "
+    "that no call returned, each the agent it went to and its end, then each message "
+    "waiting or taken and not answered, its sender, task and state, never its text. "
+    "Read a row for one, or next in this folder to take the next one."
 )
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, by its task's id: {id, from, sender, task_id, "
     "context_id, text}. Reading it takes nothing; answer with send_message(to=<its "
-    "from>, task_id=<its task_id>, message=...)."
+    "from>, task_id=<its task_id>, message=...). An outcome of your own send reads "
+    "{id, from, task_id, context_id, state, text}, and needs no answer."
 )
 NEXT_DESCRIPTION = (
-    "Takes your next waiting message: {message, uri, waiting}, message null when "
-    "none waits, waiting how many still do. ?wait=30 waits up to 30 seconds (at most "
-    "the server's hub.max_wait) for one; a fraction is written in ms."
+    "Takes your next outcome, else your next waiting message: {message, uri, "
+    "waiting}, message null when none is left, waiting how many messages still "
+    "wait. ?wait=30 waits up to 30 seconds (at most the server's hub.max_wait) for "
+    "one; a fraction is written in ms."
 )
 # A message's address, by its task's id.
 INBOX = "a2a://inbox"
@@ -191,6 +196,25 @@ def inbox_entry(record: TaskRecord) -> Entry:
         mime_type=JSON,
         meta={
             f"{META}/from": sender,
+            f"{META}/task_id": record.task_id,
+            f"{META}/context_id": record.context_id,
+            f"{META}/state": state,
+        },
+    )
+
+
+def outcome_entry(record: TaskRecord) -> Entry:
+    """One ``a2a://inbox`` row of an outcome (MAIL-34): named by the agent the task
+    went to, with its end, never its text."""
+    agent = display(*address(record.agent))
+    state = record.state.value
+    return Entry(
+        f"inbox/{record.task_id}",
+        name=agent,
+        description=f"Outcome from {agent} (task {record.task_id}, {state}).",
+        mime_type=JSON,
+        meta={
+            f"{META}/from": agent,
             f"{META}/task_id": record.task_id,
             f"{META}/context_id": record.context_id,
             f"{META}/state": state,
@@ -361,7 +385,12 @@ class A2ALibrary(Library):
             who = await own_inbox(hub)
             return await mail.listing(who.tenant, who.agent)
 
-        return [inbox_entry(record) for record in await answered(listed())]
+        return [
+            outcome_entry(record)
+            if record.state in TERMINAL_STATES
+            else inbox_entry(record)
+            for record in await answered(listed())
+        ]
 
     @item(
         "inbox/{message_id}",
@@ -388,9 +417,9 @@ class A2ALibrary(Library):
         waits="arrival",
     )
     async def next_message(self, caller: Any) -> dict[str, Any]:
-        """Takes the next waiting message (MAIL-28). ``uri`` is the message's own
-        address, which kubed-mcp writes in the request's prefix with the rest of the
-        read's text."""
+        """Takes the next outcome, else the next waiting message (MAIL-28, MAIL-34).
+        ``uri`` is its own address, which kubed-mcp writes in the request's prefix
+        with the rest of the read's text."""
 
         async def read() -> dict[str, Any]:
             hub, mail = await self._hub(), await self._mail()
@@ -408,9 +437,9 @@ class A2ALibrary(Library):
 
     async def arrival(self, caller: Any) -> Awaitable[None] | None:
         """``next``'s ``?wait=`` (MCP-39): None for a caller with no name, a server
-        whose ``hub.max_wait`` is 0, or an inbox where a message already waits, which
-        reads at once; else ``Mail.arrival``'s wait, its failures answered as the
-        read's own."""
+        whose ``hub.max_wait`` is 0, or an inbox where a message already waits or an
+        outcome is listed (MAIL-34), which reads at once; else ``Mail.arrival``'s
+        wait, its failures answered as the read's own."""
 
         async def read() -> Awaitable[None] | None:
             hub, mail = await self._hub(), await self._mail()

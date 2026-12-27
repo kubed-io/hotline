@@ -1284,6 +1284,39 @@ async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
     assert scripted.sent == ["hi"]
 
 
+async def test_a_hang_up_while_it_waits_mails_the_end(
+    hub, records, scripted, docket
+) -> None:
+    """MAIL-34: the caller hung up while it waited on its running turn. The task runs
+    on, recorded as returned as it was then, so its end, which no call returned, is
+    mailed once."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    ids: list[str] = []
+    send = asyncio.ensure_future(
+        hub.send(
+            DEFAULT_TENANT,
+            "default/alice",
+            SendRequest(to="assistant", message="hi"),
+            wait=ENDS,
+            accepted=lambda record: ids.append(record.task_id),
+        )
+    )
+    await until(lambda: scripted.sent == ["hi"], timeout=ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    [task_id] = ids
+    cut = await records.get(DEFAULT_TENANT, task_id)
+    assert cut is not None and cut.told == "submitted:0"
+    scripted.gate.set()
+    await asyncio.wait_for(docket.tasks[turn_key(DEFAULT_TENANT, task_id, 1)], ENDS)
+    done = await records.get(DEFAULT_TENANT, task_id)
+    assert done is not None and done.told == "completed:1"
+    assert await records.outcome_ids(DEFAULT_TENANT, "default/alice") == [task_id]
+
+
 async def test_a_queued_turn_after_a_hang_up_sends_nothing(
     hub, records, scripted, docket, monkeypatch, racy
 ) -> None:

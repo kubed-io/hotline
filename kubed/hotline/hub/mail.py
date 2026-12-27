@@ -10,6 +10,11 @@ latest message.
 A message's id is its task's id. The folder and a message are read from the
 inbox's open mail tasks, not from the box, so a taken message stays in sight until
 its task ends; only ``next`` takes from the box, as its one reader ``READER``.
+
+The inbox also holds the outcomes of the name's own tasks that no call returned
+(MAIL-34): its outcome list, never its box. The folder lists them before the
+messages, and ``next`` takes one (``TaskRecords.take_outcome``) before anything from
+the box.
 """
 
 from __future__ import annotations
@@ -25,8 +30,8 @@ from kubed.mcp.queue import Inbox
 from kubed.mcp.tasks import Docket
 
 from ..config import HubSettings, MailSettings, address, canonical, display
-from ..domain import NoScheduler, TaskRecord, TaskState, tenant_key
-from ..views import MessageView, sent_text
+from ..domain import TERMINAL_STATES, NoScheduler, TaskRecord, TaskState, tenant_key
+from ..views import MessageView, OutcomeView, sent_text
 from .inboxes import LIVE_FOR, Inboxes
 from .records import TaskRecords, box_name, is_key_safe, landed_topic
 from .turns import resolved
@@ -222,34 +227,49 @@ class Mail:
     # Each read keeps the name live (``Inboxes.read``, MAIL-30), which never raises.
 
     async def listing(self, tenant: str, inbox: str) -> list[TaskRecord]:
-        """The inbox's open mail tasks, waiting or taken and not answered, oldest
-        first, at most ``INBOX_ROWS`` (MAIL-29). Nothing is taken."""
+        """The inbox's outcomes (MAIL-34), then its open mail tasks, waiting or taken
+        and not answered (MAIL-29), each oldest first, at most ``INBOX_ROWS`` in all.
+        An outcome's task has ended, and an open mail task's has not: a name that
+        mailed itself has both under one box. Nothing is taken."""
         await self._inboxes.read(tenant, inbox)
+        outcomes = await self._records.outcomes(tenant, inbox)
         found = await self._records.inbox_mail(tenant, inbox)
-        return found[:INBOX_ROWS]
+        return [*outcomes, *found][:INBOX_ROWS]
 
     async def message(
         self, tenant: str, inbox: str, task_id: str
-    ) -> MessageView | None:
+    ) -> MessageView | OutcomeView | None:
         """The message of the task ``task_id`` while it is an open mail task of
-        ``inbox``, else None. An id no key can hold is None before the store is
-        asked. Nothing is taken."""
+        ``inbox``; else its outcome, while the task has ended, was sent by ``inbox``
+        and is on its outcome list (MAIL-34); else None. An id no key can hold is
+        None before the store is asked. Nothing is taken."""
         await self._inboxes.read(tenant, inbox)
         if not is_key_safe(task_id):
             return None
+        inbox = canonical(inbox)
         record = await self._records.get(tenant, task_id)
-        if record is None or record.box != canonical(inbox) or record.state not in OPEN:
+        if record is None:
             return None
-        return MessageView.of(record)
+        if record.box == inbox and record.state in OPEN:
+            return MessageView.of(record)
+        if record.state not in TERMINAL_STATES or canonical(record.caller) != inbox:
+            return None
+        if task_id not in await self._records.outcome_ids(tenant, inbox):
+            return None
+        return OutcomeView.of(record)
 
     async def waiting(self, tenant: str, inbox: str) -> int:
         """How many of the inbox's mail tasks are still ``submitted``."""
         found = await self._records.inbox_mail(tenant, inbox)
         return sum(1 for record in found if record.state == TaskState.SUBMITTED)
 
-    async def next(self, tenant: str, inbox: str) -> tuple[MessageView | None, int]:
+    async def next(
+        self, tenant: str, inbox: str
+    ) -> tuple[MessageView | OutcomeView | None, int]:
         """Takes the inbox's next message (MAIL-28): its message, or None, and how
-        many still wait.
+        many messages still wait. An outcome comes first (MAIL-34): the oldest is
+        taken off its list (``TaskRecords.take_outcome``), once, before anything is
+        taken from the box, and its task is not written.
 
         Each entry is taken as ``READER``, one idle for ``RETAKE_IDLE`` first (a
         reader that died before its ack), then a new one. Its task moves from
@@ -262,6 +282,9 @@ class Mail:
         logged by type, and the message goes out (a failed count says 0)."""
         await self._inboxes.read(tenant, inbox)
         inbox = canonical(inbox)
+        outcome = await self._records.take_outcome(tenant, inbox)
+        if outcome is not None:
+            return OutcomeView.of(outcome), await self._waiting_after(tenant, inbox)
         box = box_name(tenant, inbox)
         for _ in range(await self._inbox.size(box)):
             given = await self._inbox.retake(
@@ -306,6 +329,11 @@ class Mail:
             await self._inbox.ack(box, [entry])
         except Exception as exc:  # noqa: BLE001 - the message goes out all the same
             log.warning("an a2a://inbox/next read didn't ack (%s)", type(exc).__name__)
+        return await self._waiting_after(tenant, inbox)
+
+    async def _waiting_after(self, tenant: str, inbox: str) -> int:
+        """After a take that won: how many messages wait, a failure logged by type
+        and counted 0, cancellation aside."""
         try:
             return await self.waiting(tenant, inbox)
         except Exception as exc:  # noqa: BLE001 - the message goes out all the same
@@ -316,23 +344,33 @@ class Mail:
             return 0
 
     async def arrival(self, tenant: str, inbox: str) -> Awaitable[None] | None:
-        """A ``?wait=`` read of ``next`` (MCP-39): None when a message already waits
-        or ``hub.max_wait`` is 0, so the read answers at once; else the wait for one,
-        ``_arriving``."""
+        """A ``?wait=`` read of ``next`` (MCP-39): None when a message already waits,
+        an outcome is listed (MAIL-34) or ``hub.max_wait`` is 0, so the read answers
+        at once; else the wait for one, ``_arriving``."""
         inbox = canonical(inbox)
-        if self._hub.max_wait <= 0 or await self.waiting(tenant, inbox) > 0:
+        if self._hub.max_wait <= 0 or await self._ready(tenant, inbox):
             return None
         return self._arriving(tenant, inbox)
 
+    async def _ready(self, tenant: str, inbox: str) -> bool:
+        """Whether ``next`` would give something now: a listed outcome or a waiting
+        message. Only the outcome list's ids are read: an id whose task expired
+        answers the read at once, and that ``next`` gives null and drops the id, so
+        the next wait waits (kubed-mcp runs a waits hook once per read)."""
+        if await self._records.outcome_ids(tenant, inbox):
+            return True
+        return await self.waiting(tenant, inbox) > 0
+
     async def _arriving(self, tenant: str, inbox: str) -> None:
-        """Ends when mail lands in the inbox and waits there, at ``hub.max_wait``,
-        or when the bus closes. It keeps the name live meanwhile: ``Inboxes.read``
-        at its start and every ``RENEW_LIVE`` seconds (MAIL-30). kubed-mcp runs it
-        under the read's own wait and cancels it when that wait ends, so the name is
-        held only that long; the read that follows sets its last ``LIVE_FOR``."""
+        """Ends when mail or an outcome lands in the inbox and waits there, at
+        ``hub.max_wait``, or when the bus closes. It keeps the name live meanwhile:
+        ``Inboxes.read`` at its start and every ``RENEW_LIVE`` seconds (MAIL-30).
+        kubed-mcp runs it under the read's own wait and cancels it when that wait
+        ends, so the name is held only that long; the read that follows sets its last
+        ``LIVE_FOR``."""
 
         async def check() -> bool | None:
-            return True if await self.waiting(tenant, inbox) else None
+            return True if await self._ready(tenant, inbox) else None
 
         async def renew() -> None:
             while True:
