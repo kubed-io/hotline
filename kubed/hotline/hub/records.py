@@ -803,9 +803,12 @@ class TaskRecords:
         task_id: str,
         change: Callable[[TaskRecord], TaskRecord | None],
         mails: list[bool] | None = None,
+        *,
+        stamp: bool = True,
     ) -> TaskRecord | None:
         """``update``, where ``change`` may also mail the task it writes: it appends
-        to ``mails``, which it clears on each run (``returned``)."""
+        to ``mails``, which it clears on each run (``returned``). Without ``stamp``
+        the write keeps ``updated_at``: it changes nothing a caller is shown."""
         seen: list[TaskRecord] = []
         before: list[TaskRecord] = []
         left: list[bool] = []
@@ -845,8 +848,9 @@ class TaskRecords:
                 ):
                     new = new.model_copy(update={"told": end})
                     posted.append(True)
+            stamped = utc_now() if stamp else old.updated_at
             new = new.model_copy(
-                update={"version": old.version + 1, "updated_at": utc_now()}
+                update={"version": old.version + 1, "updated_at": stamped}
             )
             seen.append(new)
             return new.model_dump(mode="json")
@@ -928,7 +932,9 @@ class TaskRecords:
                 return None  # told already: no write, no waiter woken
             return old.model_copy(update={"told": told_of(state, turn)})
 
-        await self._update(tenant, task_id, change, mailed)
+        # ``told`` is never shown (DOM-8): the task's ``updated_at``, A2A's status
+        # timestamp, stays the one the door returned.
+        await self._update(tenant, task_id, change, mailed, stamp=False)
 
     async def _end_job(self, old: TaskRecord, new: TaskRecord) -> None:
         """The write that ended ``old`` as ``new`` while it waited on a job (BCK-32),

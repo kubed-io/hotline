@@ -28,7 +28,7 @@ from kubed.hotline.domain import (
     TaskState,
     TextPart,
 )
-from kubed.hotline.hub import Hub
+from kubed.hotline.hub import Hub, TaskRecords
 from kubed.hotline.main import create_app
 from tests.a2a_client import VERSION, rpc
 from tests.conftest import AGENTS, BACKENDS
@@ -72,11 +72,20 @@ def message(text: str = "hello", **fields: Any) -> dict[str, Any]:
 
 @asynccontextmanager
 async def opened(
-    client: httpx2.AsyncClient, method: str, params: dict[str, Any], id: int = 7
+    client: httpx2.AsyncClient,
+    method: str,
+    params: dict[str, Any],
+    id: int = 7,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> AsyncIterator[tuple[httpx2.Response, AsyncIterator[str]]]:
-    """A stream, and its lines as they arrive, blank ones skipped."""
+    """A stream, and its lines as they arrive, blank ones skipped. ``headers`` go
+    with ``A2A-Version``."""
     async with client.stream(
-        "POST", PATH, json=body(method, params, id), headers=VERSION
+        "POST",
+        PATH,
+        json=body(method, params, id),
+        headers={**VERSION, **(headers or {})},
     ) as response:
 
         async def lines() -> AsyncIterator[str]:
@@ -304,6 +313,48 @@ async def test_a_disconnect_leaves_the_task_running(
     assert scripted.cancelled == []
     assert docket.cancelled == []
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_a_stream_cut_before_the_end_is_mailed(
+    app, hub, docket, scripted
+) -> None:
+    """MAIL-34: a named stream its client closed after the first frame was given the
+    task running, so the end is mailed, once. A stream read to its end gave the end,
+    so nothing is."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("late"), completed("read")]
+    alice = {"Hotline-Agent": "alice"}
+    records = await app.resolve(TaskRecords)
+
+    async def mailed() -> list[tuple[str, TaskState]]:
+        found = await records.outcomes(DEFAULT_TENANT, "default/alice")
+        return [(r.task_id, r.state) for r in found]
+
+    async with asyncio.timeout(ENDS), client_of(app) as client:
+        async with opened(client, "SendStreamingMessage", message(), headers=alice) as (
+            _,
+            lines,
+        ):
+            first = await anext(lines)
+        [event] = events([first])
+        task_id = event["result"]["task"]["id"]
+        await until(lambda: scripted.sent, timeout=ENDS)
+        scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+        await until(mailed, timeout=ENDS)
+        cut = await mailed()
+
+        async with opened(client, "SendStreamingMessage", message(), headers=alice) as (
+            _,
+            lines,
+        ):
+            seen = [line async for line in lines]
+        await asyncio.gather(*docket.tasks.values())
+        after = await mailed()
+    assert cut == [(task_id, TaskState.COMPLETED)]
+    assert state_in(events(seen)[-1]) == "TASK_STATE_COMPLETED"
+    assert after == [(task_id, TaskState.COMPLETED)]
 
 
 async def test_a_streaming_refusal_is_plain_json(app, hub, docket, scripted) -> None:

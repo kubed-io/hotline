@@ -195,6 +195,10 @@ async def deliver(
     A failure once the hub has accepted the request is a tool error naming the task
     to poll (``refusals``), never one inviting a second send.
 
+    Whatever either path returns, a form included, is recorded as returned to the
+    caller first (``Hub.returned``, MAIL-34), so only an end no call returned is
+    mailed to it.
+
     Path A cancelled before its turn's claim, or on it, abandons the task
     (``Hub.abandon``, shielded), so it never holds its conversation until it expires.
     A resumed leg abandons only its own answer, by that answer's message id.
@@ -267,7 +271,7 @@ async def deliver(
                         # message stays in its box (MAIL-23).
                         settled = await _settled(hub, caller, a.record)
                         if a.mail or settled.state in RUNNING:
-                            return _answer(settled, via)
+                            return _answer(await _returning(hub, caller, settled), via)
                         record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
                 if not stopped and _pending(record):
@@ -277,7 +281,9 @@ async def deliver(
                     record = await _settled(hub, caller, record)
                     stopped = record.state in RUNNING
                 if stopped:
-                    return _answer(record, via)
+                    return _answer(await _returning(hub, caller, record), via)
+            # Parked or ended, the call returns this record (MAIL-34).
+            await _returning(hub, caller, record)
             if await hub.park(caller.tenant, ctx.task_id or request_id, record):
                 return forms.ask(record)
             if parked_on is not None and told is not None:
@@ -295,7 +301,7 @@ async def deliver(
                 scope=caller.agents,
                 sender=caller.sender,
             )
-    return _answer(record, via)
+    return _answer(await _returning(hub, caller, record), via)
 
 
 async def _resume(
@@ -403,6 +409,13 @@ async def _waited(
             )
             return record, True
     return record, False
+
+
+async def _returning(hub: Hub, caller: Caller, record: TaskRecord) -> TaskRecord:
+    """``record``, recorded as what this call returns to its caller (``Hub.returned``,
+    MAIL-34): its view is the one the caller gets."""
+    await hub.returned(caller.tenant, caller.agent, record)
+    return record
 
 
 def _answer(record: TaskRecord, via: str) -> TaskView:

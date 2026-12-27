@@ -1329,6 +1329,9 @@ async def test_an_end_after_a_return_is_mailed_once(app, records, store) -> None
     await returned(records, t.task_id, TaskState.WORKING, 1)
     assert await told(records, t.task_id) == "working:1"
     once = await records.get(DEFAULT_TENANT, t.task_id)
+    # ``told`` is never shown (DOM-8): its write keeps the shown ``updated_at``.
+    assert once is not None
+    assert (once.updated_at, once.version) == (t.updated_at, t.version + 1)
     await returned(records, t.task_id, TaskState.WORKING, 1)
     assert await records.get(DEFAULT_TENANT, t.task_id) == once
     bus = await app.resolve(Bus)

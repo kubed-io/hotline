@@ -2069,6 +2069,25 @@ class Hub:
             if record.state in SETTLED:
                 return record
 
+    async def returned(self, tenant: str, caller: str, record: TaskRecord) -> None:
+        """Records that a door returned ``record`` to ``caller`` (MAIL-34): what
+        every door that sends for its caller calls with what it returns, so an end
+        no call returned reaches the sender's outcome list, once
+        (``TaskRecords.returned``). Another caller's task, such as the asker's an
+        inbox's answer returns, changes nothing.
+
+        Shielded, so a call cut as it returns still records; never raises: a failure
+        is one warning by type, and a cancellation goes on after it."""
+        what = "its return wasn't recorded"
+        task_id = record.task_id
+        with cleanup.shielded(what, task_id):
+            try:
+                await self._records.returned(
+                    tenant, caller, task_id, record.state, record.turn
+                )
+            except Exception as exc:  # noqa: BLE001 - the return stands
+                log.warning("task %s: %s (%s)", task_id, what, type(exc).__name__)
+
     async def _unqueued(self, tenant: str, task_id: str, message_id: str) -> None:
         """Fails a task whose turn couldn't be queued (``_end_unrun``): the queue's
         error is the one the caller gets."""

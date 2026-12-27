@@ -30,7 +30,7 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
-from kubed.hotline.hub import Hub, Inboxes, Turns
+from kubed.hotline.hub import Hub, Inboxes, TaskRecords, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
@@ -142,7 +142,13 @@ async def test_send_message_answers_with_inputs(engine) -> None:
                 "message": "not today",
             }
             done = (await client.call_tool("send_message", answer)).structured_content
+            record = await stored(app, asked["task_id"])
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         seen = posts(mock)
+    # Review Focus 1: the answering call returned the end, so nothing is mailed.
+    assert (record.told, mailed) == ("completed:2", [])
     assert pending["value_schema"]["type"] == "boolean"
     assert pending["required"] is True
     assert asked["status_message"] == (
@@ -492,7 +498,13 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
             result = await task.result()
             out = result.structured_content
             record = await stored(app, out["task_id"])
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         sent_approvals = approvals(mock)
+    # Review Focus 1 on path A: the resumed leg returned the end of the answer's
+    # turn 2, so nothing is mailed.
+    assert (record.told, mailed) == ("completed:2", [])
     [request] = status.input_requests.values()
     schema = request["params"]["requestedSchema"]
     assert request["method"] == "elicitation/create"

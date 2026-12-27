@@ -13,9 +13,10 @@ import pytest
 from fastmcp import Client
 
 from kubed.hotline import components
-from kubed.hotline.domain import TaskState
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import TaskRecords
 from kubed.hotline.main import create_app
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock
 from tests.served import (
     AGENTS,
@@ -172,10 +173,15 @@ async def test_a_job_past_its_limit_fails_and_the_agent_is_told(engine) -> None:
             await until(failed, timeout=ENDS)
             await until(lambda: mock.cancelled, timeout=ENDS)
             record = await stored(app, task_id)
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         told = list(mock.cancelled)
     assert record.status_message == "the agent did not finish within 0.5 s"
     assert record.pending_inputs == []
     assert told == ["resp_1"]
+    # MAIL-34: the send returned the task still working, so its end is mailed.
+    assert [(r.task_id, r.state) for r in mailed] == [(task_id, TaskState.FAILED)]
 
 
 async def test_a_pending_job_holds_no_turn_place(engine) -> None:

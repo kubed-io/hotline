@@ -4,6 +4,7 @@ the hub accepted the send (A2A-9)."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from time import monotonic
 from typing import Any
@@ -173,6 +174,47 @@ async def test_return_immediately(http, hub, docket, scripted) -> None:
         got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert scripted.sent == ["hello"]
+
+
+async def test_an_a2a_send_records_what_it_returned(
+    http, hub, docket, scripted, records, caplog
+) -> None:
+    """MAIL-34: a named caller's ``returnImmediately`` send returned the task
+    running, so its end is mailed, once; a blocking send returned the end, so nothing
+    is. A caller with no name (``default/a2a``) gets no outcome, and nothing fails
+    (Review Focus 3)."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed("late"), completed("now"), completed("anon")]
+    alice = {"Hotline-Agent": "alice"}
+    early = {**message(), "configuration": {"returnImmediately": True}}
+
+    async def mailed(caller: str) -> list[tuple[str, TaskState]]:
+        found = await records.outcomes(DEFAULT_TENANT, caller)
+        return [(r.task_id, r.state) for r in found]
+
+    async with asyncio.timeout(2):
+        late = task_in(await rpc(http, "SendMessage", early, headers=alice))
+        scripted.gate.set()
+        await asyncio.gather(*docket.tasks.values())
+        assert await mailed("default/alice") == [(late["id"], TaskState.COMPLETED)]
+
+        now = task_in(await rpc(http, "SendMessage", message(), headers=alice))
+        assert now["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert await mailed("default/alice") == [(late["id"], TaskState.COMPLETED)]
+
+        with caplog.at_level(logging.WARNING, logger="kubed.hotline"):
+            anon = task_in(await rpc(http, "SendMessage", early))
+            await asyncio.gather(*docket.tasks.values())
+        ended = await records.get(DEFAULT_TENANT, anon["id"])
+    assert ended is not None and ended.state == TaskState.COMPLETED
+    assert await mailed("default/a2a") == []
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name.startswith("kubed.hotline") and r.levelno >= logging.WARNING
+    ]
+    assert warned == []
 
 
 async def inbox_docs(app: QuickMCP, *, live: bool) -> None:

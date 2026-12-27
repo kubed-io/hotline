@@ -15,7 +15,7 @@ from kubed.mcp.queue import Inbox
 
 from kubed.hotline.caller import A2A_ANONYMOUS
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
-from kubed.hotline.hub import Hub, Inboxes, Mail
+from kubed.hotline.hub import Hub, Inboxes, Mail, TaskRecords
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send
@@ -46,6 +46,13 @@ async def opened(app: QuickMCP, address: str) -> str:
     """``address``'s inbox, made as a request with its name makes it (MAIL-23)."""
     await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, address)
     return address
+
+
+async def outcomes(app: QuickMCP, address: str) -> list[tuple[str, TaskState]]:
+    """The tasks whose end waits in ``address``'s outcome list (MAIL-34), with their
+    state."""
+    found = await (await app.resolve(TaskRecords)).outcomes(DEFAULT_TENANT, address)
+    return [(r.task_id, r.state) for r in found]
 
 
 async def take(app: QuickMCP, address: str) -> list[dict[str, Any]]:
@@ -212,9 +219,16 @@ async def test_a_name_answers_each_message_by_its_task_id(engine) -> None:
                     )
                     assert done.structured_content["task_id"] == message["task_id"]
             records = [await stored(app, task_id) for task_id in asked]
+            mailed = await outcomes(app, f"default/{CALLER}")
     assert [(r.state, r.messages[-1].parts[0].text) for r in records] == [
         (TaskState.COMPLETED, "re one"),
         (TaskState.COMPLETED, "re two"),
+    ]
+    # MAIL-34: each send returned ``submitted``, so each end nobody returned reaches
+    # the sender's outcome list, once, in the order they ended.
+    assert mailed == [
+        (asked[1], TaskState.COMPLETED),
+        (asked[0], TaskState.COMPLETED),
     ]
 
 
@@ -245,9 +259,17 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
                 done = (await task.result()).structured_content
             record = await stored(app, first["task_id"])
             other = await stored(app, taken[1]["task_id"])
+            mailed = await outcomes(app, f"default/{CALLER}")
+            answerers = await outcomes(app, helper)
     assert (done["task_id"], done["state"]) == (first["task_id"], "completed")
     assert record.state == TaskState.COMPLETED
     assert other.state == TaskState.WORKING
+    # Review Focus 2: the answering call returned the asker's task and recorded
+    # nothing on it: its end is the asker's to read, as its ``submitted`` call left
+    # it. Mail runs no turn, so its turn is 0.
+    assert record.told == "completed:0"
+    assert mailed == [(first["task_id"], TaskState.COMPLETED)]
+    assert answerers == []
 
 
 async def still_waits(task: ToolTask) -> None:
@@ -293,11 +315,16 @@ async def test_a_held_send_gets_its_answer_after_the_old_bound(engine) -> None:
                     {"to": message["from"], "task_id": task_id, "message": "pong"},
                 )
             out = (await task.result()).structured_content
+            record = await stored(app, task_id)
+            mailed = await outcomes(app, f"default/{CALLER}")
     assert (out["task_id"], out["state"], out["message"]) == (
         task_id,
         "completed",
         "pong",
     )
+    # MAIL-34: the held call returned the answer (mail's turn is 0), so nothing is
+    # mailed.
+    assert (record.told, mailed) == ("completed:0", [])
 
 
 async def test_cancelling_a_held_send_cancels_its_task(engine) -> None:

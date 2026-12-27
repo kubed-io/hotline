@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An inbox message and a notification show the sender's signed-in user name.
 - `a2a://agents/_me` tells a connection its name, who signed in and how many messages wait for it.
 - `hub.max_running_turns` caps the backend turns a replica runs at once (20).
+- An answer nobody waited for reaches its sender's inbox, once.
 
 ### Changed
 
