@@ -16,6 +16,11 @@
 > lists. MCP-25 gained an agent tool's name for a full address, and MCP-41 the covered name's
 > refusal text. Each of those is *(proposed)*.
 >
+> The epic's agent approved the plan with two fixes, folded in after its approval. A full address
+> names its inbox whether or not it is shown (decisions 4 and 5): matching goes through each
+> inbox's own full address, never the shown one. A tool name built from a full address clashes
+> with others by `Directory.select`'s rule (decision 9). MAIL-24 and MCP-25 say both.
+>
 > The approved sketch had nine tasks. This plan has seven: the display function goes with the
 > records that feed it, and notifications and outcomes go with the tasks that change what they key
 > and show. The spec carries no history; this plan holds the order and the decisions. Line numbers
@@ -75,24 +80,30 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
    `t:<tenant>:names:<namespace>/<name>` (`records.names_key`) lists the identities of a name's
    inboxes. It is kept exactly as `idx:inboxes` is: joined on make and refresh, pruned by
    compare-and-set, with the same TTL and the same cap (`INBOX_INDEX_MAX`).
-4. **One function shows an address:** `Inboxes.shown(tenant, identities) -> dict[str, str]`
-   (MAIL-24). Its rules, in order:
-   - A plain identity, or one whose name has at most one live inbox, shows
-     `display(*address(name))`.
-   - Otherwise it shows `<display>@<user>.<client>`, or `<display>@<client>` when `user` is None.
+4. **Two functions over one rule (MAIL-24).**
+   - `Inboxes.full(tenant, identities) -> dict[str, str]` gives each identity's own full address,
+     always, whether or not its name is shared: the one that names it (MAIL-25).
+   - `Inboxes.shown(tenant, identities) -> dict[str, str]` gives what is shown. That is the plain
+     `display(*address(name))` for a plain identity, or for one whose name has at most one live
+     inbox, and its `full` otherwise.
+
+   `full`'s rules, in order:
+   - The full address is `<display>@<user>.<client>`, or `<display>@<client>` when `user` is None.
    - Two identities of one name and one client with equal `user` and different subjects both show
      their `sub`. So does a record whose `user` is None while OIDC is on (a user name with no letter
      or digit). Where `sub` is None too, or two still share one, the user part is the identity's
      16-hex subject part.
-   - An identity whose record is gone, while its name has others, shows `<display>@<client>`.
+   - An identity whose record is gone is `<display>@<client>`.
 
-   Every shown address goes through `shown`, a refusal's included. `views.py` stays synchronous:
+   Every shown address goes through `shown`, a refusal's included. Every match of a full address
+   goes through `full`: `to` (Task 2), selection and accept-list items (Task 4) and the A2A route
+   and card (Task 5). `views.py` stays synchronous:
    each view takes the shown text as an argument.
 5. **Resolution is `Directory.resolve(tenant, to, *, caller) -> str`** (MAIL-25). It returns the
    identity a `to` names:
    - A configured agent's address, a no name and a covered name resolve to their plain address.
    - A full address (`<name>@<user>.<client>`, `<name>@<client>`) resolves to the one identity
-     whose `shown` equals it. None matching is `UnknownAgent`.
+     whose `full` equals it, however many inboxes its name has. None matching is `UnknownAgent`.
    - A plain name with one inbox resolves to it. With several, it resolves to the one whose
      subject is `caller`'s, when that subject has exactly one. Otherwise it is `UnknownAgent`,
      worded by the template `SHARED = "'{agent}' names several inboxes. Send to one of: {listed}."`,
@@ -135,8 +146,14 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 
    Anyone else gets `404`, as an unknown task does.
 9. **An agent tool's name** for an inbox shown by a full address is that address with `/` written
-   `__` and `@` and `.` written `_` (MCP-25), never renamed by the glob rule. One that equals a
-   Hotline tool's name is left out and logged, as one past 64 characters is.
+   `__` and `@` and `.` written `_` (MCP-25). A clash with another agent tool's name goes through
+   `Directory.select`'s existing rule, as any name does: a glob clash renames it
+   `<namespace>__<name>`, and an exact clash is refused. No special case is written for it. Names
+   and aliases are slugs, so `_` comes only from `@` or `.`, and `__` only from `/`. A full
+   address's tool name therefore equals no other agent tool's today, and the rule only has to stay
+   in its path. "Share a name" in that rule means equal tool names (MCP-25). One that equals a
+   Hotline tool's name is left out and logged, as one past 64
+   characters is.
 10. **Callers with no name stay one caller each** (AUTH-3, AUTH-5), as MCP-37 and A2A-8 say today.
    Their tasks are not split by subject: an `open:` list from such an asker must still be found
    by an answer to the plain `to` it can only give (MAIL-33).
@@ -183,7 +200,7 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 
 ---
 
-### Task 1: The identity, the inbox record and the one shown address
+### Task 1: The identity, the inbox record, and the full and shown addresses
 
 **Files:**
 - Create: `kubed/hotline/domain/identity.py`, `tests/test_identity.py`
@@ -210,7 +227,8 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
   `InboxRecords.touch(tenant, address, *, user=None, sub=None, client=None)` and `refresh(...)` with
   the same keywords, both joining `names:`; `InboxRecords.named(tenant, name) -> list[InboxRecord]`,
   pruned as `listing` is.
-- Produces, in `Inboxes`: `named(tenant, name) -> list[str]` (identities) and
+- Produces, in `Inboxes`: `named(tenant, name) -> list[str]` (identities),
+  `full(tenant, identities: Iterable[str]) -> dict[str, str]` and
   `shown(tenant, identities: Iterable[str]) -> dict[str, str]` (decision 4).
 
 **Seams:**
@@ -218,8 +236,9 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
   split, slugs of dotted clients and unusual user names, and the round trip of `parts`.
 - `InboxRecords` (the `engine` fixture). The tests catch the `names:` join, its pruning of a
   forgotten inbox, and a race of two makes on the `racy` fixture.
-- `Inboxes.shown`. The tests catch plain while one inbox exists, full once two exist, the
-  collision rule, the missing record, and plain again after the second is forgotten.
+- `Inboxes.full` and `Inboxes.shown`. The tests catch a full address while one inbox exists;
+  `shown` plain while one inbox exists and full once two exist; the collision rule; the missing
+  record; and plain again after the second is forgotten.
 
 - [ ] **Step 1: Pure tests in `tests/test_identity.py`**, with literals from the spec:
   - `test_admin_and_a_jwt_named_admin_are_apart`:
@@ -238,6 +257,7 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 - [ ] **Step 2: Records and `shown` tests in `tests/test_inboxes.py`:**
   - `test_names_index_lists_each_inbox_of_a_name`
   - `test_names_index_drops_a_forgotten_inbox`
+  - `test_full_is_given_while_one_inbox`: `docs@dana.claude` while `shown` is `docs`
   - `test_shown_is_plain_while_one_inbox`
   - `test_shown_is_full_once_two`: `docs@dana.claude`, and `docs@claude` with no user part
   - `test_shown_uses_the_sub_on_a_shared_user_part`
@@ -281,7 +301,7 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
   refusal), and MAIL-25 until Task 5 (routes and selections).
 
 **Interfaces:**
-- Consumes: Task 1's `identity` functions and `Inboxes.named` and `shown`.
+- Consumes: Task 1's `identity` functions and `Inboxes.named`, `full` and `shown`.
 - Produces:
   - `Caller.name -> str` and `Caller.named -> bool`;
   - `Directory.resolve(tenant: str, to: str, *, caller: Caller | None = None) -> str`;
@@ -306,6 +326,8 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
   - `test_two_people_of_one_name_share_nothing`: as above, with two JWTs of one client.
   - `test_a_plain_name_reaches_the_senders_own`: the subject with one inbox of `docs` sends
     `to="docs"` and reaches its own.
+  - `test_a_full_address_reaches_the_only_inbox`: while `docs` has one inbox, `to` set to its
+    full address reaches it.
   - `test_a_shared_plain_name_is_refused_with_the_full_addresses`: the text is
     `'docs' names several inboxes. Send to one of: docs@claude, docs@antigravity.`
   - `test_an_answer_by_task_id_survives_a_second_inbox` (Review Focus 4).
@@ -385,19 +407,20 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 - Modify: `kubed/hotline/domain/selection.py`:
   - the grammar: an exact item may be a full address (`docs@dana.claude`, `web/docs@claude`); a
     glob with `@` stays a bad item, with the grammar's own text;
-  - `SelectionItem.matches` takes the name and, for an inbox or a caller with one, its shown
-    address: a plain exact item matches by name, a full one by its shown address, and a glob by
-    name only.
+  - `SelectionItem.matches` takes the name and, for an inbox or a caller with one, its own full
+    address (`Inboxes.full`, never the shown one): a plain exact item matches by name, a full one
+    by that full address whether or not the name is shared, and a glob by name only.
 - Modify: `kubed/hotline/hub/directory.py` (`_chosen` `:120-158`, `_named` `:192-256`,
   `_accepting` `:259-267`).
-- Modify: `kubed/hotline/mcp/visibility.py:203` (`to` is the shown address the tool was built
-  for).
+- Modify: `kubed/hotline/mcp/visibility.py:203`. An inbox tool's `to` is the inbox's full address
+  (`Inboxes.full`), which always reaches it. Its name follows the shown address (MCP-25): an exact
+  full item that selects the only inbox of `docs` gives the tool `docs`.
 - Test: `tests/test_selection.py`, `tests/test_agent_tools.py`, `tests/test_accepts.py` (or
   wherever TNT-12's tests live today)
 - Spec: MCP-25's new paragraph and TNT-12's note lose *(proposed)*.
 
 **Interfaces:**
-- Consumes: Task 2's `resolve` and Task 3's shown cards.
+- Consumes: Task 2's `resolve`, Task 1's `Inboxes.full` and Task 3's shown cards.
 - Produces: `Directory.select` lists one tool per inbox of a shared name, named per decision 9.
 
 **Seams:**
@@ -408,10 +431,18 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 - [ ] **Step 1: Tests:**
   - `test_a_plain_item_selects_every_inbox_of_the_name`
   - `test_a_full_item_selects_one`
+  - `test_a_full_item_selects_the_only_inbox`: one inbox of `docs`, item `docs@dana.claude`
+  - `test_a_full_accept_entry_takes_that_caller_while_its_name_has_one_inbox`
   - `test_a_full_address_is_an_exact_item`
   - `test_a_glob_never_matches_a_user_or_client_part`: `docs@*` is a bad item
   - `test_an_agent_tool_of_a_shared_name_is_named_by_its_full_address`: `docs_dana_claude`
   - `test_a_tool_name_that_is_hotlines_own_is_left_out`: name `send`, client `message`
+  - `test_an_exact_full_item_for_the_only_inbox_names_its_tool_plainly`: the tool is `docs`, and
+    a call reaches that inbox
+  - `test_full_address_tool_names_keep_their_names_under_the_clash_rule`: `*/*` selects the inboxes
+    `docs@claude` and `docs@codex` and the one inbox of `web/docs`, beside a configured `docs`
+    in `ops`. The tools are `docs_claude`, `docs_codex`, `web__docs` and `ops__docs`: the two
+    plain `docs` are renamed by the glob rule, and the full addresses keep their names.
   - `test_an_accept_list_with_a_full_address_takes_only_that_caller`
 - [ ] **Step 2: Implement**, then run the checks.
 - [ ] **Step 3: Docs.** `Tenants-and-Selections.md` gets full addresses in selections and accept
@@ -433,7 +464,10 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
 - Spec: MAIL-25 loses *(proposed)* and its Mismatch.
 
 **Interfaces:**
-- Consumes: `Directory.resolve` and `AgentCard.inbox`.
+- Consumes: `Directory.resolve` (which matches a full address through `Inboxes.full`) and
+  `AgentCard.inbox`. A route's `{name}` goes to `Directory.card`, which resolves it to the
+  identity first and builds the card with its shown name. So a card fetched by a full address
+  while the name has one inbox shows the plain name, and its `inbox` is the identity.
 
 **Seams:**
 - A2A's HTTP routes end to end. The tests catch a card and a send by full address, a shared
@@ -443,6 +477,8 @@ plain or full address a sender gives is *resolved* to an identity in `Directory`
   - `test_a_card_by_full_address`: its `supportedInterfaces[].url` ends
     `/agents/default/docs@claude/a2a`
   - `test_a_send_by_full_address_lands_in_that_inbox`
+  - `test_a_card_and_a_send_by_full_address_while_one_inbox`: the route resolves through
+    `Inboxes.full`
   - `test_a_shared_plain_name_on_a2a_is_404`
   - `test_two_a2a_callers_of_one_name_share_nothing`: `Hotline-Agent: docs` with two JWTs;
     `GetTask` of the other's task is `-32001`
