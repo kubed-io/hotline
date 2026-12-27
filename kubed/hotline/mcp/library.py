@@ -106,9 +106,10 @@ TASK_DESCRIPTION = (
 # Relative: kubed-mcp serves a ``resources/list`` description unwritten, so an
 # absolute address here would miss behind a gateway.
 INBOX_DESCRIPTION = (
-    "Your mail, oldest first, at most 100 rows: first the outcomes of your own sends "
-    "that no call returned, each the agent it went to and its end, then each message "
-    "waiting or taken and not answered, its sender, task and state, never its text. "
+    "Your mail, oldest first: first up to 100 outcomes of your own sends that no call "
+    "returned, each the agent it went to and its end, then up to 100 messages "
+    "waiting or taken and not answered, each its sender, task and state, never its "
+    "text. "
     "Read a row for one, or next in this folder to take the next one."
 )
 MESSAGE_DESCRIPTION = (

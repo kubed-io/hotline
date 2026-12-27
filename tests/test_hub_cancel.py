@@ -43,7 +43,7 @@ from kubed.hotline.hub import (
 from kubed.hotline.hub.records import cancel_topic
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
-from tests.fakes import completed, pending, until, wire
+from tests.fakes import completed, lost_cancel, pending, until, wire
 from tests.fakes import new_task as seeded
 
 pytestmark = pytest.mark.unit
@@ -1898,6 +1898,39 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
         reached,
     )
     assert cleanups(caplog) == [UNWITHDRAWN]
+
+
+async def test_a_held_mail_send_withdraws_on_a_lost_cancel(
+    app, hub, records, monkeypatch
+) -> None:
+    """``tasks/cancel`` lost below the hold still cancels the task, as the sender's
+    own end: nothing is mailed back (MCP-44, MAIL-34)."""
+    from kubed.hotline.caller import Caller
+    from kubed.hotline.mcp.tools import deliver
+
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
+    waiting = lost_cancel(records, monkeypatch)
+    send = asyncio.ensure_future(
+        deliver(
+            hub,
+            Caller(agent="alice", tenant=DEFAULT_TENANT),
+            Background(),  # type: ignore[arg-type]
+            SendRequest(to="ops/x", message="hi"),
+            wait_seconds=None,
+            via="send_message",
+        )
+    )
+    await asyncio.wait_for(waiting.wait(), ENDS)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, ENDS)
+    page = await hub.list_tasks(
+        DEFAULT_TENANT, "default/alice", TaskQuery(agent="ops/x")
+    )
+    [stored] = page.tasks
+    assert stored.state == TaskState.CANCELLED
+    assert stored.told == f"cancelled:{stored.turn}"
+    assert await records.outcomes(DEFAULT_TENANT, "default/alice") == []
 
 
 @pytest.mark.parametrize("at", ["accept", "run_turn"])

@@ -52,7 +52,8 @@ READER = "next"
 # ``submitted`` and stranded.
 RETAKE_IDLE = 30
 
-# The most rows the inbox folder lists (MCP-19), oldest first.
+# The most outcomes, and apart the most messages, the inbox folder lists (MCP-39),
+# each oldest first.
 INBOX_ROWS = 100
 
 # Seconds between the renewals of a name's liveness while a ``next`` read waits.
@@ -234,13 +235,14 @@ class Mail:
 
     async def listing(self, tenant: str, inbox: str) -> list[TaskRecord]:
         """The inbox's outcomes (MAIL-34), then its open mail tasks, waiting or taken
-        and not answered (MAIL-29), each oldest first, at most ``INBOX_ROWS`` in all.
-        An outcome's task has ended, and an open mail task's has not: a name that
-        mailed itself has both under one box. Nothing is taken."""
+        and not answered (MAIL-29), each oldest first and each at most ``INBOX_ROWS``,
+        so a full outcome list never hides the mail. An outcome's task has ended,
+        and an open mail task's has not: a name that mailed itself has both under
+        one box. Nothing is taken."""
         await self._inboxes.read(tenant, inbox)
         outcomes = await self._records.outcomes(tenant, inbox)
         found = await self._records.inbox_mail(tenant, inbox)
-        return [*outcomes, *found][:INBOX_ROWS]
+        return [*outcomes[:INBOX_ROWS], *found[:INBOX_ROWS]]
 
     async def message(
         self, tenant: str, inbox: str, task_id: str

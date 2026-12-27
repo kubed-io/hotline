@@ -74,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+- Cancelling a held `send_message` MCP task ends it within a minute on Python 3.11 too, where the cancel could be lost and the hold kept a worker.
+- A `send_message` call cut just as it returned now mails its task's end to your inbox.
+- `a2a://inbox` lists up to 100 outcomes and then up to 100 messages, so a full outcome list no longer hides waiting mail.
 
 ## [0.7.3] - 2026-12-19
 

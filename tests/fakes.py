@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
@@ -104,6 +105,29 @@ async def closed(self: Any, *args: Any, **kwargs: Any) -> None:
     which a closed bus needn't: on the memory engine a loop that spins on it would
     otherwise never let a test's ``asyncio.timeout`` fire."""
     await asyncio.sleep(0)
+
+
+def lost_cancel(records: Any, monkeypatch: Any) -> asyncio.Event:
+    """``records.wait`` whose first call loses its cancel, as 3.11's ``wait_for``
+    under redis-py can: it waits until cancelled, then drops the ``CancelledError``
+    without ``uncancel()`` and returns the task as stored, a finished read. Every
+    later call is the real wait. The event is set once the first call waits."""
+    real = records.wait
+    waiting = asyncio.Event()
+    calls: list[int] = []
+
+    async def wait(tenant: str, task_id: str, *, after: int, timeout: float) -> Any:
+        calls.append(1)
+        if len(calls) > 1:
+            return await real(tenant, task_id, after=after, timeout=timeout)
+        waiting.set()
+        # Lost: ``cancelling()`` stays raised.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        return await records.get(tenant, task_id)
+
+    monkeypatch.setattr(records, "wait", wait)
+    return waiting
 
 
 class FakeDocket:
