@@ -119,3 +119,19 @@ def test_rejected_is_a_terminal_state_with_its_wire_names() -> None:
         updated_at="2026-01-01T00:00:00Z",
     )
     assert task_status_of(record).state == "TASK_STATE_REJECTED"
+
+
+def test_a_record_without_a_sender_loads() -> None:
+    """A task stored before DOM-8's ``sender`` loads with none."""
+    now = utc_now()
+    stored = {
+        "tenant": "default",
+        "task_id": "tsk_old",
+        "context_id": "ctx_old",
+        "agent": "default/assistant",
+        "caller": "default/alice",
+        "state": "completed",
+        "created_at": now,
+        "updated_at": now,
+    }
+    assert TaskRecord.model_validate(stored).sender is None

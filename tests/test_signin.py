@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
 import pytest
+from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 
 from kubed.hotline.domain import DEFAULT_TENANT, SendRequest
 from kubed.hotline.hub import Hub, Inboxes
 from kubed.hotline.main import create_app
+from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
+from tests.fakes import CALLER
+from tests.mock_backends import OpenAIMock
+from tests.served import ENDS, Served, config, serving, stored
 from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
+from tests.test_a2a_stream import events
 
 pytestmark = pytest.mark.unit
 
@@ -175,3 +182,77 @@ async def test_admin_refuses_any_message(issuer: Issuer) -> None:
         )
     assert reply.status_code == 200
     assert reply.json()["state"] == "rejected"
+
+
+# The person on the task (AUTH-1, AUTH-7, DOM-8): each door that sends passes it.
+
+ADMIN = {"subject": "admin", "username": "admin"}
+ALICE = {"subject": "6b0f", "username": "alice"}
+A2A_SENDS = ("SendMessage", "SendStreamingMessage")
+
+
+def _signed_in(engine: dict[str, Any], issuer: Issuer) -> QuickMCP:
+    """An end-to-end app that takes the token and the issuer's JWTs."""
+    return create_app(
+        {**config(engine), "auth": {"token": TOKEN}, "oidc": issuer.oidc()}
+    )
+
+
+async def _sent(served: Served, door: str, headers: dict[str, str]) -> str:
+    """The id of the task a send to ``assistant`` through ``door`` makes."""
+    if door in A2A_SENDS:
+        message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}
+        reply = await rpc(
+            served.http,
+            door,
+            {"message": message},
+            headers={"Hotline-Agent": CALLER, **headers},
+        )
+        # SendMessage's body is the task; a stream's first event is.
+        [first, *_] = (
+            events(reply) if door == "SendStreamingMessage" else [reply.json()]
+        )
+        return first["result"]["task"]["id"]
+    args = {"to": "assistant", "message": "hi"}
+    if door == "mcp":
+        async with served.mcp(headers, mode="legacy") as client:
+            out = (await client.call_tool("send_message", args)).structured_content
+    else:
+        async with served.mcp(headers) as client:
+            task = await call_tool_task(client, "send_message", args)
+            out = (await task.result()).structured_content
+    return out["task_id"]
+
+
+async def _sender(app: QuickMCP, task_id: str) -> dict[str, str] | None:
+    record = await stored(app, task_id)
+    return None if record.sender is None else record.sender.model_dump()
+
+
+@pytest.mark.parametrize("door", ["mcp", "mcp-task", *A2A_SENDS])
+async def test_each_door_records_the_sender(
+    door: str, engine: dict[str, Any], issuer: Issuer
+) -> None:
+    app = _signed_in(engine, issuer)
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        by_token = await _sent(served, door, bearer(TOKEN))
+        by_jwt = await _sent(served, door, bearer(issuer.mint()))
+        got = [await _sender(app, by_token), await _sender(app, by_jwt)]
+    assert got == [ADMIN, ALICE]
+
+
+async def test_a_jwt_without_a_user_name_records_its_sub(
+    engine: dict[str, Any], issuer: Issuer
+) -> None:
+    app = _signed_in(engine, issuer)
+    jwt = issuer.mint(claims={"preferred_username": None})
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        got = await _sender(app, await _sent(served, "mcp", bearer(jwt)))
+    assert got == {"subject": "6b0f", "username": "6b0f"}
+
+
+async def test_no_sign_in_records_no_sender(engine: dict[str, Any]) -> None:
+    app = create_app(config(engine))
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        got = await _sender(app, await _sent(served, "mcp", {}))
+    assert got is None

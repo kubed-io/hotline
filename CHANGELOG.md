@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 - `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
 - Sign-in: set `auth.token`, or `oidc`, and every door asks for a bearer.
+- A task records who sent it: the signed-in subject and user name.
 
 ### Changed
 

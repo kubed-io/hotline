@@ -25,6 +25,7 @@ from .domain import (
     EVERY,
     NO_NAMES,
     InvalidRequest,
+    Person,
     Selection,
     new_id,
     slug_refusal,
@@ -61,8 +62,9 @@ CARRIED_TENANT = "hotline-carried-tenant"
 
 
 class Caller(BaseModel):
-    """One request's caller. Self-asserted: a deployment that keeps callers apart
-    has its gateway set ``Hotline-Agent`` from a verified claim."""
+    """One request's caller. The name is self-asserted: a deployment that keeps
+    callers apart has its gateway set ``Hotline-Agent`` from a verified claim. The
+    ``sender`` is who signed in (``sender_of``), None with no sign-in."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -71,6 +73,7 @@ class Caller(BaseModel):
     tools: Literal["directory", "agents", "off"] = "directory"
     agents: Selection = EVERY
     tenant: str
+    sender: Person | None = None
 
     @field_validator("agent")
     @classmethod
@@ -216,6 +219,27 @@ def _process_agent() -> str:
         raise InvalidRequest(BAD_PROCESS_AGENT) from None
 
 
+def sender_of() -> Person | None:
+    """Who signed in to make the request being served (AUTH-1): the one reader of
+    kubed-mcp's ``principal()``, never of a header. On an MCP task's worker it is the
+    carried principal. None with no sign-in (anonymous), outside a request to a
+    QuickMCP, on a server without the sign-in components, and in Docket work, which
+    reads the sender from its task instead.
+
+    A JWT's user name is its ``preferred_username``, else its subject; the server
+    token's admin has none, so it is ``{admin, admin}``.
+    """
+    from kubed.mcp.auth import principal
+
+    try:
+        who = principal()
+    except (LookupError, RuntimeError):
+        return None
+    if who is None or who.kind == "anonymous":
+        return None
+    return Person(subject=who.subject, username=who.username or who.subject)
+
+
 def tenant_of(
     request: Request | None = None, *, params: Mapping[str, object] | None = None
 ) -> str:
@@ -286,7 +310,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
     values = request_values(request)
     if values is None:
         agent = _process_agent() if request is None else canonical(default)
-        return Caller(agent=agent, tenant=tenant_of(request))
+        return Caller(agent=agent, tenant=tenant_of(request), sender=sender_of())
     query, headers = values
 
     agent = _read(query, headers, AGENT)
@@ -307,6 +331,7 @@ def caller_of(request: Request | None = None, *, default: str = ANONYMOUS) -> Ca
         tools=tools,  # type: ignore[arg-type]
         agents=selection_of(request),
         tenant=tenant_of(request),
+        sender=sender_of(),
     )
 
 

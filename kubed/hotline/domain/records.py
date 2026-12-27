@@ -12,6 +12,15 @@ from .states import TaskState
 STRICT = ConfigDict(extra="forbid")
 
 
+class Person(BaseModel):
+    """Who signed in to send a task (DOM-8, AUTH-7): never a token."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    subject: str
+    username: str
+
+
 class TaskRecord(BaseModel):
     """One task, as stored. ``backend_state`` never leaves the hub."""
 
@@ -22,6 +31,9 @@ class TaskRecord(BaseModel):
     context_id: str
     agent: str
     caller: str
+    sender: Person | None = Field(
+        None, description="Who sent it, when signed in (DOM-8); never changed."
+    )
     state: TaskState
     version: int = Field(0, description="Raised by one on every write.")
     turn: int = Field(0, description="The turn running or last run, from 1.")

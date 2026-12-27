@@ -276,6 +276,7 @@ class A2A:
                 wait=wait,
                 accepted=accepted,
                 early=True,
+                sender=caller.sender,
             )
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)
@@ -310,7 +311,12 @@ class A2A:
 
         with refusals(lambda: taken):
             record = await self._hub.send(
-                caller.tenant, caller.agent, request, wait=0, accepted=accepted
+                caller.tenant,
+                caller.agent,
+                request,
+                wait=0,
+                accepted=accepted,
+                sender=caller.sender,
             )
             first = frames(
                 self._hub, caller, agent, record, history_length=history_length
