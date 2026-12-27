@@ -28,6 +28,10 @@ jobs:
       with:
         persist-credentials: false
 
+    # pr-update leaves them in the wiki where both sides changed one passage
+    - name: Conflict Markers
+      uses: kubed-io/actions/pr-checks/markers@main
+
     - name: Auto Assign
       if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
       uses: kentaro-m/auto-assign-action@v2.0.2
