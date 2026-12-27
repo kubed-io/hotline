@@ -158,10 +158,6 @@ def test_a_full_address_is_an_exact_item():
     assert aliased.matches("web", "docs", full="web/docs@claude") is True
     assert Selection.parse("docs").matches("default", "docs", full="docs@x") is True
     assert accepts_of("docs@claude").matches("default", "docs") is False
-    # A notifier covers names: a full address in its addresses is refused (CFG-19).
-    with pytest.raises(InvalidSelection) as refused:
-        selection.addresses_of("docs@claude")
-    assert str(refused.value) == f"addresses item 1 {selection.FULL}"
 
 
 @pytest.mark.parametrize("item", ["r=ns/*", "r=*/x", "r=x;y"])

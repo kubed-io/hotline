@@ -195,17 +195,19 @@ async def test_a_view_after_a_write_shows_the_plain_name_when_its_read_fails(
     app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A path B send's task is written before its view is shown: a store that fails
-    the shown read still returns the task, under its plain name (MAIL-24, MAIL-34)."""
+    the shown read still returns the task, under its plain name (MAIL-24, MAIL-34).
+    ``docs`` has two inboxes, so a read that worked would show ``docs@claude``."""
     store, records = await app.resolve(Store), await app.resolve(TaskRecords)
     names = names_key(DEFAULT_TENANT, "default/docs")
     async with (
         serving(app, OpenAIMock()) as served,
         asyncio.timeout(ENDS),
         served.mcp(docs("claude"), mode="legacy") as me,
+        served.mcp(docs("antigravity"), mode="legacy"),
         served.mcp(ALICE, mode="legacy") as alice,
     ):
         asking = asyncio.create_task(
-            send(alice, to="docs", message="q", wait_seconds=ENDS)
+            send(alice, to="docs@claude", message="q", wait_seconds=ENDS)
         )
 
         async def waiting() -> list[Any]:

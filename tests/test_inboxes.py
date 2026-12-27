@@ -263,7 +263,6 @@ async def test_full_is_given_while_one_inbox(
 ) -> None:
     await inbox_records.touch(T, DANA, owner=InboxOwner("dana", "d-1", "claude"))
     assert await inboxes.full(T, [DANA]) == {DANA: "docs@dana.claude"}
-    assert await inboxes.shown(T, [DANA]) == {DANA: "docs"}
 
 
 async def test_shown_is_plain_while_one_inbox(
@@ -293,7 +292,8 @@ async def test_shown_uses_the_sub_on_a_shared_user_part(
     inboxes: Inboxes, inbox_records: InboxRecords
 ) -> None:
     """Dana and Erin's user parts are both ``dana``; Erin's ``sub`` is a third
-    subject's user part, so Erin shows its subject part."""
+    subject's user part, so Erin and the third both show their subject parts: the
+    address neither alone holds passes to nobody (MAIL-24)."""
     third = "default/docs@cccccccccccccccc.claude"
     await inbox_records.touch(T, DANA, owner=InboxOwner("dana", "d-1", "claude"))
     await inbox_records.touch(T, ERIN, owner=InboxOwner("dana", "dana-2", "claude"))
@@ -303,7 +303,7 @@ async def test_shown_uses_the_sub_on_a_shared_user_part(
     assert await inboxes.shown(T, [DANA, ERIN, third, other]) == {
         DANA: "docs@d-1.claude",
         ERIN: "docs@bbbbbbbbbbbbbbbb.claude",
-        third: "docs@dana-2.claude",
+        third: "docs@cccccccccccccccc.claude",
         other: "docs@dana.codex",
     }
 

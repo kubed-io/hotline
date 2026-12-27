@@ -577,28 +577,19 @@ def test_a_full_address_in_hotline_agent_is_a_bad_header(value: str) -> None:
         assert str(refused.value) == BAD_AGENT
 
 
-async def test_a_client_header_with_dots_is_a_slug(engine) -> None:
-    """Review Focus 3: ``Hotline-Client: my.app_x`` is the client ``my-app-x``, and
-    one kubed-mcp refuses is ``other``; neither refuses the request (AUTH-4)."""
+async def test_a_client_header_kubed_mcp_refuses_is_other(engine) -> None:
+    """Review Focus 3: a ``Hotline-Client`` kubed-mcp refuses is the client
+    ``other``, and the request goes on (AUTH-4); ``test_client_slug`` holds the
+    slug of one it takes."""
     app = create_app(config(engine))
-    callers = []
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
-        for client, identity in (
-            ("my.app_x", "default/tester@.my-app-x"),
-            ("My App!", "default/tester@.other"),
-        ):
-            async with served.mcp({"Hotline-Client": client}, mode="legacy") as c:
-                sent = await c.call_tool(
-                    "send_message", {"to": "assistant", "message": "hi"}
-                )
-            out = sent.structured_content
-            callers.append(
-                ((await stored(app, out["task_id"], identity)).caller, out["state"])
+        async with served.mcp({"Hotline-Client": "My App!"}, mode="legacy") as c:
+            sent = await c.call_tool(
+                "send_message", {"to": "assistant", "message": "hi"}
             )
-    assert callers == [
-        ("default/tester@.my-app-x", "completed"),
-        ("default/tester@.other", "completed"),
-    ]
+        out = sent.structured_content
+        record = await stored(app, out["task_id"], "default/tester@.other")
+    assert (record.caller, out["state"]) == ("default/tester@.other", "completed")
 
 
 def test_a_no_name_is_plain(monkeypatch: pytest.MonkeyPatch) -> None:

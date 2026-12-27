@@ -83,8 +83,12 @@ class Addresses:
             for r in group:
                 part = picked[r.address]
                 shared = counts[part] > 1
-                if (r.address in subbed and (part is None or shared)) or (
-                    r.client is None and shared
+                # A part two records still share names neither (MAIL-24), so an
+                # address one subject held never passes to another.
+                if (
+                    (r.address in subbed and part is None)
+                    or (shared and part is not None)
+                    or (r.client is None and shared)
                 ):
                     part = parts(r.address).subject
                 fulls[r.address] = full_address(

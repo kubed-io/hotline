@@ -148,7 +148,9 @@ class Directory:
         and a refusal (MAIL-35)."""
         # Without OIDC, or with no sign-in (stdio, AUTH-1, an empty subject part),
         # every caller is the listener: over HTTP with OIDC on, an unsigned request
-        # is a 401 first.
+        # is a 401 first. Only ``anonymous`` has an empty part while kubed-mcp's
+        # ``Principal.kind`` is anonymous, token or oidc; a new signed-in kind needs
+        # its own part (``identity._SIGNED_IN``), or it would pass here.
         if not self._oidc or not subject:
             return True
         listeners = self._notifiers.listeners(*address(name))
