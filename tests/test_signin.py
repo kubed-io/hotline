@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -19,7 +21,7 @@ from tests.a2a_client import rpc
 from tests.conftest import AGENTS, BACKENDS
 from tests.fakes import CALLER
 from tests.mock_backends import OpenAIMock
-from tests.served import ENDS, Served, config, serving, stored
+from tests.served import ENDS, Served, config, posts, serving, stored
 from tests.signin import TOKEN, Issuer, bearer, issuer_fixture  # noqa: F401
 from tests.test_a2a_stream import events
 
@@ -189,6 +191,7 @@ async def test_admin_refuses_any_message(issuer: Issuer) -> None:
 ADMIN = {"subject": "admin", "username": "admin"}
 ALICE = {"subject": "6b0f", "username": "alice"}
 A2A_SENDS = ("SendMessage", "SendStreamingMessage")
+SENDS = ("mcp", "mcp-task", *A2A_SENDS)
 
 
 def _signed_in(engine: dict[str, Any], issuer: Issuer) -> QuickMCP:
@@ -198,14 +201,17 @@ def _signed_in(engine: dict[str, Any], issuer: Issuer) -> QuickMCP:
     )
 
 
-async def _sent(served: Served, door: str, headers: dict[str, str]) -> str:
-    """The id of the task a send to ``assistant`` through ``door`` makes."""
+async def _sent(
+    served: Served, door: str, headers: dict[str, str], to: str = "assistant"
+) -> str:
+    """The id of the task a send to ``to`` through ``door`` makes."""
     if door in A2A_SENDS:
         message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}
         reply = await rpc(
             served.http,
             door,
             {"message": message},
+            path=f"/agents/{to}/a2a",
             headers={"Hotline-Agent": CALLER, **headers},
         )
         # SendMessage's body is the task; a stream's first event is.
@@ -213,7 +219,7 @@ async def _sent(served: Served, door: str, headers: dict[str, str]) -> str:
             events(reply) if door == "SendStreamingMessage" else [reply.json()]
         )
         return first["result"]["task"]["id"]
-    args = {"to": "assistant", "message": "hi"}
+    args = {"to": to, "message": "hi"}
     if door == "mcp":
         async with served.mcp(headers, mode="legacy") as client:
             out = (await client.call_tool("send_message", args)).structured_content
@@ -229,7 +235,7 @@ async def _sender(app: QuickMCP, task_id: str) -> dict[str, str] | None:
     return None if record.sender is None else record.sender.model_dump()
 
 
-@pytest.mark.parametrize("door", ["mcp", "mcp-task", *A2A_SENDS])
+@pytest.mark.parametrize("door", SENDS)
 async def test_each_door_records_the_sender(
     door: str, engine: dict[str, Any], issuer: Issuer
 ) -> None:
@@ -256,3 +262,55 @@ async def test_no_sign_in_records_no_sender(engine: dict[str, Any]) -> None:
     async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
         got = await _sender(app, await _sent(served, "mcp", {}))
     assert got is None
+
+
+# No token anywhere (AUTH-7): not stored, not sent to a backend, not logged.
+
+
+@pytest.mark.parametrize("kind", ["token", "jwt"])
+async def test_no_bearer_reaches_a_task_a_backend_or_a_log(
+    kind: str,
+    engine: dict[str, Any],
+    issuer: Issuer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    good = TOKEN if kind == "token" else issuer.mint()
+    refused = f"{good}-refused"
+    base = config(engine)
+    broken = {**base["backends"][0], "name": "broken"}
+    broken["auth"] = {"type": "bearer", "token": "sk-wrong"}
+    app = create_app(
+        {
+            **base,
+            "backends": [*base["backends"], broken],
+            "agents": [
+                *base["agents"],
+                {"name": "broken", "description": "Fails.", "backend": "broken"},
+            ],
+            "auth": {"token": TOKEN},
+            "oidc": issuer.oidc(),
+        }
+    )
+    caplog.set_level(logging.DEBUG)
+    mock = OpenAIMock()
+    async with serving(app, mock) as served, asyncio.timeout(ENDS):
+        sent = [await _sent(served, door, bearer(good)) for door in SENDS]
+        # Refused by its backend (a wrong key): a send that fails there.
+        failed = await _sent(served, "mcp", bearer(good), to="broken")
+        out = await served.http.get("/agents", headers=bearer(refused))
+        records = [await stored(app, task_id) for task_id in sent]
+        seen = posts(mock)
+
+    assert out.status_code == 401
+    assert (await stored(app, failed)).state == "failed"
+    for record in records:
+        assert good not in record.model_dump_json()
+    # The four sends reach their backend with its own key; the last, the wrong one.
+    keys = [post.headers["authorization"] for post in seen]
+    assert keys == ["Bearer sk-test"] * len(SENDS) + ["Bearer sk-wrong"]
+    for post in seen:
+        assert good not in json.dumps([post.headers, post.json])
+    logged = "\n".join([*caplog.messages, caplog.text])
+    assert any(r.name.startswith("kubed.") for r in caplog.records)  # captured
+    assert good not in logged
+    assert refused not in logged
