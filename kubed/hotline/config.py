@@ -291,6 +291,25 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _listener_follows_oidc(self) -> HotlineConfig:
+        """CFG-19, MAIL-26: with ``oidc.issuer`` set every notifier names its
+        ``listener``; without it every caller is the listener, so none does. ``oidc``
+        is a field only on the composed config. Names the entry by position, never a
+        value."""
+        oidc = getattr(getattr(self, "oidc", None), "issuer", None) is not None
+        for index, notifier in enumerate(self.notifiers):
+            if oidc and notifier.listener is None:
+                raise ValueError(
+                    f"notifiers[{index}].listener is required while oidc.issuer is set"
+                )
+            if not oidc and notifier.listener is not None:
+                raise ValueError(
+                    f"notifiers[{index}].listener is set but oidc.issuer is not: "
+                    "without OIDC every caller is the listener"
+                )
+        return self
+
+    @model_validator(mode="after")
     def _default_agent_is_configured(self) -> HotlineConfig:
         """CFG-7: an ``a2a.default_agent`` must be an agent this config has. ``a2a``
         is a field only on the composed config, so a bare root has nothing to check."""

@@ -26,6 +26,8 @@ SLUG_PART = r"[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?"
 SHAPE = "must be [alias=]name, [alias=]namespace/name or a glob, joined with ';'."
 ALIASED = "can't give an alias to a glob or a ';' condition."
 NO_ALIAS = "can't give an alias."
+# A notifier's ``addresses`` item that is a full address (CFG-19).
+FULL = "is a full address; a notifier covers names."
 
 # An accept list (TNT-12) is this grammar under another name, without aliases.
 ACCEPTS = "accepts"
@@ -242,10 +244,16 @@ def accepts_of(text: str | None) -> Selection:
 @lru_cache(maxsize=256)
 def addresses_of(text: str) -> Selection:
     """The names a notifier entry covers (MAIL-41): ``text`` in this grammar, with no
-    alias, matched against a name alone, so a full address covers none; a
+    alias, matched against a name alone; a
     ``label:`` item is ``NO_LABEL`` (CFG-19). Cached, as ``accepts_of`` is. A refusal
-    names an item by position only, never its text."""
-    return _unaliased(text, ADDRESSES)
+    names an item by position only, never its text. A full address names one inbox,
+    never a name, so an item with one, a ``;`` condition's included, is refused too
+    (CFG-19)."""
+    parsed = _unaliased(text, ADDRESSES)
+    for item in parsed.items or ():
+        if any(c.at is not None for c in item.conditions):
+            raise InvalidSelection(f"{ADDRESSES} {item.named(quoted=False)} {FULL}")
+    return parsed
 
 
 class AgentTool(BaseModel):

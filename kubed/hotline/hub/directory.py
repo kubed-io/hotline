@@ -11,12 +11,15 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Literal
 
+from kubed.mcp.auth import OidcSettings
+
 from ..backends import AgentEntry, BackendRegistry
 from ..backends.base import SLUG
 from ..config import address, canonical, display
 from ..domain import (
     EVERY,
     NO_NAMES,
+    NOT_LISTENER,
     AgentCapabilities,
     AgentCard,
     AgentOffline,
@@ -25,6 +28,7 @@ from ..domain import (
     AgentTool,
     InvalidSelection,
     NotAccepted,
+    NotListener,
     Selection,
     SelectionItem,
     UnknownAgent,
@@ -61,11 +65,16 @@ OWN_TOOLS = frozenset(
 
 class Directory:
     def __init__(
-        self, backends: BackendRegistry, inboxes: Inboxes, notifiers: NotifierRegistry
+        self,
+        backends: BackendRegistry,
+        inboxes: Inboxes,
+        notifiers: NotifierRegistry,
+        oidc: OidcSettings,
     ) -> None:
         self._backends = backends
         self._inboxes = inboxes
         self._notifiers = notifiers
+        self._oidc = oidc.issuer is not None
 
     @staticmethod
     def inbox_card(inbox: str, live: bool, shown: str | None = None) -> AgentCard:
@@ -115,10 +124,27 @@ class Directory:
     async def own(self, caller: Caller) -> Caller:
         """The caller as it acts: under a name a notifier covers, its plain name, one
         caller whatever its client (MAIL-26, AUTH-3); else as it is. Coverage is asked
-        of the plain name, never of the identity."""
-        if caller.named and self._notifiers.covers(*address(caller.name)):
-            return caller.model_copy(update={"agent": caller.name})
-        return caller
+        of the plain name, never of the identity. The one check of a covered name,
+        called once per door.
+
+        Raises:
+            NotListener: with OIDC on, a signed-in caller's subject or user name is
+                no covering entry's ``listener``; the admin is refused as anyone
+                else.
+        """
+        if not caller.named:
+            return caller
+        where = address(caller.name)
+        if not self._notifiers.covers(*where):
+            return caller
+        sender = caller.sender
+        # Without OIDC, or with no sign-in (stdio, AUTH-1), every caller is the
+        # listener: over HTTP with OIDC on, an unsigned request is a 401 first.
+        if self._oidc and sender is not None:
+            signed = {sender.subject, sender.username}
+            if not signed & self._notifiers.listeners(*where):
+                raise NotListener(NOT_LISTENER)
+        return caller.model_copy(update={"agent": caller.name})
 
     async def resolve(
         self,

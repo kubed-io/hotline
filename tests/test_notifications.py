@@ -717,3 +717,31 @@ async def test_liveness_pauses_and_resumes_end_to_end(engine, monkeypatch) -> No
     )
     assert waited >= 1.0
     assert live == [False]
+
+
+async def test_a_glob_notifier_never_covers_an_identity(engine) -> None:
+    """Review Focus 5: coverage is asked of the plain name. ``default/*e`` matches the
+    text of ``docs``'s identity from ``vscode`` (``*`` runs over ``@`` and ``.``),
+    never ``docs`` itself: mail to it starts no series, while ``joe``'s notifies."""
+    glob = {**WEBHOOK_TO_MOCK, "addresses": "default/*e"}
+    app = create_app({**config(engine), "notifiers": [glob]})
+    mock = OpenAIMock()
+    docs = {"Hotline-Agent": "docs", "Hotline-Client": "vscode"}
+
+    def notified() -> list[str]:
+        return [s.json["address"] for s in mock.requests if s.path == "/notify"]
+
+    async with (
+        serving(app, mock) as served,
+        served.mcp(docs, mode="legacy"),
+        served.mcp({"Hotline-Agent": "ci"}, mode="legacy") as sender,
+    ):
+        async with asyncio.timeout(ENDS):
+            for to in ("docs", "joe"):
+                await sender.call_tool(
+                    "send_message", {"to": to, "message": "hi", "wait_seconds": 0}
+                )
+            await until(lambda: "joe" in notified(), timeout=ENDS)
+            series = await series_of(app, "default/docs@.vscode")
+    assert series is None
+    assert notified() == ["joe"]

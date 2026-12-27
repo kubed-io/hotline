@@ -24,6 +24,7 @@ from ..domain import (
     TaskRecord,
     tenant_key,
 )
+from ..domain.identity import plain
 from ..notifiers.registry import NotifierRegistry
 from .addresses import Addresses
 from .records import InboxRecords, TaskRecords, repeat_key
@@ -119,10 +120,10 @@ class Notifications:
     async def seen(self, tenant: str, inbox: str, until: datetime) -> None:
         """``inbox`` was read, and is live until ``until``: its ``lapse:`` timer is
         replaced to fire ``LAPSE_MARGIN`` seconds after that. A name no notifier
-        covers has no series to resume, so it gets none. Never raises, cancellation
-        aside."""
+        covers (asked of its plain name, never the identity) has no series to
+        resume, so it gets none. Never raises, cancellation aside."""
         try:
-            if not self._notifiers.covers(*address(inbox)):
+            if not self._notifiers.covers(*address(plain(inbox))):
                 return
             when = until + timedelta(seconds=LAPSE_MARGIN)
             await self._timers.replace_lapse(tenant, inbox, when)
@@ -167,7 +168,7 @@ class Notifications:
         if inbox is None:
             return
         try:
-            if not self._notifiers.covers(*address(record.agent)):
+            if not self._notifiers.covers(*address(plain(record.agent))):
                 return
             series, _ = await self._tasks.join_series(record)
             if series is None:
@@ -250,7 +251,7 @@ class Notifications:
         once. A failure is one WARNING naming the entry's index, the notification's
         id and the failure's type, never an address, a URL, a token or the
         failure's text, and the others still go."""
-        for index, _ in self._notifiers.covering(*address(series.address)):
+        for index, _ in self._notifiers.covering(*address(plain(series.address))):
             try:
                 await self._notifiers.send(index, notification)
             except asyncio.CancelledError:

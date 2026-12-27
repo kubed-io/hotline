@@ -48,6 +48,7 @@ from ..domain import (
     NOT_JOINED,
     AgentTool,
     InvalidSelection,
+    NotListener,
     Selection,
 )
 from .agent_tools import agent_tool
@@ -243,7 +244,10 @@ class HotlineVisibility(Middleware):
         if caller is None:
             return
         hub = await self._hub()
-        caller = await hub.directory.own(caller)
+        try:
+            caller = await hub.directory.own(caller)
+        except NotListener:
+            return  # MAIL-26: a refused caller touches no inbox
         await hub.touch(caller.tenant, caller)
 
     async def on_list_tools(self, context: Any, call_next: Any) -> Any:
@@ -287,17 +291,26 @@ class HotlineVisibility(Middleware):
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
         directory = await self._directory()
-        caller = await directory.own(_caller(refusals))
+        caller = _caller(refusals)
+        try:
+            caller, unheard = await directory.own(caller), None
+        except NotListener as refused:
+            # MCP-41, MAIL-26: refused below if it sends; cancel_task's body and the
+            # library refuse the rest.
+            unheard = str(refused)
         if caller.agents.items is not None:
             # The whole selection, before anything runs: a clash is the same refusal
             # on every call, never a tool error from inside send_message.
             await _validated(directory, caller.tenant, caller.agents)
         context = await _rewrite(context, caller, directory)
-        # MCP-41: a send needs a name, an agent tool's included now that it is a
-        # send_message call. The first refusal of a send once it is one, and before
-        # the tasks extension, so nothing is written on either path.
+        # MCP-41: a send needs a name, and a covered one its listener (MAIL-26), an
+        # agent tool's included now that it is a send_message call. The first
+        # refusals of a send once it is one, and before the tasks extension, so
+        # nothing is written on either path.
         if context.message.name == SEND and not caller.named:
             raise ToolError(NOT_JOINED)
+        if context.message.name == SEND and unheard is not None:
+            raise ToolError(unheard)
         if caller.tasks == "off":
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None

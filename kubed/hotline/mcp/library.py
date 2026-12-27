@@ -47,6 +47,7 @@ from ..domain import (
     AgentCard,
     HotlineError,
     InvalidRequest,
+    NotListener,
     TaskNotFound,
     TaskRecord,
     UnknownAgent,
@@ -144,7 +145,7 @@ async def answered(read: Awaitable[T]) -> T:
         raise
     except InvalidRequest as refused:
         raise NotFound(str(refused)) from None
-    except (UnknownAgent, TaskNotFound):
+    except (UnknownAgent, TaskNotFound, NotListener):
         raise NotFound() from None
     except HotlineError as refused:
         raise NotFound(str(refused)) from None
@@ -165,11 +166,13 @@ async def answered(read: Awaitable[T]) -> T:
     raise HookFailed
 
 
-async def scoped(hub: Hub) -> Caller:
-    """The request's caller, its selection checked whole when it has items (MCP-23):
-    a folder read and a completion run no ``HotlineVisibility``. A bad header or
-    selection raises its refusal, for ``answered`` to make the miss."""
-    who = await hub.directory.own(caller_of())
+async def scoped(hub: Hub, read: Caller | None = None) -> Caller:
+    """The request's caller (``read``, else ``caller_of()``), owned, its selection
+    checked whole when it has items (MCP-23): a folder read and a completion run no
+    ``HotlineVisibility``. A bad header or selection, or a covered name's caller that
+    isn't its listener (``NotListener``, MAIL-26), raises its refusal, for
+    ``answered`` to make the miss."""
+    who = await hub.directory.own(caller_of() if read is None else read)
     if who.agents.items is not None:
         await hub.directory.select(who.tenant, who.agents)
     return who
@@ -306,9 +309,14 @@ class A2ALibrary(Library):
 
         async def read() -> dict[str, Any]:
             hub = await self._hub()
-            who = await scoped(hub)
+            asked = caller_of()
+            try:
+                who, unnamed = await scoped(hub, asked), None
+            except NotListener as refused:
+                # MAIL-26: as a caller with no name, with the covered name's words.
+                who, unnamed = asked, str(refused)
             name, shown, waiting = None, None, 0
-            if who.named:
+            if who.named and unnamed is None:
                 name = shown_name(who.agent)
                 shown = (await hub.shown(who.tenant, who.agent))[who.agent]
                 waiting = await (await self._mail()).waiting(who.tenant, who.agent)
@@ -318,6 +326,7 @@ class A2ALibrary(Library):
                 address=shown,
                 sender=who.sender,
                 waiting=waiting,
+                **({} if unnamed is None else {"unnamed": unnamed}),
             )
             return view.model_dump(mode="json", exclude_unset=True)
 

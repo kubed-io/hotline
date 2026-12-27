@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse, Response
 
 from ..caller import A2A_CLIENT, tenant_of, touching_of
 from ..config import A2ASettings
-from ..domain import AgentOffline, InvalidRequest, UnknownAgent
+from ..domain import AgentOffline, InvalidRequest, NotListener, UnknownAgent
 from ..http.params import (
     A2A_TENANT,
     A2A_TENANT_QUERY,
@@ -80,7 +80,8 @@ def register(mcp: QuickMCP) -> None:
         """The request's tenant and its caller's identity, or the 400 a bad tenant
         is (TNT-11). A request with a name then makes that
         name's inbox (MAIL-23). A card reads the name for nothing else, so a bad
-        ``Hotline-Agent`` is no touch and no identity, never a refusal."""
+        ``Hotline-Agent``, or a covered name's caller that isn't its listener (MAIL-26),
+        is no touch and no identity, never a refusal."""
         try:
             tenant = tenant_of(request)
         except InvalidRequest as refused:
@@ -89,7 +90,11 @@ def register(mcp: QuickMCP) -> None:
         if (caller := touching_of(request, client=A2A_CLIENT)) is None:
             return CardRequest(tenant, None)
         hub = await mcp.resolve(Hub)
-        caller = await hub.directory.own(caller)
+        try:
+            caller = await hub.directory.own(caller)
+        except NotListener:
+            # MAIL-26: as a bad name, no touch and no identity.
+            return CardRequest(tenant, None)
         await hub.touch(caller.tenant, caller)
         return CardRequest(tenant, caller.agent)
 

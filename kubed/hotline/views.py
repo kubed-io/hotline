@@ -233,9 +233,11 @@ class MeView(BaseModel):
         address: str | None,
         sender: Person | None,
         waiting: int,
+        unnamed: str = NOT_JOINED,
     ) -> MeView:
         """The caller with the plain name ``name``, shown as ``address`` (MAIL-24),
-        or None for no name."""
+        or None for no name, whose ``text`` is ``unnamed``: MCP-41's words, a covered
+        name's for a caller that isn't its listener (MAIL-26)."""
         if name is None or address is None:
             return cls(
                 tenant=tenant,
@@ -243,7 +245,7 @@ class MeView(BaseModel):
                 address=None,
                 sender=sender,
                 waiting=0,
-                text=NOT_JOINED,
+                text=unnamed,
             )
         return cls(
             tenant=tenant,

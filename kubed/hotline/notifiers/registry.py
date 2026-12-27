@@ -43,6 +43,15 @@ class NotifierRegistry:
         """Some entry covers ``namespace/name``."""
         return bool(self.covering(namespace, name))
 
+    def listeners(self, namespace: str, name: str) -> set[str]:
+        """The ``listener`` of each entry that covers ``namespace/name`` and names
+        one (MAIL-26, CFG-19)."""
+        return {
+            entry.listener
+            for _, entry in self.covering(namespace, name)
+            if entry.listener is not None
+        }
+
     async def send(self, index: int, notification: Notification) -> None:
         """``notification`` through the entry at ``index``. A failure raises, and
         the caller logs it (MAIL-38). ``IndexError`` for no such entry."""

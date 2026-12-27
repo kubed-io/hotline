@@ -221,6 +221,15 @@ async def test_a_tasks_client_is_not_shown_cancel_task(mcp) -> None:
         assert await listed(client) == TASKS_CLIENT
 
 
+async def test_own_tools_are_the_servers_tools(mcp) -> None:
+    """MCP-25: ``OWN_TOOLS`` is every tool the directory mode lists a legacy client
+    that can't read resources, so no agent tool takes one of their names."""
+    from kubed.hotline.hub.directory import OWN_TOOLS
+
+    async with over_http(mcp, url=VSCODE, mode="legacy") as client:
+        assert await listed(client) == sorted(OWN_TOOLS)
+
+
 def test_the_listings_per_mode() -> None:
     names = ("send_message", "cancel_task", "read_resource")
     assert LISTINGS["directory"](names, False) == names
