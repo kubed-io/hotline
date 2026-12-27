@@ -82,6 +82,13 @@ class LabelItem(ValueError):
     """A ``label:`` condition: no longer in the grammar (MCP-23)."""
 
 
+def is_name_part(text: str) -> bool:
+    """A name part as shown (MAIL-24): a slug, or a full address's ``<name>@<user>.
+    <client>`` or ``<name>@<client>``, slugs throughout."""
+    name, sign, at = text.partition("@")
+    return bool(_SLUG.fullmatch(name)) and (not sign or bool(_AT.fullmatch(at)))
+
+
 def _name(text: str) -> NameCondition:
     text, sign, at = text.partition("@")
     namespace, slash, name = text.rpartition("/")

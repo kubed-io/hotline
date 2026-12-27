@@ -53,6 +53,7 @@ from ..domain import (
     WatchStopped,
 )
 from ..domain.identity import shown_name
+from ..domain.selection import is_name_part
 from ..hub.records import SETTLED
 from ..views import MeView, TaskView
 from . import hints
@@ -336,8 +337,9 @@ class A2ALibrary(Library):
             who = await scoped(hub)
             if resolve is None:
                 raise NotFound(hints.written(NO_A2A))
-            # A part that is no slug names no agent: the directory isn't asked.
-            if not (_slug(namespace) and _slug(name)):
+            # A part that is no slug names no agent: the directory isn't asked. The
+            # name may be a full address's (MAIL-25).
+            if not (_slug(namespace) and is_name_part(name)):
                 raise NotFound()
             a2a = await resolve()
             found = await a2a.card(
@@ -345,6 +347,7 @@ class A2ALibrary(Library):
                 f"{namespace}/{name}",
                 base_url=(a2a.settings.public_url or "").rstrip("/"),
                 scope=who.agents,
+                caller=who.agent,
             )
             return found.model_dump(mode="json", by_alias=True, exclude_none=True)
 

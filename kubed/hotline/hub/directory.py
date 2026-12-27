@@ -457,6 +457,16 @@ class Directory:
             raise await self.unknown(
                 tenant, agent, scope, caller=caller, error=NotAccepted
             )
+        return self.online(card)
+
+    @staticmethod
+    def online(card: AgentCard) -> AgentCard:
+        """``card``, unless it is a disabled configured agent: an inbox takes mail
+        whether or not it is live (MAIL-23).
+
+        Raises:
+            AgentOffline: a configured agent is disabled.
+        """
         if card.status == "offline" and card.kind != "inbox":
             raise AgentOffline(
                 f"Agent '{display(card.namespace, card.name)}' is currently offline."

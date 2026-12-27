@@ -306,3 +306,114 @@ async def test_a_full_item_names_its_tool_by_what_is_shown(
         "docs": ["docs_erin_claude", "docs_dana_claude", "cancel_task"],
         "docs@dana.claude": ["docs_dana_claude", "cancel_task"],
     }
+
+
+CARD = "/.well-known/agent-card.json"
+NO_AGENT = {"error": "not_found", "detail": "No such agent."}
+NO_CARD = {"error": "not_found", "detail": "No such agent, or it is disabled."}
+
+
+async def a2a(
+    served: Served, path: str, method: str, params: dict[str, Any], **headers: str
+) -> Any:
+    """One JSON-RPC call to ``path``; the response."""
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    sent = {"A2A-Version": "1.0", **headers}
+    return await served.http.post(path, json=body, headers=sent)
+
+
+def message(text: str) -> dict[str, Any]:
+    """SendMessage's params, returned at once."""
+    return {
+        "message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": text}]},
+        "configuration": {"returnImmediately": True},
+    }
+
+
+async def a2a_mail(served: Served, path: str, text: str, **headers: str) -> str:
+    """A SendMessage to ``path``: its task id."""
+    sent = await a2a(served, path, "SendMessage", message(text), **headers)
+    return sent.json()["result"]["task"]["id"]
+
+
+async def test_a2a_reaches_an_inbox_by_its_full_address(engine) -> None:
+    """MAIL-25 on A2A: a card and a send by full address reach that inbox while its
+    name has one, and once it is shared; the card's URL, and its ``a2a://agents``
+    row, name it as shown (MAIL-24)."""
+    app = create_app(config(engine))
+    alice = {"Hotline-Agent": "alice"}
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(docs("claude"), mode="legacy") as claude,
+        served.mcp(alice, mode="legacy") as reader,
+    ):
+        alone = (await served.http.get(f"/agents/default/docs@claude{CARD}")).json()
+        first = await a2a_mail(
+            served, "/agents/default/docs@claude/a2a", "one", **alice
+        )
+        async with served.mcp(docs("antigravity"), mode="legacy") as antigravity:
+            shared = (
+                await served.http.get(f"/agents/default/docs@claude{CARD}")
+            ).json()
+            path = shared["supportedInterfaces"][0]["url"].removeprefix("http://test")
+            second = await a2a_mail(served, path, "two", **alice)
+            rows = json.loads(
+                (await reader.read_resource("a2a://agents/_index.json"))[0].text
+            )
+            [row] = [r["uri"] for r in rows if r["name"] == "docs@claude"]
+            read = json.loads((await reader.read_resource(row))[0].text)
+            boxes = sorted(await inbox(claude)), await inbox(antigravity)
+    assert (alone["name"], alone["supportedInterfaces"][0]["url"]) == (
+        "docs",
+        "http://test/agents/default/docs/a2a",
+    )
+    assert (shared["name"], path) == ("docs@claude", "/agents/default/docs@claude/a2a")
+    assert (row, read["name"]) == ("a2a://agents/default/docs@claude", "docs@claude")
+    assert boxes == (sorted([first, second]), [])
+
+
+async def test_a_shared_plain_name_on_a2a_is_404(engine, issuer: Issuer) -> None:
+    """MAIL-25: dana's and erin's ``docs`` share the name, and a third person, whose
+    subject holds none of them, reaches neither on the plain route: 404, never the
+    inboxes' list."""
+    app = create_app({**config(engine), "oidc": issuer.oidc()})
+    finn = {"Hotline-Agent": "alice", **bearer(issuer.mint(subject="8d2f"))}
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(docs("claude", **jwt(issuer, "dana")), mode="legacy"),
+        served.mcp(docs("claude", **jwt(issuer, "erin")), mode="legacy"),
+    ):
+        card = await served.http.get(f"/agents/docs{CARD}", headers=finn)
+        sent = await a2a(
+            served, "/agents/default/docs/a2a", "SendMessage", message("hi"), **finn
+        )
+    assert (card.status_code, card.json()) == (404, NO_CARD)
+    assert (sent.status_code, sent.json()) == (404, NO_AGENT)
+
+
+async def test_two_a2a_callers_of_one_name_share_nothing(
+    engine, issuer: Issuer
+) -> None:
+    """AUTH-4's ``a2a``, MAIL-25: two people's A2A ``docs`` are two callers, and a
+    plain route still reaches the sender's own subject's inbox once the name is
+    shared, so its earlier tasks stay readable there."""
+    app = create_app({**config(engine), "oidc": issuer.oidc()})
+    dana, erin = docs("a2a", **jwt(issuer, "dana")), docs("a2a", **jwt(issuer, "erin"))
+    ci = {"Hotline-Agent": "ci", **jwt(issuer, "dana")}
+    get = "GetTask"
+    async with serving(app, OpenAIMock()) as served, asyncio.timeout(ENDS):
+        own = await a2a_mail(served, "/agents/assistant/a2a", "hi", **dana)
+        mailed = await a2a_mail(served, "/agents/docs/a2a", "for dana", **ci)
+        other = await a2a(served, "/agents/assistant/a2a", get, {"id": own}, **erin)
+        mine = await a2a(served, "/agents/assistant/a2a", get, {"id": own}, **dana)
+        again = await a2a(served, "/agents/docs/a2a", get, {"id": mailed}, **ci)
+        record = await stored(app, mailed, f"default/ci@{DANA}.a2a")
+    assert other.json()["error"] == {
+        "code": -32001,
+        "message": f"Task '{own}' not found.",
+    }
+    assert mine.json()["result"]["id"] == own
+    assert again.json()["result"]["id"] == mailed
+    assert record.agent == f"default/docs@{DANA}.a2a"

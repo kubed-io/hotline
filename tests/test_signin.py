@@ -48,9 +48,11 @@ DOORS: list[tuple[str, str, dict[str, Any] | None]] = [
     ("GET", CARD, None),
     ("GET", f"/agents/assistant{CARD}", None),
     ("GET", f"/agents/default/assistant{CARD}", None),
+    ("GET", f"/agents/default/docs@claude{CARD}", None),
     ("POST", "/a2a", GET_TASK),
     ("POST", "/agents/assistant/a2a", GET_TASK),
     ("POST", "/agents/default/assistant/a2a", GET_TASK),
+    ("POST", "/agents/default/docs@claude/a2a", GET_TASK),
     ("GET", "/agents", None),
     ("POST", "/inbox/refuse", {"task_id": MISSING, "reason": "not for me"}),
 ]

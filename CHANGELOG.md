@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two clients, or two people, under one name each have their own inbox, tasks and conversations; send to one by its full address, as in `docs@claude`, and set the client with `Hotline-Client`.
 - While a name has two inboxes, the directory, `GET /agents`, `_me`, a message's or an outcome's `from`, a notification and a refusal show each by its full address, as in `docs@claude`; with one, the plain name.
 - `Hotline-Agents` and `accepts` take a full address, as in `docs@claude`, to select or accept one inbox of a name; in the `agents` mode, each inbox of a shared name gets its own tool, as in `docs_claude`.
+- A2A reaches one inbox of a shared name by its full address: its card and endpoint, as in `/agents/default/docs@claude/a2a`, and `a2a://agents/default/docs@claude`.
 
 ### Changed
 

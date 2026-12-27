@@ -224,17 +224,29 @@ class A2A:
         self.settings = settings
 
     async def card(
-        self, tenant: str, agent: str, *, base_url: str, scope: Selection = EVERY
+        self,
+        tenant: str,
+        agent: str,
+        *,
+        base_url: str,
+        scope: Selection = EVERY,
+        caller: str | None = None,
     ) -> wire.AgentCard:
         """The card of the agent at the address ``agent`` in ``tenant``, its interface
         under ``base_url``; outside ``default`` it declares the tenant (A2A-5). An
-        inbox's is served whether or not it is live (A2A-18).
+        inbox's is served whether or not it is live (A2A-18). ``agent`` may be a full
+        address; a shared plain name is the inbox of ``caller``'s (an identity)
+        subject, when it settles it (MAIL-25). Discovery reads no ``accepts``.
 
         Raises:
-            UnknownAgent: no such agent, or none in ``scope``.
+            UnknownAgent: no such agent, none in ``scope``, or a shared plain name
+                ``caller`` doesn't settle.
             AgentOffline: the agent is disabled.
         """
-        card = await self._hub.directory.require(tenant, agent, scope=scope)
+        directory = self._hub.directory
+        card = directory.online(
+            await directory.card(tenant, agent, scope=scope, caller=caller)
+        )
         return card_of(
             card, base_url=base_url, version=package_version(), tenant=tenant
         )
