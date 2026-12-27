@@ -30,17 +30,19 @@
    rotated file needs no restart. A missing reference stops only what needs it, as
    kubed-io/mcp-kb#203's D16 has it, except the server's own token, which is `kubed-mcp`'s and fails
    closed. `{env: NAME}` is refused with words that say what to write instead. A `params` value is a
-   union item: plain text unless its scheme is answered, and read once at load, because it fills an
-   address. A token written blank, or left out, still fails the load. A check that reads a
+   union item: plain text unless its scheme is answered. It is checked at load with no read, and
+   read once when the registry is built as the server starts, because it fills an address. A token written blank, or left out, still fails the load. A check that reads a
    credential, such as `events_secret`'s base64, runs on a reference's text where it is used, since
    `kubed-mcp` stops the load when a validator reads a reference that may be missing. Hotline trims
    nothing itself any more: an env var's text is taken as written. Each
    refusal is specified, and tested, where `kubed-mcp` makes it: an unknown scheme at the start
    (CON-6), and `env://` and `file://` at the load. A secret `params` value whose reference finds
-   nothing puts that agent alone `offline` until a restart (Dr K, 2026-12-27): its resolution is
-   skipped, and every other agent loads as before. The value is read when the registry is built,
-   after the load, since `kubed-mcp` stops the load when a validator reads a reference that may be
-   missing. #168 also rewrites what ties `offline` to `enabled`: DOM's `status`, CFG-8's `enabled`,
+   nothing puts that agent alone `offline` until a restart (Dr K, 2026-12-27). So does one that
+   reads but makes its URL fail CFG-3. Every other agent loads as before. The value is read when
+   the registry is built, as the server starts, since `kubed-mcp` stops the load when a validator
+   reads a reference that may be missing. An answer to such an agent's task is refused as offline,
+   and only a queued turn, a pending check or its `job:` timer fails with the no-credential text
+   (#168's plan). #168 also rewrites what ties `offline` to `enabled`: DOM's `status`, CFG-8's `enabled`,
    MCP-9's offline text and BCK-27's "fails the load".
 2. **#174 is not worth building, and Dr K closed it.** Hotline has no lookup from a URL to a credential that a
    connection could replace. A backend's token rides on its own resolved config, in
@@ -53,7 +55,9 @@
    is never sent to a card's interface, a catalog's entry or a redirect on another origin, even one
    that resolves to the same place. No outbound request follows a redirect. That is the hole
    kubed-io/mcp-kb#206 found. An `a2a` entry's `headers` count as credentials, so #24 makes their
-   values take references as `params` values do.
+   values take references (BCK-24). A `headers` value is read on use, as a token is, and one whose
+   reference finds nothing stops that backend's requests as a missing token does (CFG-23's first
+   bullet). This settles BCK-24's Unsettled note when #24 builds it.
 4. **A stranger's address is checked on the IP Hotline connects to** (BCK-37). Any address on an
    origin no config entry names must be `https`, carry no userinfo, and resolve only to public
    unicast addresses. Site-local is refused, and an IPv6 address that carries an IPv4 address (mapped,
@@ -143,3 +147,5 @@ None open.
   table: #24 and #159 build on it.
 - 2026-12-27: #168's spec is approved. The guard (#183) takes its allowed networks per client, and
   `StrangerRefused` is a plain exception.
+- 2026-12-27: #183's plan and #168's plan are approved. A `params` value is read as the server
+  starts, and a missing `headers` reference acts as a missing token does (#24).
