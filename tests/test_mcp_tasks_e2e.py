@@ -1263,6 +1263,41 @@ async def test_twenty_held_sends_leave_room_for_a_turn(engine) -> None:
     assert states == ["working"] * 20
 
 
+async def test_a_stop_ends_twenty_held_sends_and_a_turn_on_the_cap(engine) -> None:
+    """A stop ends every held send and a turn waiting for a place within its bound
+    (MCP-44, STA-14): kubed-mcp's drain waits for each execution, and the bus closes
+    only after it, so a hold that waited on the bus alone kept the stop waiting."""
+    app, mock = create_app(config(engine, max_running_turns=1)), OpenAIMock()
+    sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/docs")
+        hub = await app.resolve(Hub)
+        async with asyncio.timeout(ENDS):
+            await held_head(plain, mock)
+            on_cap = {"to": "assistant", "message": "other", "wait_seconds": 0}
+            await plain.call_tool("send_message", on_cap)
+            held = [
+                await call_tool_task(client, "send_message", sent) for _ in range(20)
+            ]
+
+            async def all_sent() -> bool:
+                page = await hub.list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                )
+                return len(page.tasks) == 20
+
+            await until(all_sent, timeout=ENDS)
+            states = [(await task.status()).status for task in held]
+            sent_on = len(posts(mock))
+    # Leaving ``serving`` is the stop: a hold it left waiting fails it with
+    # TimeoutError.
+    assert (states, sent_on) == (["working"] * 20, 1)
+
+
 async def test_a_turn_past_the_cap_waits_for_a_place(engine) -> None:
     """With one place, a second turn's send waits for the first's: its request
     reaches the backend only once the first has returned (CFG-6)."""

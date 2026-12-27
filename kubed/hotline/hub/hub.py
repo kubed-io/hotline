@@ -443,6 +443,8 @@ class Hub:
         self._running: dict[tuple[str, str], str] = {}
         # Set by ``stop``: a turn ended from now on fails with STA-14's reason.
         self._stopping = False
+        # Each task wait in progress here (``_watched``), which ``stop`` ends.
+        self._watches: set[anyio.CancelScope] = set()
 
     def clamp_wait(self, wait_seconds: float | None) -> float:
         """``wait_seconds`` within ``[0, max_wait]``; ``default_wait`` when None
@@ -2046,7 +2048,7 @@ class Hub:
             # Every write ends a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.
             try:
-                woken = await self._records.wait(
+                woken = await self._watched(
                     record.tenant,
                     task_id,
                     after=record.version,
@@ -2064,6 +2066,27 @@ class Hub:
             if record.state in SETTLED or monotonic() >= deadline:
                 return record
 
+    async def _watched(
+        self, tenant: str, task_id: str, *, after: int, timeout: float
+    ) -> TaskRecord | None:
+        """``TaskRecords.wait``, which ``stop`` ends as the bus closing does: with
+        ``WatchStopped`` (MCP-44, STA-14). The drain waits for every execution, a
+        path A hold's too, and the bus closes only after it. A ``timeout`` of 0 never
+        raises."""
+        if timeout <= 0:
+            return await self._records.wait(tenant, task_id, after=after, timeout=0)
+        with anyio.CancelScope() as scope:
+            self._watches.add(scope)
+            try:
+                if self._stopping:
+                    scope.cancel()
+                return await self._records.wait(
+                    tenant, task_id, after=after, timeout=timeout
+                )
+            finally:
+                self._watches.discard(scope)
+        raise WatchStopped(task_id)
+
     async def hold(self, record: TaskRecord) -> TaskRecord:
         """Waits with no deadline for ``record``'s task to settle (MCP-12, STA-19):
         what an MCP task's execution does for mail, a queued task and a background
@@ -2071,7 +2094,7 @@ class Hub:
         task_id = record.task_id
         while True:
             try:
-                woken = await self._records.wait(
+                woken = await self._watched(
                     record.tenant,
                     task_id,
                     after=record.version,
@@ -2190,11 +2213,11 @@ class Hub:
 
         Raises:
             TaskNotFound: as ``get``, or it expired while waited on.
-            WatchStopped: the bus closed under the wait (``TaskRecords.wait``): each
-                caller decides what it means.
+            WatchStopped: the bus closed under the wait (``TaskRecords.wait``), or
+                the hub stopped (``_watched``): each caller decides what it means.
         """
         record = await self.get(tenant, caller, task_id, agent=agent)
-        woken = await self._records.wait(
+        woken = await self._watched(
             tenant,
             task_id,
             after=record.version if after is None else after,
@@ -2410,6 +2433,8 @@ class Hub:
     async def stop(self) -> None:
         """Fails every turn this replica can't finish before it stops (STA-14).
 
+        Every task wait here ends first (``_watched``), so a held path A send returns
+        its task as it is (MCP-44) rather than keep the drain waiting.
         Each task still working under the runner here is failed, then their backends
         told, best effort; nothing is raised. Both together take at most
         ``CLEANUP_TIMEOUT``, however many turns run. Queued turns stay on Docket. The
@@ -2420,6 +2445,8 @@ class Hub:
         cleanup, which reads ``_stopping``.
         """
         self._stopping = True
+        for scope in list(self._watches):
+            scope.cancel()  # each wait ends with ``WatchStopped`` (``_watched``)
         running = list(self._running.items())
         unwritten = len(running)
         failed: list[TaskRecord] = []
