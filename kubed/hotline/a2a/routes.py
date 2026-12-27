@@ -24,13 +24,13 @@ from ..http.params import (
 )
 from ..hub import Hub
 from . import rpc, wire
+from .mapping import CARD
 from .rpc import NO_DEFAULT, not_found
 from .service import A2A
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
 
-CARD = "/.well-known/agent-card.json"
 _VERSION_DOC = "1.0 or 1.0.x; one of the header or the query is required."
 VERSION = Param("A2A-Version", in_="header", description=_VERSION_DOC)
 VERSION_QUERY = Param("A2A-Version", in_="query", description=_VERSION_DOC)

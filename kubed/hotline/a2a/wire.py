@@ -118,6 +118,22 @@ class AgentCard(Wire):
     skills: list[AgentSkill]
 
 
+# --- AI Catalog (A2A-24) ---
+
+
+class CatalogEntry(Wire):
+    identifier: str
+    type: str
+    url: str
+    display_name: str
+    description: str
+
+
+class AiCatalog(Wire):
+    spec_version: str
+    entries: list[CatalogEntry]
+
+
 # --- Method params and results ---
 
 
