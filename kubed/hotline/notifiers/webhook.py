@@ -14,7 +14,13 @@ import anyio
 import httpx2
 from pydantic import AfterValidator, Field
 
-from ..backends.base import AgentAuth, AgentUrl, _no_placeholder, auth_headers
+from ..backends.base import (
+    AgentAuth,
+    AgentUrl,
+    NoCredential,
+    _no_placeholder,
+    auth_headers,
+)
 from ..domain import Notification
 from .base import Notifier, NotifierConfig, NotifyFailed
 
@@ -42,8 +48,14 @@ class WebhookNotifier(Notifier[WebhookConfig]):
 
     async def notify(self, entry: WebhookConfig, notification: Notification) -> None:
         """Raises ``NotifyFailed``: ``answered <status>`` for anything but a ``2xx``,
-        else the type of what stopped it (a timeout, DNS, a refused connection)."""
+        ``no credential`` for a token that can't be read (CFG-21), with no request
+        sent, else the type of what stopped it (a timeout, DNS, a refused
+        connection)."""
         body = notification.model_dump(mode="json")
+        try:
+            headers = auth_headers(entry.auth)
+        except NoCredential:
+            raise NotifyFailed("no credential") from None
         try:
             # httpx2's own timeouts don't apply on every transport: fail_after is
             # the limit, and httpx2 is given the same number for real sockets.
@@ -52,7 +64,7 @@ class WebhookNotifier(Notifier[WebhookConfig]):
                     "POST",
                     entry.url,
                     json=body,
-                    headers=auth_headers(entry.auth),
+                    headers=headers,
                     timeout=entry.timeout,
                     follow_redirects=False,  # whatever the client says
                 ) as response:

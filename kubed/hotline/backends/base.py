@@ -41,6 +41,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from kubed.mcp import ConfigError
 from kubed.mcp import Field as Item
 from pydantic import (
     AfterValidator,
@@ -112,6 +113,14 @@ NOT_A_SECRET = "events_secret is not a Standard Webhooks secret"
 
 # CFG-22: the old way to name a variable, refused where it is still written.
 ENV_GONE = "{env: NAME} is no longer read: write env://NAME in its place"
+
+# CFG-23: what a turn that needs a credential it can't read fails with.
+NO_CREDENTIAL = "the agent's backend has no credential"
+
+
+class NoCredential(Exception):
+    """A credential that can't be read: its reference found nothing (CFG-21, CFG-23).
+    It never carries the read's own error, whose text names the reference."""
 
 
 class BackendConfig(BaseModel):
@@ -260,11 +269,19 @@ class AgentAuth(BaseModel):
 
 def auth_headers(auth: AgentAuth) -> dict[str, str]:
     """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. A
-    reference is read here, on each call, so a rotated secret is seen (CFG-21)."""
+    reference is read here, on each call, so a rotated secret is seen (CFG-21).
+
+    Raises:
+        NoCredential: the token's reference found nothing (CFG-23). Nothing is sent.
+    """
     token = auth.token
     if auth.type == "none" or token is None:
         return {}
-    secret = token.get_secret_value()
+    try:
+        secret = token.get_secret_value()
+    except ConfigError:
+        # Its text names the reference: none of it goes on.
+        raise NoCredential(NO_CREDENTIAL) from None
     return {auth.header: f"Bearer {secret}" if auth.type == "bearer" else secret}
 
 

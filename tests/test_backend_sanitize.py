@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from pydantic import BaseModel, SecretStr
 
 from kubed.hotline.backends import BackendTask
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
 from kubed.hotline.backends.sanitize import redact, redact_data, secrets_of
+from tests.fakes import load_file
 from tests.mock_backends import FakeTask, bearer, n8n_agent, openai_agent
 
 pytestmark = pytest.mark.unit
@@ -72,3 +76,23 @@ def test_secrets_of_walks_lists_and_dicts() -> None:
     )
     assert secrets_of(model) == ["a", "b", "c"]
     assert secrets_of(Inner(key=SecretStr(""))) == []
+
+
+def referenced(tmp_path: Path, **environ: str) -> BaseModel:
+    """A backends entry whose token is ``env://TOK``, loaded from a file (CFG-21)."""
+    backend = {
+        "name": "main",
+        "kind": "openai_responses",
+        "url": "https://agents.example.com/responses",
+        "auth": {"type": "bearer", "token": "env://TOK"},
+    }
+    text = json.dumps({"backends": [backend]})
+    return load_file(tmp_path, text, **environ).config.backends[0]
+
+
+def test_secrets_of_skips_a_reference_that_finds_nothing(tmp_path) -> None:
+    assert secrets_of(referenced(tmp_path)) == []
+
+
+def test_secrets_of_gives_a_referenced_secret(tmp_path) -> None:
+    assert secrets_of(referenced(tmp_path, TOK="tok-1")) == ["tok-1"]

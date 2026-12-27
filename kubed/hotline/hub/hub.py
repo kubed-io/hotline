@@ -37,11 +37,13 @@ from kubed.mcp.store import StoreConflict, StoreUnavailable
 from pydantic import SecretStr
 
 from ..backends import (
+    NO_CREDENTIAL,
     Answer,
     Backend,
     BackendRegistry,
     JobEvent,
     Line,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -293,7 +295,8 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
 
 def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
-    and its entry's (a ``params`` value given as ``{env: NAME}``)."""
+    and its entry's (a ``params`` value given as ``{env: NAME}``). It never raises:
+    a reference that finds nothing is skipped (``secrets_of``)."""
     return secrets_of(line.agent) + secrets_of(line.entry)
 
 
@@ -1413,6 +1416,15 @@ class Hub:
                     result = await line.send(marked, text, progress=report)
             except UnknownInputError:
                 result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
+            except NoCredential:
+                # CFG-23: only the type, with no traceback; this request was not
+                # sent (an earlier one of the same turn may have been).
+                log.warning(
+                    "task %s: the agent's backend failed (NoCredential)", task_id
+                )
+                result = TurnResult(
+                    state=TaskState.FAILED, status_message=NO_CREDENTIAL
+                )
             except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
                 _log_failure(
                     logging.ERROR, task_id, "the agent's backend failed", exc, secrets

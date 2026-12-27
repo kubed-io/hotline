@@ -26,6 +26,7 @@ from kubed.hotline.notifiers import (
     discover_notifiers,
 )
 from kubed.hotline.notifiers.webhook import WebhookConfig, WebhookNotifier
+from tests.fakes import load_file
 
 pytestmark = pytest.mark.unit
 
@@ -216,6 +217,24 @@ async def test_the_webhook_posts_the_notification_with_its_auth() -> None:
         "notification_id": "ntf_7",
         "repeat": 1,
     }
+
+
+async def test_a_missing_notifier_token_is_a_failed_send(tmp_path) -> None:
+    """CFG-21: a token that finds nothing sends no request."""
+    auth = {"type": "bearer", "token": "env://NOPE"}
+    text = json.dumps({"notifiers": [{**WEBHOOK, "auth": auth}]})
+    [entry] = load_file(tmp_path, text).config.notifiers
+    sent: list[httpx2.Request] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(204)
+
+    async with client(answer) as http:
+        with pytest.raises(NotifyFailed) as failed:
+            await WebhookNotifier(http).notify(entry, NOTIFICATION)
+    assert str(failed.value) == "no credential"
+    assert sent == []
 
 
 class Unreadable(httpx2.AsyncByteStream):
