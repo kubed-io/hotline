@@ -69,6 +69,10 @@
    credential, and must be public. (My call. If a remote needs its interface on another private
    host, #24 may give an `a2a` entry networks of its own, as a catalog has.)
    A2A push to a caller's URL (#22) is outside this epic, and falls under BCK-37 when it is built.
+   The guard refuses outright what Python's `ipaddress` already calls not global, the 6to4,
+   Teredo, IPv4-mapped and `64:ff9b:1::/48` forms among them, which BCK-37 allows. It judges a
+   global IPv6 address by the IPv4 address it carries, in the IPv4-compatible and
+   `64:ff9b::/96` forms (my call, writing the guard's issue).
 5. **A catalog's agents live in a namespace of their own** (MAIL-42). By default the namespace is
    the catalog's name. No configured agent, no other catalog and no notifier's exact item may be in
    it, and no name in it has an inbox. A catalog is never `default`, where most inboxes are. So an
@@ -109,7 +113,7 @@ A wave starts once the one before it has merged into `issue-169`.
 | Wave | Sub-issue | Rows it makes true | What it must leave working | Overtakes |
 |---|---|---|---|---|
 | 1 | #168 Tokens and secret parameters take references, and the `{env:}` type goes | CFG-21, CFG-22, CFG-23; CFG-2 goes; CFG-15's `events_secret` check, for a value written in the config; the `{env:}` texts of CFG-8, CFG-15, CFG-16, CFG-17, CFG-19 and BCK-15, and of AGENTS.md | Every config that writes a literal token; the example config, regenerated `generated/`, the wiki pages that write `{env:}`; the pin at `kubed-mcp` `>=0.18.2,<0.19` | — |
-| 1 | The outbound guard: a stranger's address is checked on the IP Hotline connects to | BCK-36, BCK-37 | `openai_responses` and the `webhook` notifier unchanged for an operator's own addresses; the guarded client, for #24 and #159 | — |
+| 1 | The outbound guard: a stranger's address is checked on the IP Hotline connects to | BCK-36, BCK-37 | `openai_responses` and the `webhook` notifier unchanged for an operator's own addresses; `kubed/hotline/backends/outbound.py` with `origin_of`, `carries_credentials`, `refusal_of` and `StrangerClient`, the one way #24 and #159 reach an address Hotline didn't take from its config | — |
 | 2 | #24 The outbound `a2a` backend over JSON-RPC | BCK-22's `card_url`, BCK-24, BCK-25, BCK-26, BCK-30, BCK-38, CFG-15's `a2a` table | Its credentials under BCK-36, its interface on another origin under BCK-37; an end-to-end test against Hotline's own A2A front door | — |
 | 2 | #158 Serve an AI Catalog of the agents at `/.well-known/ai-catalog.json` | Its own rows in A2A and HTTP; A2A-6's last sentence | The cards and `GET /agents` as they are; `tests/test_signin.py`'s `DOORS` | — |
 | 2 | Agents that come and go: a live set of agents beside the configured ones (to be filed) | Its own rows in BCK, STA and MAIL: a namespace a live set claims reaches no inbox and takes no touch, as MAIL-42 has it | Configured agents as they are; `Inboxes`, `TaskRecords._unmailed`, `Directory` and the notifier check reading the live set | — |
@@ -129,3 +133,5 @@ None open.
   catalog, a missing secret `params` value takes its agent alone offline, and #174 is closed. He
   ticked the outbound guard, and added BCK-37's IPv4-in-IPv6 forms and site-local, BCK-38, and
   #159's read limits.
+- 2026-12-27: the outbound guard's issue is written. Its interface is in its row of the waves
+  table: #24 and #159 build on it.
