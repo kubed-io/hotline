@@ -213,7 +213,8 @@ def test_the_plugin_is_data_listed_with_its_package_data() -> None:
 
 
 def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> None:
-    """The hotline skill (MCP-21) reaches the wheel, and setuptools has nothing to say about it."""
+    """The bundled plugin, the hotline skill (MCP-21) and the inbox prompt (MCP-42),
+    reaches the wheel, and setuptools has nothing to say about it."""
     done = subprocess.run(
         [
             sys.executable,
@@ -235,7 +236,9 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
     assert "is absent from the `packages` configuration" not in output, output[-3000:]
     (wheel,) = tmp_path.glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
-        assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in archive.namelist()
+        names = archive.namelist()
+    assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in names
+    assert "kubed/hotline/plugin/commands/inbox.md" in names
 
 
 def test_the_stand_in_package_is_gone() -> None:

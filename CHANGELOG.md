@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An `inbox` prompt reads your waiting mail and answers each message, and "check your mail" does the same.
 - `HOTLINE_AGENT` names a stdio connection, so it can send.
 - A background agent's job can now run past one request's `timeout`, up to its own `job_timeout`, and, with Redis, survives a restart.
 - `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
@@ -34,8 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `send_message` run as an MCP task now holds until its task settles, for mail, a queued message and a background turn alike, instead of returning "Still working" after `wait_seconds`.
-- An MCP task of `send_message` lives an hour past the longest answer it can wait for, and the load refuses a `hub.task_ttl` shorter than that.
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
 - Requires `kubed-mcp` 0.17.
@@ -46,10 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An inbox's card has `kind` `inbox`, where a member's had `member`.
 - `mail.inbox_ttl` must be at least `mail.answer_timeout`, or the config fails to load.
 - Upgrading from 0.7 with Redis: start on an empty store (or a new `store.prefix`); tasks, mail and member records written before don't load, and mail sent before isn't in the new inboxes.
-
-### Fixed
-
-- An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
+- `send_message` run as an MCP task now holds until its task settles, for mail, a queued message and a background turn alike, instead of returning "Still working" after `wait_seconds`.
+- An MCP task of `send_message` lives an hour past the longest answer it can wait for, and the load refuses a `hub.task_ttl` shorter than that.
 
 ### Removed
 
@@ -62,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Mail extension on member cards.
 - `a2a://inbox/_next` and one-use read addresses.
 - `join`, `leave`, `member_id` and the `members` config section, `members.namespaces` included; a `send_message` that still passes `member_id` is refused, a config file that still has `members` or a `--members-*` argument fails to load, and `MEMBERS_*` variables are ignored.
+
+### Fixed
+
+- An unreachable Redis no longer keeps a stopping server up in a cancelled request's cleanup or in the stop's own writes.
 
 ## [0.7.3] - 2026-12-19
 
