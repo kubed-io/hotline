@@ -668,6 +668,37 @@ def test_default_agent_is_an_address() -> None:
         agents(ops, a2a={"default_agent": "assistant"})
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "hub.example.com",
+        "/x",
+        "ftp://example.com",
+        "https://:8443/x",
+        "https://[::1",
+        "https://hub.example.com:abc",
+    ],
+)
+def test_a_public_url_that_is_no_absolute_http_url_fails_the_load(url: str) -> None:
+    refused = r"a2a\.public_url must be an absolute http:// or https:// URL with a host"
+    with pytest.raises(ValueError, match=refused) as failed:
+        agents(AGENT, a2a={"public_url": url})
+    assert url not in str(failed.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hub.example.com/hotline",
+        "http://127.0.0.1:8000",
+        "https://[2001:db8::1]:8443/",
+        "",
+    ],
+)
+def test_an_absolute_public_url_loads(url: str) -> None:
+    assert agents(AGENT, a2a={"public_url": url}).a2a.public_url == url
+
+
 def test_an_env_reference_resolves_and_never_shows(monkeypatch) -> None:
     monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
     config = agents(AGENT, backends=[with_auth(BEARER_REF)])

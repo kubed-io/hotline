@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlsplit
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
@@ -167,6 +168,23 @@ class A2ASettings(BaseModel):
         env="A2A_DEFAULT_AGENT",
         arg="--a2a-default-agent",
     )
+
+    @model_validator(mode="after")
+    def _public_url_is_absolute(self) -> A2ASettings:
+        """CFG-7: an empty one is unset. A parse error, the port's too, quotes the
+        value, so every one is the same fixed text (CFG-1)."""
+        if not self.public_url:
+            return self
+        try:
+            parts = urlsplit(self.public_url)
+            parts.port  # noqa: B018 - a bad port raises only when read
+        except ValueError:
+            parts = None
+        if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(
+                "a2a.public_url must be an absolute http:// or https:// URL with a host"
+            )
+        return self
 
 
 def public_base(settings: A2ASettings, own: str) -> str:
