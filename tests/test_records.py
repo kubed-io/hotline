@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from kubed.mcp.bus import Bus
 
+from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     ContextRecord,
@@ -33,7 +34,6 @@ from kubed.hotline.hub.records import (
     task_key,
 )
 from kubed.hotline.hub.turns import turn_key
-from tests.conftest import SHORT_JOBS
 from tests.fakes import closed
 
 pytestmark = pytest.mark.unit
@@ -149,16 +149,27 @@ async def test_progress_sets_the_message_only_while_working(records) -> None:
     assert await records.get(DEFAULT_TENANT, done.task_id) == done
 
 
-async def test_records_expire(state) -> None:
-    from kubed.hotline.hub import TaskRecords
+async def short_lived(app) -> Any:
+    """Records of seconds, built from the app's parts: the load refuses a ``task_ttl``
+    under the MCP task's lifetime, which holds a config, not a record store."""
+    from kubed.mcp.store import Store
 
-    records = await state(
-        task_ttl=2,
-        context_ttl=1,
-        input_timeout=1,
-        mail={"answer_timeout": 1},
-        backends=SHORT_JOBS,
-    ).resolve(TaskRecords)
+    from kubed.hotline.config import HubSettings, MailSettings
+    from kubed.hotline.hub import Jobs, TaskRecords, Turns
+
+    return TaskRecords(
+        await app.resolve(Store),
+        await app.resolve(Bus),
+        HubSettings(task_ttl=2, context_ttl=1, input_timeout=1),
+        MailSettings(answer_timeout=1, inbox_ttl=1),
+        await app.resolve(Turns),
+        await app.resolve(Jobs),
+        await app.resolve(BackendRegistry),
+    )
+
+
+async def test_records_expire(state) -> None:
+    records = await short_lived(state())
     t = task()
     await records.create(t)
     await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", context())
@@ -173,16 +184,8 @@ async def test_the_indexes_expire_with_their_records(state) -> None:
     does not outlive them."""
     from kubed.mcp.store import Store
 
-    from kubed.hotline.hub import TaskRecords
-
-    app = state(
-        task_ttl=2,
-        context_ttl=1,
-        input_timeout=1,
-        mail={"answer_timeout": 1},
-        backends=SHORT_JOBS,
-    )
-    records = await app.resolve(TaskRecords)
+    app = state()
+    records = await short_lived(app)
     store = await app.resolve(Store)
     t = task()
     keys = [
@@ -719,6 +722,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         await app.resolve(MailSettings),
         await app.resolve(Turns),
         await app.resolve(Jobs),
+        await app.resolve(BackendRegistry),
     )
     t = task()
     await records.create(t)
@@ -1284,3 +1288,269 @@ async def test_a_queue_lives_context_ttl(app, queued) -> None:
     ttl = await conn.ttl(store._full(queue_key_of()))
     limit = (await app.resolve(HubSettings)).context_ttl
     assert limit - 30 < ttl <= limit
+
+
+# ``told``, and the outcome list (DOM-8, MAIL-34, STA-1).
+
+SENDER = "default/alice"
+OUTCOMES = "t:default:outcomes:default/alice"
+
+
+async def sent(records, **overrides: Any) -> TaskRecord:
+    """alice's task to ``default/docs``, working at turn 1."""
+    fields: dict[str, Any] = {
+        "caller": SENDER,
+        "agent": "default/docs",
+        "state": TaskState.WORKING,
+        "turn": 1,
+    }
+    made = task(**{**fields, **overrides})
+    return await records.create(made)
+
+
+async def returned(
+    records, task_id: str, state: TaskState, turn: int, caller: str = SENDER
+) -> None:
+    await records.returned(DEFAULT_TENANT, caller, task_id, state, turn)
+
+
+async def told(records, task_id: str) -> str | None:
+    stored = await records.get(DEFAULT_TENANT, task_id)
+    assert stored is not None
+    return stored.told
+
+
+async def outcome_ids(records) -> list[str]:
+    return [r.task_id for r in await records.outcomes(DEFAULT_TENANT, SENDER)]
+
+
+async def test_an_end_after_a_return_is_mailed_once(app, records, store) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await told(records, t.task_id) == "working:1"
+    once = await records.get(DEFAULT_TENANT, t.task_id)
+    # ``told`` is never shown (DOM-8): its write keeps the shown ``updated_at``.
+    assert once is not None
+    assert (once.updated_at, once.version) == (t.updated_at, t.version + 1)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await records.get(DEFAULT_TENANT, t.task_id) == once
+    bus = await app.resolve(Bus)
+    async with bus.listen("t:default:landed:default/alice") as landed:
+        await end_as(records, t.task_id)
+        async with asyncio.timeout(ENDS):
+            assert await landed.__anext__() == t.task_id
+    assert await outcome_ids(records) == [t.task_id]
+    assert await told(records, t.task_id) == "completed:1"
+    await store.delete(OUTCOMES)
+    await records.update(
+        DEFAULT_TENANT, t.task_id, lambda old: old.model_copy(update={"turn": 1})
+    )
+    assert await store.get(OUTCOMES) is None
+
+
+async def test_an_end_while_a_call_waits_is_not_mailed(records, store) -> None:
+    t = await sent(records)
+    await end_as(records, t.task_id)
+    assert await outcome_ids(records) == []
+    assert await told(records, t.task_id) is None
+    await returned(records, t.task_id, TaskState.COMPLETED, 1)
+    assert await outcome_ids(records) == []
+    assert await told(records, t.task_id) == "completed:1"
+    assert await store.get(OUTCOMES) is None
+
+
+async def test_a_return_after_the_end_mails_it(records, store) -> None:
+    t = await sent(records)
+    await end_as(records, t.task_id, TaskState.FAILED)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await outcome_ids(records) == [t.task_id]
+    assert await told(records, t.task_id) == "failed:1"
+    await store.delete(OUTCOMES)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await store.get(OUTCOMES) is None
+
+
+async def asked_then_answered(records) -> TaskRecord:
+    """A task its call returned at its input at turn 1, now working on the answer's
+    turn 2."""
+    t = await sent(records, state=TaskState.INPUT_REQUIRED)
+    await returned(records, t.task_id, TaskState.INPUT_REQUIRED, 1)
+    await records.update(
+        DEFAULT_TENANT,
+        t.task_id,
+        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 2}),
+    )
+    return t
+
+
+async def test_an_answers_turn_is_not_mailed_until_returned(records) -> None:
+    """Review Focus 1: the answering call returns the end, so nothing is mailed; the
+    asking call's ``told`` names the earlier turn."""
+    answered = await asked_then_answered(records)
+    await end_as(records, answered.task_id)
+    assert await outcome_ids(records) == []
+    await returned(records, answered.task_id, TaskState.COMPLETED, 2)
+    assert await outcome_ids(records) == []
+    assert await told(records, answered.task_id) == "completed:2"
+
+    left = await asked_then_answered(records)
+    await returned(records, left.task_id, TaskState.WORKING, 2)
+    await end_as(records, left.task_id)
+    assert await outcome_ids(records) == [left.task_id]
+    assert await told(records, left.task_id) == "completed:2"
+
+
+async def claimed(records, task_id: str, turn: int = 1) -> None:
+    await records.update(
+        DEFAULT_TENANT,
+        task_id,
+        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": turn}),
+    )
+
+
+async def test_a_submitted_return_covers_the_turn_it_waits_to_run(records) -> None:
+    """A task returned ``submitted`` at turn 0, before its claim moved it to turn 1,
+    is mailed once its end at turn 1 is, the return before or after that end; a
+    ``submitted`` return covers no later turn than that."""
+    early = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await returned(records, early.task_id, TaskState.SUBMITTED, 0)
+    await claimed(records, early.task_id)
+    await end_as(records, early.task_id)
+    assert await outcome_ids(records) == [early.task_id]
+    assert await told(records, early.task_id) == "completed:1"
+
+    late = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await claimed(records, late.task_id)
+    await end_as(records, late.task_id)
+    await returned(records, late.task_id, TaskState.SUBMITTED, 0)
+    await returned(records, late.task_id, TaskState.SUBMITTED, 0)
+    assert await outcome_ids(records) == [early.task_id, late.task_id]
+    assert await told(records, late.task_id) == "completed:1"
+
+    answered = await sent(records, state=TaskState.SUBMITTED, turn=0)
+    await claimed(records, answered.task_id, turn=2)
+    await end_as(records, answered.task_id)
+    await returned(records, answered.task_id, TaskState.SUBMITTED, 0)
+    assert await outcome_ids(records) == [early.task_id, late.task_id]
+    assert await told(records, answered.task_id) is None
+
+
+async def test_a_stale_return_leaves_a_later_one(records) -> None:
+    """A door's return that names an earlier turn than ``told`` already does, such
+    as an answer's call recording after a second answer's, changes nothing, so the
+    end at the later turn is still mailed."""
+    t = await sent(records, turn=2)
+    await returned(records, t.task_id, TaskState.WORKING, 3)
+    await returned(records, t.task_id, TaskState.WORKING, 2)
+    assert await told(records, t.task_id) == "working:3"
+    await claimed(records, t.task_id, turn=3)
+    await end_as(records, t.task_id)
+    assert await outcome_ids(records) == [t.task_id]
+
+
+async def test_another_callers_return_changes_nothing(records) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1, caller="default/docs")
+    stored = await records.get(DEFAULT_TENANT, t.task_id)
+    assert stored is not None and (stored.told, stored.version) == (None, 0)
+
+
+@pytest.mark.parametrize(
+    "caller", ["default/anonymous", "default/a2a", "default/assistant"]
+)
+async def test_no_name_and_a_configured_name_get_no_outcome(
+    records, store, caller: str
+) -> None:
+    t = await sent(records, caller=caller)
+    await returned(records, t.task_id, TaskState.WORKING, 1, caller=caller)
+    await end_as(records, t.task_id)
+    assert await told(records, t.task_id) == "completed:1"
+    assert await records.outcomes(DEFAULT_TENANT, caller) == []
+    key = f"t:default:outcomes:{caller}"
+    assert await store.get(key) is None
+
+
+async def mailed(records) -> str:
+    """A task of alice's, returned working, then ended: mailed."""
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    await end_as(records, t.task_id)
+    return t.task_id
+
+
+async def test_the_outcome_list_drops_its_oldest(records, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "OPEN_MAX", 3)
+    ids = [await mailed(records) for _ in range(5)]
+    assert await outcome_ids(records) == ids[2:]
+
+
+async def test_the_outcome_list_lives_inbox_ttl(app, records, store) -> None:
+    conn = await store._conn()
+    limit = 604800  # mail.inbox_ttl's default (STA-1)
+    for _ in range(2):
+        await mailed(records)
+        ttl = await conn.ttl(store._full(OUTCOMES))
+        assert limit - 1 <= ttl <= limit
+
+
+async def test_an_expired_outcome_is_skipped(records, store) -> None:
+    gone = await mailed(records)
+    await store.delete(task_key(DEFAULT_TENANT, gone))
+    assert await outcome_ids(records) == []
+    assert await store.get(OUTCOMES) == [gone]
+    kept = await mailed(records)
+    assert await store.get(OUTCOMES) == [kept]
+
+
+async def test_a_failed_post_never_fails_the_end(
+    records, store, monkeypatch, caplog
+) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":outcomes:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    with caplog.at_level("WARNING"):
+        out = await end_as(records, t.task_id)
+    assert out is not None and (out.state, out.told) == (
+        TaskState.COMPLETED,
+        "completed:1",
+    )
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_racing_end_and_return_mail_once(app, records) -> None:
+    """Each round posts once, whichever write wins: the landings heard, closed by a
+    publish of our own, are the ids in order, none twice. Every other round starts
+    the end first, so each write wins the race in some rounds."""
+    bus = await app.resolve(Bus)
+    landed = "t:default:landed:default/alice"
+    ids = []
+    async with bus.listen(landed) as heard:
+        for round_ in range(20):
+            t = await sent(records)
+            ids.append(t.task_id)
+            writes = [
+                returned(records, t.task_id, TaskState.WORKING, 1),
+                end_as(records, t.task_id),
+            ]
+            await asyncio.gather(*(writes if round_ % 2 else reversed(writes)))
+            assert await told(records, t.task_id) == "completed:1"
+        await bus.publish(landed, "done")
+        posts = []
+        async with asyncio.timeout(ENDS):
+            async for message in heard:
+                if message == "done":
+                    break
+                posts.append(message)
+    assert posts == ids
+    assert await outcome_ids(records) == ids

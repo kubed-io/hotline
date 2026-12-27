@@ -13,8 +13,9 @@ from a2a.types import CancelTaskRequest, Message, Part, Role, SendMessageRequest
 from fastmcp import Client
 from kubed.mcp import QuickMCP
 
-from kubed.hotline.domain import TaskState
-from kubed.hotline.hub import Turns
+from kubed.hotline import components
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import TaskRecords, Turns
 from kubed.hotline.hub import turns as turns_module
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client
@@ -61,7 +62,19 @@ async def test_a_second_message_runs_after_the_first(app) -> None:
             mock.gate.set()
             await ends(app, second["task_id"], TaskState.COMPLETED)
             head = await stored(app, first["task_id"])
+            # MAIL-34: each call returned before its turn ran, the second ``submitted``
+            # at turn 0, which names the turn it waited to run: both ends are mailed.
+            records = await app.resolve(TaskRecords)
+            mailed: list[str] = []
+
+            async def both() -> bool:
+                mailed[:] = await records.outcome_ids(DEFAULT_TENANT, MCP)
+                return len(mailed) == 2
+
+            await until(both, timeout=ENDS)
         seen = posts(mock)
+    assert (second["state"], waiting.turn) == ("submitted", 0)
+    assert mailed == [first["task_id"], second["task_id"]]
     assert (waiting.state, waiting.status_message) == (TaskState.SUBMITTED, WAITING)
     assert second["context_id"] == first["context_id"]
     assert held == 1, "the second waits: nothing is sent beside the first"
@@ -124,11 +137,14 @@ async def test_cancelling_the_queued_one_leaves_the_head_alone(app) -> None:
     assert [p.json["input"] for p in seen] == ["gated"]
 
 
-async def test_queued_turns_past_concurrency_never_delay_another_agent(app) -> None:
+async def test_queued_turns_past_concurrency_never_delay_another_agent(
+    engine, monkeypatch
+) -> None:
     """25 messages on one conversation, each held at the mock once it runs, behind a
-    head that holds one of the worker's 20 slots: the 24 waiting hold none, so a send
-    to another agent completes in its wait (STA-18)."""
-    mock = OpenAIMock()
+    head that holds one of the worker's 20 slots (``TASK_WORKERS`` lowered to 20): the
+    24 waiting hold none, so a send to another agent completes in its wait (STA-18)."""
+    monkeypatch.setattr(components, "TASK_WORKERS", 20)
+    app, mock = create_app(config(engine)), OpenAIMock()
     async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
             first = await send(client, "gated")

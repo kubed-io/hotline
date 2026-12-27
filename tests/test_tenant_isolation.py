@@ -110,6 +110,12 @@ def mcp_in(app, tenant: str | None, **more: str):
     return over_http(app, headers(tenant, **more))
 
 
+def plain_in(app, tenant: str | None):
+    """A client without tasks: its send is path B, which returns the mail waiting
+    (as an MCP task it would hold for the answer)."""
+    return over_http(app, headers(tenant), mode="legacy")
+
+
 def a2a_message(text: str = "hi", **more: Any) -> dict[str, Any]:
     message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": text}]}
     return {"message": message, **more}
@@ -238,7 +244,10 @@ async def send_work(
 ) -> str:
     """One send to ``to`` in ``tenant`` through ``door``; the task id."""
     if door == "mcp":
-        async with mcp_in(app, tenant) as client:
+        # Mail to an inbox is path B (as an MCP task it would hold for the answer);
+        # a configured agent's turn is path A.
+        opened = plain_in if to == "repo/peer" else mcp_in
+        async with opened(app, tenant) as client:
             sent = await client.call_tool(
                 "send_message", {"to": to, "message": "hi", "wait_seconds": 0}
             )

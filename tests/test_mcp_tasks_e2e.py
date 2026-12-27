@@ -30,7 +30,7 @@ from kubed.mcp import QuickMCP, ToolError
 from kubed.mcp.protocol import types
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskRecord, TaskState
-from kubed.hotline.hub import Hub, Turns
+from kubed.hotline.hub import Hub, Inboxes, TaskRecords, Turns
 from kubed.hotline.main import create_app
 from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock, ReAsk, Seen
@@ -66,7 +66,7 @@ async def test_a_task_lives_past_its_input_timeout(engine) -> None:
         )
         ttl = task.create_result.ttl_ms
         await task.result()
-    assert ttl == 1_500_000
+    assert ttl == 7_200_000
 
 
 # The input timeout (STA-16), on path B; Task 6 adds path A.
@@ -142,7 +142,13 @@ async def test_send_message_answers_with_inputs(engine) -> None:
                 "message": "not today",
             }
             done = (await client.call_tool("send_message", answer)).structured_content
+            record = await stored(app, asked["task_id"])
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         seen = posts(mock)
+    # Review Focus 1: the answering call returned the end, so nothing is mailed.
+    assert (record.told, mailed) == ("completed:2", [])
     assert pending["value_schema"]["type"] == "boolean"
     assert pending["required"] is True
     assert asked["status_message"] == (
@@ -492,7 +498,13 @@ async def test_path_a_parks_with_one_form_and_resumes(engine, queued) -> None:
             result = await task.result()
             out = result.structured_content
             record = await stored(app, out["task_id"])
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         sent_approvals = approvals(mock)
+    # Review Focus 1 on path A: the resumed leg returned the end of the answer's
+    # turn 2, so nothing is mailed.
+    assert (record.told, mailed) == ("completed:2", [])
     [request] = status.input_requests.values()
     schema = request["params"]["requestedSchema"]
     assert request["method"] == "elicitation/create"
@@ -1058,7 +1070,7 @@ def enqueued(monkeypatch) -> list[str]:
     return seen
 
 
-async def test_a_waiting_mcp_task_runs_on_docket_and_returns_at_its_wait(
+async def test_a_waiting_mcp_task_runs_on_docket_and_holds_until_it_ends(
     engine, enqueued
 ) -> None:
     app, mock = create_app(config(engine)), OpenAIMock()
@@ -1070,16 +1082,16 @@ async def test_a_waiting_mcp_task_runs_on_docket_and_returns_at_its_wait(
         async with asyncio.timeout(ENDS):
             head = await held_head(plain, mock)
             task = await call_tool_task(client, "send_message", behind(head, 0))
-            out = (await task.result()).structured_content
+            await still_waits(task)
             mock.gate.set()
-            done = await settles(app, out["task_id"], TaskState.COMPLETED)
-    assert out["state"] == "submitted"
-    assert out["status_message"].startswith("Still working")
+            out = (await task.result()).structured_content
+            done = await stored(app, out["task_id"])
+    assert out["state"] == "completed"
     assert done.messages[-1].parts[0].text == "turn 2"
     assert out["task_id"] in enqueued, "its turn is Docket work"
 
 
-async def test_a_waiting_mcp_task_that_settles_in_its_wait_is_returned_whole(
+async def test_a_waiting_mcp_task_that_settles_is_returned_whole(
     engine,
 ) -> None:
     app, mock = create_app(config(engine)), OpenAIMock()
@@ -1141,13 +1153,12 @@ NIGHTLY = {
         pytest.param("nightly", "deploy", "resp_2", id="a-resumed-leg"),
     ],
 )
-async def test_a_background_job_on_path_a_returns_working_and_completes_later(
+async def test_a_background_job_on_path_a_holds_until_it_completes(
     engine, fast_checks, to: str, message: str, job: str
 ) -> None:
-    """The execution waits on a pending task only ``wait_seconds``, then returns it
-    working, as MCP-13 does, and holds no worker: the job is finished only once the
-    call's wait is long over, and its checks bring the result to a later read. A
-    resumed leg (``nightly``'s approval answered) waits the same way."""
+    """The execution holds on a pending task past ``wait_seconds`` and holds no
+    worker: it returns the completed task once the job finishes (MCP-12, STA-19).
+    A resumed leg (``nightly``'s approval answered) holds the same way."""
     app = create_app({**config(engine), "agents": [*AGENTS, NIGHTLY]})
     mock = OpenAIMock()
     sent = {"to": to, "message": message, "wait_seconds": 0}
@@ -1165,15 +1176,145 @@ async def test_a_background_job_on_path_a_returns_working_and_completes_later(
                 )
             # Checked, so pending and unfinished: only now does it finish.
             await until(checked, timeout=ENDS)
+            await still_waits(task)
             mock.finish(job)
             out = (await task.result()).structured_content
-            task_id = out["task_id"]
-            read = await client.read_resource(f"a2a://tasks/{task_id}?wait={ENDS:g}")
             cancelled = list(mock.cancelled)
-    later = json.loads(read[0].text)
-    assert (out["state"], out["status_message"]) == (
-        "working",
-        f"Still working; read a2a://tasks/{task_id}?wait=30 for completion.",
-    )
-    assert (later["state"], later["message"]) == ("completed", "done")
+    assert (out["state"], out["message"]) == ("completed", "done")
     assert cancelled == []
+
+
+async def test_cancelling_a_held_background_job_cancels_once(
+    engine, fast_checks
+) -> None:
+    """``tasks/cancel`` of a pending job's hold cancels the task, and the backend is
+    told to cancel the job once, by its ``unjob:`` (BCK-16, STA-19)."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    sent = {"to": "worker", "message": "work", "wait_seconds": 0}
+
+    def checked() -> bool:
+        return any(
+            r.method == "GET" and r.path.endswith("resp_1") for r in mock.requests
+        )
+
+    async with serving(app, mock) as served, served.mcp() as client:
+        async with asyncio.timeout(ENDS):
+            task = await call_tool_task(client, "send_message", sent)
+            await until(checked, timeout=ENDS)
+            await still_waits(task)
+            await task.cancel()
+
+            async def cancelled() -> bool:
+                return list(mock.cancelled) == ["resp_1"]
+
+            await until(cancelled, timeout=ENDS)
+            [hotline] = (
+                await (await app.resolve(Hub)).list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="worker")
+                )
+            ).tasks
+            ended = await settles(app, hotline.task_id, TaskState.CANCELLED)
+            await asyncio.sleep(0.2)  # a second cancel would land by now
+            told = list(mock.cancelled)
+    assert ended.state == TaskState.CANCELLED
+    assert told == ["resp_1"]
+
+
+# The cap on running turns and the task workers (CFG-5, CFG-6, STA-12, MCP-44).
+
+
+async def test_twenty_held_sends_leave_room_for_a_turn(engine) -> None:
+    """Twenty path A sends held on mail keep twenty workers; the default workers
+    leave room for another send's turn (MCP-44)."""
+    app, mock = create_app(config(engine)), OpenAIMock()
+    sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/docs")
+        hub = await app.resolve(Hub)
+        async with asyncio.timeout(ENDS):
+            held = [
+                await call_tool_task(client, "send_message", sent) for _ in range(20)
+            ]
+
+            async def all_sent() -> bool:
+                page = await hub.list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                )
+                return len(page.tasks) == 20
+
+            await until(all_sent, timeout=ENDS)
+            before = [(await task.status()).status for task in held]
+            # A real-time contract: the send completes within 5 s of the holds.
+            async with asyncio.timeout(5):
+                out = (
+                    await plain.call_tool(
+                        "send_message", {"to": "assistant", "message": "hi"}
+                    )
+                ).structured_content
+            states = [(await task.status()).status for task in held]
+            for task in held:
+                await task.cancel()
+    assert out["state"] == "completed"
+    assert before == ["working"] * 20
+    assert states == ["working"] * 20
+
+
+async def test_a_stop_ends_twenty_held_sends_and_a_turn_on_the_cap(engine) -> None:
+    """A stop ends every held send and a turn waiting for a place within its bound
+    (MCP-44, STA-14): kubed-mcp's drain waits for each execution, and the bus closes
+    only after it, so a hold that waited on the bus alone kept the stop waiting."""
+    app, mock = create_app(config(engine, max_running_turns=1)), OpenAIMock()
+    sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
+    async with (
+        serving(app, mock) as served,
+        served.mcp() as client,
+        served.mcp(mode="legacy") as plain,
+    ):
+        await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "default/docs")
+        hub = await app.resolve(Hub)
+        async with asyncio.timeout(ENDS):
+            await held_head(plain, mock)
+            on_cap = {"to": "assistant", "message": "other", "wait_seconds": 0}
+            await plain.call_tool("send_message", on_cap)
+            held = [
+                await call_tool_task(client, "send_message", sent) for _ in range(20)
+            ]
+
+            async def all_sent() -> bool:
+                page = await hub.list_tasks(
+                    DEFAULT_TENANT, f"default/{CALLER}", TaskQuery(agent="docs")
+                )
+                return len(page.tasks) == 20
+
+            await until(all_sent, timeout=ENDS)
+            states = [(await task.status()).status for task in held]
+            sent_on = len(posts(mock))
+    # Leaving ``serving`` is the stop: a hold it left waiting fails it with
+    # TimeoutError.
+    assert (states, sent_on) == (["working"] * 20, 1)
+
+
+async def test_a_turn_past_the_cap_waits_for_a_place(engine) -> None:
+    """With one place, a second turn's send waits for the first's: its request
+    reaches the backend only once the first has returned (CFG-6)."""
+    app, mock = create_app(config(engine, max_running_turns=1)), OpenAIMock()
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            first = await held_head(client, mock)
+            other = await client.call_tool(
+                "send_message",
+                {"to": "assistant", "message": "other", "wait_seconds": 0},
+            )
+            # A real-time contract: a turn that took no place would have posted by now.
+            await asyncio.sleep(0.3)
+            before = len(posts(mock))
+            mock.gate.set()
+            ids = [first["task_id"], other.structured_content["task_id"]]
+            for task_id in ids:
+                await settles(app, task_id, TaskState.COMPLETED)
+            after = len(posts(mock))
+    assert (before, after) == (1, 2)

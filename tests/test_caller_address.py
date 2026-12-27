@@ -66,8 +66,9 @@ async def inbox(app, address: str) -> str:
 
 
 async def send(app, headers: dict[str, str], to: str = "ops/bob", **more: Any) -> str:
-    """One MCP send from ``headers``' connection; returns the task id."""
-    async with over_http(app, headers) as client:
+    """One MCP send from ``headers``' connection, plain (path B: as an MCP task it
+    would hold for the mail's answer); returns the task id."""
+    async with over_http(app, headers, mode="legacy") as client:
         sent = await client.call_tool(
             "send_message", {"to": to, "message": "hi", "wait_seconds": 0, **more}
         )
@@ -221,7 +222,7 @@ async def test_a_self_asserted_address_answers_as_its_name(app) -> None:
     mine = await inbox(app, "cluster/cluster-15")
     bob = await inbox(app, "ops/bob")
     # bob asks cluster-15; the task waits for its answer.
-    async with over_http(app, {AGENT: bob}) as client:
+    async with over_http(app, {AGENT: bob}, mode="legacy") as client:
         sent = await client.call_tool(
             "send_message",
             {"to": "cluster/cluster-15", "message": "q", "wait_seconds": 0},

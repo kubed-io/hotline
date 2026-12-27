@@ -301,7 +301,7 @@ async def test_mcp_path_b_returns_the_submitted_task_and_how_to_poll(
     assert not any(":turn:" in k for k, _ in docket.added)
 
 
-async def test_mcp_path_a_waits_bounded_and_runs_no_turn(
+async def test_mcp_path_a_holds_and_runs_no_turn(
     app, hub: Hub, docket, inbox, service, scripted: Scripted, monkeypatch
 ) -> None:
     from kubed.hotline.hub import Turns
@@ -321,11 +321,19 @@ async def test_mcp_path_a_waits_bounded_and_runs_no_turn(
             "send_message",
             {"to": "ops/x", "message": "hi", "wait_seconds": 0.05},
         )
+        # Held past ``wait_seconds``: it settles only once the task is answered.
+        await asyncio.sleep(0.2)
+        assert (await task.status()).status == "working"
+        assert len(await waiting(inbox, box)) == 1
+        await hub.send(
+            DEFAULT_TENANT,
+            "ops/x",
+            SendRequest(to=CALLER, message="done"),
+            wait=0,
+        )
         result = await asyncio.wait_for(task.result(), ENDS)
     out = result.structured_content
-    assert out["state"] == "submitted"
-    assert out["status_message"] == STILL_WORKING.format(task_id=out["task_id"])
-    assert len(await waiting(inbox, box)) == 1
+    assert (out["state"], out["message"]) == ("completed", "done")
     assert scripted.sent == []
 
 

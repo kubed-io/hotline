@@ -99,12 +99,7 @@ class TaskView(BaseModel):
         MCP-11's prompt: one ``inputs`` entry per pending input, its value what the
         input takes."""
         agent = display(*address(record.agent))
-        messages = [m for m in record.messages if m.role == "agent"]
-        message = (
-            "".join(p.text for p in messages[-1].parts if isinstance(p, TextPart))
-            if messages
-            else None
-        )
+        message = agent_text(record)
         status_message = record.status_message
         if record.state == TaskState.INPUT_REQUIRED:
             target = f"to='{agent}', " if via == "send_message" else ""
@@ -126,6 +121,15 @@ class TaskView(BaseModel):
             pending_inputs=[PendingInputView.of(p) for p in record.pending_inputs],
             status_message=status_message,
         )
+
+
+def agent_text(record: TaskRecord) -> str | None:
+    """The task's ``message`` (DOM-10): the text parts of its latest agent message,
+    or None when there is none."""
+    messages = [m for m in record.messages if m.role == "agent"]
+    if not messages:
+        return None
+    return "".join(p.text for p in messages[-1].parts if isinstance(p, TextPart))
 
 
 def sent_text(record: TaskRecord) -> str:
@@ -166,6 +170,41 @@ class MessageView(BaseModel):
             task_id=record.task_id,
             context_id=record.context_id,
             text=sent_text(record),
+        )
+
+
+class OutcomeView(BaseModel):
+    """The outcome of one of the reader's own tasks that no call returned, as its
+    inbox gives it (MCP-39, MAIL-34): its id is its task's. Dumped by alias, so
+    ``from_`` is ``from``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(description="The outcome's id, its task's id.")
+    from_: str = Field(alias="from", description="The agent the task was sent to.")
+    task_id: str
+    context_id: str
+    state: TaskState = Field(description="The task's end (DOM-4).")
+    text: str = Field(
+        description="The agent's message when the task completed, else its status "
+        "message; empty when there is none."
+    )
+
+    @classmethod
+    def of(cls, record: TaskRecord) -> OutcomeView:
+        """The ended task ``record``'s outcome, read as stored, so redacted
+        (BCK-15)."""
+        if record.state == TaskState.COMPLETED:
+            text = agent_text(record)
+        else:
+            text = record.status_message
+        return cls(
+            id=record.task_id,
+            from_=display(*address(record.agent)),
+            task_id=record.task_id,
+            context_id=record.context_id,
+            state=record.state,
+            text=text or "",
         )
 
 

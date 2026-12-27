@@ -59,7 +59,7 @@ def test_the_tasks_component_is_wired(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kubed.mcp.tasks, "TasksComponent", Spy)
     create_app({})
     assert len(made) == 1
-    assert made[0]._concurrency == 20
+    assert made[0]._concurrency == 256
     assert made[0]._work == WORK
     assert made[0]._before_drain == (stop_hub,)
     assert made[0]._carry is carried

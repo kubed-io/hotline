@@ -12,6 +12,7 @@ hub:
   poll_interval: 1.0     # seconds an MCP tasks client waits between polls
   default_wait: 30.0     # seconds send_message waits when wait_seconds isn't given
   max_wait: 90.0         # the most a caller's wait_seconds is honoured for
+  max_running_turns: 20  # the most backend exchanges a replica runs at once
 
 a2a:
   enabled: true

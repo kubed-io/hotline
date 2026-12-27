@@ -9,7 +9,7 @@ answered ``-32003``, one in ``UNSUPPORTED`` ``-32004``, and any other ``-32601``
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from typing import NamedTuple
 
@@ -123,12 +123,15 @@ async def frames(
     record: TaskRecord,
     *,
     history_length: int | None = None,
+    shown: Callable[[TaskRecord], None] | None = None,
 ) -> AsyncIterator[wire.StreamResponse | None]:
     """The task as ``record`` holds it, then each change to it, read from its record:
     a new artifact, then a new status. ``history_length`` trims the first ``task``
     frame's history as ``task_of`` does; an update carries none. Ends after a terminal
     or ``input_required`` status. A None is a keep-alive: nothing changed for
-    ``KEEPALIVE`` seconds.
+    ``KEEPALIVE`` seconds. ``shown`` is called with each record whose state a frame
+    shows, just before that frame: the first ``task`` frame's and each status
+    update's, never an artifact's, which shows no state.
 
     Nothing here writes: a client that stops reading ends only its stream.
 
@@ -137,6 +140,8 @@ async def frames(
         A2AError: the bus closed under the wait (the server stopping), so no change
             would reach the stream again: ``POLL_STOPPED`` names the task to poll.
     """
+    if shown is not None:
+        shown(record)
     yield wire.StreamResponse(task=task_of(record, history_length=history_length))
     while record.state not in SETTLED:
         try:
@@ -168,6 +173,8 @@ async def frames(
                 )
             )
         if _shown(woken) != _shown(record):
+            if shown is not None:
+                shown(woken)
             yield wire.StreamResponse(
                 status_update=wire.TaskStatusUpdateEvent(
                     task_id=woken.task_id,
@@ -252,7 +259,8 @@ class A2A:
         inbox that isn't live is returned at once, ``submitted`` (A2A-18).
 
         A failure once the hub accepted the send names the task to poll with
-        GetTask, never "try again", which would start a second one.
+        GetTask, never "try again", which would start a second one. The task returned
+        is recorded as returned to the caller (``Hub.returned``, MAIL-34).
 
         Raises:
             InvalidRequest: as ``request_of``, or a negative ``historyLength``.
@@ -278,6 +286,7 @@ class A2A:
                 early=True,
                 sender=caller.sender,
             )
+        await self._hub.returned(caller.tenant, caller.agent, record)
         return wire.SendMessageResponse(
             task=task_of(record, history_length=history_length)
         )
@@ -296,6 +305,10 @@ class A2A:
         ``configuration.historyLength`` trims the first ``task`` frame's history, as
         ``send_message``'s; the updates carry none.
 
+        The last record a frame showed is recorded as returned to the caller when the
+        stream ends, however it ends (``Hub.returned``, MAIL-34): a client that hung
+        up was given that much.
+
         Raises:
             InvalidRequest: as ``request_of``, or a negative ``historyLength``.
             A2AError: the hub's refusal or failure, as ``refusals`` maps it.
@@ -309,21 +322,36 @@ class A2A:
             nonlocal taken
             taken = record.task_id
 
-        with refusals(lambda: taken):
-            record = await self._hub.send(
-                caller.tenant,
-                caller.agent,
-                request,
-                wait=0,
-                accepted=accepted,
-                sender=caller.sender,
-            )
-            first = frames(
-                self._hub, caller, agent, record, history_length=history_length
-            )
-            async with aclosing(first) as stream:
-                async for frame in stream:
-                    yield frame
+        given: list[TaskRecord] = []
+
+        def shown(record: TaskRecord) -> None:
+            given[:] = [record]
+
+        try:
+            with refusals(lambda: taken):
+                record = await self._hub.send(
+                    caller.tenant,
+                    caller.agent,
+                    request,
+                    wait=0,
+                    accepted=accepted,
+                    sender=caller.sender,
+                )
+                first = frames(
+                    self._hub,
+                    caller,
+                    agent,
+                    record,
+                    history_length=history_length,
+                    shown=shown,
+                )
+                async with aclosing(first) as stream:
+                    async for frame in stream:
+                        yield frame
+        finally:
+            # What the client was given, even when it hung up (MAIL-34).
+            if given:
+                await self._hub.returned(caller.tenant, caller.agent, given[-1])
 
     async def get_task(
         self, agent: str, caller: Caller, params: wire.GetTaskRequest

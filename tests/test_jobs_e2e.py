@@ -12,9 +12,11 @@ from typing import Any
 import pytest
 from fastmcp import Client
 
-from kubed.hotline.domain import TaskState
+from kubed.hotline import components
+from kubed.hotline.domain import DEFAULT_TENANT, TaskState
+from kubed.hotline.hub import TaskRecords
 from kubed.hotline.main import create_app
-from tests.fakes import until
+from tests.fakes import CALLER, until
 from tests.mock_backends import N8nMock, OpenAIMock
 from tests.served import (
     AGENTS,
@@ -66,11 +68,12 @@ async def test_a_job_longer_than_one_request_completes_by_checks(
 
 
 async def test_background_jobs_past_concurrency_never_delay_another_agent(
-    engine, fast_checks
+    engine, fast_checks, monkeypatch
 ) -> None:
     """25 background jobs held unfinished, past the worker's 20 slots
-    (``tasks.concurrency``), each checked every 0.2 s: none holds a slot, so a send to
-    another agent completes in its wait (STA-12, STA-19)."""
+    (``TASK_WORKERS`` lowered to 20), each checked every 0.2 s: none holds a slot, so a
+    send to another agent completes in its wait (STA-12, STA-19)."""
+    monkeypatch.setattr(components, "TASK_WORKERS", 20)
     app, mock = create_app(config(engine)), OpenAIMock()
     async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
@@ -170,7 +173,30 @@ async def test_a_job_past_its_limit_fails_and_the_agent_is_told(engine) -> None:
             await until(failed, timeout=ENDS)
             await until(lambda: mock.cancelled, timeout=ENDS)
             record = await stored(app, task_id)
+            mailed = await (await app.resolve(TaskRecords)).outcomes(
+                DEFAULT_TENANT, f"default/{CALLER}"
+            )
         told = list(mock.cancelled)
     assert record.status_message == "the agent did not finish within 0.5 s"
     assert record.pending_inputs == []
     assert told == ["resp_1"]
+    # MAIL-34: the send returned the task still working, so its end is mailed.
+    assert [(r.task_id, r.state) for r in mailed] == [(task_id, TaskState.FAILED)]
+
+
+async def test_a_pending_job_holds_no_turn_place(engine) -> None:
+    """With one place, a job left pending at the backend keeps none: a send to
+    another agent completes at once (STA-12)."""
+    app, mock = create_app(config(engine, max_running_turns=1)), OpenAIMock()
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            job = await send(client, "worker", "work", 0)
+
+            async def pending() -> bool:
+                return (await stored(app, job["task_id"])).job is not None
+
+            await until(pending, timeout=ENDS)
+            # A place kept by the pending job would block this send past 5 s.
+            async with asyncio.timeout(5):
+                other = await send(client, "assistant", "hi", 5)
+    assert (other["state"], other["message"]) == ("completed", "turn 1")

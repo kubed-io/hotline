@@ -135,3 +135,32 @@ def test_a_record_without_a_sender_loads() -> None:
         "updated_at": now,
     }
     assert TaskRecord.model_validate(stored).sender is None
+
+
+def test_told_is_never_shown() -> None:
+    """DOM-8: ``told`` is the hub's, never returned to a caller."""
+    from kubed.hotline.a2a.mapping import task_of
+    from kubed.hotline.views import MessageView, TaskView
+
+    now = utc_now()
+    record = TaskRecord(
+        tenant="default",
+        task_id="tsk_1",
+        context_id="ctx_1",
+        agent="default/docs",
+        caller="default/alice",
+        state=TaskState.COMPLETED,
+        turn=1,
+        told="completed:1",
+        box="default/docs",
+        created_at=now,
+        updated_at=now,
+    )
+    shown = [
+        TaskView.of(record).model_dump_json(),
+        task_of(record).model_dump_json(by_alias=True),
+        MessageView.of(record).model_dump_json(by_alias=True),
+    ]
+    for text in shown:
+        assert "told" not in text
+        assert "completed:1" not in text

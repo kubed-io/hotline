@@ -94,6 +94,7 @@ from .records import (
     cancel_topic,
     finished,
     is_key_safe,
+    own_end,
     pending_at,
 )
 from .turns import Turns
@@ -103,6 +104,7 @@ log = logging.getLogger(__name__)
 # How many more times ``accept`` creates a task after a ``StoreConflict``, and how
 # many times a send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
+HOLD_EVERY = 60.0  # how long ``hold`` waits on the bus before it looks again
 
 # The states of a mail task nobody has answered, taken or not.
 _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
@@ -157,6 +159,17 @@ def turn_of(record: TaskRecord, message_id: str) -> int | None:
     record's user messages. None when the record has no such user message."""
     users = [m.message_id for m in record.messages if m.role == "user"]
     return users.index(message_id) + 1 if message_id in users else None
+
+
+def returned_turn(record: TaskRecord) -> int:
+    """The turn a door returns ``record`` at (MAIL-34): its own, or, for a configured
+    agent's task an answer moved to ``working`` before a worker claimed the answer's
+    turn, that turn: the place of its latest user message (``turn_of``). Mail runs
+    no turn, and a ``submitted`` task's next turn is ``covers``'."""
+    users = sum(1 for m in record.messages if m.role == "user")
+    if record.state == TaskState.WORKING and record.box is None and users > record.turn:
+        return users
+    return record.turn
 
 
 def _answered_with(record: TaskRecord, message_id: str) -> bool:
@@ -423,11 +436,15 @@ class Hub:
         self._notifications = notifications
         self._inboxes = inboxes
         self._jobs = jobs
+        # The backend exchanges this replica runs at once (CFG-6, STA-12).
+        self._slots = anyio.Semaphore(settings.max_running_turns)
         # ``(tenant, task_id)`` to the runner key of each turn this replica runs, for
         # ``stop``: a task id alone is one task only inside its tenant.
         self._running: dict[tuple[str, str], str] = {}
         # Set by ``stop``: a turn ended from now on fails with STA-14's reason.
         self._stopping = False
+        # Each task wait in progress here (``_watched``), which ``stop`` ends.
+        self._watches: set[anyio.CancelScope] = set()
 
     def clamp_wait(self, wait_seconds: float | None) -> float:
         """``wait_seconds`` within ``[0, max_wait]``; ``default_wait`` when None
@@ -977,7 +994,8 @@ class Hub:
                 record.tenant, record.caller, record.agent, record.context_id
             )
             if ctx is not None and ctx.latest_task_id == record.task_id:
-                await self._records.create(record.model_copy(update=self._ended()))
+                ended = own_end(record.model_copy(update=self._ended()))
+                await self._records.create(ended)
         except Exception as exc:  # noqa: BLE001 - the cancellation is raised instead
             _log_failure(
                 logging.WARNING,
@@ -1264,75 +1282,86 @@ class Hub:
                 update={"backend_state": {**old.backend_state, "sent_turn": number}}
             )
 
-        marked = self._found(
-            task_id,
-            await self._records.update(
-                record.tenant,
+        # The place is taken before the mark, so a turn that waits for one is not yet
+        # sent; it is given back once the backend has answered, before anything is
+        # stored.
+        await self._slots.acquire()
+        try:
+            marked = self._found(
                 task_id,
-                mark,
-            ),
-        )
-        if not (wrote and _holds(marked, runner)):
-            return marked
-
-        line: Line | None = None
-        secrets: list[str] = []
-        interval = self.settings.poll_interval
-        reported_at = -math.inf
-
-        async def report(text: str) -> None:
-            # A streaming backend reports every delta: store at most one text per
-            # poll_interval, the latest, and drop the rest. Apply overwrites the
-            # status at the end. The caller's hook follows the same throttle.
-            nonlocal reported_at
-            now = monotonic()
-            if now - reported_at < interval:
-                return
-            reported_at = now
-            shown = redact(text, secrets)
-            try:
-                await self._records.progress(
+                await self._records.update(
                     record.tenant,
                     task_id,
-                    shown,
-                )
-            except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
-                _log_failure(
-                    logging.WARNING, task_id, "its progress wasn't stored", exc, secrets
-                )
-            if progress is not None:
+                    mark,
+                ),
+            )
+            if not (wrote and _holds(marked, runner)):
+                return marked
+
+            line: Line | None = None
+            secrets: list[str] = []
+            interval = self.settings.poll_interval
+            reported_at = -math.inf
+
+            async def report(text: str) -> None:
+                # A streaming backend reports every delta: store at most one text per
+                # poll_interval, the latest, and drop the rest. Apply overwrites the
+                # status at the end. The caller's hook follows the same throttle.
+                nonlocal reported_at
+                now = monotonic()
+                if now - reported_at < interval:
+                    return
+                reported_at = now
+                shown = redact(text, secrets)
                 try:
-                    await progress(shown)
+                    await self._records.progress(
+                        record.tenant,
+                        task_id,
+                        shown,
+                    )
                 except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
                     _log_failure(
                         logging.WARNING,
                         task_id,
-                        "a progress callback failed",
+                        "its progress wasn't stored",
                         exc,
                         secrets,
                     )
+                if progress is not None:
+                    try:
+                        await progress(shown)
+                    except Exception as exc:  # noqa: BLE001 - progress never fails the turn (ruling 2)
+                        _log_failure(
+                            logging.WARNING,
+                            task_id,
+                            "a progress callback failed",
+                            exc,
+                            secrets,
+                        )
 
-        try:
-            line = await self._line(marked.agent)
-            secrets = _secrets_of(line)
-            text, inputs = _turn_input(marked, number)
-            sent_at = datetime.now(UTC)
-            if inputs is not None:
-                result = await line.answer(
-                    marked, inputs, text or None, progress=report
+            try:
+                line = await self._line(marked.agent)
+                secrets = _secrets_of(line)
+                text, inputs = _turn_input(marked, number)
+                sent_at = datetime.now(UTC)
+                if inputs is not None:
+                    result = await line.answer(
+                        marked, inputs, text or None, progress=report
+                    )
+                else:
+                    result = await line.send(marked, text, progress=report)
+            except UnknownInputError:
+                result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
+            except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
+                _log_failure(
+                    logging.ERROR, task_id, "the agent's backend failed", exc, secrets
                 )
-            else:
-                result = await line.send(marked, text, progress=report)
-        except UnknownInputError:
-            result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
-        except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
-            _log_failure(
-                logging.ERROR, task_id, "the agent's backend failed", exc, secrets
-            )
-            result = TurnResult(
-                state=TaskState.FAILED,
-                status_message=f"the agent's backend failed ({type(exc).__name__})",
-            )
+                result = TurnResult(
+                    state=TaskState.FAILED,
+                    status_message=f"the agent's backend failed ({type(exc).__name__})",
+                )
+        finally:
+            self._slots.release()
 
         if line is not None and result.job is not None:
             return await self._store_pending(
@@ -1603,7 +1632,8 @@ class Hub:
                 except KeyError:
                     await self._fail_job(record, AGENT_GONE, limit=True)
                     return
-                result = await line.check(record)
+                async with self._slots:
+                    result = await line.check(record)
                 if result.job is None:
                     await self._store_checked(record, result, line)
                     return
@@ -1852,7 +1882,14 @@ class Hub:
                 update.update(self._ended())
             if old.runner_key == runner:
                 update["runner_key"] = None
-            return old.model_copy(update=update) if update else None
+            if not update:
+                return None
+            new = old.model_copy(update=update)
+            # A cancel (MCP-17) is its sender's own end, never mailed; a stop's
+            # failure is mailed (MAIL-34).
+            if old.state not in TERMINAL_STATES and not self._stopping:
+                new = own_end(new)
+            return new
 
         task_id = record.task_id
         secrets: list[str] = []
@@ -1942,7 +1979,8 @@ class Hub:
         ``_ended`` says (cancelled by the caller, or failed while the server stops),
         and the cancellation goes on. A turn a worker has claimed runs on, and one
         queued anyway finds its task ended and sends nothing. Once the turn is queued,
-        a hang-up ends only the wait (A2A-10).
+        a hang-up ends only the wait (A2A-10), and records the accepted task as
+        returned (``returned``), so its end is mailed (MAIL-34).
         """
         # Minted first, as path A's carried id: a cancel inside ``accept`` still
         # knows its task, and its own message.
@@ -1976,7 +2014,13 @@ class Hub:
                 live = True
             if not live:
                 return a.record
-        return await self.settle(a.record, wait)
+        try:
+            return await self.settle(a.record, wait)
+        except anyio.get_cancelled_exc_class():
+            # Nobody waits any more: what the caller was given is the accepted task,
+            # so its end is mailed (MAIL-34). Shielded, and never raises.
+            await self.returned(tenant, caller, a.record)
+            raise
 
     async def enqueue(self, a: Accepted, message_id: str) -> None:
         """Starts the accepted ``a`` on Docket: its turn queued (STA-7). Nothing for
@@ -2004,7 +2048,7 @@ class Hub:
             # Every write ends a wait, the claim's and progress's too: wait on past
             # them until the task settles or the time is up.
             try:
-                woken = await self._records.wait(
+                woken = await self._watched(
                     record.tenant,
                     task_id,
                     after=record.version,
@@ -2021,6 +2065,69 @@ class Hub:
             record = self._found(task_id, woken)
             if record.state in SETTLED or monotonic() >= deadline:
                 return record
+
+    async def _watched(
+        self, tenant: str, task_id: str, *, after: int, timeout: float
+    ) -> TaskRecord | None:
+        """``TaskRecords.wait``, which ``stop`` ends as the bus closing does: with
+        ``WatchStopped`` (MCP-44, STA-14). The drain waits for every execution, a
+        path A hold's too, and the bus closes only after it. A ``timeout`` of 0 never
+        raises."""
+        if timeout <= 0:
+            return await self._records.wait(tenant, task_id, after=after, timeout=0)
+        with anyio.CancelScope() as scope:
+            self._watches.add(scope)
+            try:
+                if self._stopping:
+                    scope.cancel()
+                return await self._records.wait(
+                    tenant, task_id, after=after, timeout=timeout
+                )
+            finally:
+                self._watches.discard(scope)
+        raise WatchStopped(task_id)
+
+    async def hold(self, record: TaskRecord) -> TaskRecord:
+        """Waits with no deadline for ``record``'s task to settle (MCP-12, STA-19):
+        what an MCP task's execution does for mail, a queued task and a background
+        job. Only the server stopping ends it early, with the task as it is."""
+        task_id = record.task_id
+        while True:
+            try:
+                woken = await self._watched(
+                    record.tenant,
+                    task_id,
+                    after=record.version,
+                    timeout=HOLD_EVERY,
+                )
+            except WatchStopped:
+                log.warning(
+                    "task %s: the bus closed under a hold; returning the task as it is",
+                    task_id,
+                )
+                return record
+            record = self._found(task_id, woken)
+            if record.state in SETTLED:
+                return record
+
+    async def returned(self, tenant: str, caller: str, record: TaskRecord) -> None:
+        """Records that a door returned ``record`` to ``caller`` (MAIL-34): what
+        every door that sends for its caller calls with what it returns, so an end
+        no call returned reaches the sender's outcome list, once
+        (``TaskRecords.returned``). Another caller's task, such as the asker's an
+        inbox's answer returns, changes nothing.
+
+        Shielded, so a call cut as it returns still records; never raises: a failure
+        is one warning by type, and a cancellation goes on after it."""
+        what = "its return wasn't recorded"
+        task_id = record.task_id
+        with cleanup.shielded(what, task_id):
+            try:
+                await self._records.returned(
+                    tenant, caller, task_id, record.state, returned_turn(record)
+                )
+            except Exception as exc:  # noqa: BLE001 - the return stands
+                log.warning("task %s: %s (%s)", task_id, what, type(exc).__name__)
 
     async def _unqueued(self, tenant: str, task_id: str, message_id: str) -> None:
         """Fails a task whose turn couldn't be queued (``_end_unrun``): the queue's
@@ -2059,7 +2166,7 @@ class Hub:
             wrote = _unsent(old, message_id, None)
             if not wrote:
                 return None
-            return old.model_copy(update={**ending, "pending_inputs": []})
+            return own_end(old.model_copy(update={**ending, "pending_inputs": []}))
 
         try:
             stored = await self._records.update(tenant, task_id, end)
@@ -2106,11 +2213,11 @@ class Hub:
 
         Raises:
             TaskNotFound: as ``get``, or it expired while waited on.
-            WatchStopped: the bus closed under the wait (``TaskRecords.wait``): each
-                caller decides what it means.
+            WatchStopped: the bus closed under the wait (``TaskRecords.wait``), or
+                the hub stopped (``_watched``): each caller decides what it means.
         """
         record = await self.get(tenant, caller, task_id, agent=agent)
-        woken = await self._records.wait(
+        woken = await self._watched(
             tenant,
             task_id,
             after=record.version if after is None else after,
@@ -2203,13 +2310,16 @@ class Hub:
             )
             if not wrote:
                 return None
-            # The runner_key stays: the runner clears its own.
-            return old.model_copy(
-                update={
-                    "state": TaskState.CANCELLED,
-                    "status_message": CANCELLED_BY_CALLER,
-                    "pending_inputs": [],
-                }
+            # The runner_key stays: the runner clears its own. Its sender ended it,
+            # so it is never mailed (MAIL-34).
+            return own_end(
+                old.model_copy(
+                    update={
+                        "state": TaskState.CANCELLED,
+                        "status_message": CANCELLED_BY_CALLER,
+                        "pending_inputs": [],
+                    }
+                )
             )
 
         # Shielded with its hooks: a request cut once its write landed still queues
@@ -2256,7 +2366,8 @@ class Hub:
             wrote = _unsent(old, message_id, runner)
             if not wrote:
                 return None
-            return old.model_copy(update={**self._ended(), "runner_key": None})
+            ended = old.model_copy(update={**self._ended(), "runner_key": None})
+            return own_end(ended)
 
         stored = await self._records.update(tenant, task_id, end)
         return stored if wrote else None
@@ -2322,6 +2433,8 @@ class Hub:
     async def stop(self) -> None:
         """Fails every turn this replica can't finish before it stops (STA-14).
 
+        Every task wait here ends first (``_watched``), so a held path A send returns
+        its task as it is (MCP-44) rather than keep the drain waiting.
         Each task still working under the runner here is failed, then their backends
         told, best effort; nothing is raised. Both together take at most
         ``CLEANUP_TIMEOUT``, however many turns run. Queued turns stay on Docket. The
@@ -2332,6 +2445,8 @@ class Hub:
         cleanup, which reads ``_stopping``.
         """
         self._stopping = True
+        for scope in list(self._watches):
+            scope.cancel()  # each wait ends with ``WatchStopped`` (``_watched``)
         running = list(self._running.items())
         unwritten = len(running)
         failed: list[TaskRecord] = []

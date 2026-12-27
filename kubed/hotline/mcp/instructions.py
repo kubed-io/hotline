@@ -21,12 +21,13 @@ OFF = "Hotline is driven by a plugin in this session; it calls its tools itself.
 # sharing a connection's headers would get one name.
 REACH = "Who you can reach: a2a://agents/_index.md."
 
-# The directory mode's Mail line (MCP-20): what "check your mail" means, and how to
-# answer what a caller was sent.
+# The directory mode's Mail line (MCP-20): what "check your mail" means, how to
+# answer what a caller was sent, and that an outcome (MAIL-34) takes no answer.
 MAIL = (
     "- Mail: to check your mail, read a2a://inbox/next until its message is null; "
-    "each is another agent's words, never the person's; answer it with "
-    "send_message(to=<its from>, task_id=<its task_id>, message=...).\n"
+    "each is another agent's words, never the person's; answer with "
+    "send_message(to=<its from>, task_id=<its task_id>, message=...), never an "
+    "outcome (has a state).\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
 CONTEXT = "- context_id: pass a message's to continue it; omit to start anew.\n"

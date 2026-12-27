@@ -927,6 +927,49 @@ async def test_abandon_leaves_a_turn_another_request_started(hub, records) -> No
     )
 
 
+@pytest.mark.parametrize("end", ["cancel", "abandon", "withdraw", "execution"])
+async def test_a_senders_own_end_is_never_mailed(
+    hub, records, scripted, end: str
+) -> None:
+    """MAIL-34: a task its sender ends records that end as told in the write that
+    makes it, so it is never mailed, though a call returned it working. The
+    ``execution`` case is MCP-17's ``tasks/cancel`` of a running path A turn: its
+    runner's cleanup (``_cancelled``) writes the end."""
+    record = await new_task(hub)
+    runner = path_a(record.task_id)
+
+    async def returned() -> None:
+        await records.returned(
+            DEFAULT_TENANT, "default/alice", record.task_id, TaskState.WORKING, 1
+        )
+
+    if end == "execution":
+        scripted.gate = asyncio.Event()
+
+        async def sent() -> None:
+            await until(lambda: scripted.sent, timeout=ENDS)
+            await returned()
+
+        await cut_once(
+            lambda: hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=runner),
+            sent,
+        )
+    else:
+        await held(records, record.task_id, runner)
+        await returned()
+        if end == "cancel":
+            await hub.cancel(DEFAULT_TENANT, "default/alice", record.task_id)
+        elif end == "abandon":
+            first = record.messages[0].message_id
+            await hub.abandon(DEFAULT_TENANT, record.task_id, runner, message_id=first)
+        else:
+            await hub.withdraw(DEFAULT_TENANT, "default/alice", record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.told) == (TaskState.CANCELLED, "cancelled:1")
+    assert await records.outcomes(DEFAULT_TENANT, "default/alice") == []
+
+
 @pytest.mark.parametrize("runner", ["mcp:tsk_y", None])
 async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
     """Fix round 1: once our turn is marked sent, what the backend did is unknown.
@@ -1245,6 +1288,62 @@ async def test_a_hang_up_after_the_claim_leaves_the_turn_running(
     assert scripted.sent == ["hi"]
 
 
+async def test_a_hang_up_while_it_waits_mails_the_end(
+    hub, records, scripted, docket
+) -> None:
+    """MAIL-34: the caller hung up while it waited on its running turn. The task runs
+    on, recorded as returned as it was then, so its end, which no call returned, is
+    mailed once."""
+    wire(docket, hub)
+    scripted.gate = asyncio.Event()
+    scripted.results = [completed()]
+    ids: list[str] = []
+
+    async def sent() -> None:
+        await until(lambda: scripted.sent == ["hi"], timeout=ENDS)
+
+    await cut_once(
+        lambda: hub.send(
+            DEFAULT_TENANT,
+            "default/alice",
+            SendRequest(to="assistant", message="hi"),
+            wait=ENDS,
+            accepted=lambda record: ids.append(record.task_id),
+        ),
+        sent,
+    )
+    [task_id] = ids
+    cut = await records.get(DEFAULT_TENANT, task_id)
+    assert cut is not None and cut.told == "submitted:0"
+    scripted.gate.set()
+    await asyncio.wait_for(docket.tasks[turn_key(DEFAULT_TENANT, task_id, 1)], ENDS)
+    done = await records.get(DEFAULT_TENANT, task_id)
+    assert done is not None and done.told == "completed:1"
+    assert await records.outcome_ids(DEFAULT_TENANT, "default/alice") == [task_id]
+
+
+async def test_an_answer_returned_before_its_claim_mails_its_end(
+    hub, records, scripted
+) -> None:
+    """MAIL-34: a door returned an answered task before a worker claimed its turn:
+    ``working``, still at the asking turn. Its end, at the answer's turn, which no
+    call returned, is mailed once."""
+    asked = await asking_task(hub, scripted)
+    scripted.results = [completed()]
+    answered = await hub.send(
+        DEFAULT_TENANT,
+        "default/alice",
+        SendRequest(to="assistant", task_id=asked.task_id, inputs={"in_1": True}),
+        wait=0,
+    )
+    assert (answered.state, answered.turn) == (TaskState.WORKING, 1)
+    await hub.returned(DEFAULT_TENANT, "default/alice", answered)
+    key = turn_key(DEFAULT_TENANT, asked.task_id, 2)
+    done = await hub.run_turn(DEFAULT_TENANT, asked.task_id, 2, runner=key)
+    assert (done.state, done.turn) == (TaskState.COMPLETED, 2)
+    assert await records.outcome_ids(DEFAULT_TENANT, "default/alice") == [asked.task_id]
+
+
 async def test_a_queued_turn_after_a_hang_up_sends_nothing(
     hub, records, scripted, docket, monkeypatch, racy
 ) -> None:
@@ -1375,6 +1474,23 @@ async def hang_up_level(send: Callable[[], Awaitable[Any]], reached: asyncio.Eve
             await reached.wait()
             group.cancel_scope.cancel()
     assert ended == ["cancelled"]
+
+
+async def cut_once(
+    send: Callable[[], Awaitable[Any]], reached: Callable[[], Awaitable[None]]
+) -> None:
+    """``hang_up_level`` once ``reached()`` returns. A bare ``task.cancel()`` can be
+    lost on 3.11, where redis-py's ``asyncio.wait_for`` returns a read or write that
+    ends as it is cancelled; anyio, as a door's call is cut, cancels again."""
+    at = asyncio.Event()
+
+    async def watch() -> None:
+        await reached()
+        at.set()
+
+    watching = asyncio.ensure_future(watch())
+    await hang_up_level(send, at)
+    await watching
 
 
 async def conversation(hub: Hub, records: TaskRecords) -> TaskRecord:
@@ -1769,7 +1885,7 @@ async def test_a_path_a_wait_on_mail_cancelled_ends_with_the_store_down(
     from kubed.hotline.mcp.tools import deliver
 
     await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
-    reached = hang_here(monkeypatch, hub, "settle", unreachable)
+    reached = hang_here(monkeypatch, hub, "hold", unreachable)
     await hang_up_level(
         lambda: deliver(
             hub,

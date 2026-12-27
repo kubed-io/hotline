@@ -378,7 +378,8 @@ async def two_connections(
     app: QuickMCP, headers: tuple[dict[str, str], ...], url: str = VSCODE
 ) -> AsyncIterator[tuple[Client, ...]]:
     """Clients of ``app`` over in-process HTTP, one per ``headers``, under one lifespan:
-    separate connections to the same server."""
+    separate connections to the same server. Each is a client without tasks, so its
+    send is path B and returns with the mail waiting (as an MCP task it would hold)."""
     import httpx2
     from fastmcp.client.transports import StreamableHttpTransport
 
@@ -394,7 +395,8 @@ async def two_connections(
                 Client(
                     StreamableHttpTransport(
                         url, headers=sent, httpx_client_factory=factory
-                    )
+                    ),
+                    mode="legacy",
                 )
             )
             for sent in headers

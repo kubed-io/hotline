@@ -5,7 +5,6 @@ the memory engine and, with a Redis at hand, on Redis too."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any
 
@@ -19,7 +18,7 @@ from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.domain.selection import SHAPE
 from kubed.hotline.hub import Hub, Inboxes
 from kubed.hotline.hub.records import box_name
-from tests.fakes import CALLER
+from tests.fakes import CALLER, until
 from tests.test_agent_tools import over_http
 
 pytestmark = pytest.mark.unit
@@ -173,9 +172,17 @@ async def test_path_a_keeps_a_repeated_selection(app) -> None:
         task = await call_tool_task(
             client, "cluster-15", {"message": "hi", "wait_seconds": 0}
         )
-        result = await asyncio.wait_for(task.result(), ENDS)
-    assert result.structured_content["agent"] == "cluster/cluster-15"
-    [message] = await mail_of(app, target)
+        # The send holds for its mail's answer (MCP-12): the mail landing in the
+        # box shows the worker matched the whole selection; then it is cancelled.
+        landed: list[dict[str, Any]] = []
+
+        async def arrived() -> bool:
+            landed[:] = await mail_of(app, target)
+            return bool(landed)
+
+        await until(arrived, timeout=ENDS)
+        await task.cancel()
+    [message] = landed
     assert "hi" in str(message)
 
 

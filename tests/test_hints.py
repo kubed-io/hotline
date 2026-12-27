@@ -3,7 +3,9 @@ still works, as a ``resource_link`` and its line of text, after the ``TaskView``
 JSON.
 
 Served over in-process HTTP, on both paths: path B with ``Hotline-Tasks: off``, path A
-with ``call_tool_task`` (FastMCP's client takes path A unless told off).
+with ``call_tool_task`` (FastMCP's client takes path A unless told off). Path A holds a
+task until it settles (MCP-12), so it returns one still working only when the hub stops:
+these tests close the bus under its hold (``closed``).
 """
 
 from __future__ import annotations
@@ -16,12 +18,13 @@ from typing import Any
 import pytest
 from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
+from kubed.mcp.bus import Bus
 
 from kubed.hotline.domain import DEFAULT_TENANT, TaskState
 from kubed.hotline.hub import Inboxes
 from kubed.hotline.mcp.hints import JSON, TASK_HINT
 from kubed.hotline.views import TaskView
-from tests.fakes import Scripted, completed
+from tests.fakes import Scripted, closed, completed
 from tests.test_inbox import SECRET_URL
 from tests.test_visibility import over_http
 
@@ -79,9 +82,14 @@ async def test_a_settled_task_has_no_link(served, scripted: Scripted) -> None:
     assert json.loads(r.content[0].text) == r.structured_content
 
 
-async def test_path_a_ends_with_the_same_link(served) -> None:
+async def test_path_a_ends_with_the_same_link(
+    served, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Path A returns the task working when the bus closes under its hold (the hub
+    stopping), and its result ends with the same link."""
     await inboxed(served)
     async with over_http(served) as client:
+        monkeypatch.setattr(Bus, "wait_for", closed)
         task = await call_tool_task(
             client, "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0}
         )
@@ -141,11 +149,18 @@ async def test_a_link_that_fails_to_build_leaves_the_view_alone(
     caplog.set_level(logging.DEBUG)
     sent = {"to": "ops/x", "message": "hi", "wait_seconds": 0}
     if path == "A":
+        # Working only as the bus closes under its hold (the hub stopping).
         async with over_http(served) as client:
+            monkeypatch.setattr(Bus, "wait_for", closed)
             caplog.clear()
             task = await call_tool_task(client, "send_message", sent)
             r = await asyncio.wait_for(task.result(), ENDS)
-            records = list(caplog.records)
+            # The hold's own warning that the bus closed is not the link's.
+            records = [
+                x
+                for x in caplog.records
+                if "bus closed under a hold" not in x.getMessage()
+            ]
     else:
         async with over_http(served, OFF) as client:
             caplog.clear()

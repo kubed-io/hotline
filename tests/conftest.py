@@ -130,10 +130,6 @@ def covering(*namespaces: str) -> list[dict[str, Any]]:
     ]
 
 
-# For a test whose short task_ttl must stay over every job_timeout (CFG-15).
-SHORT_JOBS: list[dict[str, Any]] = [{**BACKENDS[0], "job_timeout": 1}]
-
-
 @pytest.fixture
 def state(engine) -> Callable[..., Any]:
     def build(
