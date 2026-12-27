@@ -68,10 +68,11 @@ The plan is small enough to build without subagents.
 6. **The user's page.** `wiki/Inboxes-and-Mail.md`'s "Read your mail" section gains a paragraph
    on the prompt and on "check your mail". It is not generated, so Task 3 writes it by hand.
 
-### Out of scope
+### Folded in by the epic's agent
 
-- `MESSAGE_DESCRIPTION` (`mcp/library.py:104`) still shows a message without `sender`. No row of
-  this issue covers it. It is noted for the epic's agent.
+- `MESSAGE_DESCRIPTION` (`mcp/library.py:104`) and MCP-19's resource table show the message as
+  `{id, from, sender, task_id, context_id, text}`, the shape the skill teaches, so the two don't
+  drift. Task 3 builds it and regenerates the `Resources` page; the wiki check holds it.
 
 ## Global Constraints
 

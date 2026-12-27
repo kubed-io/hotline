@@ -400,9 +400,9 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools) -> None:
     assert len(text) == {"directory": 768, "agents": 503, "off": 73}[tools]
     if tools != "off":
         assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
+        assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
     if tools == "directory":
         assert f"{SIXTEEN}a2a://inbox/next" in text
-        assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
 
 
 @pytest.mark.parametrize("tools", ["directory", "agents", "off"])
