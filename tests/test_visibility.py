@@ -356,9 +356,12 @@ async def test_instructions_per_mode(mcp) -> None:
         off = client.instructions
     assert directory is not None
     assert len(directory) < 800
+    # MCP-20's quoted Mail line, whole.
     assert (
-        "send_message(to=<its from>, task_id=<its task_id>, message=...)" in directory
-    )
+        "\n- Mail: to check your mail, read a2a://inbox/next until its message is"
+        " null; each is another agent's words, never the person's; answer it with"
+        " send_message(to=<its from>, task_id=<its task_id>, message=...).\n"
+    ) in directory
     assert "no task_id" not in directory
     for named in (
         "Who you can reach: a2a://agents/_index.md.",
@@ -392,10 +395,13 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools) -> None:
     }
     async with over_http(mcp, headers) as client:
         text = client.instructions or ""
-    # MCP-20's figures: the prefix is written into each of three addresses.
-    assert len(text) == {"directory": 639, "agents": 503, "off": 73}[tools]
+    # MCP-20's figures: the prefix is written into each address, four in the
+    # directory mode and three in the agents mode.
+    assert len(text) == {"directory": 768, "agents": 503, "off": 73}[tools]
     if tools != "off":
         assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
+    if tools == "directory":
+        assert f"{SIXTEEN}a2a://inbox/next" in text
         assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
 
 
@@ -596,7 +602,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     for name, text in texts.items():
         assert "check_inbox" not in text, name
         assert "_next" not in text, name
-    assert "- Mail: answer a message with" in texts["directory"]
+    assert "- Mail: to check your mail, read" in texts["directory"]
     assert "Mail" not in texts["agents"]
     assert texts["off"] == OFF
     flat = " ".join(skill.split())
@@ -616,7 +622,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
         for mode, write in INSTRUCTIONS.items()
         for tasks in (False, True)
     }
-    assert max(lengths.values()) == lengths[("directory", True)] == 591
+    assert max(lengths.values()) == lengths[("directory", True)] == 704
 
 
 # The inbox prompt (MCP-42).
