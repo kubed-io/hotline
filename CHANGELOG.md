@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 
 - A chat can listen for its mail: `a2a://inbox/_listen` gives a one-use WebSocket address that sends one line for each message or outcome that lands, never its text. A gateway in front must pass WebSocket upgrades on `/inbox/listen/`.
