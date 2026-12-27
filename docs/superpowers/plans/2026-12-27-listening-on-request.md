@@ -18,6 +18,10 @@
 > - MCP-43's word on a failure's close, on a prefix in a close reason, on a landing counted twice
 >   or gone, and on several sockets.
 >
+> Dr K then added the hour, through the epic's agent: Hotline closes a socket an hour after it
+> opened, with `4002`, since the grant is its only check (MCP-43's "The hour", AUTH-2's clause).
+> It is Task 3's, with one test.
+>
 > MCP-43's `Unsettled:` note holds the one open question, how a stop closes a socket under uvicorn
 > (`stop-close`, below). All of it stays *(proposed)* until the task that builds it.
 > The approved sketch had seven tasks. This plan has five: each spec row, its docs and its checks go
@@ -73,8 +77,10 @@ Each task is one build turn. The plan is small enough to build without subagents
    - `take(tenant: str, grant: str) -> ListenGrant | None`. It is None for a bad shape or tenant
      (Decided 1), an unknown or used grant, or one whose `expires_at` has passed by
      `records.clock()`. A store failure is raised.
-   - `listen(grant: ListenGrant, send: Callable[[str], Awaitable[None]]) -> None`. It runs a
-     listen until the bus closes, and then returns. It first enters `Bus.listen(landed_topic(...))`,
+   - `listen(grant: ListenGrant, send: Callable[[str], Awaitable[None]]) -> Ended`. It runs a
+     listen until it ends, and says how: `Ended` is an `enum.Enum` in the same module, with
+     `STOPPED` (the bus closed; Task 2) and `TIME_UP` (the hour, `LISTEN_FOR`; Task 3). It
+     first enters `Bus.listen(landed_topic(...))`,
      so nothing lands unheard. Then it sends the open frame, if there is one. Then it sends one frame
      per landing. A task group beside it calls `Inboxes.read` at once and every `RENEW_LIVE`
      (`hub/mail.py:59`), as `Mail._arriving` does (`hub/mail.py:395`). A failure is raised bare
@@ -116,12 +122,14 @@ Each task is one build turn. The plan is small enough to build without subagents
    - None means close `4001` with `EXPIRED`.
    - Otherwise one task group runs `Listening.listen(grant, websocket.send_text)` and a reader that
      awaits `websocket.receive()` until `websocket.disconnect`.
-   - The client leaving cancels the listen. `listen` returning means close `1001` with `STOPPING`.
-     A failure in it means close `1011` with `FAILED`, logged as one WARNING naming its type.
+   - The client leaving cancels the listen. `STOPPED` means close `1001` with `STOPPING`, and
+     `TIME_UP` close `4002` with `time_up` (Task 3). A failure in `listen` means close `1011` with
+     `FAILED`, logged as one WARNING naming its type.
    - A send to a client that has gone ends the handler quietly.
 
    The texts live in `hub/listening.py`: the constant `EXPIRED`, and `stopping(prefix: str | None)
-   -> str` and `failed(prefix: str | None) -> str`. A close after the take passes the grant's
+   -> str`, `failed(prefix: str | None) -> str` and, in Task 3, `time_up(prefix: str | None) ->
+   str`. A close after the take passes the grant's
    prefix. The take's own `1011` passes None, as MCP-43 says. Each is under the 123-byte limit on a
    close reason.
    `A2ALibrary` and the route call `Listening` directly, as the library already calls `Mail`: a
@@ -339,7 +347,8 @@ Each task is one build turn. The plan is small enough to build without subagents
 - [ ] **Step 2: Run them:** `pytest tests/test_listen.py`. They fail: no route.
 - [ ] **Step 3: Implement Decided 4 (`listen`, frames) and 7, and `tests/sockets.py`.**
 - [ ] **Step 4: Spec and docs.**
-  - Take the *(proposed)* off MCP-43, MAIL-30's listen clause, MCP-19's table row and STA-1's
+  - Take the *(proposed)* off MCP-43's first mark (its hour's stays, for Task 3), MAIL-30's
+    listen clause, MCP-19's table row and STA-1's
     `listen:` row and `live:` renewal. With `stop-close` answered, MCP-43's `Unsettled:` note
     becomes what was decided.
   - AGENTS.md:
@@ -364,12 +373,13 @@ Each task is one build turn. The plan is small enough to build without subagents
     never its text."
 - [ ] **Step 5: The checks** (Global Constraints).
 
-### Task 3: Outside sign-in, across replicas, and out of the logs
+### Task 3: Outside sign-in, an hour at most, across replicas, and out of the logs
 
 **Files:**
 - Test: `tests/test_signin.py`, `tests/test_replicas.py`, `tests/test_listen.py`
-- Modify: only what the tests find, in `http/listen.py` or `hub/listening.py`
-- Spec: `auth.md` (AUTH-2's socket clause loses its *(proposed)*), `http.md` (HTTP-8 likewise)
+- Modify: `hub/listening.py` and `http/listen.py` (the hour); otherwise only what the tests find
+- Spec: `auth.md` (AUTH-2's socket clause loses its *(proposed)*), `http.md` (HTTP-8 likewise),
+  `mcp-surface.md` (MCP-43's hour likewise)
 - Docs: AGENTS.md's sign-in invariant names the socket beside the events route
 
 **Seams:**
@@ -379,8 +389,28 @@ Each task is one build turn. The plan is small enough to build without subagents
 - **Two replicas on Redis** (`tests/test_replicas.py`'s `replicas`). Catches a take that succeeds
   twice across replicas, and a landing on one replica that the other's socket doesn't hear.
 - **Hotline's logs** (`caplog` at DEBUG, every logger). Catches a grant quoted in a log.
+- **The socket past its hour**, opened as in Task 2, with `records.clock` moved. Catches a socket
+  that never ends, a wrong close, and renewals that outlive it.
+
+**Interfaces:**
+- Adds: `Ended.TIME_UP`, `LISTEN_FOR = 3600` seconds with no setting, and `time_up` (Decided 4
+  and 7). The route closes `TIME_UP` with `4002` and the grant's prefix.
+- The hour is read on `records.clock()`, the clock the renewals already use, so a test moves it.
+  `listen` notes `opened = clock()` and, at each renewal, before `Inboxes.read`, ends with
+  `TIME_UP` once `clock() >= opened + LISTEN_FOR`. So the close comes within `RENEW_LIVE` of the
+  hour, and the last renewal is the one before it.
 
 - [ ] **Step 1: Write the tests.**
+  - `test_listen.py`, `test_a_socket_ends_after_an_hour` (the epic's): `RENEW_LIVE` is patched
+    to 0.05.
+    - Open a socket and move `records.clock` 3590 s on. The socket stays open (`silent(0.2)`, so
+      renewals run at the new time).
+    - Move it 11 s more, past the hour. The close is `(4002, "time is up: read
+      a2a://inbox/_listen again")` within `ENDS`, and the app call has returned (the harness's
+      check).
+    - `docs`'s row still reads `online`: its last renewal was under 90 s ago. Move the clock 91 s
+      on: it reads `offline`, and after `sleep(0.2)` still does, since no renewal ran on.
+    - A send after the close is taken by `a2a://inbox/next` as usual.
   - `test_signin.py`, `test_the_listen_socket_needs_no_bearer`, parametrized over `SIGN_INS`:
     - `/inbox/listen/default/lsn_` plus 64 zeros, with no bearer, is accepted and then closed with
       `4001`;
@@ -397,13 +427,17 @@ Each task is one build turn. The plan is small enough to build without subagents
     open, a frame, a used grant's `4001`, a changed grant's `4001` and a store failure's `1011` are
     run. No record's `getMessage()` or formatted `exc_text` contains the grant, its 64 hex digits,
     or their SHA-256.
-- [ ] **Step 2: Run them:** `pytest tests/test_signin.py tests/test_listen.py -k "listen or grant"`
-  (and `tests/test_replicas.py` with Redis up, as CI runs it). They should pass. A failure is a
-  gap: fix it at its source and keep the test.
-- [ ] **Step 3: Spec and docs.** Take the mark off AUTH-2's socket clause and HTTP-8. AGENTS.md's
+- [ ] **Step 2: Run them:** `pytest tests/test_signin.py tests/test_listen.py -k "listen or grant
+  or hour"` (and `tests/test_replicas.py` with Redis up, as CI runs it). The hour's test fails.
+  The others should pass; a failure among them is a gap: fix it at its source and keep the test.
+- [ ] **Step 3: Implement the hour** (Interfaces above).
+- [ ] **Step 4: Spec and docs.** Take the mark off AUTH-2's socket clause, HTTP-8 and MCP-43's
+  hour. The skill says nothing of the hour: a `Monitor` ends after 30 minutes. The learned
+  invariant Task 2 wrote gains: 'A socket lasts at most `LISTEN_FOR`, an hour on
+  `records.clock()`, because its grant is its only check.' AGENTS.md's
   "**Every route is behind sign-in unless it says `public=True`**" names the listen socket beside
-  `POST /backends/{name}/events`: its grant is its proof.
-- [ ] **Step 4: The checks** (Global Constraints).
+  `POST /backends/{name}/events`: its grant is its proof, for an hour at most.
+- [ ] **Step 5: The checks** (Global Constraints).
 
 ### Task 4: The skill and the user's page
 
@@ -439,7 +473,7 @@ Each task is one build turn. The plan is small enough to build without subagents
 
 **Files:** whatever the review finds; `wiki` (the pointer)
 
-- [ ] **Step 1:** `grep -n "proposed" wiki/superpowers/specs/*.md | grep -E "MCP-43|HTTP-8|_listen|listen socket|Listening"` prints nothing.
+- [ ] **Step 1:** `grep -n "proposed" wiki/superpowers/specs/*.md | grep -E "MCP-43|HTTP-8|_listen|listen socket|Listening|The hour"` prints nothing.
 - [ ] **Step 2: Merge the base if it moved,** as in Task 1's Step 0. If #177 merged first,
   this branch merges `issue-142` now, and the wiki's `issue-142` as a real merge pushed here.
 - [ ] **Step 3: The checks** (Global Constraints), and `pytest tests/test_replicas.py` with Redis.
