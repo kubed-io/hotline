@@ -94,6 +94,7 @@ from .records import (
     cancel_topic,
     finished,
     is_key_safe,
+    own_end,
     pending_at,
 )
 from .turns import Turns
@@ -980,7 +981,8 @@ class Hub:
                 record.tenant, record.caller, record.agent, record.context_id
             )
             if ctx is not None and ctx.latest_task_id == record.task_id:
-                await self._records.create(record.model_copy(update=self._ended()))
+                ended = own_end(record.model_copy(update=self._ended()))
+                await self._records.create(ended)
         except Exception as exc:  # noqa: BLE001 - the cancellation is raised instead
             _log_failure(
                 logging.WARNING,
@@ -1867,7 +1869,14 @@ class Hub:
                 update.update(self._ended())
             if old.runner_key == runner:
                 update["runner_key"] = None
-            return old.model_copy(update=update) if update else None
+            if not update:
+                return None
+            new = old.model_copy(update=update)
+            # A cancel (MCP-17) is its sender's own end, never mailed; a stop's
+            # failure is mailed (MAIL-34).
+            if old.state not in TERMINAL_STATES and not self._stopping:
+                new = own_end(new)
+            return new
 
         task_id = record.task_id
         secrets: list[str] = []
@@ -2097,7 +2106,7 @@ class Hub:
             wrote = _unsent(old, message_id, None)
             if not wrote:
                 return None
-            return old.model_copy(update={**ending, "pending_inputs": []})
+            return own_end(old.model_copy(update={**ending, "pending_inputs": []}))
 
         try:
             stored = await self._records.update(tenant, task_id, end)
@@ -2241,13 +2250,16 @@ class Hub:
             )
             if not wrote:
                 return None
-            # The runner_key stays: the runner clears its own.
-            return old.model_copy(
-                update={
-                    "state": TaskState.CANCELLED,
-                    "status_message": CANCELLED_BY_CALLER,
-                    "pending_inputs": [],
-                }
+            # The runner_key stays: the runner clears its own. Its sender ended it,
+            # so it is never mailed (MAIL-34).
+            return own_end(
+                old.model_copy(
+                    update={
+                        "state": TaskState.CANCELLED,
+                        "status_message": CANCELLED_BY_CALLER,
+                        "pending_inputs": [],
+                    }
+                )
             )
 
         # Shielded with its hooks: a request cut once its write landed still queues
@@ -2294,7 +2306,8 @@ class Hub:
             wrote = _unsent(old, message_id, runner)
             if not wrote:
                 return None
-            return old.model_copy(update={**self._ended(), "runner_key": None})
+            ended = old.model_copy(update={**self._ended(), "runner_key": None})
+            return own_end(ended)
 
         stored = await self._records.update(tenant, task_id, end)
         return stored if wrote else None

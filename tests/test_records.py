@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from kubed.mcp.bus import Bus
 
+from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     ContextRecord,
@@ -163,6 +164,7 @@ async def short_lived(app) -> Any:
         MailSettings(answer_timeout=1, inbox_ttl=1),
         await app.resolve(Turns),
         await app.resolve(Jobs),
+        await app.resolve(BackendRegistry),
     )
 
 
@@ -720,6 +722,7 @@ async def test_a_wait_on_a_real_closed_bus_raises_watch_stopped(
         await app.resolve(MailSettings),
         await app.resolve(Turns),
         await app.resolve(Jobs),
+        await app.resolve(BackendRegistry),
     )
     t = task()
     await records.create(t)
@@ -1285,3 +1288,218 @@ async def test_a_queue_lives_context_ttl(app, queued) -> None:
     ttl = await conn.ttl(store._full(queue_key_of()))
     limit = (await app.resolve(HubSettings)).context_ttl
     assert limit - 30 < ttl <= limit
+
+
+# ``told``, and the outcome list (DOM-8, MAIL-34, STA-1).
+
+SENDER = "default/alice"
+OUTCOMES = "t:default:outcomes:default/alice"
+
+
+async def sent(records, **overrides: Any) -> TaskRecord:
+    """alice's task to ``default/docs``, working at turn 1."""
+    fields: dict[str, Any] = {
+        "caller": SENDER,
+        "agent": "default/docs",
+        "state": TaskState.WORKING,
+        "turn": 1,
+    }
+    made = task(**{**fields, **overrides})
+    return await records.create(made)
+
+
+async def returned(
+    records, task_id: str, state: TaskState, turn: int, caller: str = SENDER
+) -> None:
+    await records.returned(DEFAULT_TENANT, caller, task_id, state, turn)
+
+
+async def told(records, task_id: str) -> str | None:
+    stored = await records.get(DEFAULT_TENANT, task_id)
+    assert stored is not None
+    return stored.told
+
+
+async def outcome_ids(records) -> list[str]:
+    return [r.task_id for r in await records.outcomes(DEFAULT_TENANT, SENDER)]
+
+
+async def test_an_end_after_a_return_is_mailed_once(app, records, store) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await told(records, t.task_id) == "working:1"
+    once = await records.get(DEFAULT_TENANT, t.task_id)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await records.get(DEFAULT_TENANT, t.task_id) == once
+    bus = await app.resolve(Bus)
+    async with bus.listen("t:default:landed:default/alice") as landed:
+        await end_as(records, t.task_id)
+        async with asyncio.timeout(ENDS):
+            assert await landed.__anext__() == t.task_id
+    assert await outcome_ids(records) == [t.task_id]
+    assert await told(records, t.task_id) == "completed:1"
+    await store.delete(OUTCOMES)
+    await records.update(
+        DEFAULT_TENANT, t.task_id, lambda old: old.model_copy(update={"turn": 1})
+    )
+    assert await store.get(OUTCOMES) is None
+
+
+async def test_an_end_while_a_call_waits_is_not_mailed(records, store) -> None:
+    t = await sent(records)
+    await end_as(records, t.task_id)
+    assert await outcome_ids(records) == []
+    assert await told(records, t.task_id) is None
+    await returned(records, t.task_id, TaskState.COMPLETED, 1)
+    assert await outcome_ids(records) == []
+    assert await told(records, t.task_id) == "completed:1"
+    assert await store.get(OUTCOMES) is None
+
+
+async def test_a_return_after_the_end_mails_it(records, store) -> None:
+    t = await sent(records)
+    await end_as(records, t.task_id, TaskState.FAILED)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await outcome_ids(records) == [t.task_id]
+    assert await told(records, t.task_id) == "failed:1"
+    await store.delete(OUTCOMES)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    assert await store.get(OUTCOMES) is None
+
+
+async def asked_then_answered(records) -> TaskRecord:
+    """A task its call returned at its input at turn 1, now working on the answer's
+    turn 2."""
+    t = await sent(records, state=TaskState.INPUT_REQUIRED)
+    await returned(records, t.task_id, TaskState.INPUT_REQUIRED, 1)
+    await records.update(
+        DEFAULT_TENANT,
+        t.task_id,
+        lambda old: old.model_copy(update={"state": TaskState.WORKING, "turn": 2}),
+    )
+    return t
+
+
+async def test_an_answers_turn_is_not_mailed_until_returned(records) -> None:
+    """Review Focus 1: the answering call returns the end, so nothing is mailed; the
+    asking call's ``told`` names the earlier turn."""
+    answered = await asked_then_answered(records)
+    await end_as(records, answered.task_id)
+    assert await outcome_ids(records) == []
+    await returned(records, answered.task_id, TaskState.COMPLETED, 2)
+    assert await outcome_ids(records) == []
+    assert await told(records, answered.task_id) == "completed:2"
+
+    left = await asked_then_answered(records)
+    await returned(records, left.task_id, TaskState.WORKING, 2)
+    await end_as(records, left.task_id)
+    assert await outcome_ids(records) == [left.task_id]
+    assert await told(records, left.task_id) == "completed:2"
+
+
+async def test_another_callers_return_changes_nothing(records) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1, caller="default/docs")
+    stored = await records.get(DEFAULT_TENANT, t.task_id)
+    assert stored is not None and (stored.told, stored.version) == (None, 0)
+
+
+@pytest.mark.parametrize(
+    "caller", ["default/anonymous", "default/a2a", "default/assistant"]
+)
+async def test_no_name_and_a_configured_name_get_no_outcome(
+    records, store, caller: str
+) -> None:
+    t = await sent(records, caller=caller)
+    await returned(records, t.task_id, TaskState.WORKING, 1, caller=caller)
+    await end_as(records, t.task_id)
+    assert await told(records, t.task_id) == "completed:1"
+    assert await records.outcomes(DEFAULT_TENANT, caller) == []
+    key = f"t:default:outcomes:{caller}"
+    assert await store.get(key) is None
+
+
+async def mailed(records) -> str:
+    """A task of alice's, returned working, then ended: mailed."""
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    await end_as(records, t.task_id)
+    return t.task_id
+
+
+async def test_the_outcome_list_drops_its_oldest(records, monkeypatch) -> None:
+    monkeypatch.setattr(records_module, "OPEN_MAX", 3)
+    ids = [await mailed(records) for _ in range(5)]
+    assert await outcome_ids(records) == ids[2:]
+
+
+async def test_the_outcome_list_lives_inbox_ttl(app, records, store) -> None:
+    conn = await store._conn()
+    limit = 604800  # mail.inbox_ttl's default (STA-1)
+    for _ in range(2):
+        await mailed(records)
+        ttl = await conn.ttl(store._full(OUTCOMES))
+        assert limit - 1 <= ttl <= limit
+
+
+async def test_an_expired_outcome_is_skipped(records, store) -> None:
+    gone = await mailed(records)
+    await store.delete(task_key(DEFAULT_TENANT, gone))
+    assert await outcome_ids(records) == []
+    assert await store.get(OUTCOMES) == [gone]
+    kept = await mailed(records)
+    assert await store.get(OUTCOMES) == [kept]
+
+
+async def test_a_failed_post_never_fails_the_end(
+    records, store, monkeypatch, caplog
+) -> None:
+    t = await sent(records)
+    await returned(records, t.task_id, TaskState.WORKING, 1)
+    real = store.update
+
+    async def update(key, *args, **kwargs):
+        if ":outcomes:" in key:
+            raise RuntimeError("redis.example.com")
+        return await real(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "update", update)
+    with caplog.at_level("WARNING"):
+        out = await end_as(records, t.task_id)
+    assert out is not None and (out.state, out.told) == (
+        TaskState.COMPLETED,
+        "completed:1",
+    )
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1
+    assert "RuntimeError" in warned[0].getMessage()
+    assert "redis.example.com" not in caplog.text
+
+
+@pytest.mark.usefixtures("racy")
+async def test_a_racing_end_and_return_mail_once(app, records) -> None:
+    """Each round posts once, whichever write wins: the landings heard, closed by a
+    publish of our own, are the ids in order, none twice. Every other round starts
+    the end first, so each write wins the race in some rounds."""
+    bus = await app.resolve(Bus)
+    landed = "t:default:landed:default/alice"
+    ids = []
+    async with bus.listen(landed) as heard:
+        for round_ in range(20):
+            t = await sent(records)
+            ids.append(t.task_id)
+            writes = [
+                returned(records, t.task_id, TaskState.WORKING, 1),
+                end_as(records, t.task_id),
+            ]
+            await asyncio.gather(*(writes if round_ % 2 else reversed(writes)))
+            assert await told(records, t.task_id) == "completed:1"
+        await bus.publish(landed, "done")
+        posts = []
+        async with asyncio.timeout(ENDS):
+            async for message in heard:
+                if message == "done":
+                    break
+                posts.append(message)
+    assert posts == ids
+    assert await outcome_ids(records) == ids

@@ -46,6 +46,12 @@ class TaskRecord(BaseModel):
         "(BCK-32): set by the pending result, cleared by the job's result. Never "
         "returned to a caller.",
     )
+    told: str | None = Field(
+        None,
+        description="<state>:<turn>, what its sender was last given of it: by a "
+        "door's return, or by its outcome in the sender's inbox (MAIL-34); None "
+        "while no call has returned it. Never returned to a caller.",
+    )
     box: str | None = Field(
         None,
         description="The inbox's address, <namespace>/<name>, whose box holds its "

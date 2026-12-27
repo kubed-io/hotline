@@ -927,6 +927,45 @@ async def test_abandon_leaves_a_turn_another_request_started(hub, records) -> No
     )
 
 
+@pytest.mark.parametrize("end", ["cancel", "abandon", "withdraw", "execution"])
+async def test_a_senders_own_end_is_never_mailed(
+    hub, records, scripted, end: str
+) -> None:
+    """MAIL-34: a task its sender ends records that end as told in the write that
+    makes it, so it is never mailed, though a call returned it working. The
+    ``execution`` case is MCP-17's ``tasks/cancel`` of a running path A turn: its
+    runner's cleanup (``_cancelled``) writes the end."""
+    record = await new_task(hub)
+    runner = path_a(record.task_id)
+    turn: asyncio.Future[Any] | None = None
+    if end == "execution":
+        scripted.gate = asyncio.Event()
+        turn = asyncio.ensure_future(
+            hub.run_turn(DEFAULT_TENANT, record.task_id, 1, runner=runner)
+        )
+        await until(lambda: scripted.sent)
+    else:
+        await held(records, record.task_id, runner)
+    await records.returned(
+        DEFAULT_TENANT, "default/alice", record.task_id, TaskState.WORKING, 1
+    )
+    if turn is not None:
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn, ENDS)
+    elif end == "cancel":
+        await hub.cancel(DEFAULT_TENANT, "default/alice", record.task_id)
+    elif end == "abandon":
+        first = record.messages[0].message_id
+        await hub.abandon(DEFAULT_TENANT, record.task_id, runner, message_id=first)
+    else:
+        await hub.withdraw(DEFAULT_TENANT, "default/alice", record.task_id)
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert stored is not None
+    assert (stored.state, stored.told) == (TaskState.CANCELLED, "cancelled:1")
+    assert await records.outcomes(DEFAULT_TENANT, "default/alice") == []
+
+
 @pytest.mark.parametrize("runner", ["mcp:tsk_y", None])
 async def test_abandon_leaves_a_turn_already_sent(hub, records, runner) -> None:
     """Fix round 1: once our turn is marked sent, what the backend did is unknown.
