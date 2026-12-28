@@ -114,6 +114,9 @@ INBOX_DESCRIPTION = (
     "text. "
     "Read a row for one, or next in this folder to take the next one."
 )
+# For the person who attaches the Inbox, added to its row for every client but
+# ``visibility.NO_PROMPTS`` (MCP-46).
+CHECK_MAIL = "Run the prompt check-mail to read and answer all of it."
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, by its task's id: {id, from, sender, task_id, "
     "context_id, text}. Reading it takes nothing; answer with send_message(to=<its "

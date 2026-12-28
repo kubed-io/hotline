@@ -198,7 +198,7 @@ class McpComponent(Component):
         from .hub import Directory, Hub, Listening, Mail
         from .mcp import tools
         from .mcp.cancels import TaskCancels
-        from .mcp.instructions import instructions
+        from .mcp.instructions import instructions, resource_tool_words_for
         from .mcp.library import A2ALibrary
         from .mcp.visibility import HotlineVisibility
 
@@ -231,6 +231,10 @@ class McpComponent(Component):
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
+        mcp.describe_resource_tools(
+            list_resources=resource_tool_words_for("list_resources"),
+            read_resource=resource_tool_words_for("read_resource"),
+        )
         # Its links name a skill, as [listen](hotline:listen). Served, each is an
         # address.
         mcp.add_rewriter(to_mcp_form)

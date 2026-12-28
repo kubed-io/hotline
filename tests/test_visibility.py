@@ -616,6 +616,8 @@ async def test_a_web_client_is_known_by_what_it_says_of_itself(
         who = json.loads((await client.read_resource("a2a://agents/_me"))[0].text)
     assert who["address"] == f"web@{name}"
     assert ("a2a://inbox/next" in told["read_resource"]) is (name != "claude-ai")
+    # DLV-26 appends the instructions only to kubed-mcp's own words, never to Hotline's.
+    assert "Hotline messages other agents." not in told["read_resource"]
 
 
 @pytest.mark.parametrize(
@@ -640,20 +642,82 @@ async def test_an_old_client_name_keeps_its_address_and_the_resource_tools(
     assert who["address"] == f"web@{old}"
 
 
-async def test_a_client_with_resources_off_is_listed_no_folder(mcp) -> None:
-    """MCP-46: a web chat's attach menu reads what it lists, and a folder's own address
-    is refused. Each other client is listed both folders, and every listed row reads."""
+# claude.ai, as it names itself (AUTH-4): resources off (DLV-6), and it shows its model
+# the instructions.
+CLAUDE_AI = {"User-Agent": "Claude-User", "Hotline-Agent": "web"}
+CLAUDE_AI_INFO = types.Implementation(name="Anthropic/ClaudeAI", version="1")
+GEMINI_WEB = {"User-Agent": "Google", "Hotline-Agent": "web"}
+GEMINI_WEB_INFO = types.Implementation(name="Gemini", version="1")
+FOLDERS = ("a2a://agents", "a2a://inbox")
+
+
+def _rows(result: Any) -> list[dict[str, Any]]:
+    return json.loads(result.content[0].text)["resources"]
+
+
+async def test_every_client_is_listed_both_folders(mcp) -> None:
+    """MCP-46: resources off or not, the folders are listed, and every listed row
+    reads, a folder's own address as its index."""
     async with over_http(mcp) as client:
         every = {str(r.uri) for r in await client.list_resources()}
-    async with over_http(mcp, url=VSCODE) as web:
-        listed_there = {str(r.uri) for r in await web.list_resources()}
-        told = await web.call_tool("list_resources", {})
-        for uri in listed_there:
-            assert (await web.read_resource(uri))[0].text
-    folders = {"a2a://agents", "a2a://inbox"}
-    assert every - listed_there == folders
-    rows = json.loads(told.content[0].text)["resources"]
-    assert {row["uri"] for row in rows} == listed_there
+    assert set(FOLDERS) <= every
+    off = [({}, VSCODE, None), (CLAUDE_AI, "http://test/mcp", CLAUDE_AI_INFO)]
+    for headers, url, me in off:
+        async with over_http(mcp, headers, url=url, client_info=me) as web:
+            assert {str(r.uri) for r in await web.list_resources()} == every
+            told = await web.call_tool("list_resources", {})
+            for uri in every:
+                assert (await web.read_resource(uri))[0].text
+        assert {row["uri"] for row in _rows(told)} == every
+
+
+@pytest.mark.parametrize("prefix", ["", "hl"])
+async def test_claude_ai_reads_a_folder_as_its_index(mcp, prefix: str) -> None:
+    """MCP-46: attaching a folder on claude.ai reads its own address, which gives its
+    index, behind a gateway's prefix too, and in the caller's tenant and selection."""
+    at = f"{prefix}+" if prefix else ""
+    gateway = {"Hotline-Resource-Prefix": at} if prefix else {}
+    scopes = [{}, {"Hotline-Agents": "assistant"}, {"Hotline-Tenant": "other"}]
+    for scope in scopes:
+        headers = CLAUDE_AI | gateway | scope
+        async with over_http(mcp, headers, client_info=CLAUDE_AI_INFO) as client:
+            for folder in FOLDERS:
+                read = (await client.read_resource(f"{at}{folder}"))[0].text
+                index = await client.read_resource(f"{at}{folder}/_index.md")
+                assert read == index[0].text
+
+
+async def test_the_inbox_row_names_check_mail_but_not_to_gemini_web(mcp) -> None:
+    """MCP-46: the person who attaches the Inbox is told of the prompt, and no text
+    Gemini on the web's model reads names one, since it shows no prompts."""
+    from kubed.hotline.mcp.library import CHECK_MAIL, INBOX_DESCRIPTION
+
+    assert "check-mail" not in INBOX_DESCRIPTION
+    async with over_http(mcp, CLAUDE_AI, client_info=CLAUDE_AI_INFO) as client:
+        listed_rows = {str(r.uri): r.description for r in await client.list_resources()}
+        told = _rows(await client.call_tool("list_resources", {}))
+    assert listed_rows["a2a://inbox"].endswith(CHECK_MAIL)
+    inbox = next(row for row in told if row["uri"] == "a2a://inbox")
+    assert inbox["description"].endswith(CHECK_MAIL)
+    async with over_http(mcp, GEMINI_WEB, client_info=GEMINI_WEB_INFO) as client:
+        rows = await client.list_resources()
+        told = _rows(await client.call_tool("list_resources", {}))
+        tools = {t.name: t.description or "" for t in await client.list_tools()}
+    assert not [r for r in rows if "check-mail" in (r.description or "")]
+    assert "check-mail" not in json.dumps(told)
+    assert "check-mail" not in tools["read_resource"]
+
+
+async def test_a_bad_tools_header_on_a_resource_call_is_refused_unlogged(
+    mcp, caplog
+) -> None:
+    """MCP-46: a resource tool's call with a bad ``Hotline-Tools`` header is refused
+    with the header's own text before any words are given, and nothing is logged at
+    error."""
+    async with over_http(mcp, {"Hotline-Tools": "nonsense"}, url=VSCODE) as client:
+        with pytest.raises(ToolError, match="Hotline-Tools must be"):
+            await client.call_tool("read_resource", {"uri": "a2a://agents/_index.md"})
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 async def test_check_inbox_is_gone(mcp) -> None:
