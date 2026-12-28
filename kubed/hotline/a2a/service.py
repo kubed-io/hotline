@@ -28,7 +28,7 @@ from ..domain import (
     UnknownAgent,
     WatchStopped,
 )
-from ..hub import Hub
+from ..hub import Accepted, Hub
 from ..hub.records import SETTLED
 from ..names import package_version
 from . import wire
@@ -304,9 +304,9 @@ class A2A:
         wait = 0 if configuration.return_immediately else self._hub.settings.max_wait
         taken: str | None = None
 
-        def accepted(record: TaskRecord) -> None:
+        def accepted(a: Accepted) -> None:
             nonlocal taken
-            taken = record.task_id
+            taken = a.record.task_id
 
         with refusals(lambda: taken):
             record = await self._hub.send(
@@ -350,9 +350,9 @@ class A2A:
         request = request_of(agent, params)
         taken: str | None = None
 
-        def accepted(record: TaskRecord) -> None:
+        def accepted(a: Accepted) -> None:
             nonlocal taken
-            taken = record.task_id
+            taken = a.record.task_id
 
         given: list[TaskRecord] = []
 

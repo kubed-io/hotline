@@ -68,7 +68,7 @@ async def test_a_second_inbox_changes_every_shown_address_and_back(app) -> None:
         await read(me, "a2a://inbox/_index.json")
         mailed = (await send(me, to="bob", message="hi"))["task_id"]
         sender = (await read(bob, f"a2a://inbox/{mailed}"))["from"]
-        await send(bob, to=sender, message="got it")
+        await send(bob, to=sender, task_id=mailed, message="got it")
         answered = await stored(app, mailed, "default/docs@.claude")
         assert answered.state == TaskState.COMPLETED
         asked = await send(alice, to="docs@claude", message="q")
