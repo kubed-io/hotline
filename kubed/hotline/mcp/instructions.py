@@ -13,7 +13,7 @@ from typing import Any
 from kubed.mcp.protocol import TasksExtension
 
 from ..caller import caller_of
-from ..domain import InvalidRequest
+from ..domain import HotlineError, InvalidRequest
 
 OFF = "Hotline is driven by a plugin in this session; it calls its tools itself."
 
@@ -76,6 +76,31 @@ def resource_tool_words(mode: str) -> dict[str, str]:
         "list_resources": LIST_RESOURCES,
         "read_resource": READ_RESOURCE.format(mail=mail),
     }
+
+
+# The clients known to show their model the server's instructions: their resource
+# tools keep kubed-mcp's words (MCP-46).
+TELLS = frozenset({"claude-ai"})
+
+
+def resource_tool_words_for(name: str) -> Callable[[Any], str | None]:
+    """The words of the resource tool ``name`` for kubed-mcp's
+    ``describe_resource_tools``: a function of the request's ``Resolved`` (MCP-46).
+
+    None keeps kubed-mcp's words: for a client in ``TELLS``, and for a bad
+    ``Hotline-*`` header, which the caller's listing or call refuses with its own text.
+    """
+
+    def words(delivery: Any) -> str | None:
+        if getattr(getattr(delivery, "client", None), "name", None) in TELLS:
+            return None
+        try:
+            caller = caller_of()
+        except HotlineError:
+            return None
+        return resource_tool_words(caller.tools)[name]
+
+    return words
 
 
 def _working(tasks: bool) -> str:

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A token, an `events_secret` or a `params` value may be `file://PATH`, and a token file is read again when it changes, with no restart.
 - Configure an agent on any A2A 1.0 server with `kind: a2a` and its card's address.
 - kagent's tool approvals and questions can be answered through Hotline.
+- On claude.ai, attach "Agents" or "Inbox" to put its list in the chat.
 
 ### Changed
 
@@ -33,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
 - An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
 - An `a2a` agent's answer over 8 MiB fails its turn.
-- Requires `kubed-mcp` 0.18.2.
+- **BREAKING:** A web chat known as `<name>@claude` or `<name>@gemini` is now `<name>@claude-ai` or `<name>@gemini-web`. Its open mail and conversations stay at the old address: add `client=claude&resources=off` (or `client=gemini&resources=off`) to the connector's address to reach them, and until it lapses the name shows both full addresses.
+- Requires `kubed-mcp` 0.19.
 
 ## [0.11.0] - 2026-12-28
 
