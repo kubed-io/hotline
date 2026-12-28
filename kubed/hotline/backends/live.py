@@ -2,7 +2,7 @@
 
 Pure models. A source names the one namespace it claims, its tenants and the origins
 its agents' credentials may go to (BCK-36). A live agent's text is a stranger's, so
-it is stripped and cut as it is read.
+control characters are taken out and the text is cut as it is read.
 """
 
 from __future__ import annotations
