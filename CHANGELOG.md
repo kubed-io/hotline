@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A web chat that shows its model no server instructions, such as Gemini, reads in the tools' own descriptions how to find agents, check its mail and answer it.
 - Claude on the web is known as `claude` and Gemini on the web as `gemini`, with no `client=` in the address.
 - The `listen` skill says how to listen by the tool a chat has, not by its product.
+- Sending to an unknown agent now says that chats' inboxes take mail too, and where to see them all.
 
 ### Fixed
 

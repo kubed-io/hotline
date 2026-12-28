@@ -61,6 +61,7 @@ WORDS = Words(
     context_id="message.contextId",
     inputs="an inputs data part",
     inspect="Call GET /agents",
+    unlisted="Call GET /agents to inspect.",
     page_token="pageToken",
     given="{name} '{value}'",
 )

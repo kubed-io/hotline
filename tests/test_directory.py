@@ -193,7 +193,7 @@ async def test_an_unknown_agent_names_the_available_ones(asked: str) -> None:
         await d.card(DEFAULT_TENANT, asked)
     assert str(caught.value) == (
         f"Unknown agent '{asked}'. Available agents: assistant, ops/assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
 
 
@@ -202,7 +202,8 @@ async def test_with_no_agent_online_none_is_available() -> None:
     with pytest.raises(UnknownAgent) as caught:
         await d.card(DEFAULT_TENANT, "y")
     assert str(caught.value).endswith(
-        "Available agents: none. Read a2a://agents/_index.md to inspect."
+        "Available agents: none. Chats' inboxes take mail too. "
+        "Read a2a://agents/_index.md to see them all."
     )
 
 

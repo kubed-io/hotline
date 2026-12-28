@@ -129,6 +129,8 @@ async def test_next_s_uri_carries_the_prefix(served) -> None:
     assert json.loads(got[0].text)["uri"] == f"{PREFIX}a2a://inbox/{task_id}"
 
 
+UNLISTED = f"Read {PREFIX}a2a://agents/_index.md to see them all."
+# Under a selection, as the agents mode is (MCP-24).
 INSPECT = f"Read {PREFIX}a2a://agents/_index.md to inspect."
 
 
@@ -140,7 +142,7 @@ async def test_the_unknown_agent_refusal_carries_the_prefix(mcp, path: str) -> N
         with pytest.raises(ToolError) as refused:
             await client.call_tool("send_message", sent)
     assert str(refused.value).startswith("Unknown agent 'nobody'.")
-    assert str(refused.value).endswith(INSPECT)
+    assert str(refused.value).endswith(UNLISTED)
 
 
 async def test_the_agents_mode_s_unknown_agent_carries_the_prefix(mcp) -> None:

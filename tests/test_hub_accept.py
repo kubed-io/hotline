@@ -188,7 +188,7 @@ async def test_an_unknown_agent_is_refused(hub) -> None:
         )
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
 
 

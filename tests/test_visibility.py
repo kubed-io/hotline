@@ -199,7 +199,7 @@ async def test_off_lists_none_but_every_tool_still_runs(mcp) -> None:
     assert str(missing.value) == "Task 'tsk_1' not found."
     assert str(unknown.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
 
 
