@@ -3,8 +3,8 @@
 Pure models. A source names the one namespace it claims, its tenants, the origins
 its agents' credentials may go to (BCK-36), the networks its agents' strangers'
 addresses may be in (BCK-37) and whether its agents tell who sends (BCK-38). A live
-agent's text is a stranger's, so control and format characters are taken out and the
-text is cut as it is read.
+agent's text is a stranger's, so control and format characters and lone surrogates are
+taken out and the text is cut as it is read.
 """
 
 from __future__ import annotations
@@ -38,8 +38,9 @@ SKILLS_MAX = 20
 TAGS_MAX = 20
 
 _SPACED = {"\t", "\n", "\r"}
-# Control and format characters (BCK-39): a format one hides or reorders text.
-_TAKEN = frozenset({"Cc", "Cf"})
+# Control and format characters (BCK-39): a format one hides or reorders text. A
+# lone surrogate (``Cs``) too: JSON can carry one, and no store write encodes it.
+_TAKEN = frozenset({"Cc", "Cf", "Cs"})
 
 
 def _is_slug(value: str) -> bool:
@@ -108,9 +109,9 @@ class LiveSources:
 
 
 def _clean(text: Any, limit: int | None) -> Any:
-    """Takes out every control and format character (a tab, a newline or a return
-    becomes a space), then cuts to ``limit``, if any. Anything but text is left for
-    the field to refuse."""
+    """Takes out every control and format character and lone surrogate (a tab, a
+    newline or a return becomes a space), then cuts to ``limit``, if any. Anything but
+    text is left for the field to refuse."""
     if not isinstance(text, str):
         return text
     kept = "".join(
