@@ -5,9 +5,11 @@ the caller's inbox.
 ``A2ALibrary`` is a kubed-mcp ``Library``: kubed-mcp lists its nodes, renders the
 folders' indexes and writes a gateway's prefix into its addresses, so nothing here
 prefixes text but ``NO_A2A``, a miss's reason, which kubed-mcp leaves unwritten
-(GW-11). A description ``resources/list`` serves is unwritten too, so it names no
-absolute address. It holds resolvers, not parts, as ``HotlineVisibility`` does, so
-registration builds nothing and ``mcp.override`` still swaps a part.
+(GW-11), and a running task's hint (``hints.still_working``), which kubed-mcp's
+idempotent write leaves as it is. A description ``resources/list`` serves is
+unwritten too, so it names no absolute address. It holds resolvers, not parts, as
+``HotlineVisibility`` does, so registration builds nothing and ``mcp.override`` still
+swaps a part.
 
 Each hook reads Hotline's caller (``caller_of()``) and ignores kubed-mcp's, which has
 no tenant or selection. A folder read and a completion run none of the server's read
@@ -388,7 +390,7 @@ class A2ALibrary(Library):
             via = await via_of(hub, who, record.agent)
             shown = await hub.shown(who.tenant, record.agent)
             view = TaskView.of(record, agent=shown[record.agent], via=via)
-            return view.model_dump(mode="json")
+            return hints.still_working(view).model_dump(mode="json")
 
         return await answered(read())
 

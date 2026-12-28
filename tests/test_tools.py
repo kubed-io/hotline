@@ -33,7 +33,7 @@ from kubed.hotline.domain import (
     utc_now,
 )
 from kubed.hotline.hub import Hub, TaskRecords, Turns
-from kubed.hotline.mcp.tools import STILL_WORKING
+from kubed.hotline.mcp.hints import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import (
@@ -217,24 +217,27 @@ async def test_a_refusal_is_a_tool_error_with_its_text(mcp_hub) -> None:
         )
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
     assert refused.value.__cause__ is None
     assert refused.value.__suppress_context__
 
 
 async def test_an_unknown_agent_says_to_read_the_directory(mcp_hub) -> None:
-    """MCP-24: MCP's words name the a2a://agents folder, A2A's ``GET /agents``; the
-    one template renders both (``Words.inspect``)."""
+    """MCP-9: with no selection, MCP's words list no inbox, say that inboxes take mail
+    too and name the index; A2A's end at ``GET /agents``. The one template renders
+    both (``Words.unlisted``)."""
     from kubed.hotline.a2a.errors import WORDS
     from kubed.hotline.domain import Selection
+    from kubed.hotline.hub import Inboxes
 
     app, hub = mcp_hub
+    await (await app.resolve(Inboxes)).touch(DEFAULT_TENANT, "ops/x")
     with pytest.raises(ToolError) as refused:
         await call(app, "send_message", {"to": "nobody", "message": "hi"})
     assert str(refused.value) == (
         "Unknown agent 'nobody'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
     unknown = await hub.directory.unknown(
         DEFAULT_TENANT, "nobody", Selection(items=None), caller=TESTER
