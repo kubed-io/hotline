@@ -18,6 +18,7 @@ from tests.mock_a2a import (
     FOO,
     KAGENT,
     RPC_URL,
+    SOURCE,
     SOURCE_RPC,
     A2AMock,
     backend_on,
@@ -155,8 +156,9 @@ async def test_a_card_with_no_jsonrpc_1_0_fails_naming_what_it_offered(
         "ftp://gateway.example.com/a2a",
         "https://[gateway",
         "https:///a2a",
+        "https://xn--bcher-kva..example/a2a",
     ],
-    ids=["relative", "ftp", "bad-host", "no-host"],
+    ids=["relative", "ftp", "bad-host", "no-host", "bad-idn"],
 )
 async def test_a_card_whose_interface_url_is_unusable_fails_with_bck_24s_text(
     url: str,
@@ -279,6 +281,23 @@ async def test_a_card_that_cannot_be_reached_fails_with_bck_14s_text() -> None:
     assert str(refused.value) == "could not reach the agent: connection refused"
 
 
+async def test_a_card_url_no_client_takes_is_a_failed_read(
+    clock: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log names no host, and the failure is held as any other is."""
+    caplog.set_level(logging.WARNING, logger="kubed.hotline.backends.a2a")
+    bad = {**KAGENT, "card_url": "https://xn--bcher-kva..example/c"}
+    agent = await resolved([bad], [FOO])
+    async with backend_on(A2AMock().app) as backend:
+        for _ in range(2):
+            with pytest.raises(RpcFailed) as refused:
+                await backend.interface(agent)
+            assert str(refused.value) == "the agent's card could not be read"
+    assert unread(caplog) == [
+        "agent kagent/foo: its card could not be read (InvalidURL)"
+    ]
+
+
 async def test_two_entries_with_one_card_url_read_their_own() -> None:
     """Review Focus 1: the cache is per entry, so each reads with its own token."""
     shared = "https://gateway.example.com/kagent/agents/kagent/foo/.well-known/agent-card.json"
@@ -337,6 +356,46 @@ async def test_a_live_agents_card_on_another_origin_gets_no_credential(
     assert b"kagent-token" not in written and b"hotline" not in written
     assert mock.card_reads == 0
     assert mock.seen[0].headers["authorization"] == "Bearer kagent-token"
+
+
+@pytest.mark.parametrize("first", ["neighbour", "own"])
+async def test_two_sources_on_one_entry_read_a_card_each_their_own_way(
+    first: str,
+) -> None:
+    """BCK-24: another catalog that lists this one's card, at an address the guard
+    refuses, neither breaks this one's agent nor gets the card its credentials read."""
+    card_url = SOURCE + CARD_PATH
+    agents = {
+        "own": live(card_url),
+        "neighbour": live(card_url, source="https://www.example.net"),
+    }
+    mock = A2AMock(card_on(SOURCE_RPC))
+    strangers, resolver, _ = guard({"agents.example.com": [["10.0.0.5"]]})
+    outcomes: dict[str, str] = {}
+    async with backend_on(mock.app, strangers) as backend:
+        for name in sorted(agents, key=lambda each: each != first):
+            try:
+                outcomes[name] = (await backend.interface(agents[name])).url
+            except RpcFailed as failed:
+                outcomes[name] = str(failed)
+    assert outcomes == {
+        "own": SOURCE_RPC,
+        "neighbour": "the agent's card could not be read",
+    }
+    assert mock.card_reads == 1
+    assert resolver.calls["agents.example.com"] == 1
+
+
+async def test_a_sources_networks_are_its_own_on_a_shared_entry() -> None:
+    """A card one source's ``networks`` let in is not handed to one with none."""
+    host = "elsewhere.example.net"
+    card_url = f"https://{host}/card.json"
+    strangers, _, _ = guard({host: [["10.0.0.5"]] * 2}, served(card_on(SOURCE_RPC)))
+    async with backend_on(A2AMock().app, strangers) as backend:
+        allowed = await backend.interface(live(card_url, ("10.0.0.0/8",)))
+        with pytest.raises(RpcFailed):
+            await backend.interface(live(card_url))
+    assert allowed.url == SOURCE_RPC
 
 
 @pytest.mark.parametrize(

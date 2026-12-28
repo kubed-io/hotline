@@ -80,7 +80,7 @@ PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 # A URL field that is one placeholder and nothing else: a whole URL from ``params``,
 # checked only once filled (CFG-3).
-WHOLE = re.compile(r"^\{(\w+)\}$")
+WHOLE = re.compile(r"^\{(\w+)\}\Z")
 
 AuthType = Literal["none", "bearer", "header"]
 

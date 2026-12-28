@@ -53,7 +53,14 @@ from .base import (
 )
 from .errors import retry_after, timed_out, transport_failure
 from .mapping import failed
-from .outbound import StrangerClient, StrangerRefused, carries_credentials, origin_of
+from .outbound import (
+    Origin,
+    StrangerClient,
+    StrangerRefused,
+    carries_credentials,
+    origin_if_valid,
+    origin_of,
+)
 
 log = logging.getLogger(__name__)
 
@@ -151,6 +158,18 @@ class _Held:
     failure: str | None = None
 
 
+class _Read(NamedTuple):
+    """What decides how a card is read (BCK-24), so what a kept read is known by: the
+    entry, whose credentials go with it, the filled ``card_url``, and a live agent's
+    source's origins and networks. Two sources that read a card differently share no
+    read."""
+
+    backend: str | None
+    card_url: str
+    origins: tuple[Origin, ...] | None
+    networks: tuple[str, ...] | None
+
+
 class _Unread(Exception):
     """A card read that failed: ``text`` for the turn, ``kind`` for the log."""
 
@@ -226,15 +245,12 @@ class Answered(NamedTuple):
 
 
 def _usable(url: str) -> bool:
-    """BCK-24: an absolute ``http://`` or ``https://`` URL with a host, which
-    httpx2 reads too."""
-    try:
-        parts = urlsplit(url)
-        _ = parts.port  # raises on a port that isn't one
-        httpx2.URL(url)
-    except (ValueError, httpx2.InvalidURL):
-        return False
-    return parts.scheme in ("http", "https") and bool(parts.hostname)
+    """BCK-24: an absolute ``http://`` or ``https://`` URL with a host, which the
+    HTTP client takes."""
+    origin = origin_if_valid(url)
+    return (
+        origin is not None and origin.scheme in ("http", "https") and bool(origin.host)
+    )
 
 
 def _taken(card: RemoteCard) -> RemoteInterface:
@@ -269,9 +285,7 @@ class A2ABackend(Backend[A2AConfig]):
     def __init__(self, client: httpx2.AsyncClient, strangers: StrangerClient) -> None:
         self._client = client
         self._strangers = strangers
-        # Each entry's card reads, by its name and filled card_url: two entries
-        # with one card_url and their own credentials each read their own.
-        self._cards: dict[tuple[str | None, str], _Held] = {}
+        self._cards: dict[_Read, _Held] = {}
 
     async def interface(self, agent: A2AConfig) -> RemoteInterface:
         """The interface ``agent``'s requests go to (BCK-24), from its card, read
@@ -292,7 +306,7 @@ class A2ABackend(Backend[A2AConfig]):
             RpcFailed: the card was never read.
             NoCredential: a ``headers`` reference found nothing (CFG-23).
         """
-        key = (agent.backend, agent.card_url)
+        key = _Read(agent.backend, agent.card_url, agent.origins, agent.networks)
         now = _clock()
         held = self._cards.get(key)
         if held is None or now >= held.due:
@@ -324,6 +338,8 @@ class A2ABackend(Backend[A2AConfig]):
         agent's origins it carries the entry's credentials; on any other it goes
         through the outbound guard with none (BCK-36, BCK-37)."""
         url = card_address(agent.card_url)
+        if origin_if_valid(url) is None:
+            raise _Unread(CARD_UNREAD, "InvalidURL")
         own_origin = False
         try:
             own_origin = _credentialed(agent, url)

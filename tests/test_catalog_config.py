@@ -85,6 +85,29 @@ def test_a_catalog_url_must_be_https_with_no_userinfo_or_placeholder(url: str) -
     assert url not in text and "u:p" not in text
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://agents.example.com:abc/x",
+        "https://agents.example.com:99999/x",
+        # An unescaped "/" in a password hides its "@" from the userinfo check.
+        "https://bob:hunter2/tail@agents.example.com/c.json",
+        "https://agents.example.com/x\n",
+        "https://agents.example.com/a b",
+        "https://999.1.1.1/",
+        "https://xn--bcher-kva..example/c",
+        "https://agents.example.com/" + "a" * 70_000,
+    ],
+    ids=["port", "range", "password", "newline", "space", "ip", "idn", "long"],
+)
+def test_a_catalog_url_no_client_takes_fails_the_load(url: str) -> None:
+    """CFG-24: here, and not with a traceback as the server starts."""
+    text = refusal({**CATALOG, "url": url})
+    assert "catalogs[0].url" in text and "must be an https URL" in text
+    for part in ("example", "hunter2", "abc", "99999", "999.1"):
+        assert part not in text
+
+
 @pytest.mark.parametrize("agents", ["a=research/x", "label:x", "research/x@sub.client"])
 def test_a_catalogs_agents_take_no_alias_label_or_full_address(agents: str) -> None:
     text = refusal({**CATALOG, "agents": agents})
@@ -193,6 +216,11 @@ def test_a_whole_url_placeholder_from_a_reference_loads_unread(tmp_path) -> None
     config = load_file(tmp_path, text).config
     resolved = resolve(config.agents[0], config.backends[0], read=False)
     assert resolved.card_url == UNREAD_URL
+
+
+def test_a_placeholder_and_a_newline_is_no_whole_placeholder() -> None:
+    text = refusal(backends=[{**RESEARCH_A2A, "card_url": "{card}\n"}])
+    assert "card_url" in text
 
 
 @pytest.mark.parametrize("card", ["not-a-url", "{x}"])

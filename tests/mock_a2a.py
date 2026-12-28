@@ -178,12 +178,14 @@ async def resolved(
     return agent
 
 
-def live(card_url: str, networks: tuple[str, ...] = ()) -> A2AConfig:
+def live(
+    card_url: str, networks: tuple[str, ...] = (), source: str = SOURCE
+) -> A2AConfig:
     """``kagent/foo`` as a catalog's live agent: KAGENT's credentials, its card at
-    ``card_url``, and SOURCE's origin and ``networks`` (BCK-36, BCK-37)."""
+    ``card_url``, and ``source``'s origin and ``networks`` (BCK-36, BCK-37)."""
     backend = A2AConfig.model_validate({**KAGENT, "card_url": "{card}"})
     entry = AgentEntry.model_validate({**FOO, "params": {"card": card_url}})
-    agent = resolve(entry, backend, origins=(origin_of(SOURCE),), networks=networks)
+    agent = resolve(entry, backend, origins=(origin_of(source),), networks=networks)
     assert isinstance(agent, A2AConfig)
     return agent
 

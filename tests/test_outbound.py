@@ -45,6 +45,7 @@ def test_the_same_origin_carries_credentials(url: str) -> None:
     [
         "http://example.com/",
         "https://example.com:8443/",
+        "https://example.com:0/",
         "https://example.com.example.net/",
         "https://example.com@evil.example/",
         "https://Example.com./",

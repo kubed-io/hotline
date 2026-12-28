@@ -142,6 +142,8 @@ def test_only_a2a_cards_of_the_ai_catalog_example_are_taken() -> None:
         (card("urn:air:h:x:a2a", url="https:///x"), "url"),
         # A URL a live agent's params would clean, so another one.
         (card("urn:air:h:x:a2a", url="https://agents.example.com/a\u200bb"), "url"),
+        # A host whose IDN label the client can't read.
+        (card("urn:air:h:x:a2a", url="https://xn--bcher-kva..example/c"), "url"),
         (card("did:web:example.com"), "name"),
         (card(displayName="!!!"), "name"),
     ],

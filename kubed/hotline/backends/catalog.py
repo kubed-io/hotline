@@ -22,7 +22,16 @@ from ..domain import InvalidSelection, Selection, catalog_agents_of
 from ..domain.tenant import SLUG
 from .base import PLACEHOLDER, STRICT, AgentAuth
 from .live import LiveAgent, LiveSource
-from .outbound import origin_of
+from .outbound import origin_if_valid, origin_of
+
+
+def _is_https(url: str) -> bool:
+    """An absolute ``https`` URL with a host that the HTTP client takes as written: no
+    whitespace, and nothing unprintable."""
+    if any(c.isspace() or not c.isprintable() for c in url):
+        return False
+    origin = origin_if_valid(url)
+    return origin is not None and origin.scheme == "https" and bool(origin.host)
 
 
 def _https_url(value: str) -> str:
@@ -30,15 +39,10 @@ def _https_url(value: str) -> str:
     The message never quotes the value."""
     if PLACEHOLDER.search(value):
         raise ValueError("must not hold a placeholder")
-    try:  # urllib's own messages quote the netloc, userinfo included
-        parts = urlsplit(value)
-        host = parts.hostname
-    except ValueError:
-        raise ValueError("must be an https URL") from None
-    if "@" in parts.netloc:
-        raise ValueError("must not embed a credential: put it in auth")
-    if parts.scheme != "https" or not host:
+    if not _is_https(value):
         raise ValueError("must be an https URL")
+    if "@" in urlsplit(value).netloc:
+        raise ValueError("must not embed a credential: put it in auth")
     return value
 
 
@@ -191,14 +195,7 @@ def name_of(entry: Mapping[str, Any]) -> str:
 def _is_card_url(url: Any) -> bool:
     """An absolute ``https`` URL with a host and no userinfo (BCK-40), with nothing
     in it a live agent's ``params`` would clean out (BCK-39)."""
-    if not isinstance(url, str) or any(c.isspace() or not c.isprintable() for c in url):
-        return False
-    try:  # an out-of-range port, or a bad IPv6 literal
-        parts = urlsplit(url)
-        parts.port  # noqa: B018 - read for its ValueError
-    except ValueError:
-        return False
-    return parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc
+    return isinstance(url, str) and _is_https(url) and "@" not in urlsplit(url).netloc
 
 
 def _entries(body: bytes) -> list[Any]:

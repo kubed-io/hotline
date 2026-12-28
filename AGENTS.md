@@ -131,7 +131,9 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   a live agent's source's, else `card_url`'s (`a2a._credentialed`, BCK-36), the card read too:
   the shared client with the entry's `auth` and `headers` (Hotline's own headers over them, in
   any case), or `StrangerClient` with its `networks` and none, reading none. A card's body stops
-  past `CARD_MAX` (1 MiB). A client reads a card with
+  past `CARD_MAX` (1 MiB), and an answer's past `ANSWER_MAX` (8 MiB), both as decoded. A card read
+  is kept by what decides how it is read (`_Read`: entry, `card_url`, origins, networks).
+  A client reads a card with
   `wire.RemoteCard` and `RemoteInterface`, never the server's `AgentCard`, whose defaults would
   take an unnamed binding for JSON-RPC 1.0. The backend sends no cancel of its own: the hub's
   after a failed turn or check is the one, and `cancel` sends nothing once `remote_state` is
