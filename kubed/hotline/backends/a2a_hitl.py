@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,9 @@ from ..domain import PendingInput
 
 # The extension's URI, as a card declares it and a request activates it (BCK-30).
 HITL = "https://kagent.dev/extensions/hitl/v1"
+
+# The text part of the message that answers a pause: kagent's own (BCK-30).
+HUMAN_INPUT = "Human input supplied"
 
 # Who asks, in a prompt: the agent, or with ``nested`` its subagent (BCK-30).
 AGENT = "the agent"
@@ -179,3 +183,24 @@ def _questions(request: _QuestionRequest) -> Pause:
     return Pause(
         inputs, {"kind": "questions", "id": request.id, "ids": ids, "held": {}}
     )
+
+
+def response_of(pause: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``metadata[HITL]`` of the message that answers ``pause``, once every id
+    of it is held (BCK-30): each answer in the pause's order, a rejection's reason
+    only on a rejection, since kagent refuses an approval that carries one."""
+    held = pause["held"]
+    if pause["kind"] == "tools":
+        approvals = []
+        for input_id in pause["ids"]:
+            given = held[input_id]
+            approval: dict[str, Any] = {"id": input_id, "approved": given["value"]}
+            if given["value"] is False and given.get("reason"):
+                approval["rejection_reason"] = given["reason"]
+            approvals.append(approval)
+        return {"type": "tool_approval_response", "approvals": approvals}
+    return {
+        "type": "ask_user_response",
+        "id": pause["id"],
+        "answers": [{"answer": [held[i]["value"]]} for i in pause["ids"]],
+    }

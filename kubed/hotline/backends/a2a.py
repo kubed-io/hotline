@@ -23,7 +23,7 @@ from pydantic import Field, SecretStr, ValidationError, field_validator
 from ..a2a import wire
 from ..a2a.wire import RemoteCard, RemoteInterface
 from ..domain import AgentCapabilities, TaskState
-from .a2a_hitl import HITL
+from .a2a_hitl import HITL, HUMAN_INPUT, response_of
 from .a2a_mapping import (
     CARD_UNREAD,
     NO_INTERFACE,
@@ -340,12 +340,15 @@ class A2ABackend(Backend[A2AConfig]):
     ) -> TurnResult:
         """BCK-26: the answer to the remote's one open question, ``reply``, sent as
         its text in one ``SendMessage`` on the remote task. ``reason`` adds nothing:
-        an open question's answer is the caller's text already.
+        an open question's answer is the caller's text already. A kagent pause in
+        ``backend_state`` is answered as BCK-30 says instead (``_answer_pause``).
 
         Raises:
             UnknownInputError: an input other than ``reply``, or one not pending,
                 before any request.
         """
+        if isinstance(pause := task.backend_state.get("pause"), dict):
+            return await self._answer_pause(agent, task, pause, answers, reason)
         pending = {p.input_id for p in task.pending_inputs}
         for input_id in answers:
             if input_id != REPLY or input_id not in pending:
@@ -356,12 +359,67 @@ class A2ABackend(Backend[A2AConfig]):
             agent, task, str(answers[REPLY]), on=task.backend_state.get("task_id")
         )
 
+    async def _answer_pause(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        pause: dict[str, Any],
+        answers: Mapping[str, Answer],
+        reason: str | None,
+    ) -> TurnResult:
+        """BCK-30: the answers join those held for the pause, a rejection's with
+        ``reason``. While an id of the pause has none, nothing is sent and the task
+        waits on the rest; the answer that completes it sends the one response.
+
+        Raises:
+            UnknownInputError: an input not pending, or not the pause's, before any
+                request. Nothing held changes.
+        """
+        pending = {p.input_id for p in task.pending_inputs}
+        for input_id in answers:
+            if input_id not in pending or input_id not in pause["ids"]:
+                raise UnknownInputError(input_id)
+        if not answers:
+            raise UnknownInputError("")
+        held = dict(pause["held"])
+        for input_id, value in answers.items():
+            given: dict[str, Any] = {"value": value}
+            if value is False and isinstance(reason, str) and reason:
+                given["reason"] = reason
+            held[input_id] = given
+        pause = {**pause, "held": held}
+        prior = task.backend_state
+        if any(input_id not in held for input_id in pause["ids"]):
+            return TurnResult(
+                state=TaskState.INPUT_REQUIRED,
+                pending_inputs=[
+                    p for p in task.pending_inputs if p.input_id not in answers
+                ],
+                backend_state={**prior, "pause": pause},
+                cursor=prior.get("cursor"),
+            )
+        return await self._send_message(
+            agent,
+            task,
+            HUMAN_INPUT,
+            on=prior.get("task_id"),
+            hitl=response_of(pause),
+        )
+
     async def _send_message(
-        self, agent: A2AConfig, task: BackendTask, text: str, *, on: Any = None
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        text: str,
+        *,
+        on: Any = None,
+        hitl: dict[str, Any] | None = None,
     ) -> TurnResult:
         """One ``SendMessage`` of ``text``, on the remote task ``on`` when given
         (BCK-25, BCK-26). With ``sender``, its ``metadata`` names the caller as
-        ``<namespace>/<name>``, and nothing else of who sends (BCK-38)."""
+        ``<namespace>/<name>``, and nothing else of who sends (BCK-38). ``hitl`` is
+        kagent's response to a pause, which the message carries under the
+        extension it lists (BCK-30)."""
         prior = task.backend_state
         message: dict[str, Any] = {
             "messageId": str(uuid4()),
@@ -372,6 +430,9 @@ class A2ABackend(Backend[A2AConfig]):
             message["contextId"] = cursor
         if on:
             message["taskId"] = on
+        if hitl is not None:
+            message["extensions"] = [HITL]
+            message["metadata"] = {HITL: hitl}
         params: dict[str, Any] = {
             "message": message,
             "configuration": {"returnImmediately": True},
