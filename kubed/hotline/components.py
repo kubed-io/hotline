@@ -18,7 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -58,7 +58,7 @@ class BackendsComponent(Component):
     # The root section has no key, so this is what the agents report health under.
     name = "agents"
     # Set by ``register``: the ``BackendRegistry``'s one builder, and what it built.
-    _registry: Callable[[], Any] | None = None
+    _registry: Callable[[], Awaitable[Any]] | None = None
     _built: list[Any] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
@@ -66,6 +66,7 @@ class BackendsComponent(Component):
         from kubed.mcp.entrypoints import Implementations
 
         from .backends import BACKENDS, Backend, BackendRegistry, discover
+        from .backends.live import LiveSources
 
         kinds = discover()
         backends = tuple(getattr(section, "backends", ()))
@@ -101,9 +102,16 @@ class BackendsComponent(Component):
         # unresolved agent (CFG-23) show as the server starts.
         built: list[BackendRegistry] = []
 
-        def registry() -> BackendRegistry:
+        # The sources are the container's: a test sets them with ``override``.
+        mcp.singleton(LiveSources, lambda: LiveSources())
+
+        async def registry() -> BackendRegistry:
             if not built:
-                built.append(BackendRegistry(backends, agents, kinds, build))
+                sources = await mcp.resolve(LiveSources)
+                if not built:
+                    built.append(
+                        BackendRegistry(backends, agents, kinds, build, sources)
+                    )
             return built[0]
 
         self._registry, self._built = registry, built
@@ -120,14 +128,18 @@ class BackendsComponent(Component):
         async def notifier(kind: str) -> Notifier:
             return await (await mcp.resolve(Implementations[Notifier])).load(kind)
 
-        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
+        async def notifier_registry() -> NotifierRegistry:
+            claimed = (await mcp.resolve(LiveSources)).namespaces
+            return NotifierRegistry(notifiers, notifier, claimed=claimed)
+
+        mcp.singleton(NotifierRegistry, notifier_registry)
 
     async def start(self, section: BaseModel | None) -> None:
         """Builds the ``BackendRegistry``, which reads each ``params`` reference
         (CFG-21): an agent whose read fails is offline, and the server still starts
         (CFG-23)."""
         if self._registry is not None:
-            self._registry()
+            await self._registry()
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
