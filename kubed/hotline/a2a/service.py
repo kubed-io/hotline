@@ -40,7 +40,14 @@ from .errors import (
     invalid_params,
     refusals,
 )
-from .mapping import artifact_of, card_of, state_of, task_of, task_status_of
+from .mapping import (
+    artifact_of,
+    card_of,
+    catalog_of,
+    state_of,
+    task_of,
+    task_status_of,
+)
 
 # ListTasks' pageSize: its default, and the most it may be (A2A-13).
 PAGE_SIZE = 50
@@ -250,6 +257,14 @@ class A2A:
         return card_of(
             card, base_url=base_url, version=package_version(), tenant=tenant
         )
+
+    async def catalog(self, tenant: str, *, base_url: str) -> wire.AiCatalog:
+        """The AI Catalog of ``tenant`` (A2A-24): the configured agents whose card
+        ``card`` serves, so every one but an offline one, in config order. It is the
+        one place the catalog's agents are chosen."""
+        cards = await self._hub.directory.cards(tenant, status="all", inboxes=False)
+        served = [card for card in cards if card.status != "offline"]
+        return catalog_of(served, base_url=base_url, tenant=tenant)
 
     async def default_agent(self, tenant: str) -> str | None:
         """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of

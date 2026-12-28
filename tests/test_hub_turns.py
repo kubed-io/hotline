@@ -1147,7 +1147,7 @@ async def test_a_stale_runner_never_reclaims_an_answered_task(
 
 
 async def test_a_raising_backends_log_is_redacted(guarded, scripted, caplog) -> None:
-    """CFG-2: the traceback is logged, without the agent's secrets or userinfo."""
+    """BCK-15: the traceback is logged, without the agent's secrets or userinfo."""
     scripted.raises = RuntimeError("https://u:p@h sk-1")
     record = await new_task(guarded)
     with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):

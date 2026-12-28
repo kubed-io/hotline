@@ -1,6 +1,10 @@
-"""The domain, as A2A 1.0's wire: an agent's card (A2A-5), and a task (A2A-12)."""
+"""The domain, as A2A 1.0's wire: an agent's card (A2A-5), a task (A2A-12), and the
+AI Catalog of a tenant's agents (A2A-24, A2A-25)."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from urllib.parse import urlsplit
 
 from ..domain import (
     A2A_STATE,
@@ -23,6 +27,12 @@ AWAITING = (
 )
 JSON = "application/json"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
+# An agent's card, under its namespaced path or the root: the card routes and the
+# catalog's entries share it.
+CARD = "/.well-known/agent-card.json"
+CARD_TYPE = "application/a2a-agent-card+json"
+CATALOG_TYPE = "application/ai-catalog+json"
+CATALOG_VERSION = "0.9"
 
 
 def card_of(
@@ -54,6 +64,37 @@ def card_of(
                 tags=list(skill.tags),
             )
             for skill in card.skills
+        ],
+    )
+
+
+def identifier_of(base_url: str, tenant: str, namespace: str, name: str) -> str:
+    """A catalog entry's identifier (A2A-25). ``hostname`` lowercases the host and
+    drops its port and an IPv6 literal's brackets; a colon would split the URN."""
+    publisher = (urlsplit(base_url).hostname or "").replace(":", "-")
+    path = f"{namespace}/{name}"
+    if tenant != DEFAULT_TENANT:
+        path = f"{tenant}/{path}"
+    return f"urn:air:{publisher}:{path}:a2a"
+
+
+def catalog_of(
+    cards: Sequence[AgentCard], *, base_url: str, tenant: str
+) -> wire.AiCatalog:
+    """The AI Catalog of ``cards``, in their order (A2A-24). It lists every card it is
+    given: the caller chooses them."""
+    query = "" if tenant == DEFAULT_TENANT else f"?tenant={tenant}"
+    return wire.AiCatalog(
+        spec_version=CATALOG_VERSION,
+        entries=[
+            wire.CatalogEntry(
+                identifier=identifier_of(base_url, tenant, card.namespace, card.name),
+                type=CARD_TYPE,
+                url=f"{base_url}/agents/{card.namespace}/{card.name}{CARD}{query}",
+                display_name=card.title,
+                description=card.description,
+            )
+            for card in cards
         ],
     )
 

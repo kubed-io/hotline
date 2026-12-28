@@ -201,7 +201,7 @@ class BackendRegistry:
         named = {backend.name: backend for backend in backends}
         self._backends = named
         self._agents: dict[tuple[str, str], tuple[AgentEntry, BackendConfig | None]] = {
-            (agent.namespace, agent.name): (agent, _resolved(agent, named, kinds))
+            (agent.namespace, agent.name): _resolved(agent, named, kinds)
             for agent in agents
         }
         self._kinds = kinds
@@ -276,18 +276,37 @@ class BackendRegistry:
         return Line(resolved, entry, await self._build(self._kinds[resolved.kind]))
 
 
+def _read(entry: AgentEntry) -> AgentEntry:
+    """``entry`` with each ``params`` reference read now, kept as a plain
+    ``SecretStr``: what fills the URL is what redaction takes out (BCK-15), however
+    the reference changes later, and it is never read again (CFG-21).
+
+    Raises:
+        UnreadParam: a reference that found nothing.
+    """
+    params = {
+        key: SecretStr(_value(entry, key, value, True))
+        if isinstance(value, SecretStr)
+        else value
+        for key, value in entry.params.items()
+    }
+    return entry.model_copy(update={"params": params})
+
+
 def _resolved(
     agent: AgentEntry,
     backends: Mapping[str, BackendConfig],
     kinds: Mapping[str, type[Backend]],
-) -> BackendConfig | None:
-    """``agent`` resolved with its ``params`` read (BCK-27), or None when a value
-    isn't read or leaves a URL that is refused: the agent is then offline until a
-    restart (CFG-23). The WARNING names the agent and the key, never a value, the
-    reference, or ``resolve``'s own message."""
+) -> tuple[AgentEntry, BackendConfig | None]:
+    """``agent`` with its ``params`` read (``_read``) and resolved on its backend
+    (BCK-27), or ``agent`` as given and None when a value isn't read or leaves a URL
+    that is refused: the agent is then offline until a restart (CFG-23). The WARNING
+    names the agent and the key, never a value, the reference, or ``resolve``'s own
+    message."""
     where = f"{agent.namespace}/{agent.name}"
     try:
-        return resolve(agent, backends[agent.backend], kinds)
+        read = _read(agent)
+        return read, resolve(read, backends[agent.backend], kinds)
     except UnreadParam as unread:
         log.warning(
             "agent %s: params key %s could not be read; it is offline until a restart",
@@ -301,4 +320,4 @@ def _resolved(
             "a restart",
             where,
         )
-    return None
+    return agent, None

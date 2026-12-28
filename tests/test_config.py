@@ -701,6 +701,37 @@ def test_default_agent_is_an_address() -> None:
         agents(ops, a2a={"default_agent": "assistant"})
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "hub.example.com",
+        "/x",
+        "ftp://example.com",
+        "https://:8443/x",
+        "https://[::1",
+        "https://hub.example.com:abc",
+    ],
+)
+def test_a_public_url_that_is_no_absolute_http_url_fails_the_load(url: str) -> None:
+    refused = r"a2a\.public_url must be an absolute http:// or https:// URL with a host"
+    with pytest.raises(ValueError, match=refused) as failed:
+        agents(AGENT, a2a={"public_url": url})
+    assert url not in str(failed.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hub.example.com/hotline",
+        "http://127.0.0.1:8000",
+        "https://[2001:db8::1]:8443/",
+        "",
+    ],
+)
+def test_an_absolute_public_url_loads(url: str) -> None:
+    assert agents(AGENT, a2a={"public_url": url}).a2a.public_url == url
+
+
 def test_a_literal_token_is_a_secret() -> None:
     auth = {"type": "header", "header": "X-Api-Key", "token": "tok-456"}
     token = agents(AGENT, backends=[with_auth(auth)]).backends[0].auth.token
@@ -734,12 +765,6 @@ def test_an_env_token_is_taken_as_written(tmp_path) -> None:
     auth = {"type": "bearer", "token": "env://TOK"}
     config = from_file(tmp_path, auth, TOK=" tok ")
     assert headers_of(config) == {"Authorization": "Bearer  tok "}
-
-
-def test_an_env_token_never_shows(tmp_path) -> None:
-    config = from_file(tmp_path, {"type": "bearer", "token": "env://TOK"}, TOK="tok-1")
-    assert "tok-1" not in repr(config)
-    assert "tok-1" not in config.model_dump_json()
 
 
 def test_an_env_token_in_hotline_backends_is_followed(tmp_path) -> None:
@@ -783,12 +808,6 @@ def test_env_form_is_refused(
     assert "sig_key" not in str(refused.value)
     assert "SECRET_NAME_ABC" not in str(refused.value)
     assert "sk-live-VALUE" not in str(refused.value)
-
-
-def test_a_missing_token_reference_loads(tmp_path) -> None:
-    """CFG-21: a token that finds nothing stops only what needs it."""
-    config = from_file(tmp_path, {"type": "bearer", "token": "env://NOPE"})
-    assert [agent.name for agent in config.agents] == ["assistant"]
 
 
 @pytest.mark.parametrize(

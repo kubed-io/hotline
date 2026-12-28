@@ -360,10 +360,16 @@ async def test_the_pending_tasks_of_an_unresolved_agent_fail(
     engine, tmp_path, fast_checks, monkeypatch
 ) -> None:
     """``bad``'s two working tasks, each holding a job: one's ``check:`` fires on the
-    Docket, the other's job limit is fired as the hub's timer does (BCK-33, BCK-34)."""
+    Docket, the other's job limit is fired as the hub's timer does (BCK-33, BCK-34);
+    and a submitted task's queued turn."""
     app = deployed(engine, tmp_path, {"bad": "env://MISSING"})
     async with serving(app, OpenAIMock()):
         records, jobs = await app.resolve(TaskRecords), await app.resolve(Jobs)
+        hub = await app.resolve(Hub)
+        queued = ASK.model_copy(
+            update={"task_id": "tsk_queued", "state": TaskState.SUBMITTED}
+        )
+        await records.create(queued.model_copy(update={"pending_inputs": []}))
         for task_id in ("tsk_check", "tsk_limit"):
             held = ASK.model_copy(
                 update={
@@ -377,18 +383,21 @@ async def test_the_pending_tasks_of_an_unresolved_agent_fail(
         async with asyncio.timeout(ENDS):
             await jobs.arm(DEFAULT_TENANT, "tsk_check", 1, datetime.now(UTC) + LATER)
             monkeypatch.setattr(jobs_module, "PAUSES", (30.0,))  # a re-arm would last
-            limit = await (await app.resolve(Hub)).job_lapsed(
-                DEFAULT_TENANT, "tsk_limit", 1
-            )
+            limit = await hub.job_lapsed(DEFAULT_TENANT, "tsk_limit", 1)
+            await hub.start(DEFAULT_TENANT, "tsk_queued", 1)
 
             async def failed() -> bool:
-                return (
-                    await stored(app, "tsk_check", "default/a2a")
-                ).state == TaskState.FAILED
+                return [
+                    (await stored(app, t, "default/a2a")).state
+                    for t in ("tsk_check", "tsk_queued")
+                ] == [TaskState.FAILED] * 2
 
             await until(failed, timeout=ENDS)
             checked = await stored(app, "tsk_check", "default/a2a")
+            run = await stored(app, "tsk_queued", "default/a2a")
             waiting = (await (await app.resolve(Docket)).snapshot()).future
     assert limit is not None
     assert check_key(DEFAULT_TENANT, "tsk_check", 1) not in [e.key for e in waiting]
-    assert (checked.status_message, limit.status_message) == (NO_CREDENTIAL,) * 2
+    assert (checked.status_message, limit.status_message, run.status_message) == (
+        NO_CREDENTIAL,
+    ) * 3

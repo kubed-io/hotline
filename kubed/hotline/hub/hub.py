@@ -294,8 +294,9 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
 
 def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
-    and its entry's (a ``params`` value given as a reference). It never raises:
-    a reference that finds nothing is skipped (``secrets_of``)."""
+    and its entry's (a ``params`` value given as a reference, as the registry read
+    it once: the value in the URL). It never raises: a token reference that finds
+    nothing is skipped (``secrets_of``)."""
     return secrets_of(line.agent) + secrets_of(line.entry)
 
 
@@ -351,7 +352,7 @@ def _log_failure(
     secrets: Iterable[str] = (),
 ) -> None:
     """Logs ``exc`` with its traceback, redacted: an exception's text may carry a
-    credential, and none is ever logged (CFG-2)."""
+    credential, and none is ever logged (BCK-15)."""
     trace = redact("".join(traceback.format_exception(exc)), secrets)
     log.log(level, "task %s: %s\n%s", task_id, what, trace.rstrip("\n"))
 

@@ -36,6 +36,7 @@ ROSTER = [
 ]
 A2A_PATHS = {
     "/.well-known/agent-card.json",
+    "/.well-known/ai-catalog.json",
     "/agents/{name}/.well-known/agent-card.json",
     "/agents/{namespace}/{name}/.well-known/agent-card.json",
     "/a2a",
@@ -173,8 +174,9 @@ async def test_a2a_off_serves_no_a2a_route() -> None:
         assert "/agents" in paths
         assert not A2A_PATHS & set(paths)
         card = await http.get("/agents/assistant/.well-known/agent-card.json")
+        catalog = await http.get("/.well-known/ai-catalog.json")
         rpc = await http.post("/a2a", json={})
-    assert (card.status_code, rpc.status_code) == (404, 404)
+    assert (card.status_code, catalog.status_code, rpc.status_code) == (404, 404, 404)
 
 
 @pytest.mark.parametrize(
@@ -230,6 +232,7 @@ async def test_agents_filters_by_namespace_and_status() -> None:
             200,
             "ops/cron@.a2a",
         ),
+        ("GET", "/.well-known/ai-catalog.json", None, 200, "ops/cron@.a2a"),
         (
             "POST",
             "/inbox/refuse",

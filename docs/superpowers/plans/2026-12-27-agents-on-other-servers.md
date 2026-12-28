@@ -113,7 +113,10 @@
    It lists every card A2A-5 serves, so an agent that is not `offline`. An IPv6 host writes each
    `:` as `-`. #158 also refuses, at load, an `a2a.public_url` that isn't an absolute `http(s)` URL
    with a host (CFG-7). Without that check such a value makes every card's URLs wrong and the
-   catalog a 500.
+   catalog a 500. `A2A.catalog` (`a2a/service.py`) is the one chooser of the catalog's agents, and
+   `mapping.identifier_of` the one builder of an identifier. "Agents that come and go" must keep a
+   catalog's agents out of `A2A.catalog`: it reads `Directory.cards(..., inboxes=False)` today,
+   which then must not return them, or must be filtered there. A test holds it.
 9. **#24 checks its facts before its spec, and fixes BCK-26's "one-to-one"** against DOM-4.
    kagent's documentation has moved since #24 was written.
    A HITL response must list the extension in `extensions`. `ask_user` can now be answered, as
@@ -166,3 +169,5 @@ None open.
 - 2026-12-27: #158's identifier names its tenant outside `default`.
 - 2026-12-27: #158's plan is approved. The `a2a.public_url` load check is folded into it, not filed
   apart.
+- 2026-12-27: #158's pull request (#186) is approved: A2A-24, A2A-25 and CFG-7's `public_url`
+  check are built.

@@ -3,7 +3,7 @@ the agent's replies never show a caller the agent's secrets or a URL's userinfo
 (#103, BCK-15).
 
 The agent is n8n behind ``N8nMock``, its token given as written and its URL's ``sig``
-as an ``env://`` reference in ``params`` (CFG-21); the gated call's arguments and every
+as a ``file://`` reference in ``params`` (CFG-21); the gated call's arguments and every
 reply quote all three secrets.
 Every surface a caller reads is collected and searched: ``send_message``'s result and
 a read of ``a2a://tasks/`` (path B), the form and the task status of a parked MCP
@@ -57,8 +57,8 @@ PATH = "/agents/default/assistant/a2a"
 
 @pytest.fixture
 def secret_app(engine, tmp_path) -> Any:
-    """``n8n_config``'s server with the token, and a ``sig`` in the URL given as an
-    ``env://`` reference, loaded from a file as only a reference can be."""
+    """``n8n_config``'s server with the token, and a ``sig`` in the URL given as a
+    ``file://`` reference, loaded from a file as only a reference can be."""
     [backend], [agent] = N8N_BACKENDS, N8N_AGENTS
     text = json.dumps(
         {
@@ -70,10 +70,11 @@ def secret_app(engine, tmp_path) -> Any:
                     "auth": {"type": "bearer", "token": TOKEN},
                 }
             ],
-            "agents": [{**agent, "params": {"sig": "env://HOTLINE_TEST_N8N_SIG"}}],
+            "agents": [{**agent, "params": {"sig": f"file://{tmp_path}/sig"}}],
         }
     )
-    return build(load_file(tmp_path, text, HOTLINE_TEST_N8N_SIG=SIG))
+    (tmp_path / "sig").write_text(SIG)
+    return build(load_file(tmp_path, text))
 
 
 def mock() -> N8nMock:
@@ -95,10 +96,13 @@ def shown(result: Any) -> str:
     return "\n".join([*texts, json.dumps(result.structured_content)])
 
 
-async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_app) -> None:
+async def test_mcp_shows_no_secret_of_an_approvals_arguments(
+    secret_app, tmp_path
+) -> None:
     """Path B: the pending inputs, their value schemas and the status, as the call
     returns them and as ``a2a://tasks/`` reads them; then the answered turn's tool
-    item, an artifact."""
+    item, an artifact. ``sig``'s file is gone by the answer: the value read at the
+    start is still scrubbed (CFG-21)."""
     app = secret_app
     async with serving(app, mock()) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
@@ -107,6 +111,7 @@ async def test_mcp_shows_no_secret_of_an_approvals_arguments(secret_app) -> None
             )
             asked = sent.structured_content
             read = await client.read_resource(f"a2a://tasks/{asked['task_id']}")
+            (tmp_path / "sig").unlink()
             answer = {
                 "to": "assistant",
                 "task_id": asked["task_id"],
