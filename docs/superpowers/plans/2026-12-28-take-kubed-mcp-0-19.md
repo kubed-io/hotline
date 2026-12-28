@@ -152,9 +152,9 @@ The plan is small enough to build without subagents.
   `pip show kubed-mcp` shows `0.19.x`. Run `pytest tests/test_packaging.py -q`: PASS.
 - [ ] **Step 3: Rewrite the web-client test.** In
   `test_a_web_client_is_known_by_what_it_says_of_itself`, the rows are
-  `("Anthropic/ClaudeAI", "Claude-User", "claude-ai")`, `("Gemini", "Google", "gemini-web")`,
-  `("antigravity-client", "antigravity-client/2.43.0", "antigravity")` and
-  `("mcp", "Google", "gemini-web")`; `who["address"] == f"web@{name}"`, and
+  `("Anthropic/ClaudeAI", "Claude-User", "claude-ai")`, `("Gemini", "Google", "gemini-web")` and
+  `("antigravity-client", "antigravity-client/2.43.0", "antigravity")`; 0.11's `("mcp", "Google", …)` row goes, since
+  kubed-mcp 0.19's CLT-7 guesses `google` only with no `clientInfo`; `who["address"] == f"web@{name}"`, and
   `("a2a://inbox/next" in told["read_resource"]) is (name != "claude-ai")`. Add
   `test_an_old_client_name_keeps_its_address_and_the_resource_tools`, parametrised over
   `("Anthropic/ClaudeAI", "Claude-User", "claude")` and `("Gemini", "Google", "gemini")`: with
