@@ -249,12 +249,12 @@ class Directory:
     ) -> tuple[list[tuple[AgentCard, list[SelectionItem]]], dict[str, str]]:
         """The candidates ``scope`` selects, each with the items that select it, in
         item order (MCP-23, MCP-24), and each inbox's canonical full address by
-        identity. With no selection, only the configured agents, and no item. With
-        items: the configured agents in config order, then the tenant's inboxes, most
-        recently kept first, whatever their liveness; then the inbox of each exact
-        item that is neither and has one, or that a notifier covers (MAIL-41). A glob
-        reaches only the inboxes there are. A full address matches an inbox by its
-        own full address, never the shown one (MAIL-25)."""
+        identity. With no selection, only the configured and live agents, and no
+        item. With items: those agents in ``agents_in``'s order, then the tenant's
+        inboxes, most recently kept first, whatever their liveness; then the inbox of
+        each exact item that is neither and has one, or that a notifier covers
+        (MAIL-41). A glob reaches only the inboxes there are. A full address matches
+        an inbox by its own full address, never the shown one (MAIL-25)."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
@@ -302,7 +302,8 @@ class Directory:
     async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
         """The agents ``scope`` selects, each as a tool, configured agents first
         (MCP-23 to MCP-25). Whatever their status counts. With no selection, the
-        configured agents only; any item reaches the inboxes too.
+        configured agents only, no live one (BCK-39); any item reaches the live
+        agents it selects and the inboxes too.
 
         A tool is its alias, else its name; an inbox shown by its full address, that
         address with ``/`` written ``__`` and ``@`` and ``.`` written ``_`` (MCP-25).
@@ -315,6 +316,9 @@ class Directory:
                 exact items give two agents one tool name.
         """
         chosen, fulls = await self._chosen(tenant, scope)
+        if scope.items is None:
+            claimed = self._backends.claimed
+            chosen = [given for given in chosen if given[0].namespace not in claimed]
         tools = []
         for i, tool, _ in self._named(chosen, strict=True):
             card = chosen[i][0]
@@ -437,22 +441,26 @@ class Directory:
         scope: Selection = EVERY,
         namespace: str | None = None,
         inboxes: bool = True,
+        live: bool = True,
     ) -> list[AgentCard]:
-        """The cards that match: the configured agents in config order, then the
-        inboxes, most recently kept first. A ``scope`` with items selects among them
-        (a covered name too, when an exact item names it); ``inboxes=False`` leaves
-        every inbox out. Only ``namespace``'s are kept when it is given."""
+        """The cards that match: the configured agents in config order, then the live
+        ones (BCK-39), then the inboxes, most recently kept first. A ``scope`` with
+        items selects among them (a covered name too, when an exact item names it);
+        ``inboxes=False`` leaves every inbox out, and ``live=False`` every live
+        agent. Only ``namespace``'s are kept when it is given."""
         cards = await self._candidates(tenant, scope, inboxes=inboxes)
         if inboxes and scope.items is None and kind in (None, "inbox"):
             cards += await self._inbox_cards(
                 tenant, await self._inboxes.listing(tenant)
             )
+        claimed = frozenset() if live else self._backends.claimed
         return [
             card
             for card in cards
             if status in ("all", card.status)
             and kind in (None, card.kind)
             and namespace in (None, card.namespace)
+            and card.namespace not in claimed
         ]
 
     async def card(
