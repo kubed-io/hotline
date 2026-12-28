@@ -11,18 +11,15 @@
 
 ## Where we are
 
-- The design holds: Dr K took the three recommendations and asked for two additions, both in the
-  rows (BCK-37's IPv4-in-IPv6 forms and site-local; BCK-38). No question waits for him.
-- Filed here: #168 (wave 1, building), #183 the outbound guard (wave 1, approved and merged into
-  `issue-169` through #185), #24, #158 and #159. Dr K closed
-  #174. "Agents that come and go" is ticked with wave 2, once #168 has merged.
-- The epic's rows are written: CFG-21 to CFG-23, BCK-36 to BCK-38 and MAIL-42 *(proposed)*, and CFG-2
-  *(to go)*. Notes marked Unsettled under BCK-26 and BCK-30 say what #24's facts have to be checked
-  against.
-- Hotline pins `kubed-mcp` `>=0.17.0,<0.18`. References are in 0.18.0, and PyPI's newest is 0.18.2,
-  which #168 pins: `>=0.18.2,<0.19`.
-- #168's body says a missing reference stops the server. Dr K's comment overrides it (decision 1),
-  and #168's spec follows CFG-23.
+- Wave 1 is merged: #168 (#184) and #183, the outbound guard (#185). #158, the AI Catalog, merged
+  ahead of its wave (#186). Dr K closed #174, and merged `main` into `issue-169` on 2026-12-28.
+- Wave 2 is building: #24, the `a2a` backend, and #189, "Agents that come and go".
+- Wave 3 is #159, and "kagent's approvals over the `a2a` backend (BCK-30)", which Dr K ticks once
+  #24 has merged. Once filed, it must end too before the epic's pull request is marked ready.
+- Built rows: CFG-21 to CFG-23 (CFG-2 is gone), BCK-36 and BCK-37 (each with a Mismatch note #24 and
+  #159 take off), A2A-24 and A2A-25, and CFG-7's `public_url` check. Still *(proposed)*: BCK-22's
+  `card_url`, BCK-24 to BCK-26, BCK-28, BCK-30, BCK-38, CFG-15's `a2a` table and MAIL-42, and #189's STA-20 and BCK-39 on its branch.
+- No question waits for Dr K.
 
 ## Decisions
 
@@ -93,11 +90,28 @@
    "Agents that come and go" builds the set in the store, the registry and directory reading it
    beside the configured agents, and keeps inboxes out of the namespaces the sets claim. #159 builds
    the `catalogs` config with MAIL-42's load checks, the read and its timer, which write the set.
-   A Docket timer per catalog reads it, and every replica reads the set from the store. A turn on any replica then finds the agent its task names, and the last good set
-   survives a restart and a catalog that is down. A catalog agent that leaves fails its open tasks'
-   next turn. It does not cancel a turn already sent. A catalog and its cards are read with limits
-   on their size, on the number of entries and on the time a read takes, so that a hostile or broken
-   one can't fill the store (Dr K, 2026-12-27; #159 sets the numbers).
+   A Docket timer per catalog reads it, and every replica reads the set from the store. A turn on
+   any replica then finds the agent its task names, and the last good set survives a restart and a
+   catalog that is down. #189 settled these:
+   - The record is `l:<source>:agents` (`records.live_agents_key`), written with
+     `Store.update(notify=True)`, so its `changed:` topic wakes the other replicas. An unchanged set
+     writes nothing.
+   - `BackendRegistry.replace_live` keeps the sets in memory, so every lookup stays synchronous. A
+     `LiveAgents` loader (`hub/live.py`) fills them before the server serves, on each `changed:`
+     message, and every 30 s. A first load that fails starts that source empty.
+   - `Directory.cards(live=False)` is what `A2A.catalog` and `default_agent` read. Notifier globs
+     pass over a claimed namespace. `/health` lists configured agents only. The A2A door serves a
+     live agent as any other.
+   - A live agent's tool is listed only when the session's `Hotline-Agents` selects it, since one
+     source may hold 500. With no selection it is still in the index and in `GET /agents`, and a
+     send to its address reaches it (MCP-23, as #189 writes it).
+   - An open task of a live agent that left fails with `the agent is no longer listed`
+     (`NOT_LISTED`), on its next turn and on a pending task's `check:` or `job:` alike. A turn
+     already sent is not cut. A configured agent's keeps `AGENT_GONE`.
+
+   A catalog and its cards are read with limits on their size, on the number of entries and on the
+   time a read takes, so that a hostile or broken one can't fill the store (Dr K, 2026-12-27; #159
+   sets the numbers).
 7. **Text from a catalog is a stranger's words** (my call; #159 specifies it). Its names become
    slugs, and its descriptions and skills are cut short and stripped of control characters before a
    model sees them, in the index and in the agent tools.
@@ -114,15 +128,25 @@
    `:` as `-`. #158 also refuses, at load, an `a2a.public_url` that isn't an absolute `http(s)` URL
    with a host (CFG-7). Without that check such a value makes every card's URLs wrong and the
    catalog a 500. `A2A.catalog` (`a2a/service.py`) is the one chooser of the catalog's agents, and
-   `mapping.identifier_of` the one builder of an identifier. "Agents that come and go" must keep a
-   catalog's agents out of `A2A.catalog`: it reads `Directory.cards(..., inboxes=False)` today,
-   which then must not return them, or must be filtered there. A test holds it.
+   `mapping.identifier_of` the one builder of an identifier. #189 keeps live agents out of it with
+   `Directory.cards(live=False)`, and a test holds it.
 9. **#24 checks its facts before its spec, and fixes BCK-26's "one-to-one"** against DOM-4.
    kagent's documentation has moved since #24 was written.
    A HITL response must list the extension in `extensions`. `ask_user` can now be answered, as
    Hotline has open questions (DOM-7). A URL elicitation is `AUTH_REQUIRED`. kagent serves cards
    only per agent and requires `A2A-Version: 1.0`. BCK-26's own polling predates background turns
    (BCK-32). The notes marked Unsettled under BCK-26 and BCK-30 list these.
+   #24 settled them:
+   - A remote turn still running is pending, and its check is one `GetTask`.
+   - `REJECTED` and `AUTH_REQUIRED` fail the turn.
+   - A kagent pause made without the extension is one open question.
+   - Kagent's approvals (BCK-30) are their own sub-issue.
+   - The hub tells every backend's `cancel` after a failed turn or check, without its old
+     `response_id` gate. `openai_responses.cancel` sends nothing without a background response, and
+     the `a2a` backend cancels only a remote task that isn't over. So no backend has a second cancel
+     path (BCK-16, BCK-33).
+   - Its end-to-end test runs against a mock A2A server. A test of one Hotline against another
+     belongs on Redis.
 10. **A stranger learns nothing of who writes** (BCK-38, Dr K, 2026-12-27). An `a2a` request
     carries the message and what A2A needs, and no user name, subject, identity, inbox address or
     Hotline id, unless the entry turns the sender on. A catalog's agents have it on only when their
@@ -137,9 +161,10 @@ A wave starts once the one before it has merged into `issue-169`.
 |---|---|---|---|---|
 | 1 | #168 Tokens and secret parameters take references, and the `{env:}` type goes | CFG-21, CFG-22, CFG-23; CFG-2 goes; CFG-15's `events_secret` check, for a value written in the config; the `{env:}` texts of CFG-8, CFG-15, CFG-16, CFG-17, CFG-19 and BCK-15, and of AGENTS.md | Every config that writes a literal token; the example config, regenerated `generated/`, the wiki pages that write `{env:}`; the pin at `kubed-mcp` `>=0.18.2,<0.19` | — |
 | 1 | The outbound guard: a stranger's address is checked on the IP Hotline connects to | BCK-36, BCK-37 | `openai_responses` and the `webhook` notifier unchanged for an operator's own addresses; `kubed/hotline/backends/outbound.py` with `origin_of`, `carries_credentials`, `refusal_of` and `StrangerClient`, the one way #24 and #159 reach an address Hotline didn't take from its config | — |
-| 2 | #24 The outbound `a2a` backend over JSON-RPC | BCK-22's `card_url`, BCK-24, BCK-25, BCK-26, BCK-30, BCK-38, CFG-15's `a2a` table | Its credentials under BCK-36, its interface on another origin under BCK-37; an end-to-end test against Hotline's own A2A front door | — |
+| 2 | #24 The outbound `a2a` backend over JSON-RPC | BCK-22's `card_url`, BCK-24, BCK-25, BCK-26, BCK-38, CFG-15's `a2a` table; BCK-16 and BCK-33 without the `response_id` gate | Its credentials under BCK-36, its interface on another origin under BCK-37; an end-to-end test against a mock A2A server | — |
 | 2 | #158 Serve an AI Catalog of the agents at `/.well-known/ai-catalog.json` | Its own rows in A2A and HTTP; A2A-6's last sentence | The cards and `GET /agents` as they are; `tests/test_signin.py`'s `DOORS` | — |
-| 2 | Agents that come and go: a live set of agents beside the configured ones (to be filed) | Its own rows in BCK, STA and MAIL: a namespace a live set claims reaches no inbox and takes no touch, as MAIL-42 has it | Configured agents as they are; `Inboxes`, `TaskRecords._unmailed`, `Directory` and the notifier check reading the live set | — |
+| 2 | #189 Agents that come and go: a live set of agents beside the configured ones | STA-20, BCK-39, MAIL-42's inbox half, BCK-36's amendment, and the live-agent clauses of TNT-4, MCP-7, MCP-23, A2A-6, HTTP-1, DOM-1, MAIL-34, MAIL-41, BCK-27, BCK-33 and BCK-34 | Configured agents as they are; `Inboxes`, `TaskRecords._unmailed`, `Directory` and the notifier check reading the live set | — |
+| 3 | kagent's approvals over the `a2a` backend (BCK-30), after #24 | BCK-30 | The plain backend's open question for a pause made without the extension | — |
 | 3 | #159 Read other servers' AI Catalogs: their A2A agents appear in Hotline | MAIL-42; its own rows in CFG, BCK and MCP, the catalog's switch of BCK-38 and its read limits | A catalog that is down changes nothing else and never stops the start; one Hotline reads another's | — |
 
 The epic's pull request is marked ready once every sub-issue filed here has ended, #159 included.
@@ -175,7 +200,10 @@ None open.
   brief, and "Agents that come and go" is offered to Dr K. #24's calls, settled in its brief:
   - a remote turn still running is a pending turn whose `check:` calls `GetTask` (BCK-32, BCK-33);
   - a remote `REJECTED` or `AUTH_REQUIRED` fails the turn with a fixed text;
-  - kagent's `ask_user_request` becomes question inputs;
+  - kagent's `ask_user_request` becomes question inputs (since split out with BCK-30, below);
   - BCK-28 stays *(proposed)* for #26;
   - a request to the operator's own origin goes through the shared client, and one to any other
     origin goes through `StrangerClient`.
+- 2026-12-28: #24's spec and plan are approved. BCK-30 is split out, and the hub's cancel is
+  backend-neutral. #189's spec is approved. Its departed agent gets `NOT_LISTED`, and a live agent's
+  tool is listed only when selected. Dr K merged `main` into `issue-169`.
