@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-28
+
 ### Fixed
 
 - A cookie set by one agent's server is no longer sent on later requests, so it can't reach another agent.
