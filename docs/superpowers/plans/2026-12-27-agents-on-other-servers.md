@@ -171,3 +171,11 @@ None open.
   apart.
 - 2026-12-27: #158's pull request (#186) is approved: A2A-24, A2A-25 and CFG-7's `public_url`
   check are built.
+- 2026-12-28: #168's pull request (#184) is approved, so wave 1 is done. Wave 2 starts: #24 gets its
+  brief, and "Agents that come and go" is offered to Dr K. #24's calls, settled in its brief:
+  - a remote turn still running is a pending turn whose `check:` calls `GetTask` (BCK-32, BCK-33);
+  - a remote `REJECTED` or `AUTH_REQUIRED` fails the turn with a fixed text;
+  - kagent's `ask_user_request` becomes question inputs;
+  - BCK-28 stays *(proposed)* for #26;
+  - a request to the operator's own origin goes through the shared client, and one to any other
+    origin goes through `StrangerClient`.
