@@ -211,7 +211,12 @@ async def test_a_name_answers_a_namespaced_caller_by_its_from(app) -> None:
     async with over_http(app, {AGENT: bob}) as client:
         await client.call_tool(
             "send_message",
-            {"to": message["from"], "message": "done", "wait_seconds": 0},
+            {
+                "to": message["from"],
+                "task_id": message["task_id"],
+                "message": "done",
+                "wait_seconds": 0,
+            },
         )
     got = await read(app, {AGENT: "cluster/cluster-15"}, task_id)
     assert got["state"] == "completed"
@@ -226,7 +231,13 @@ async def test_a_name_answers_a_bare_caller_by_either_form(app) -> None:
         assert message["from"] == "alice"
         async with over_http(app, {AGENT: bob}) as client:
             await client.call_tool(
-                "send_message", {"to": form, "message": "ok", "wait_seconds": 0}
+                "send_message",
+                {
+                    "to": form,
+                    "task_id": message["task_id"],
+                    "message": "ok",
+                    "wait_seconds": 0,
+                },
             )
         assert (await read(app, {AGENT: "alice"}, task_id))["state"] == "completed"
 
@@ -248,7 +259,8 @@ async def test_a_self_asserted_address_answers_as_its_name(app) -> None:
     # A connection that says it is cluster-15 answers.
     async with over_http(app, {AGENT: "cluster/cluster-15"}) as client:
         await client.call_tool(
-            "send_message", {"to": "ops/bob", "message": "a", "wait_seconds": 0}
+            "send_message",
+            {"to": "ops/bob", "task_id": task_id, "message": "a", "wait_seconds": 0},
         )
         # ... and reads its name's inbox (MCP-39), where nothing waits: answered.
         got = await client.read_resource("a2a://inbox/next")

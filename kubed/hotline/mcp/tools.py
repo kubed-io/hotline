@@ -57,7 +57,7 @@ from ..domain import (
     WatchStopped,
     new_id,
 )
-from ..hub import Hub
+from ..hub import Accepted, Hub
 from ..hub.cleanup import shielded
 from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
@@ -88,6 +88,11 @@ POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task
 STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
 # The states MCP-13 returns with ``STILL_WORKING``.
 RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+# MCP-11: a send that answered a mail task (MAIL-33). It names no address, so it
+# needs no prefix.
+ANSWERED_MAIL = (
+    "This answered task '{task_id}' from '{asker}'; it is completed with your message."
+)
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -282,7 +287,11 @@ async def deliver(
                         settled = await _settled(hub, caller, a.record)
                         if a.mail or settled.state in RUNNING:
                             return await _answer(
-                                hub, caller, await _returning(hub, caller, settled), via
+                                hub,
+                                caller,
+                                await _returning(hub, caller, settled),
+                                via,
+                                answered=a.answered,
                             )
                         record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
@@ -306,6 +315,13 @@ async def deliver(
                     told(answers)
             return await _view(hub, caller.tenant, record, via)
         sent: TaskRecord | None = None
+        answered = False
+
+        def took(a: Accepted) -> None:
+            nonlocal answered
+            answered = a.answered
+            accepted(a.record)
+
         try:
             async with heartbeat(ctx, every=BEAT_EVERY, message=beat):
                 sent = await hub.send(
@@ -313,11 +329,11 @@ async def deliver(
                     caller.agent,
                     request,
                     wait=wait_seconds,
-                    accepted=accepted,
+                    accepted=took,
                     scope=caller.agents,
                     sender=caller.sender,
                 )
-            view = await _answer(hub, caller, sent, via)
+            view = await _answer(hub, caller, sent, via, answered=answered)
         except anyio.get_cancelled_exc_class():
             # Cut after ``Hub.send`` returned: the caller saw none of it, so the
             # task it accepted is what it was given. A cut inside ``Hub.send`` is
@@ -457,12 +473,20 @@ async def _view(
     return TaskView.of(record, agent=await _shown(hub, tenant, record), via=via)
 
 
-async def _answer(hub: Hub, caller: Caller, record: TaskRecord, via: str) -> TaskView:
-    """The view of a send's task, which names how to poll one still running."""
+async def _answer(
+    hub: Hub, caller: Caller, record: TaskRecord, via: str, *, answered: bool = False
+) -> TaskView:
+    """The view of a send's task, which names how to poll one still running, or,
+    when the send ``answered`` it, the task it answered and its asker as shown
+    (MCP-11, MAIL-24). An answered task is completed, so never both."""
     view = await _view(hub, caller.tenant, record, via)
     if record.state in RUNNING:
         text = STILL_WORKING.format(task_id=record.task_id)
         return view.model_copy(update={"status_message": hints.written(text)})
+    if answered:
+        shown = await hub.shown(caller.tenant, record.caller, soft=True)
+        text = ANSWERED_MAIL.format(task_id=record.task_id, asker=shown[record.caller])
+        return view.model_copy(update={"status_message": text})
     return view
 
 
@@ -530,8 +554,8 @@ async def send_message(
         str | None,
         Field(
             description="The task this answers: one of yours waiting on input, or a "
-            "message in your inbox, by its task_id. An answered message is closed: "
-            "to write again, omit it."
+            "message in your inbox, by its task_id. Omit it to send a new message, "
+            "even to an agent whose message to you is still open."
         ),
     ] = None,
     inputs: Annotated[
