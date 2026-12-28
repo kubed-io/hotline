@@ -699,7 +699,8 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
         "a2a://agents/_me",
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
         "only if they asked you to stay online",
-        "never open the address with a script",
+        "prints each frame as a line",
+        "don't work around it",
     ):
         assert fact in text, fact
 
@@ -708,7 +709,7 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
     ("name", "addresses"),
     [
         ("inbox", ["inbox/_index.md", "inbox/next"]),
-        ("listen", ["inbox/_listen", "agents/_me", "inbox/next"]),
+        ("listen", ["inbox/_listen", "agents/_me", "inbox/next", "inbox/next"]),
     ],
 )
 async def test_a_prompt_carries_the_prefix(mcp, name, addresses) -> None:
