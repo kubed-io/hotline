@@ -7,6 +7,7 @@ are (CFG-15).
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Mapping
@@ -62,6 +63,9 @@ WELL_KNOWN = "/.well-known/agent-card.json"
 RETRY_CARD = 60.0
 # The most of a card's body read: past it, the read fails (BCK-24).
 CARD_MAX = 1_048_576
+# The most of a JSON-RPC answer's body read: past it, the request fails (BCK-25). An
+# answer carries artifacts, so it is larger than a card.
+ANSWER_MAX = 8 * 1_048_576
 
 # Seconds a best-effort cancel may take (BCK-16): a module name, so a test can
 # shorten it.
@@ -192,6 +196,17 @@ def _credentialed(agent: A2AConfig, url: str) -> bool:
     if origins is None:
         origins = (origin_of(agent.card_url),)
     return carries_credentials(url, origins)
+
+
+async def _body(response: httpx2.Response, most: int) -> bytes | None:
+    """The response's body, decoded and read as it comes, or None as soon as it is past
+    ``most`` bytes: a few KiB on the wire may open to gigabytes."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > most:
+            return None
+    return bytes(body)
 
 
 def card_address(card_url: str) -> str:
@@ -326,11 +341,9 @@ class A2ABackend(Backend[A2AConfig]):
                 ) as response:
                     if response.status_code != 200:
                         raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body += chunk
-                        if len(body) > CARD_MAX:
-                            raise _Unread(CARD_UNREAD, "TooLarge")
+                    body = await _body(response, CARD_MAX)
+                    if body is None:
+                        raise _Unread(CARD_UNREAD, "TooLarge")
         except StrangerRefused:
             raise _Unread(CARD_UNREAD, "StrangerRefused") from None
         except TimeoutError:
@@ -341,7 +354,7 @@ class A2ABackend(Backend[A2AConfig]):
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             raise _Unread(CARD_UNREAD, type(exc).__name__) from None
         try:
-            return RemoteCard.model_validate_json(bytes(body))
+            return RemoteCard.model_validate_json(body)
         except ValidationError:
             raise _Unread(CARD_UNREAD, "ValidationError") from None
 
@@ -531,7 +544,9 @@ class A2ABackend(Backend[A2AConfig]):
 
         A request to one of the agent's origins goes through the shared client
         with the entry's credentials; one to any other through the outbound guard
-        with its networks and none, reading no credential (BCK-36, BCK-37).
+        with its networks and none, reading no credential (BCK-36, BCK-37). The body
+        of a 2xx is read as it comes and stopped past ``ANSWER_MAX``; any other's is
+        not read.
 
         Raises:
             RpcFailed: the request failed, with the turn's text.
@@ -542,7 +557,7 @@ class A2ABackend(Backend[A2AConfig]):
         activated = (HITL,) if card.declares(HITL) else ()
         if interface.tenant:
             params = {"tenant": interface.tenant, **params}
-        body = {
+        call = {
             "jsonrpc": "2.0",
             "id": str(uuid4()),
             "method": method,
@@ -561,13 +576,17 @@ class A2ABackend(Backend[A2AConfig]):
             client, headers = self._strangers.client(agent.networks or ()), ours
         try:
             with anyio.fail_after(agent.timeout):
-                response = await client.post(
+                async with client.stream(
+                    "POST",
                     interface.url,
-                    json=body,
+                    json=call,
                     headers=headers,
                     timeout=agent.timeout,
                     follow_redirects=False,  # BCK-14, whatever the client says
-                )
+                ) as response:
+                    status = response.status_code
+                    good = 200 <= status < 300
+                    body = await _body(response, ANSWER_MAX) if good else b""
         except StrangerRefused as refused:
             raise RpcFailed(REFUSED.format(reason=refused.reason)) from None
         except TimeoutError:
@@ -577,7 +596,6 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(text, again=True) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise RpcFailed(UNREAD_ANSWER) from None
-        status = response.status_code
         if 300 <= status < 400:
             # BCK-14: never followed.
             raise RpcFailed(
@@ -588,10 +606,17 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(
                 f"the agent answered HTTP {status}", again=True, check_after=wait
             )
-        if not 200 <= status < 300:
+        if not good:
             raise RpcFailed(f"the agent answered HTTP {status}", again=status >= 500)
+        if body is None:
+            log.warning(
+                "agent %s/%s: its answer could not be read (TooLarge)",
+                agent.namespace,
+                agent.name,
+            )
+            raise RpcFailed(UNREAD_ANSWER)
         try:
-            found = response.json()
+            found = json.loads(body)
         except ValueError:
             raise RpcFailed(NOT_JSON) from None
         if not isinstance(found, dict):

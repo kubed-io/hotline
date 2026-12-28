@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
+import json
+import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx2
 import pytest
 
 from kubed.hotline.backends import NoCredential
+from kubed.hotline.backends.a2a import A2ABackend
+from kubed.hotline.backends.outbound import StrangerClient
 from kubed.hotline.domain import DataPart, TaskState, TextPart
 from tests.mock_a2a import (
     CARD_PATH,
@@ -277,3 +284,80 @@ async def test_a_refused_interface_fails_with_the_guards_reason() -> None:
         "the agent's interface was refused: not https",
     )
     assert (mock.seen, network.dialled, dict(resolver.calls)) == ([], [], {})
+
+
+MIB = 1_048_576
+
+
+def zipped(mib: int) -> bytes:
+    """A good answer behind ``mib`` MiB of blanks, a few KiB on the wire."""
+    answer = {"jsonrpc": "2.0", "id": "1", **said("hello")}
+    return gzip.compress(b" " * mib * MIB + json.dumps(answer).encode())
+
+
+UNREAD = "the agent's response could not be read"
+TOO_LARGE = ["agent kagent/foo: its answer could not be read (TooLarge)"]
+
+
+@pytest.mark.parametrize("stranger", [False, True], ids=["configured", "stranger"])
+@pytest.mark.parametrize(
+    ("mib", "outcome", "logged"),
+    [
+        (7, (TaskState.COMPLETED, None), []),
+        (8, (TaskState.FAILED, UNREAD), TOO_LARGE),
+    ],
+    ids=["under", "past"],
+)
+async def test_an_answer_past_eight_mib_decoded_fails(
+    caplog: pytest.LogCaptureFixture,
+    stranger: bool,
+    mib: int,
+    outcome: tuple[TaskState, str | None],
+    logged: list[str],
+) -> None:
+    """BCK-25: counted as decoded, for every agent."""
+    caplog.set_level(logging.WARNING, logger="kubed.hotline.backends.a2a")
+    body = zipped(mib)
+    assert len(body) < 100_000
+    headers = {"content-type": "application/json", "content-encoding": "gzip"}
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [(200, body, headers)]
+    strangers, agent = StrangerClient(), await resolved([KAGENT], [FOO])
+    if stranger:
+        mock.card = card_on(f"https://{ELSEWHERE}/a2a")
+        agent = live(SOURCE + CARD_PATH)
+        head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        head = f"HTTP/1.1 200 OK\r\n{head}Content-Length: {len(body)}\r\n\r\n"
+        strangers, _, _ = guard({ELSEWHERE: [["8.8.8.8"]]}, head.encode() + body)
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == outcome
+    assert [
+        r.getMessage() for r in caplog.records if r.name == "kubed.hotline.backends.a2a"
+    ] == logged
+
+
+async def test_a_long_answer_is_stopped_part_way() -> None:
+    """The rest is never read, and an error's body isn't at all."""
+    sent: list[int] = []
+
+    class Endless(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(16):
+                sent.append(1)
+                yield b" " * MIB
+
+    statuses = [200, 500]
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            return httpx2.Response(200, json=card_on(RPC_URL))
+        return httpx2.Response(statuses.pop(0), stream=Endless())
+
+    agent = await resolved([KAGENT], [FOO])
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as client:
+        backend = A2ABackend(client, StrangerClient())
+        cut = await backend.send(agent, FakeTask(), "hi")
+        assert (cut.status_message, len(sent)) == (UNREAD, 9)
+        failed = await backend.send(agent, FakeTask(), "hi")
+    assert (failed.status_message, len(sent)) == ("the agent answered HTTP 500", 9)

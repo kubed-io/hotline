@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An env var's text is used as written, no longer trimmed.
 - A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
 - An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
+- An `a2a` agent's answer over 8 MiB fails its turn.
 - Requires `kubed-mcp` 0.18.2.
 
 ## [0.11.0] - 2026-12-28
