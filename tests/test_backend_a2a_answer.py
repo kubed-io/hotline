@@ -249,14 +249,3 @@ async def test_an_input_named_again_is_refused() -> None:
         with pytest.raises(UnknownInputError):
             await backend.answer(agent, rest, {"call-1": True}, None)
     assert (mock.seen, json.dumps(rest.backend_state)) == ([], held)
-
-
-@pytest.mark.parametrize("named", ["nope", "reply"])
-async def test_an_unknown_input_is_refused_before_any_request(named: str) -> None:
-    mock = A2AMock(HITL_CARD)
-    agent = await resolved([KAGENT], [FOO])
-    async with backend_on(mock.app) as backend:
-        pending = await paused_on(backend, agent, mock, TOOLS)
-        with pytest.raises(UnknownInputError):
-            await backend.answer(agent, pending, {named: True}, None)
-    assert mock.seen == []

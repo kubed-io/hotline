@@ -160,18 +160,24 @@ async def test_a_rotated_header_file_is_sent_next_time(tmp_path) -> None:
 
 
 async def test_hotlines_own_headers_win_over_a_header_key() -> None:
-    mock = A2AMock()
+    mock = A2AMock(HITL_CARD)
     mock.answers["SendMessage"] = [said("ok")]
-    headers = {"content-type": "text/plain", "a2a-version": "0.3", "AUTHORIZATION": "x"}
+    headers = {
+        "content-type": "text/plain",
+        "a2a-version": "0.3",
+        "AUTHORIZATION": "x",
+        "A2A-Extensions": "other",
+    }
     agent = await resolved([{**KAGENT, "headers": headers}], [FOO])
     async with backend_on(mock.app) as backend:
         await backend.send(agent, FakeTask(), "hi")
     seen = mock.seen[0].headers
-    assert (seen["content-type"], seen["a2a-version"], seen["authorization"]) == (
-        "application/json",
-        "1.0",
-        "Bearer kagent-token",
-    )
+    assert (
+        seen["content-type"],
+        seen["a2a-version"],
+        seen["authorization"],
+        seen["a2a-extensions"],
+    ) == ("application/json", "1.0", "Bearer kagent-token", HITL_URI)
 
 
 async def test_a_card_that_declares_the_extension_has_it_activated() -> None:
@@ -189,16 +195,6 @@ async def test_a_card_that_declares_the_extension_has_it_activated() -> None:
     ]
     chain = {"x-kagent-parent-context-id", "x-kagent-root-context-id"}
     assert not any(chain & set(s.headers) for s in mock.seen)
-
-
-async def test_an_a2a_extensions_header_key_does_not_win() -> None:
-    mock = A2AMock(HITL_CARD)
-    mock.answers["SendMessage"] = [said("ok")]
-    entry = {**KAGENT, "headers": {"A2A-Extensions": "other"}}
-    agent = await resolved([entry], [FOO])
-    async with backend_on(mock.app) as backend:
-        await backend.send(agent, FakeTask(), "hi")
-    assert mock.seen[0].headers["a2a-extensions"] == HITL_URI
 
 
 async def test_an_interface_on_another_origin_goes_through_the_guard_without_credentials() -> (
