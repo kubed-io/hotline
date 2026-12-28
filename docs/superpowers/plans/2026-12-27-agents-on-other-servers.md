@@ -207,3 +207,9 @@ None open.
 - 2026-12-28: #24's spec and plan are approved. BCK-30 is split out, and the hub's cancel is
   backend-neutral. #189's spec is approved. Its departed agent gets `NOT_LISTED`, and a live agent's
   tool is listed only when selected. Dr K merged `main` into `issue-169`.
+- 2026-12-28: #24's pull request (#190) is approved. The `a2a` backend is built (BCK-24 to BCK-26,
+  BCK-38, CFG-15's `a2a` table), and the hub tells every backend's `cancel` after a failed turn or
+  check. An `a2a` cancel that finds no card in its process reads it first, within its 2 s bound, so
+  a cancel on another replica or after a restart still reaches the remote (BCK-26, kept). Left for
+  "kagent's approvals": a card interface URL that doesn't parse escapes `_rpc` as `InvalidURL`, and
+  should make the card offer no interface (BCK-24).
