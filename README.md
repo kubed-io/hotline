@@ -50,7 +50,8 @@ agents:
 One backend entry serves as many agents as you list. The same `openai_responses` kind talks to
 OpenAI's own Responses API and gateways that speak it, the `a2a` kind reaches an agent on any
 A2A 1.0 server, such as kagent's, and a Python package of your own can add a new kind of backend
-without touching Hotline.
+without touching Hotline. Name another server's [AI Catalog][wiki-catalogs] in `catalogs`, and the
+A2A agents it lists join your directory by themselves.
 
 📖 [Fronting agents][wiki-fronting-agents] · [Configuration][wiki-configuration]
 
@@ -262,6 +263,7 @@ MIT. See [LICENSE][license].
 [WebDAV]: https://datatracker.ietf.org/doc/html/rfc4918
 [wiki]: https://github.com/kubed-io/hotline/wiki
 [wiki-architecture]: https://github.com/kubed-io/hotline/wiki/Architecture
+[wiki-catalogs]: https://github.com/kubed-io/hotline/wiki/Configuration#catalogs
 [wiki-clients]: https://github.com/kubed-io/hotline/wiki/Clients
 [wiki-configuration]: https://github.com/kubed-io/hotline/wiki/Configuration
 [wiki-deployment]: https://github.com/kubed-io/hotline/wiki/Deployment

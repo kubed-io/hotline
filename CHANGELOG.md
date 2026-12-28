@@ -29,12 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Breaking: `{env: NAME}` is refused; write `env://NAME`.
+- **BREAKING:** `{env: NAME}` is refused; write `env://NAME`.
 - An env var's text is used as written, no longer trimmed.
 - A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
-- An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
-- An `a2a` agent's answer over 8 MiB fails its turn.
+- **BREAKING:** An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
 - **BREAKING:** A web chat known as `<name>@claude` or `<name>@gemini` is now `<name>@claude-ai` or `<name>@gemini-web`. Its open mail and conversations stay at the old address: add `client=claude&resources=off` (or `client=gemini&resources=off`) to the connector's address to reach them, and until it lapses the name shows both full addresses.
+- **BREAKING:** `kubed.hotline.backends` no longer has `EnvRef`, for a backend package that imports it.
+- A backend package's `cancel` is now called after every failed turn or check, even when nothing is left running.
 - Requires `kubed-mcp` 0.19.
 
 ## [0.11.0] - 2026-12-28

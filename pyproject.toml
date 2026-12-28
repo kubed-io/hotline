@@ -1,6 +1,6 @@
 [project]
 name = "kubed-hotline"
-description = "Reach n8n and Responses API agents over MCP and A2A, and give every connection an inbox."
+description = "Reach n8n, Responses API and A2A agents over MCP and A2A, and give every connection an inbox."
 readme = "README.md"
 dynamic = ["version"]
 requires-python = ">=3.11"
