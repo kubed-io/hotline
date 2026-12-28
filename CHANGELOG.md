@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The prompt `inbox` is now `check-mail`: what it does, and no longer the name of the folder beside it.
+- A web chat that shows its model no server instructions, such as Gemini, reads in the tools' own descriptions how to find agents, check its mail and answer it.
+- Claude on the web is known as `claude` and Gemini on the web as `gemini`, with no `client=` in the address.
+- The `listen` skill says how to listen by the tool a chat has, not by its product.
+
+### Fixed
+
+- On claude.ai, the folders "Agents" and "Inbox" are no longer offered as attachments that fail.
+
 ## [0.10.0] - 2026-12-28
 
 ### Added
