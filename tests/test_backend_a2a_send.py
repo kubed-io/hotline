@@ -186,7 +186,7 @@ async def test_hotlines_own_headers_win_over_a_header_key() -> None:
     assert (seen["content-type"], seen["a2a-version"], seen["authorization"]) == (
         "application/json",
         "1.0",
-        "Bearer t",
+        "Bearer kagent-token",
     )
 
 

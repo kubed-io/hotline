@@ -50,7 +50,7 @@ KAGENT: dict[str, Any] = {
     "kind": "a2a",
     "card_url": "https://gateway.example.com/kagent/agents/{namespace}/{name}"
     "/.well-known/agent-card.json",
-    "auth": {"type": "bearer", "token": "t"},
+    "auth": {"type": "bearer", "token": "kagent-token"},
     "headers": {"x-user-id": "hotline"},
 }
 FOO: dict[str, Any] = {

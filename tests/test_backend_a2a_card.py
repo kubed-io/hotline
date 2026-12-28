@@ -61,7 +61,10 @@ async def test_the_card_is_read_with_auth_and_headers() -> None:
     async with backend_on(mock.app) as backend:
         await backend.interface(agent)
     (headers,) = mock.card_seen
-    assert (headers["authorization"], headers["x-user-id"]) == ("Bearer t", "hotline")
+    assert (headers["authorization"], headers["x-user-id"]) == (
+        "Bearer kagent-token",
+        "hotline",
+    )
 
 
 async def test_the_first_jsonrpc_1_0_interface_is_taken() -> None:

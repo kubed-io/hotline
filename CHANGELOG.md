@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `GET /.well-known/ai-catalog.json` is an AI Catalog of the tenant's agents, each a link to its A2A card.
+- Configure an agent on any A2A 1.0 server with `kind: a2a` and its card's address.
 - A token, an `events_secret` or a `params` value may be `file://PATH`, and a token file is read again when it changes, with no restart.
 
 ### Changed
