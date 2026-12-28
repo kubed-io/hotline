@@ -360,6 +360,8 @@ async def test_any_other_failure_is_an_internal_error_with_no_text(
 
 ANONYMOUS = "default/anonymous"  # every in-process read's caller
 ENDS = 5.0
+# Under this, a call didn't wait the minute it was asked to: room for a machine that pauses.
+SOON = 20.0
 VSCODE = "http://test/mcp?client=vscode"  # resources off: the resource tools (DLV-6)
 
 
@@ -486,7 +488,7 @@ async def timed_miss(client: Client, uri: str) -> tuple[Any, float]:
     return error, time.monotonic() - started
 
 
-@pytest.mark.parametrize("wait", [None, "5"])
+@pytest.mark.parametrize("wait", [None, "60"])
 async def test_another_callers_task_is_the_plain_miss(app, wait: str | None) -> None:
     """With ``?wait=`` too, the miss is the ``changes`` hook's, at once: a working
     task of another caller's never waits, so timing tells nothing either."""
@@ -499,16 +501,16 @@ async def test_another_callers_task_is_the_plain_miss(app, wait: str | None) -> 
         f"Resource not found: '{task_uri(task_id, wait)}'",
     )
     assert absent.message == f"Resource not found: '{task_uri('tsk_absent', wait)}'"
-    assert elapsed < 0.5
+    assert elapsed < SOON
 
 
-@pytest.mark.parametrize("wait", [None, "5"])
+@pytest.mark.parametrize("wait", [None, "60"])
 async def test_another_tenants_task_is_the_plain_miss(app, wait: str | None) -> None:
     task_id = await working(app)
     async with over_http(app, {"Hotline-Tenant": "work"}) as client:
         error, elapsed = await timed_miss(client, task_uri(task_id, wait))
     assert error.message == f"Resource not found: '{task_uri(task_id, wait)}'"
-    assert elapsed < 0.5
+    assert elapsed < SOON
 
 
 @pytest.mark.parametrize("task_id", ["a%20b", "x%07", "%20"])
@@ -542,28 +544,28 @@ async def test_a_wait_ends_on_the_next_write(app) -> None:
 
     writer = asyncio.ensure_future(write_later())
     async with Client(app.server) as client:
-        read, elapsed = await timed(client, task_id, "1")
+        read, elapsed = await timed(client, task_id, "60")
     await writer
     assert (read["state"], read["status_message"]) == ("working", "halfway")
-    assert elapsed < 1
+    assert elapsed < SOON
 
 
 async def test_a_wait_is_capped_by_hub_max_wait(state) -> None:
     app = state(max_wait=1, default_wait=1)
     task_id = await working(app)
     async with Client(app.server) as client:
-        read, elapsed = await timed(client, task_id, "5")
+        read, elapsed = await timed(client, task_id, "60")
     assert read["state"] == "working"
-    assert 0.9 <= elapsed < 2
+    assert 0.9 <= elapsed < SOON
 
 
 async def test_max_wait_zero_reads_at_once(state) -> None:
     app = state(max_wait=0, default_wait=0)
     task_id = await working(app)
     async with Client(app.server) as client:
-        read, elapsed = await timed(client, task_id, "5")
+        read, elapsed = await timed(client, task_id, "60")
     assert read["state"] == "working"
-    assert elapsed < 0.5
+    assert elapsed < SOON
 
 
 async def test_a_settled_task_reads_at_once_with_a_wait(app) -> None:
@@ -578,18 +580,18 @@ async def test_a_settled_task_reads_at_once_with_a_wait(app) -> None:
         lambda old: old.model_copy(update={"state": TaskState.COMPLETED}),
     )
     async with Client(app.server) as client:
-        read, elapsed = await timed(client, task_id, "5")
+        read, elapsed = await timed(client, task_id, "60")
     assert read["state"] == "completed"
-    assert elapsed < 0.5
+    assert elapsed < SOON
 
 
 async def test_a_fraction_reads_at_once_and_ms_waits(app) -> None:
     task_id = await working(app)
     async with Client(app.server) as client:
-        _, fraction = await timed(client, task_id, "0.5")
+        _, fraction = await timed(client, task_id, "60.5")
         _, millis = await timed(client, task_id, "300ms")
-    assert fraction < 0.3
-    assert 0.25 <= millis < 2
+    assert fraction < SOON
+    assert 0.25 <= millis < SOON
 
 
 async def test_a_closed_bus_returns_the_task_as_it_read_it(

@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A `listen` skill has a chat go online in Claude Code, Antigravity or Claude on the web, and the `listen` prompt points at it.
+
+### Changed
+
+- The `hotline` skill is less than half as long: it holds only what the server's instructions don't say.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added
