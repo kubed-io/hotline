@@ -715,7 +715,10 @@ async def test_the_listen_skill_readies_the_listener_before_the_address(mcp) -> 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 @pytest.mark.parametrize(
     ("options", "printed"),
-    [([], ["one", "closed 1000 "]), (["--stay"], ["one", "two", "closed 1000 "])],
+    [
+        ([], ["listening", "one", "closed 1000 "]),
+        (["--stay"], ["listening", "one", "two", "closed 1000 "]),
+    ],
 )
 async def test_the_listen_script_ends_at_the_first_line_unless_it_stays(
     mcp, tmp_path, options, printed

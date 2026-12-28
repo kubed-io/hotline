@@ -11,6 +11,7 @@ if (typeof WebSocket === 'undefined') {
 }
 
 const socket = new WebSocket(url)
+socket.onopen = () => console.log('listening')
 socket.onmessage = ({ data }) => {
   console.log(data)
   if (!stay) socket.close()
