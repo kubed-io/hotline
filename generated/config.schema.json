@@ -399,6 +399,92 @@
       "title": "AuthSettings",
       "type": "object"
     },
+    "CatalogEntry": {
+      "additionalProperties": false,
+      "description": "One entry of the config's ``catalogs`` (CFG-24).",
+      "properties": {
+        "name": {
+          "description": "The catalog's name, and the namespace its agents are in (MAIL-42).",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "url": {
+          "description": "The catalog: an https URL with a host, no userinfo and no placeholder. Another Hotline's is its base URL and /.well-known/ai-catalog.json.",
+          "title": "Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth",
+          "description": "Sent with the catalog's read, only to url's origin (BCK-36)."
+        },
+        "backend": {
+          "description": "The a2a backends entry that carries its agents; its card_url is \"{card}\".",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "title": "Backend",
+          "type": "string"
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which of its agents to take, matched against each one's address in the catalog's namespace: a selection in Hotline-Agents' grammar, with no alias, no label: item and no full address. Every agent when unset.",
+          "title": "Agents"
+        },
+        "tenants": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The tenants its agents are in (TNT-5); in every tenant when unset.",
+          "title": "Tenants"
+        },
+        "networks": {
+          "description": "The networks, as CIDRs, a card or an interface on another origin may be in, past the public-address check (BCK-37).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Networks",
+          "type": "array"
+        },
+        "sender": {
+          "default": false,
+          "description": "Tell its agents who sends (BCK-38).",
+          "title": "Sender",
+          "type": "boolean"
+        },
+        "every": {
+          "default": 300,
+          "description": "Seconds between two reads of the catalog (BCK-40).",
+          "minimum": 30,
+          "title": "Every",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "url",
+        "backend"
+      ],
+      "title": "CatalogEntry",
+      "type": "object"
+    },
     "DeliverySettings": {
       "additionalProperties": false,
       "description": "The config's defaults for the delivery inputs: None leaves the built-in one.\n\nEach is a lax string, and ``max`` may be a whole number too, checked when the server\nis built: a value its input doesn't take is warned once and ignored, and the next\nlevel answers.",
@@ -1185,6 +1271,16 @@
         "$ref": "#/$defs/WebhookConfig"
       },
       "title": "Notifiers",
+      "type": "array"
+    },
+    "catalogs": {
+      "arg": "--catalogs",
+      "description": "The AI Catalogs Hotline reads, as a YAML list or a JSON array. Each catalog's agents are in the namespace of its name, carried by its a2a backend.",
+      "env": "HOTLINE_CATALOGS",
+      "items": {
+        "$ref": "#/$defs/CatalogEntry"
+      },
+      "title": "Catalogs",
       "type": "array"
     },
     "server": {

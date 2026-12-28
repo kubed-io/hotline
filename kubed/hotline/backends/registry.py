@@ -15,6 +15,7 @@ from pydantic import SecretStr, ValidationError
 from ..domain import AgentCapabilities
 from .base import (
     PLACEHOLDER,
+    WHOLE,
     AgentEntry,
     Answer,
     Backend,
@@ -36,6 +37,8 @@ Build = Callable[[type[Backend]], Awaitable[Backend]]
 
 # What a ``params`` reference fills its placeholder with when it isn't read (CFG-21).
 UNREAD = "unread"
+# What it fills a whole-URL placeholder with instead: a valid URL (CFG-3, BCK-27).
+UNREAD_URL = "https://unread.invalid/"
 
 
 class UnreadParam(Exception):
@@ -81,7 +84,8 @@ def resolve(
     A live agent is given its source's ``origins`` (BCK-36); a configured one has none.
 
     With ``read`` False, as at load, a ``params`` reference is never read: it fills
-    its placeholder with ``UNREAD``, and every check still runs (CFG-21).
+    its placeholder with ``UNREAD``, or a URL field that is that one placeholder with
+    ``UNREAD_URL`` (CFG-3), and every check still runs (CFG-21).
 
     Raises:
         UnreadParam: with ``read``, a ``params`` reference that found nothing.
@@ -122,8 +126,19 @@ def resolve(
         return values[key]
 
     for field in type(backend).url_fields:
-        if isinstance(data.get(field), str):
-            data[field] = PLACEHOLDER.sub(fill, data[field])
+        text = data.get(field)
+        if not isinstance(text, str):
+            continue
+        whole = WHOLE.match(text)
+        if (
+            whole is not None
+            and not read
+            and isinstance(entry.params.get(whole[1]), SecretStr)
+        ):
+            used.add(whole[1])
+            data[field] = UNREAD_URL
+        else:
+            data[field] = PLACEHOLDER.sub(fill, text)
     for key in entry.params:
         if key not in used:
             raise ValueError(

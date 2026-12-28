@@ -59,6 +59,7 @@ from .selection import (
     SelectionItem,
     accepts_of,
     addresses_of,
+    catalog_agents_of,
 )
 from .states import (
     A2A_STATE,
@@ -140,6 +141,7 @@ __all__ = [
     "accepts_of",
     "addresses_of",
     "agent_message",
+    "catalog_agents_of",
     "new_id",
     "slug_refusal",
     "tenant_key",
