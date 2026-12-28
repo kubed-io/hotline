@@ -1245,6 +1245,7 @@ async def test_a_redelivered_answer_by_task_id_returns_the_same_task(
     for got in (first, again, late):
         assert got.record.task_id == asked.task_id
         assert got.record.state == TaskState.COMPLETED
+        assert got.answered
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and said(stored) == ["done"]
     assert await records.get(DEFAULT_TENANT, "tsk_ans") is None
@@ -1328,6 +1329,28 @@ async def test_an_answer_by_task_id_no_key_can_hold_is_not_found(
 
 
 # --- Answers shown to the sender ---
+
+
+@pytest.mark.parametrize(
+    "asker, by_id", [("ops/x", True), ("anonymous", False)], ids=["by_task_id", "alone"]
+)
+async def test_an_answer_says_which_task_it_answered(
+    app, hub: Hub, service, asker: str, by_id: bool
+) -> None:
+    """MCP-11: an answer's result names the task it completed and its asker, by
+    ``task_id`` or, to a ``to`` the lookup refuses, without it (MAIL-33)."""
+    await inboxed(service)
+    await call(app, "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0})
+    asked = await sent(hub, asker, "q", to=CALLER)
+    answer = {"to": asker, "message": "done", "wait_seconds": 0}
+    if by_id:
+        answer["task_id"] = asked.task_id
+    out = (await call(app, "send_message", answer)).structured_content
+    assert (out["task_id"], out["state"]) == (asked.task_id, "completed")
+    assert out["status_message"] == (
+        f"This answered task '{asked.task_id}' from '{asker}'; it is completed with "
+        "your message."
+    )
 
 
 async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
@@ -1486,6 +1509,7 @@ async def test_a_redelivered_answer_returns_the_same_completed_task(
     again = await hub.accept(DEFAULT_TENANT, "ops/x", request, task_id="tsk_ans")
     assert first.record.task_id == again.record.task_id == asked.task_id
     assert again.record.state == TaskState.COMPLETED
+    assert first.answered and again.answered
     assert await records.get(DEFAULT_TENANT, "tsk_ans") is None
     stored = await records.get(DEFAULT_TENANT, asked.task_id)
     assert stored is not None and said(stored) == ["done"]

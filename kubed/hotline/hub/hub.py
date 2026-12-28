@@ -146,11 +146,14 @@ MCP_RUNNER = "mcp:"
 class Accepted:
     """A request the hub took: its task, and the turn its user message starts.
     ``waits`` says the task stands behind its queue's head: its turn is not queued
-    until the head's leave or its fallback starts it (STA-18)."""
+    until the head's leave or its fallback starts it (STA-18). ``answered`` says the
+    request answered the mail task ``record`` (MAIL-33), a redelivered answer too, as
+    a door tells its caller (MCP-11)."""
 
     record: TaskRecord
     turn: int
     waits: bool = False
+    answered: bool = False
 
     @property
     def mail(self) -> bool:
@@ -667,7 +670,7 @@ class Hub:
                 tenant, task_id, record.caller, caller, request.message, message_id
             )
             if done is not None:
-                return Accepted(done, 1)
+                return Accepted(done, 1, answered=True)
             # Another write won: a racing answer, a cancel, an expiry, or this same
             # answer delivered twice at once.
             record = await self._records.get(tenant, task_id)
@@ -676,7 +679,7 @@ class Hub:
         if _answered_with(record, message_id) or (
             await self._records.answered(tenant, message_id) == task_id
         ):
-            return Accepted(record, 1)  # a redelivery of an answer made
+            return Accepted(record, 1, answered=True)  # a redelivery of an answer
         raise TaskTerminal.worded(ANSWERED, task=task_id, state=f"{record.state}")
 
     async def _names_asker(self, tenant: str, to: str, asker: str, caller: str) -> bool:
@@ -717,7 +720,7 @@ class Hub:
         if done is not None and is_key_safe(done):
             again = await self._records.get(tenant, done)
             if again is not None and canonical(again.caller) == canonical(asker):
-                return Accepted(again, 1)  # a redelivery of an answer made
+                return Accepted(again, 1, answered=True)  # a redelivery of an answer
         open_ = await self._records.open_tasks(tenant, asker, caller)
         if len(open_) > 1:
             shown = await self.shown(tenant, asker)
@@ -731,7 +734,7 @@ class Hub:
         record = await self._complete(
             tenant, open_[0].task_id, asker, caller, text, message_id
         )
-        return None if record is None else Accepted(record, 1)
+        return None if record is None else Accepted(record, 1, answered=True)
 
     async def _complete(
         self,
@@ -2023,7 +2026,7 @@ class Hub:
         request: SendRequest,
         *,
         wait: float | None = None,
-        accepted: Callable[[TaskRecord], None] | None = None,
+        accepted: Callable[[Accepted], None] | None = None,
         scope: Selection = EVERY,
         early: bool = False,
         sender: Person | None = None,
@@ -2038,7 +2041,8 @@ class Hub:
         answer in time. A liveness read that fails is logged by type, and the send
         waits as usual.
 
-        ``accepted`` is called with the accepted task before its turn is queued.
+        ``accepted`` is called with what ``accept`` returned before its turn is
+        queued.
         ``sender`` is ``accept``'s.
 
         A turn that can't be queued would never run, and its task would hold the
@@ -2067,7 +2071,7 @@ class Hub:
                 sender=sender,
             )
             if accepted is not None:
-                accepted(a.record)
+                accepted(a)
             await self.enqueue(a, message_id)
         except anyio.get_cancelled_exc_class():
             what = "a hung-up send's task wasn't ended"

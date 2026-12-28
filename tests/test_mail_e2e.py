@@ -303,6 +303,10 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
             mailed = await outcomes(app, CALLER_ID)
             answerers = await outcomes(app, helper)
     assert (done["task_id"], done["state"]) == (first["task_id"], "completed")
+    assert done["status_message"] == (
+        f"This answered task '{first['task_id']}' from '{first['from']}'; it is "
+        "completed with your message."
+    )
     assert record.state == TaskState.COMPLETED
     assert other.state == TaskState.WORKING
     # Review Focus 2: the answering call returned the asker's task and recorded

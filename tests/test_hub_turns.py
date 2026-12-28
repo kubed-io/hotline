@@ -860,7 +860,7 @@ async def test_send_returns_the_message_in_time(hub, scripted, docket) -> None:
         "alice",
         SendRequest(to="assistant", message="hello"),
         wait=5,
-        accepted=lambda r: seen.append(r.task_id),
+        accepted=lambda a: seen.append(a.record.task_id),
     )
     assert record.state == TaskState.COMPLETED
     assert record.messages[-1].parts == [TextPart(text="hi there")]
@@ -998,7 +998,7 @@ async def test_a_lost_cancel_records_path_bs_accepted_task(
         "default/alice",
         SendRequest(to="ops/x", message="hi"),
         wait=ENDS * 10,
-        accepted=seen.append,
+        accepted=lambda a: seen.append(a.record),
     )
     await cancelled_once(waiting, call)
     stored = await records.get(DEFAULT_TENANT, seen[0].task_id)
@@ -1078,7 +1078,7 @@ async def test_a_turn_that_cant_be_queued_fails_its_task(
             "alice",
             SendRequest(to="assistant", message="hello"),
             wait=0,
-            accepted=seen.append,
+            accepted=lambda a: seen.append(a.record),
         )
     stored = await records.get(DEFAULT_TENANT, seen[0].task_id)
     assert stored is not None
