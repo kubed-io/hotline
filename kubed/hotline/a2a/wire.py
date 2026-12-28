@@ -1,7 +1,7 @@
 """A2A 1.0 on the wire: the JSON of ``a2a.proto`` v1.0.1, as pydantic models.
 
 Field names are the proto's, in camelCase on the wire. Only what Hotline reads or
-writes is here: no push-notification config, no security schemes, no extensions.
+writes is here: no push-notification config, no security schemes.
 A part has no ``kind``: it is ``{"text": ...}`` or ``{"data": ..., "mediaType": ...}``.
 """
 
@@ -16,6 +16,9 @@ from pydantic import (
     Field,
     StrictBool,
     StrictStr,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
@@ -139,10 +142,37 @@ class RemoteInterface(Wire):
     tenant: str | None = None
 
 
+class RemoteExtension(Wire):
+    """An extension another server's card declares: only its URI is read."""
+
+    uri: str
+
+
+class RemoteCapabilities(Wire):
+    extensions: list[RemoteExtension] = Field(default_factory=list)
+
+
 class RemoteCard(Wire):
     """Only what a client reads of another server's card."""
 
     supported_interfaces: list[RemoteInterface] = Field(default_factory=list)
+    capabilities: RemoteCapabilities = Field(default_factory=RemoteCapabilities)
+
+    @field_validator("capabilities", mode="wrap")
+    @classmethod
+    def _or_none(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler
+    ) -> RemoteCapabilities:
+        """BCK-30: ``capabilities`` that don't parse declare nothing, and the card
+        is still read."""
+        try:
+            return handler(value)
+        except ValidationError:
+            return RemoteCapabilities()
+
+    def declares(self, uri: str) -> bool:
+        """Whether the card declares the extension ``uri`` (BCK-30)."""
+        return any(e.uri == uri for e in self.capabilities.extensions)
 
 
 # --- AI Catalog (A2A-24) ---

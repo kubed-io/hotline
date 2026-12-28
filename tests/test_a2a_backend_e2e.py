@@ -16,7 +16,19 @@ from kubed.hotline.backends.outbound import StrangerClient
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import build, create_app
 from tests.fakes import load_file, until
-from tests.mock_a2a import ELSEWHERE, FOO, KAGENT, A2AMock, bare, card_on, http, task
+from tests.mock_a2a import (
+    ELSEWHERE,
+    FOO,
+    HITL_CARD,
+    HITL_URI,
+    KAGENT,
+    A2AMock,
+    bare,
+    card_on,
+    http,
+    paused,
+    task,
+)
 from tests.served import ENDS, config, serving, stored
 from tests.stranger import guard
 
@@ -173,3 +185,60 @@ async def test_after_a_remote_failed_it_gets_none(engine) -> None:
     view = await sent(engine, mock)
     assert view["state"] == TaskState.FAILED
     assert [s.method for s in mock.seen] == ["SendMessage"]
+
+
+def approval(*tools: dict[str, Any], **more: Any) -> dict[str, Any]:
+    """kagent's tool approval request (BCK-30)."""
+    return {"type": "tool_approval_request", "tools": list(tools), **more}
+
+
+async def test_an_mcp_caller_answers_a_kagent_approval(engine) -> None:
+    """A partial answer sends nothing and leaves only the rest pending; the answer
+    that completes the pause sends one response, the reason with the rejection."""
+    mock = A2AMock(HITL_CARD)
+    tools = approval(
+        {"id": "call-1", "name": "delete"}, {"id": "call-2", "name": "get"}
+    )
+    mock.answers["SendMessage"] = [paused(tools), task("COMPLETED", "deleted")]
+    app = create_app(kagent(engine))
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            asked = await send(client)
+            more = {"task_id": asked["task_id"]}
+            half = await send(
+                client, message="out of scope", inputs={"call-1": False}, **more
+            )
+            seen = len(mock.seen)
+            done = await send(client, inputs={"call-2": True}, **more)
+            listed = (await served.http.get("/agents")).json()["agents"]
+    assert [p["input_id"] for p in asked["pending_inputs"]] == ["call-1", "call-2"]
+    assert half["state"] == "input_required"
+    assert [p["input_id"] for p in half["pending_inputs"]] == ["call-2"]
+    assert seen == 1, "the partial answer sent nothing"
+    assert (done["state"], done["message"]) == ("completed", "deleted")
+    assert mock.seen[1].params["message"]["metadata"][HITL_URI]["approvals"] == [
+        {"id": "call-1", "approved": False, "rejection_reason": "out of scope"},
+        {"id": "call-2", "approved": True},
+    ]
+    (foo,) = [a for a in listed if a["name"] == "foo"]
+    assert foo["capabilities"]["approvals"] is True
+
+
+async def test_a_secret_in_args_is_redacted_from_prompt_and_metadata(engine) -> None:
+    """BCK-15 over BCK-30's prompts and metadata, a long argument list's too."""
+    short = {"id": "c-1", "name": "get", "args": {"token": "kagent-token"}}
+    long_ = {"id": "c-2", "name": "put", "args": {"blob": "x" * 2100 + "kagent-token"}}
+    nested = {"subagent_name": "kagent-token", "tools": [short, long_]}
+    mock = A2AMock(HITL_CARD)
+    mock.answers["SendMessage"] = [paused(approval(nested=nested))]
+    app = create_app(kagent(engine))
+    async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            view = await send(client)
+            read = await client.read_resource(f"a2a://tasks/{view['task_id']}")
+    assert [p["input_id"] for p in view["pending_inputs"]] == ["c-1", "c-2"]
+    assert view["pending_inputs"][1]["prompt"].endswith(
+        "asks to run the tool put; its arguments are in this input's metadata"
+    )
+    assert "kagent-token" not in json.dumps(view["pending_inputs"])
+    assert "kagent-token" not in read[0].text

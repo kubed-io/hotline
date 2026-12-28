@@ -10,6 +10,7 @@ import pytest
 from kubed.hotline.backends import a2a as a2a_module
 from kubed.hotline.backends.a2a import A2ABackend, RpcFailed
 from kubed.hotline.backends.outbound import StrangerClient
+from kubed.hotline.domain import TaskState
 from tests.mock_a2a import (
     CARD,
     CARD_PATH,
@@ -18,8 +19,11 @@ from tests.mock_a2a import (
     RPC_URL,
     A2AMock,
     backend_on,
+    card_on,
     resolved,
+    said,
 )
+from tests.mock_backends import FakeTask
 
 pytestmark = pytest.mark.unit
 
@@ -137,6 +141,51 @@ async def test_a_card_with_no_jsonrpc_1_0_fails_naming_what_it_offered(
     assert str(refused.value) == (
         f"the agent's card offers no A2A 1.0 JSON-RPC interface (offered: {named})"
     )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/kagent/api/a2a/",
+        "ftp://gateway.example.com/a2a",
+        "https://[gateway",
+        "https:///a2a",
+    ],
+    ids=["relative", "ftp", "bad-host", "no-host"],
+)
+async def test_a_card_whose_interface_url_is_unusable_fails_with_bck_24s_text(
+    url: str,
+) -> None:
+    mock = A2AMock(card_on(url))
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent's card offers no A2A 1.0 JSON-RPC interface (offered: JSONRPC 1.0)",
+    )
+    assert mock.seen == []
+
+
+async def test_an_unusable_interface_is_skipped_for_the_next() -> None:
+    good = {"url": RPC_URL, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+    mock = A2AMock(interfaces({**good, "url": "https:///a2a"}, good))
+    mock.answers["SendMessage"] = [said("hello")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, len(mock.seen)) == (TaskState.COMPLETED, 1)
+
+
+async def test_a_card_whose_capabilities_dont_parse_is_still_read() -> None:
+    """Review Focus 1: it declares nothing, so nothing is activated."""
+    mock = A2AMock({**CARD, "capabilities": {"extensions": "hitl"}})
+    mock.answers["SendMessage"] = [said("hello")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert result.state is TaskState.COMPLETED
+    assert "a2a-extensions" not in mock.seen[0].headers
 
 
 async def test_the_card_is_read_once_within_card_ttl_and_again_after(
