@@ -593,6 +593,22 @@ async def test_the_resource_tools_say_what_the_instructions_would(
     assert "read_resource" in told["list_resources"]
 
 
+async def test_a_client_with_resources_off_is_listed_no_folder(mcp) -> None:
+    """MCP-46: a web chat's attach menu reads what it lists, and a folder's own address
+    is refused. Each other client is listed both folders, and every listed row reads."""
+    async with over_http(mcp) as client:
+        every = {str(r.uri) for r in await client.list_resources()}
+    async with over_http(mcp, url=VSCODE) as web:
+        listed_there = {str(r.uri) for r in await web.list_resources()}
+        told = await web.call_tool("list_resources", {})
+        for uri in listed_there:
+            assert (await web.read_resource(uri))[0].text
+    folders = {"a2a://agents", "a2a://inbox"}
+    assert every - listed_there == folders
+    rows = json.loads(told.content[0].text)["resources"]
+    assert {row["uri"] for row in rows} == listed_there
+
+
 async def test_check_inbox_is_gone(mcp) -> None:
     """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a call of it
     is FastMCP's unknown tool, or in the agents mode the unknown agent."""

@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING, Any
 
-from kubed.mcp import Middleware, ToolError
+from kubed.mcp import Middleware, ToolError, delivery
 from kubed.mcp.protocol import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -122,6 +122,8 @@ def _described(tools: Sequence[Any], mode: str) -> list[Any]:
     ]
 
 
+# The media type of a folder's row, as kubed-mcp lists it.
+FOLDER = "inode/directory"
 # The library's scheme, which reads the caller.
 A2A_SCHEME = "a2a"
 
@@ -293,6 +295,15 @@ class HotlineVisibility(Middleware):
         if not tasks_client:
             listed += [tool for tool in tools if tool.name in TASK_TOOLS]
         return listed
+
+    async def on_list_resources(self, context: Any, call_next: Any) -> Any:
+        """A client with resources off is listed no folder (MCP-46): a person there
+        attaches a listed resource by reading it, and a folder's address has no text.
+        ``read_resource``'s description names the folders' indexes instead."""
+        rows = await call_next(context)
+        if context.fastmcp_context is None or delivery.current().resources != "off":
+            return rows
+        return [row for row in rows if row.to_mcp_resource().mime_type != FOLDER]
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
         if _a2a_path(str(context.message.uri)) is not None:
