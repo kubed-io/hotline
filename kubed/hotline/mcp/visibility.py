@@ -29,7 +29,7 @@ written on either path. Every request with a name makes that name's inbox
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +53,7 @@ from ..domain import (
 )
 from . import hints
 from .agent_tools import agent_tool
+from .instructions import resource_tool_words
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
@@ -107,6 +108,18 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
         **caps,
         "extensions": {k: v for k, v in extensions.items() if k != TASKS},
     }
+
+
+def _described(tools: Sequence[Any], mode: str) -> list[Any]:
+    """``tools``, with kubed-mcp's resource tools described as Hotline's (MCP-46), each
+    a copy: the registered one is every request's."""
+    words = resource_tool_words(mode)
+    return [
+        tool.model_copy(update={"description": words[tool.name]})
+        if tool.name in words
+        else tool
+        for tool in tools
+    ]
 
 
 # The library's scheme, which reads the caller.
@@ -266,7 +279,7 @@ class HotlineVisibility(Middleware):
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
-        tools = await call_next(context)
+        tools = _described(await call_next(context), caller.tools)
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A web chat that shows its model no server instructions, such as Gemini, reads in the tools' own descriptions how to find agents, check its mail and answer it.
 - The `hotline` skill is less than half as long: it holds only what the server's instructions don't say.
 
 ## [0.9.0] - 2026-12-28

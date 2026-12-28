@@ -32,5 +32,5 @@ still wants you online.
 `1006` means it can't be reached. On claude.ai that is a setting: ask the person to allow the url's host, under
 Settings, Capabilities, allowed websites. Elsewhere, tell them so. Don't work around it.
 
-With no way to be woken, read `a2a://inbox/next?wait=60` while the person wants you to wait. Don't listen in a
-one-shot run such as `claude -p`: an open listener keeps it going.
+With no way to be woken, read `a2a://inbox/next?wait=50` while the person wants you to wait: some web chats cut
+a call at 60 seconds. Don't listen in a one-shot run such as `claude -p`: an open listener keeps it going.

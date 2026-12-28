@@ -406,7 +406,7 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools) -> None:
         text = client.instructions or ""
     # MCP-20's figures: the prefix is written into each address, five in the
     # directory mode and four in the agents mode.
-    assert len(text) == {"directory": 799, "agents": 540, "off": 73}[tools]
+    assert len(text) == {"directory": 798, "agents": 539, "off": 73}[tools]
     if tools != "off":
         assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
         assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
@@ -570,6 +570,29 @@ async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
         assert {"list_resources", "read_resource"} <= set(await listed(vscode))
 
 
+@pytest.mark.parametrize("prefix", ["", "hl"])
+@pytest.mark.parametrize("mode", ["directory", "agents"])
+async def test_the_resource_tools_say_what_the_instructions_would(
+    mcp, mode: str, prefix: str
+) -> None:
+    """MCP-46: a client with resources off may show its model no instructions, so
+    ``read_resource`` names the directory, the mail where the mode has any, and the
+    guide, each at the address that client reads."""
+    headers = {"Hotline-Tools": mode} | (
+        {"Hotline-Resource-Prefix": f"{prefix}+"} if prefix else {}
+    )
+    async with over_http(mcp, headers, url=VSCODE) as client:
+        told = {t.name: t.description or "" for t in await client.list_tools()}
+    at = f"{prefix}+" if prefix else ""
+    guide = f"skill://{prefix}/hotline" if prefix else "skill://hotline"
+    read = told["read_resource"]
+    assert f"{at}a2a://agents/_index.md" in read
+    assert f"{guide}/hotline/SKILL.md" in read
+    assert (f"{at}a2a://inbox/next" in read) is (mode == "directory")
+    assert ("task_id=<its task_id>" in read) is (mode == "directory")
+    assert "read_resource" in told["list_resources"]
+
+
 async def test_check_inbox_is_gone(mcp) -> None:
     """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a call of it
     is FastMCP's unknown tool, or in the agents mode the unknown agent."""
@@ -630,7 +653,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
         for mode, write in INSTRUCTIONS.items()
         for tasks in (False, True)
     }
-    assert max(lengths.values()) == lengths[("directory", True)] == 719
+    assert max(lengths.values()) == lengths[("directory", True)] == 718
 
 
 # The prompts, inbox (MCP-42) and listen (MCP-45).
