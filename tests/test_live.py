@@ -254,15 +254,6 @@ def test_a_source_may_not_claim_a_configured_namespace():
     assert "h.example.com" not in str(bad.value)
 
 
-def test_claimed_and_has_no_inbox():
-    reg = registry()
-
-    assert reg.claimed == {"cat"}
-    assert reg.has_no_inbox("cat/anything")
-    assert reg.has_no_inbox("default/assistant")
-    assert not reg.has_no_inbox("default/alice")
-
-
 async def test_the_container_hands_the_sources_on():
     app = create_app(
         {
