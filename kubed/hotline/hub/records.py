@@ -11,15 +11,17 @@ import json
 import logging
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, NamedTuple
 
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import Store
+from pydantic import BaseModel
 
 from ..backends.base import SLUG, TurnResult
+from ..backends.live import LiveAgent
 from ..backends.registry import BackendRegistry
 from ..config import PARK_MARGIN, HubSettings, MailSettings, canonical
 from ..domain import (
@@ -252,6 +254,28 @@ def backend_key(backend: str, rest: str) -> str:
     if not is_key_safe(rest):
         raise ValueError("no key can hold that id")
     return ":".join(("b", backend, rest))
+
+
+LIVE_MAX = 500
+"""The most agents one source's set holds (BCK-39)."""
+
+
+def live_agents_key(source: str) -> str:
+    """``l:<source>:agents``: the set of a live source's agents (STA-20). A source
+    belongs to the config, not to a tenant, so the key has no tenant segment (STA-1).
+
+    Raises:
+        ValueError: ``source`` is no slug.
+    """
+    if not re.fullmatch(SLUG, source):
+        raise ValueError("a source's name is a slug")
+    return f"l:{source}:agents"
+
+
+def live_agents_topic(source: str) -> str:
+    """The bus topic a write of a source's set notifies, kubed-mcp's own ``changed:``
+    topic of its key (STA-20). Hotline publishes nothing on it."""
+    return f"changed:{live_agents_key(source)}"
 
 
 def response_key(backend: str, job: str) -> str:
@@ -1578,3 +1602,55 @@ class InboxRecords:
             if (when := _expiry(value)) is not None and when > now
         }
         return [a in live for a in addresses]
+
+
+class _LiveSet(BaseModel):
+    """A source's stored set, validated whole."""
+
+    entries: tuple[LiveAgent, ...]
+
+
+class LiveRecords:
+    """The set of each live source's agents (STA-20, BCK-39). One record per source,
+    written whole by ``Store.update``, with no expiry: its source's next read replaces
+    it."""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    async def replace(self, source: str, agents: Sequence[LiveAgent]) -> bool:
+        """Writes ``agents`` as the source's whole set and notifies its topic. False
+        when the stored set is the same, which writes and notifies nothing.
+
+        Raises:
+            ValueError: more than ``LIVE_MAX`` agents, or a name twice.
+        """
+        if len(agents) > LIVE_MAX:
+            raise ValueError("a source's set is over its limit")
+        if len({agent.name for agent in agents}) != len(agents):
+            raise ValueError("a source's set names an agent twice")
+        entries = [agent.model_dump(mode="json") for agent in agents]
+        wrote: list[bool] = []
+
+        def write(stored: Any) -> Any:
+            wrote.clear()
+            if isinstance(stored, dict) and stored.get("entries") == entries:
+                return Store.KEEP
+            wrote.append(True)
+            return {"entries": entries}
+
+        await self._store.update(
+            live_agents_key(source), write, create=True, notify=True
+        )
+        return bool(wrote)
+
+    async def read(self, source: str) -> tuple[LiveAgent, ...]:
+        """The source's set, empty when none is stored.
+
+        Raises:
+            pydantic.ValidationError: the stored value is not a set of live agents.
+        """
+        stored = await self._store.get(live_agents_key(source))
+        if stored is None:
+            return ()
+        return _LiveSet.model_validate(stored).entries

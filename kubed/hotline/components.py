@@ -182,6 +182,7 @@ class HubComponent(Component):
             InputTimers,
             Jobs,
             Listening,
+            LiveRecords,
             Mail,
             MailTimers,
             Notifications,
@@ -192,6 +193,7 @@ class HubComponent(Component):
 
         mcp.singleton(TaskRecords)
         mcp.singleton(InboxRecords)
+        mcp.singleton(LiveRecords)
         mcp.singleton(Addresses)
         mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
