@@ -441,10 +441,14 @@ class HotlineConfig(BaseModel):
 
 
 def job_timeouts(config: HotlineConfig) -> list[float]:
-    """The resolved ``job_timeout`` of each configured agent (CFG-15), with no
-    ``params`` reference read (CFG-21)."""
+    """The ``job_timeout`` of every agent there is or may be (CFG-15): each configured
+    agent's, resolved with no ``params`` reference read (CFG-21), and each catalog's
+    ``backend`` entry's, since a live agent sets none of its own."""
     backends = {backend.name: backend for backend in config.backends}
     return [
-        resolve(agent, backends[agent.backend], read=False).job_timeout
-        for agent in config.agents
+        *(
+            resolve(agent, backends[agent.backend], read=False).job_timeout
+            for agent in config.agents
+        ),
+        *(backends[catalog.backend].job_timeout for catalog in config.catalogs),
     ]

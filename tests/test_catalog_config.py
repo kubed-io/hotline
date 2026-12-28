@@ -10,6 +10,7 @@ from kubed.mcp import ConfigError
 
 from kubed.hotline.backends import resolve
 from kubed.hotline.backends.registry import UNREAD_URL
+from kubed.hotline.config import execution_ttl, job_timeouts
 from kubed.hotline.main import create_app
 from tests.fakes import load_file
 
@@ -63,6 +64,29 @@ def test_catalogs_come_from_the_environment(tmp_path) -> None:
     text = json.dumps({"backends": [RESEARCH_A2A]})
     config = load_file(tmp_path, text, HOTLINE_CATALOGS=json.dumps([CATALOG])).config
     assert [catalog.name for catalog in config.catalogs] == ["research"]
+
+
+@pytest.mark.parametrize(
+    "using",
+    [{"catalogs": [CATALOG]}, {"agents": [CARDED]}],
+    ids=["a-catalog", "an-agent"],
+)
+def test_a_job_timeout_holds_for_a_catalogs_agents(using: dict[str, Any]) -> None:
+    """CFG-5, CFG-15: as for a configured agent, whichever uses the entry."""
+
+    def of(job_timeout: int) -> Any:
+        entry = {**RESEARCH_A2A, "job_timeout": job_timeout}
+        return create_app({"backends": [entry], **using}).config
+
+    config = of(10800)
+    assert execution_ttl(config.hub, config.mail, job_timeouts(config)) == 14400
+    with pytest.raises(ValueError, match="must be greater than every job_timeout"):
+        of(200_000)
+
+
+def test_an_entry_nothing_uses_limits_nothing() -> None:
+    unused = {**RESEARCH_A2A, "job_timeout": 200_000}
+    assert job_timeouts(create_app({"backends": [unused]}).config) == []
 
 
 def test_every_is_at_least_30() -> None:
