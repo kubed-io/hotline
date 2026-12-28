@@ -84,10 +84,12 @@ async def seconds_left(app: Any, key: str) -> int:
     return await conn.ttl(store._full(key))
 
 
-async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
+async def new_task(
+    hub: Hub, text: str = "hello", caller: str = "alice", to: str = "assistant"
+) -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
     accepted = await hub.accept(
-        DEFAULT_TENANT, caller, SendRequest(to="assistant", message=text)
+        DEFAULT_TENANT, caller, SendRequest(to=to, message=text)
     )
     return accepted.record
 
