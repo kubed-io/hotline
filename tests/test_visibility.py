@@ -699,7 +699,7 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
         "a2a://agents/_me",
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
         "only if they asked you to stay online",
-        "prints each frame as a line",
+        "NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]);",
         "don't work around it",
     ):
         assert fact in text, fact
