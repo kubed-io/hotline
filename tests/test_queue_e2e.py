@@ -87,8 +87,10 @@ async def test_a_second_message_runs_after_the_first(app) -> None:
 @pytest.mark.parametrize("answer", ["answered", "timed out"])
 async def test_a_queued_message_waits_for_an_input_ahead(engine, answer: str) -> None:
     """The head waits on an approval: the next runs once it is answered, or once
-    ``hub.input_timeout`` fails it. The timeout is a real-time contract (STA-16)."""
-    app = create_app(config(engine, input_timeout=1))
+    ``hub.input_timeout`` fails it. The timeout is a real-time contract (STA-16): long
+    where the answer must come first."""
+    limit = 60 if answer == "answered" else 3
+    app = create_app(config(engine, input_timeout=limit))
     mock = OpenAIMock()
     async with serving(app, mock) as served, served.mcp(mode="legacy") as client:
         async with asyncio.timeout(ENDS):
