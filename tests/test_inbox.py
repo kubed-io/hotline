@@ -216,13 +216,16 @@ async def test_next_waits_for_mail(app) -> None:
     await inboxed(app)
     inboxes = await app.resolve(Inboxes)
     async with connections(app, ALICE, DOCS) as (alice, docs):
-        reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=5"))
-        await asyncio.sleep(0.2)
-        live = await inboxes.live(T, [DOCS_ID])
+        reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=60"))
+
+        async def waits() -> bool:
+            return await inboxes.live(T, [DOCS_ID]) == [True]
+
+        await until(waits, timeout=ENDS)
+        assert not reading.done()
         task_id = await send(alice, "late")
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(ENDS):
             given = await reading
-    assert live == [True]
     assert (given["message"]["task_id"], given["message"]["text"]) == (task_id, "late")
 
 
@@ -247,15 +250,20 @@ async def test_a_waiting_read_renews_the_name_while_it_waits(
     monkeypatch.setattr(mail_module, "RENEW_LIVE", 0.02)
     store = await app.resolve(Store)
     key = live_key(T, DOCS_ID)
-    async with connections(app, DOCS) as (docs,):
-        reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=200ms"))
-        async with asyncio.timeout(0.15):  # the wait's first renewal
-            while (first := await store.get(key)) is None:
-                await asyncio.sleep(0.005)
-        await asyncio.sleep(0.05)
+    async with connections(app, ALICE, DOCS) as (alice, docs):
+        reading = asyncio.create_task(read_json(docs, f"{NEXT}?wait=60"))
+
+        async def held(than: str | None = None) -> bool:
+            return await store.get(key) not in (None, than)
+
+        await until(held, timeout=ENDS)
+        first = await store.get(key)
+        await until(lambda: held(first), timeout=ENDS)
         later = await store.get(key)
         still = not reading.done()
-        await reading
+        await send(alice, "ends the wait")
+        async with asyncio.timeout(ENDS):
+            await reading
     assert still  # the later value is a renewal, not the read after the wait
     assert datetime.fromisoformat(later) > datetime.fromisoformat(first)
 
@@ -553,7 +561,7 @@ async def test_a_waiting_next_wakes_for_an_outcome(app) -> None:
     inboxes = await app.resolve(Inboxes)
     async with connections(app, TESTER, DOCS) as (tester, docs):
         sent = await mailed(tester)
-        reading = asyncio.create_task(read_json(tester, f"{NEXT}?wait=5"))
+        reading = asyncio.create_task(read_json(tester, f"{NEXT}?wait=60"))
 
         async def waits() -> bool:
             # A send keeps no name live: only the wait's renewal (``Mail._arriving``)
@@ -563,8 +571,8 @@ async def test_a_waiting_next_wakes_for_an_outcome(app) -> None:
         await until(waits, timeout=ENDS)
         assert not reading.done()
         await answer(docs, sent["task_id"])
-        # A real-time contract: the read answers well under its 5 seconds.
-        async with asyncio.timeout(2):
+        # A real-time contract: the read answers well under its minute.
+        async with asyncio.timeout(ENDS):
             given = await reading
     assert given == {
         "message": an_outcome(sent, "completed", "done"),

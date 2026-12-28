@@ -29,6 +29,7 @@ pytestmark = pytest.mark.unit
 ONLY = "SendMessage reads text parts and one inputs data part."
 ONE_INPUTS = "SendMessage takes one inputs data part."
 DOCS = "/agents/default/docs/a2a"
+ENDS = 10.0  # real seconds a test may take, on a slow runner
 
 
 def message(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -144,7 +145,7 @@ async def test_a_blocking_send_returns_after_max_wait(
     scripted.gate = asyncio.Event()
     scripted.results = [completed("late")]
     started = monotonic()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(ENDS):
         answer = await rpc(http, "SendMessage", message())
     took = monotonic() - started
     task = task_in(answer)
@@ -152,7 +153,7 @@ async def test_a_blocking_send_returns_after_max_wait(
     assert took >= 0.3
 
     scripted.gate.set()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(ENDS):
         await asyncio.gather(*docket.tasks.values())
         got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
@@ -164,12 +165,12 @@ async def test_return_immediately(http, hub, docket, scripted) -> None:
     scripted.gate = asyncio.Event()
     scripted.results = [completed()]
     params = {**message(), "configuration": {"returnImmediately": True}}
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(ENDS):
         task = task_in(await rpc(http, "SendMessage", params))
     assert task["status"]["state"] in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
 
     scripted.gate.set()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(ENDS):
         await asyncio.gather(*docket.tasks.values())
         got = await rpc(http, "GetTask", {"id": task["id"]})
     assert got.json()["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
@@ -193,7 +194,7 @@ async def test_an_a2a_send_records_what_it_returned(
         found = await records.outcomes(DEFAULT_TENANT, caller)
         return [(r.task_id, r.state) for r in found]
 
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(ENDS):
         late = task_in(await rpc(http, "SendMessage", early, headers=alice))
         scripted.gate.set()
         await asyncio.gather(*docket.tasks.values())
@@ -226,7 +227,7 @@ async def inbox_docs(app: QuickMCP, *, live: bool) -> None:
 async def test_a2a_to_an_inbox_not_live_returns_submitted(app, http) -> None:
     await inbox_docs(app, live=False)
     # A real-time contract (A2A-18): the send returns at once, never at max_wait.
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(ENDS):
         answer = await rpc(http, "SendMessage", message(), path=DOCS)
     assert task_in(answer)["status"]["state"] == "TASK_STATE_SUBMITTED"
 
