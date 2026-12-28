@@ -15,6 +15,7 @@ from pydantic import SecretStr, ValidationError
 from ..domain import AgentCapabilities
 from .base import (
     PLACEHOLDER,
+    WHOLE,
     AgentEntry,
     Answer,
     Backend,
@@ -36,6 +37,8 @@ Build = Callable[[type[Backend]], Awaitable[Backend]]
 
 # What a ``params`` reference fills its placeholder with when it isn't read (CFG-21).
 UNREAD = "unread"
+# What it fills a whole-URL placeholder with instead: a valid URL (CFG-3, BCK-27).
+UNREAD_URL = "https://unread.invalid/"
 
 
 class UnreadParam(Exception):
@@ -69,6 +72,7 @@ def resolve(
     *,
     read: bool = True,
     origins: tuple[Origin, ...] | None = None,
+    networks: tuple[str, ...] | None = None,
 ) -> BackendConfig:
     """The agent ``entry`` on ``backend``: one value of the backend's own model
     (BCK-27).
@@ -78,10 +82,12 @@ def resolve(
     ``namespace`` (CFG-16), and it carries the agent's ``name``, ``title`` and
     ``namespace``. ``backend`` itself is left as it is.
 
-    A live agent is given its source's ``origins`` (BCK-36); a configured one has none.
+    A live agent is given its source's ``origins`` (BCK-36) and ``networks``
+    (BCK-37); a configured one has neither.
 
     With ``read`` False, as at load, a ``params`` reference is never read: it fills
-    its placeholder with ``UNREAD``, and every check still runs (CFG-21).
+    its placeholder with ``UNREAD``, or a URL field that is that one placeholder with
+    ``UNREAD_URL`` (CFG-3), and every check still runs (CFG-21).
 
     Raises:
         UnreadParam: with ``read``, a ``params`` reference that found nothing.
@@ -111,6 +117,8 @@ def resolve(
     }
     if origins is not None:
         data["origins"] = origins
+    if networks is not None:
+        data["networks"] = networks
 
     used: set[str] = set()
 
@@ -122,8 +130,19 @@ def resolve(
         return values[key]
 
     for field in type(backend).url_fields:
-        if isinstance(data.get(field), str):
-            data[field] = PLACEHOLDER.sub(fill, data[field])
+        text = data.get(field)
+        if not isinstance(text, str):
+            continue
+        whole = WHOLE.match(text)
+        if (
+            whole is not None
+            and not read
+            and isinstance(entry.params.get(whole[1]), SecretStr)
+        ):
+            used.add(whole[1])
+            data[field] = UNREAD_URL
+        else:
+            data[field] = PLACEHOLDER.sub(fill, text)
     for key in entry.params:
         if key not in used:
             raise ValueError(
@@ -262,7 +281,8 @@ class BackendRegistry:
         """Swaps ``source``'s live set for ``agents`` whole (BCK-39). A set equal to
         the last one is left as it is, and logs nothing again. An agent on an unknown
         backend, or one that doesn't resolve, is left out, with a WARNING naming the
-        source and the agent and never a value.
+        source and the agent and never a value. One the source's ``selection`` doesn't
+        take is left out too: a stored set may be from before the config changed.
 
         Raises:
             KeyError: an undeclared source.
@@ -273,12 +293,20 @@ class BackendRegistry:
             return
         kept: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {}
         for agent in given:
+            if not declared.selection.matches(declared.namespace, agent.name):
+                continue
             entry = entry_of(declared, agent)
             backend = self._backends.get(agent.backend)
             try:
                 if backend is None:
                     raise ValueError
-                config = resolve(entry, backend, self._kinds, origins=declared.origins)
+                config = resolve(
+                    entry,
+                    backend,
+                    self._kinds,
+                    origins=declared.origins,
+                    networks=declared.networks,
+                )
             except ValueError:
                 log.warning(
                     "source %s: agent %s is left out: its backend is unknown or its "

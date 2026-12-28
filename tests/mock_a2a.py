@@ -22,7 +22,9 @@ from starlette.routing import Route
 
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.backends.a2a import A2ABackend, A2AConfig
-from kubed.hotline.backends.outbound import StrangerClient
+from kubed.hotline.backends.base import AgentEntry
+from kubed.hotline.backends.outbound import StrangerClient, origin_of
+from kubed.hotline.backends.registry import resolve
 from kubed.hotline.main import build, create_app
 from tests.fakes import load_file
 from tests.mock_backends import client_for
@@ -75,6 +77,11 @@ FOO: dict[str, Any] = {
 
 # A host other than card_url's: an interface there goes through the outbound guard.
 ELSEWHERE = "agents.elsewhere.example"
+
+# A catalog's origin, where its live agents' credentials go (BCK-36), and the mock's
+# interface on it.
+SOURCE = "https://agents.example.com"
+SOURCE_RPC = f"{SOURCE}/kagent/api/a2a/kagent/foo/"
 
 
 def card_on(url: str, **more: Any) -> dict[str, Any]:
@@ -137,7 +144,12 @@ def bare_paused(payload: Any, **more: Any) -> dict[str, Any]:
 
 def http(answer: dict[str, Any]) -> bytes:
     """``answer`` as the raw HTTP response a stranger's server writes."""
-    body = json.dumps({"jsonrpc": "2.0", "id": "1", **answer}).encode()
+    return served({"jsonrpc": "2.0", "id": "1", **answer})
+
+
+def served(found: dict[str, Any]) -> bytes:
+    """``found`` as the raw HTTP response a stranger's server writes."""
+    body = json.dumps(found).encode()
     head = (
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
         f"Content-Length: {len(body)}\r\n\r\n"
@@ -162,6 +174,18 @@ async def resolved(
         else build(load_file(tmp_path, json.dumps(config), **environ))
     )
     agent = (await app.resolve(BackendRegistry)).resolved(name, "kagent")
+    assert isinstance(agent, A2AConfig)
+    return agent
+
+
+def live(
+    card_url: str, networks: tuple[str, ...] = (), source: str = SOURCE
+) -> A2AConfig:
+    """``kagent/foo`` as a catalog's live agent: KAGENT's credentials, its card at
+    ``card_url``, and ``source``'s origin and ``networks`` (BCK-36, BCK-37)."""
+    backend = A2AConfig.model_validate({**KAGENT, "card_url": "{card}"})
+    entry = AgentEntry.model_validate({**FOO, "params": {"card": card_url}})
+    agent = resolve(entry, backend, origins=(origin_of(source),), networks=networks)
     assert isinstance(agent, A2AConfig)
     return agent
 

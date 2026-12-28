@@ -7,6 +7,7 @@ are (CFG-15).
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Mapping
@@ -52,7 +53,14 @@ from .base import (
 )
 from .errors import retry_after, timed_out, transport_failure
 from .mapping import failed
-from .outbound import StrangerClient, StrangerRefused, carries_credentials, origin_of
+from .outbound import (
+    Origin,
+    StrangerClient,
+    StrangerRefused,
+    carries_credentials,
+    origin_if_valid,
+    origin_of,
+)
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +68,11 @@ log = logging.getLogger(__name__)
 WELL_KNOWN = "/.well-known/agent-card.json"
 # The longest a failed card read waits before it is tried again (BCK-24).
 RETRY_CARD = 60.0
+# The most of a card's body read: past it, the read fails (BCK-24).
+CARD_MAX = 1_048_576
+# The most of a JSON-RPC answer's body read: past it, the request fails (BCK-25). An
+# answer carries artifacts, so it is larger than a card.
+ANSWER_MAX = 8 * 1_048_576
 
 # Seconds a best-effort cancel may take (BCK-16): a module name, so a test can
 # shorten it.
@@ -145,6 +158,18 @@ class _Held:
     failure: str | None = None
 
 
+class _Read(NamedTuple):
+    """What decides how a card is read (BCK-24), so what a kept read is known by: the
+    entry, whose credentials go with it, the filled ``card_url``, and a live agent's
+    source's origins and networks. Two sources that read a card differently share no
+    read."""
+
+    backend: str | None
+    card_url: str
+    origins: tuple[Origin, ...] | None
+    networks: tuple[str, ...] | None
+
+
 class _Unread(Exception):
     """A card read that failed: ``text`` for the turn, ``kind`` for the log."""
 
@@ -183,6 +208,26 @@ def credentials(agent: A2AConfig) -> dict[str, str]:
     return _over(headers, auth_headers(agent.auth))
 
 
+def _credentialed(agent: A2AConfig, url: str) -> bool:
+    """Whether a request to ``url`` carries the entry's credentials: its origin is
+    one of the agent's, a live agent's source's or else ``card_url``'s (BCK-36)."""
+    origins = agent.origins
+    if origins is None:
+        origins = (origin_of(agent.card_url),)
+    return carries_credentials(url, origins)
+
+
+async def _body(response: httpx2.Response, most: int) -> bytes | None:
+    """The response's body, decoded and read as it comes, or None as soon as it is past
+    ``most`` bytes: a few KiB on the wire may open to gigabytes."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > most:
+            return None
+    return bytes(body)
+
+
 def card_address(card_url: str) -> str:
     """BCK-24: ``card_url`` as given, or with the well-known path when its own is
     empty or ``/``, as ``a2a-go``'s client reads it."""
@@ -200,15 +245,12 @@ class Answered(NamedTuple):
 
 
 def _usable(url: str) -> bool:
-    """BCK-24: an absolute ``http://`` or ``https://`` URL with a host, which
-    httpx2 reads too."""
-    try:
-        parts = urlsplit(url)
-        _ = parts.port  # raises on a port that isn't one
-        httpx2.URL(url)
-    except (ValueError, httpx2.InvalidURL):
-        return False
-    return parts.scheme in ("http", "https") and bool(parts.hostname)
+    """BCK-24: an absolute ``http://`` or ``https://`` URL with a host, which the
+    HTTP client takes."""
+    origin = origin_if_valid(url)
+    return (
+        origin is not None and origin.scheme in ("http", "https") and bool(origin.host)
+    )
 
 
 def _taken(card: RemoteCard) -> RemoteInterface:
@@ -243,9 +285,7 @@ class A2ABackend(Backend[A2AConfig]):
     def __init__(self, client: httpx2.AsyncClient, strangers: StrangerClient) -> None:
         self._client = client
         self._strangers = strangers
-        # Each entry's card reads, by its name and filled card_url: two entries
-        # with one card_url and their own credentials each read their own.
-        self._cards: dict[tuple[str | None, str], _Held] = {}
+        self._cards: dict[_Read, _Held] = {}
 
     async def interface(self, agent: A2AConfig) -> RemoteInterface:
         """The interface ``agent``'s requests go to (BCK-24), from its card, read
@@ -266,7 +306,7 @@ class A2ABackend(Backend[A2AConfig]):
             RpcFailed: the card was never read.
             NoCredential: a ``headers`` reference found nothing (CFG-23).
         """
-        key = (agent.backend, agent.card_url)
+        key = _Read(agent.backend, agent.card_url, agent.origins, agent.networks)
         now = _clock()
         held = self._cards.get(key)
         if held is None or now >= held.due:
@@ -293,27 +333,44 @@ class A2ABackend(Backend[A2AConfig]):
         return _Held(card, now + agent.card_ttl)
 
     async def _card(self, agent: A2AConfig) -> RemoteCard:
-        """One ``GET`` of the card, on ``card_url``'s own origin with the entry's
-        credentials, within ``timeout``, following no redirect (BCK-24)."""
-        headers = credentials(agent)
+        """One ``GET`` of the card, within ``timeout``, following no redirect, its
+        body read as it comes and stopped past ``CARD_MAX`` (BCK-24). On one of the
+        agent's origins it carries the entry's credentials; on any other it goes
+        through the outbound guard with none (BCK-36, BCK-37)."""
+        url = card_address(agent.card_url)
+        if origin_if_valid(url) is None:
+            raise _Unread(CARD_UNREAD, "InvalidURL")
+        own_origin = False
         try:
+            own_origin = _credentialed(agent, url)
+            if own_origin:
+                client, headers = self._client, credentials(agent)
+            else:
+                client, headers = self._strangers.client(agent.networks or ()), {}
             with anyio.fail_after(agent.timeout):
-                response = await self._client.get(
-                    card_address(agent.card_url),
+                async with client.stream(
+                    "GET",
+                    url,
                     headers=headers,
                     timeout=agent.timeout,
                     follow_redirects=False,  # BCK-14, whatever the client says
-                )
+                ) as response:
+                    if response.status_code != 200:
+                        raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
+                    body = await _body(response, CARD_MAX)
+                    if body is None:
+                        raise _Unread(CARD_UNREAD, "TooLarge")
+        except StrangerRefused:
+            raise _Unread(CARD_UNREAD, "StrangerRefused") from None
         except TimeoutError:
             raise _Unread(timed_out(agent.timeout), "TimeoutError") from None
         except httpx2.TransportError as exc:
-            raise _Unread(transport_failure(exc), type(exc).__name__) from None
+            text = transport_failure(exc, quoted=own_origin)
+            raise _Unread(text, type(exc).__name__) from None
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             raise _Unread(CARD_UNREAD, type(exc).__name__) from None
-        if response.status_code != 200:
-            raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
         try:
-            return RemoteCard.model_validate_json(response.content)
+            return RemoteCard.model_validate_json(body)
         except ValidationError:
             raise _Unread(CARD_UNREAD, "ValidationError") from None
 
@@ -501,9 +558,11 @@ class A2ABackend(Backend[A2AConfig]):
         and the extensions it activated: kagent's when the card declares it
         (BCK-30), on any interface, as it carries no credential.
 
-        A request to ``card_url``'s origin goes through the shared client with the
-        entry's credentials; one to any other through the outbound guard with
-        none, reading no credential (BCK-36, BCK-37).
+        A request to one of the agent's origins goes through the shared client
+        with the entry's credentials; one to any other through the outbound guard
+        with its networks and none, reading no credential (BCK-36, BCK-37). The body
+        of a 2xx is read as it comes and stopped past ``ANSWER_MAX``; any other's is
+        not read.
 
         Raises:
             RpcFailed: the request failed, with the turn's text.
@@ -514,7 +573,7 @@ class A2ABackend(Backend[A2AConfig]):
         activated = (HITL,) if card.declares(HITL) else ()
         if interface.tenant:
             params = {"tenant": interface.tenant, **params}
-        body = {
+        call = {
             "jsonrpc": "2.0",
             "id": str(uuid4()),
             "method": method,
@@ -526,20 +585,24 @@ class A2ABackend(Backend[A2AConfig]):
         }
         if activated:
             ours["A2A-Extensions"] = ", ".join(activated)
-        own_origin = carries_credentials(interface.url, [origin_of(agent.card_url)])
+        own_origin = _credentialed(agent, interface.url)
         if own_origin:
             client, headers = self._client, _over(credentials(agent), ours)
         else:
-            client, headers = self._strangers.client(), ours
+            client, headers = self._strangers.client(agent.networks or ()), ours
         try:
             with anyio.fail_after(agent.timeout):
-                response = await client.post(
+                async with client.stream(
+                    "POST",
                     interface.url,
-                    json=body,
+                    json=call,
                     headers=headers,
                     timeout=agent.timeout,
                     follow_redirects=False,  # BCK-14, whatever the client says
-                )
+                ) as response:
+                    status = response.status_code
+                    good = 200 <= status < 300
+                    body = await _body(response, ANSWER_MAX) if good else b""
         except StrangerRefused as refused:
             raise RpcFailed(REFUSED.format(reason=refused.reason)) from None
         except TimeoutError:
@@ -549,7 +612,6 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(text, again=True) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise RpcFailed(UNREAD_ANSWER) from None
-        status = response.status_code
         if 300 <= status < 400:
             # BCK-14: never followed.
             raise RpcFailed(
@@ -560,10 +622,17 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(
                 f"the agent answered HTTP {status}", again=True, check_after=wait
             )
-        if not 200 <= status < 300:
+        if not good:
             raise RpcFailed(f"the agent answered HTTP {status}", again=status >= 500)
+        if body is None:
+            log.warning(
+                "agent %s/%s: its answer could not be read (TooLarge)",
+                agent.namespace,
+                agent.name,
+            )
+            raise RpcFailed(UNREAD_ANSWER)
         try:
-            found = response.json()
+            found = json.loads(body)
         except ValueError:
             raise RpcFailed(NOT_JSON) from None
         if not isinstance(found, dict):

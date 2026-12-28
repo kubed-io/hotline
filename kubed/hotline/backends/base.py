@@ -78,13 +78,20 @@ PARAM_KEY = r"^\w+$"
 # A placeholder in a URL field: ``{key}``, filled when an agent resolves (CFG-16).
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
+# A URL field that is one placeholder and nothing else: a whole URL from ``params``,
+# checked only once filled (CFG-3).
+WHOLE = re.compile(r"^\{(\w+)\}\Z")
+
 AuthType = Literal["none", "bearer", "header"]
 
 
-def _http_url(value: str) -> str:
+def _http_url(value: str, info: ValidationInfo) -> str:
     """CFG-3: an http or https URL with a host and no userinfo. Each ``{key}``
-    placeholder reads as ``x``, so a placeholder may stand in the host. The message
-    never quotes the value."""
+    placeholder reads as ``x``, so a placeholder may stand in the host. A value that
+    is one whole placeholder is left unchecked until ``resolve`` fills it: there it is
+    checked as any other. The message never quotes the value."""
+    if WHOLE.match(value) and not (info.context or {}).get("resolving"):
+        return value
     try:  # urllib's own messages quote the netloc, userinfo included
         parts = urlsplit(PLACEHOLDER.sub("x", value))
         host = parts.hostname
@@ -98,8 +105,8 @@ def _http_url(value: str) -> str:
 
 
 AgentUrl = Annotated[str, AfterValidator(_http_url)]
-"""A URL field of a backend: checked with its placeholders read as ``x``, and again
-filled when an agent resolves (CFG-3)."""
+"""A URL field of a backend: checked with its placeholders read as ``x``, unless it is
+one whole placeholder, and again filled when an agent resolves (CFG-3)."""
 
 
 def _no_placeholder(value: str) -> str:
@@ -172,6 +179,9 @@ class BackendConfig(BaseModel):
     origins: SkipJsonSchema[tuple[Origin, ...] | None] = Field(
         None, description="Set when a live agent resolves it: its source's."
     )
+    networks: SkipJsonSchema[tuple[str, ...] | None] = Field(
+        None, description="Set when a live agent resolves it: its source's (BCK-37)."
+    )
 
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
@@ -198,7 +208,7 @@ class BackendConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _agents_fields_only_by_resolving(cls, data: Any, info: ValidationInfo) -> Any:
-        """An unknown key fails the load (CFG-1), and these four are an agent's: a
+        """An unknown key fails the load (CFG-1), and these five are an agent's: a
         value other than the default is refused unless ``resolve`` is validating."""
         if not isinstance(data, Mapping) or (info.context or {}).get("resolving"):
             return data
@@ -207,6 +217,7 @@ class BackendConfig(BaseModel):
             ("namespace", "default"),
             ("backend", None),
             ("origins", None),
+            ("networks", None),
         ):
             if key in data and data[key] != default:
                 raise ValueError(f"{key} is an agent's, not a backend's")

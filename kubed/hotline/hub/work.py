@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from kubed.mcp import Inject
 
+from .catalogs import Catalogs
 from .hub import Hub
 from .mail import Mail
 from .notifications import Notifications
@@ -75,6 +76,11 @@ async def unjob(tenant: str, task_id: str, turn: int, hub: Inject[Hub]) -> None:
     await hub.unjob(tenant, task_id, turn)
 
 
+async def read_catalog(name: str, catalogs: Inject[Catalogs]) -> None:
+    """A catalog's read timer (BCK-40): ``Catalogs.run``, which arms the next."""
+    await catalogs.run(name)
+
+
 async def stop_hub(hub: Inject[Hub]) -> None:
     """Before kubed-mcp drains the worker: the hub's last word (STA-14)."""
     await hub.stop()
@@ -90,4 +96,5 @@ WORK = (
     check_job,
     job_lapse,
     unjob,
+    read_catalog,
 )

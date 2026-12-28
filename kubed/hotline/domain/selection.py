@@ -38,6 +38,11 @@ MAX_ACCEPTS = 4096
 ADDRESSES = "addresses"
 NO_LABEL = "can't name a label."
 
+# A catalog's ``agents`` (CFG-24): this grammar too, without aliases, labels or full
+# addresses, matched against ``<catalog>/<agent>``.
+CATALOG_AGENTS = "catalogs agents"
+NAMES_ONLY = "is a full address; a catalog's agents are names."
+
 _ALIAS = re.compile(rf"^(?P<alias>{SLUG_PART})=(?P<rest>.*)$", re.DOTALL)
 _SLUG = re.compile(SLUG_PART)
 # A glob part: 1 to 64 of a slug's characters and ``*``, with at least one ``*``.
@@ -249,11 +254,31 @@ def addresses_of(text: str) -> Selection:
     names an item by position only, never its text. A full address names one inbox,
     never a name, so an item with one, a ``;`` condition's included, is refused too
     (CFG-19)."""
-    parsed = _unaliased(text, ADDRESSES)
+    return _names_only(text, ADDRESSES, FULL)
+
+
+def _names_only(text: str, source: str, why: str) -> Selection:
+    """``text`` without aliases, and with no full address in any condition: ``why``
+    says so, naming the item by position."""
+    parsed = _unaliased(text, source)
     for item in parsed.items or ():
         if any(c.at is not None for c in item.conditions):
-            raise InvalidSelection(f"{ADDRESSES} {item.named(quoted=False)} {FULL}")
+            raise InvalidSelection(f"{source} {item.named(quoted=False)} {why}")
     return parsed
+
+
+@lru_cache(maxsize=256)
+def _catalog_agents(text: str) -> Selection:
+    return _names_only(text, CATALOG_AGENTS, NAMES_ONLY)
+
+
+def catalog_agents_of(text: str | None) -> Selection:
+    """Which of a catalog's agents Hotline takes (CFG-24): ``text`` as
+    ``addresses_of`` reads it, matched against ``<catalog>/<agent>``; None is every
+    agent. Cached. A refusal names an item by position only, never its text."""
+    if text is None:
+        return EVERY
+    return _catalog_agents(text)
 
 
 class AgentTool(BaseModel):

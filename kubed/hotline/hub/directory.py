@@ -51,6 +51,10 @@ UNKNOWN_SELECTED = (
     "selection: {listed}. {inspect} to inspect."
 )
 
+# The most live agents the unknown-agent refusal names (BCK-39): a catalog may list
+# hundreds.
+LIVE_LISTED = 20
+
 # MAIL-25's refusal of a plain name that names several inboxes, in Words'
 # placeholders: ``listed`` is their shown full addresses (MAIL-24).
 SHARED = "'{agent}' names several inboxes. Send to one of: {listed}."
@@ -423,14 +427,26 @@ class Directory:
         """The refusal for an address outside the directory, or outside ``scope``
         (MCP-9, MCP-24). The one place that writes its text. For a ``caller``, the
         agents it lists leave out those whose ``accepts`` refuse it (TNT-13), so a
-        refusal and a ghost list the same agents."""
+        refusal and a ghost list the same agents. Of the live agents it lists only
+        the first ``LIVE_LISTED``, then how many more there are (BCK-39)."""
         shown = display(*address(agent))
         # Under a selection, the selected inboxes are agents too (MCP-24).
         cards = await self.cards(tenant, scope=scope, inboxes=scope.items is not None)
         if caller is not None:
             cards = await self._accepting(tenant, cards, caller)
-        online = [display(card.namespace, card.name) for card in cards]
+        claimed = self._backends.claimed
+        named: list[AgentCard] = []
+        live = 0
+        for card in cards:
+            if card.namespace in claimed:
+                live += 1
+                if live > LIVE_LISTED:
+                    continue
+            named.append(card)
+        online = [display(card.namespace, card.name) for card in named]
         listed = ", ".join(online) or "none"
+        if live > LIVE_LISTED:
+            listed += f" and {live - LIVE_LISTED} more"
         template = UNKNOWN_AGENT if scope.items is None else UNKNOWN_SELECTED
         return error.worded(template, agent=shown, listed=listed)
 

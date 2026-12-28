@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from kubed.hotline.backends.live import LiveSource, LiveSources
+from kubed.hotline.backends import BackendRegistry
+from kubed.hotline.backends.live import LiveAgent, LiveSource, LiveSources
 from kubed.hotline.caller import Caller
 from kubed.hotline.domain import DEFAULT_TENANT as T
 from kubed.hotline.domain import Selection, SendRequest, TaskState, UnknownAgent
@@ -60,3 +61,19 @@ async def test_no_outcome_is_mailed_to_a_caller_there(app, hub: Hub) -> None:
         lambda old: old.model_copy(update={"state": TaskState.COMPLETED}),
     )
     assert await records.outcomes(T, ALICE) == []
+
+
+async def test_the_unknown_refusal_names_at_most_20_live_agents(app, hub: Hub) -> None:
+    """MCP-9, BCK-39: every configured agent, then 20 live ones in set order, then
+    how many more."""
+    names = [f"a{i:02}" for i in range(24, -1, -1)]  # a24 first: set order, not sorted
+    (await app.resolve(BackendRegistry)).replace_live(
+        "cat", [LiveAgent(name=name, backend="main") for name in names]
+    )
+    with pytest.raises(UnknownAgent) as refused:
+        await hub.accept(T, "default/bob", SendRequest(to="nobody", message="hi"))
+    live = ", ".join(f"cat/a{i:02}" for i in range(24, 4, -1))
+    assert str(refused.value) == (
+        f"Unknown agent 'nobody'. Available agents: assistant, {live} and 5 more. "
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
+    )

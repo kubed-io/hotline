@@ -25,6 +25,7 @@ from ipaddress import (
     ip_network,
 )
 from typing import Any, NamedTuple, NoReturn
+from urllib.parse import urlsplit
 
 import anyio
 import httpcore2
@@ -84,9 +85,19 @@ def origin_of(url: str) -> Origin:
     origin, so no credential goes to it."""
     parsed = httpx2.URL(url)
     scheme = parsed.scheme.lower()
-    return Origin(
-        scheme, parsed.host.lower(), parsed.port or _DEFAULT_PORTS.get(scheme)
-    )
+    port = _DEFAULT_PORTS.get(scheme) if parsed.port is None else parsed.port
+    return Origin(scheme, parsed.host.lower(), port)
+
+
+def origin_if_valid(url: str) -> Origin | None:
+    """``url``'s origin, or None when the HTTP client can't take ``url``. For a URL not
+    judged yet: the client's own errors quote it, so none goes on."""
+    try:
+        _ = urlsplit(url).port  # raises past 65535, which httpx2 lets by
+        return origin_of(url)
+    except (ValueError, httpx2.InvalidURL):
+        # An IDN label that doesn't decode is an IDNAError: a ValueError.
+        return None
 
 
 def carries_credentials(url: str, origins: Iterable[Origin]) -> bool:
