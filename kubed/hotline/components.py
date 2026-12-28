@@ -208,11 +208,19 @@ class HubComponent(Component):
         mcp.singleton(Hub)
 
 
+def plugin_path() -> Path:
+    """The plugin folder: beside this module in a wheel, where pyproject maps it, else
+    at the root of a source checkout, which an editable install runs from."""
+    package = Path(__file__).parent
+    packaged = package / "plugin"
+    return packaged if packaged.is_dir() else package.parents[1] / "plugin"
+
+
 class McpComponent(Component):
     """The MCP front door: the tools, the ``a2a://`` library, the hotline skill, and
     what a caller is shown and may call, an agent's own tool included.
 
-    The skill is a plugin, the package's ``plugin/`` directory (MCP-21), served at
+    The skill is a plugin, the folder of ``plugin_path`` (MCP-21), served at
     ``skill://hotline/hotline/SKILL.md``. With a plugin, kubed-mcp's PLUG-72 refuses a
     resource of the server's own under ``agent://``.
     """
@@ -256,7 +264,7 @@ class McpComponent(Component):
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
-        mcp.add_plugin(Path(__file__).parent / "plugin")
+        mcp.add_plugin(plugin_path())
 
 
 class TasksComponent(Component):

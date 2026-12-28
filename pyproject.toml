@@ -128,10 +128,15 @@ packages = [
   "kubed.hotline.plugin.skills.hotline",
 ]
 
+[tool.setuptools.package-dir]
+# plugin/ is the hotline skill (MCP-21) and the prompts (MCP-42, MCP-45). It reads as
+# documentation at the repo root, and has to install inside the package, or a wheel
+# serves none of it: built from ./plugin, installed as kubed/hotline/plugin/.
+"kubed.hotline.plugin" = "plugin"
+
 [tool.setuptools.package-data]
-# plugin/ is the hotline skill (MCP-21) and the inbox prompt (MCP-42): data, not
-# code, so it has no __init__.py; each directory that holds its files is listed in
-# `packages`.
+# Data, not code, so plugin/ has no __init__.py; each directory that holds its files
+# is listed in `packages`.
 "kubed.hotline" = ["py.typed"]
 "kubed.hotline.plugin.commands" = ["*"]
 "kubed.hotline.plugin.skills.hotline" = ["*"]

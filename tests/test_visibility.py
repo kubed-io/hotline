@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -122,13 +123,10 @@ async def test_resources_off_gets_the_resource_tools_in_every_mode(served) -> No
 async def test_no_text_names_a_removed_tool(mcp) -> None:
     """MCP-13, MCP-20, MCP-21, MCP-22: every text a model reads names a2a://
     addresses, never list_agents or get_task."""
-    import pathlib
-
+    from kubed.hotline.components import plugin_path
     from kubed.hotline.mcp import tools
 
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     written = {mode: write() for mode, write in INSTRUCTIONS.items()}
     send = await mcp.get_tool("send_message")
     texts = {
@@ -589,13 +587,9 @@ async def test_check_inbox_is_gone(mcp) -> None:
 
 def test_the_skill_teaches_listening() -> None:
     """MCP-21: the skill's Listening section holds every fact the row lists."""
-    import pathlib
+    from kubed.hotline.components import plugin_path
 
-    from kubed.hotline.mcp import tools
-
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     flat = " ".join(skill.split())
     for fact in (
         "`a2a://inbox/_listen`",
@@ -613,13 +607,9 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     """MCP-20, MCP-21: the directory mode keeps its answer line and the agents mode
     has none; the skill names the inbox and its next message. No text names
     check_inbox."""
-    import pathlib
+    from kubed.hotline.components import plugin_path
 
-    from kubed.hotline.mcp import tools
-
-    skill = (
-        pathlib.Path(tools.__file__).parent.parent / "plugin/skills/hotline/SKILL.md"
-    ).read_text()
+    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     send = await mcp.get_tool("send_message")
     told: dict[str, str | None] = {}
     for mode in ("directory", "agents", "off"):
@@ -663,7 +653,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     assert max(lengths.values()) == lengths[("directory", True)] == 733
 
 
-# The inbox prompt (MCP-42).
+# The prompts, inbox (MCP-42) and listen (MCP-45).
 
 # MCP-42's quoted text, its whitespace collapsed.
 INBOX_PROMPT = (
@@ -676,33 +666,59 @@ INBOX_PROMPT = (
 )
 
 
-async def inbox_prompt(mcp, headers: dict[str, str | None] | None = None) -> str:
-    """The ``inbox`` prompt's one user message, its whitespace collapsed."""
+async def prompt_text(
+    mcp, name: str, headers: dict[str, str | None] | None = None
+) -> str:
+    """The one user message of the prompt ``name``, its whitespace collapsed."""
     async with over_http(mcp, headers) as client:
-        (message,) = (await client.get_prompt("inbox")).messages
+        (message,) = (await client.get_prompt(name)).messages
     assert message.role == "user"
     return " ".join(message.content.text.split())
 
 
 @pytest.mark.parametrize("tools", ["directory", "agents", "off"])
-async def test_the_inbox_prompt_is_listed_in_every_mode(mcp, tools) -> None:
+async def test_the_prompts_are_listed_in_every_mode(mcp, tools) -> None:
     async with over_http(mcp, {"Hotline-Tools": tools}) as client:
         prompts = {p.name: p for p in await client.list_prompts()}
-    assert "inbox" in prompts
-    assert not prompts["inbox"].arguments
+    assert set(prompts) == {"inbox", "listen"}
+    assert not any(p.arguments for p in prompts.values())
 
 
 async def test_the_inbox_prompt_reads_the_spec(mcp) -> None:
-    assert await inbox_prompt(mcp) == INBOX_PROMPT
-    assert await inbox_prompt(mcp, NO_NAME) == INBOX_PROMPT
+    assert await prompt_text(mcp, "inbox") == INBOX_PROMPT
+    assert await prompt_text(mcp, "inbox", NO_NAME) == INBOX_PROMPT
 
 
-async def test_the_inbox_prompt_carries_the_prefix(mcp) -> None:
-    """GW-5: behind a gateway no address in the prompt is left bare."""
-    text = await inbox_prompt(mcp, {"Hotline-Resource-Prefix": SIXTEEN})
-    assert f"{SIXTEEN}a2a://inbox/_index.md" in text
-    assert f"{SIXTEEN}a2a://inbox/next" in text
-    assert text.count("a2a://") == text.count(f"{SIXTEEN}a2a://") == 2
+async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -> None:
+    """MCP-45: the address lasts a minute, so finding the monitor comes first."""
+    text = await prompt_text(mcp, "listen")
+    assert text.index("select:Monitor") < text.index("a2a://inbox/_listen")
+    for fact in (
+        'Monitor(ws={"url": <url>}',
+        "timeout_ms=1800000",
+        "a2a://agents/_me",
+        "send_message(to=<its from>, task_id=<its task_id>, message=...)",
+        "only if they asked you to stay online",
+        "NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]);",
+        "don't work around it",
+    ):
+        assert fact in text, fact
+
+
+@pytest.mark.parametrize(
+    ("name", "addresses"),
+    [
+        ("inbox", ["inbox/_index.md", "inbox/next"]),
+        ("listen", ["inbox/_listen", "agents/_me", "inbox/next", "inbox/next"]),
+    ],
+)
+async def test_a_prompt_carries_the_prefix(mcp, name, addresses) -> None:
+    """GW-5: behind a gateway no address in a prompt is left bare."""
+    text = await prompt_text(mcp, name, {"Hotline-Resource-Prefix": SIXTEEN})
+    assert re.findall(r"(\S{16})a2a://([\w/.]+)", text.replace("`", " ")) == [
+        (SIXTEEN, address) for address in addresses
+    ]
+    assert text.count("a2a://") == len(addresses)
 
 
 # Tenants (TNT-1, MCP-1): the inbox and the directory are the request's tenant's.
