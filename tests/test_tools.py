@@ -1113,15 +1113,16 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
         "context_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
-            "description": "Continue this conversation: the context_id an earlier "
-            "message from the same agent returned. Omit to start a new one.",
+            "description": "Continue a conversation you started: the context_id an "
+            "earlier send to the same agent returned. Omit to start a new one.",
         },
         "task_id": {
             "anyOf": [{"type": "string"}, {"type": "null"}],
             "default": None,
             "description": (
                 "The task this answers: one of yours waiting on input, or a "
-                "message in your inbox, by its task_id."
+                "message in your inbox, by its task_id. An answered message is closed: "
+                "to write again, omit it."
             ),
         },
         "inputs": {

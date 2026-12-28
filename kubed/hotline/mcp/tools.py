@@ -522,15 +522,16 @@ async def send_message(
     context_id: Annotated[
         str | None,
         Field(
-            description="Continue this conversation: the context_id an earlier message "
-            "from the same agent returned. Omit to start a new one."
+            description="Continue a conversation you started: the context_id an "
+            "earlier send to the same agent returned. Omit to start a new one."
         ),
     ] = None,
     task_id: Annotated[
         str | None,
         Field(
             description="The task this answers: one of yours waiting on input, or a "
-            "message in your inbox, by its task_id."
+            "message in your inbox, by its task_id. An answered message is closed: "
+            "to write again, omit it."
         ),
     ] = None,
     inputs: Annotated[
@@ -553,9 +554,9 @@ async def send_message(
 ) -> ToolResult | types.InputRequiredResult:
     """Send a message to an agent and get its message. The agents you can reach are
     in a2a://agents/_index.md. A send that takes longer than the wait comes back as a
-    task still working: read a2a://tasks/<task_id>?wait=30. A state of input_required
-    lists pending_inputs: reply with task_id and inputs. The result ends with links to
-    what to read next."""
+    task still working: read a2a://tasks/<task_id>?wait=30, never resend. A state of
+    input_required lists pending_inputs: reply with task_id and inputs. The result ends
+    with links to what to read next."""
     with refusals():
         caller = await hub.directory.own(caller_of())
         via = await via_of(hub, caller, to)
