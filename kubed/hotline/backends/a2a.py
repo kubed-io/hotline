@@ -28,6 +28,7 @@ from .a2a_mapping import (
     NO_INTERFACE,
     NOT_JSON,
     REFUSED,
+    REPLY,
     RPC_ERROR,
     UNREAD_ANSWER,
     result_of,
@@ -38,12 +39,14 @@ from .base import (
     STRICT,
     AgentAuth,
     AgentUrl,
+    Answer,
     Backend,
     BackendConfig,
     BackendTask,
     NoCredential,
     Progress,
     TurnResult,
+    UnknownInputError,
     auth_headers,
 )
 from .errors import retry_after, timed_out, transport_failure
@@ -291,6 +294,41 @@ class A2ABackend(Backend[A2AConfig]):
         progress: Progress | None = None,
     ) -> TurnResult:
         """A turn: one ``SendMessage``, its context the cursor (BCK-25)."""
+        return await self._send_message(agent, task, text)
+
+    async def answer(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        answers: Mapping[str, Answer],
+        reason: str | None,
+        *,
+        progress: Progress | None = None,
+    ) -> TurnResult:
+        """BCK-26: the answer to the remote's one open question, ``reply``, sent as
+        its text in one ``SendMessage`` on the remote task. ``reason`` adds nothing:
+        an open question's answer is the caller's text already.
+
+        Raises:
+            UnknownInputError: an input other than ``reply``, or one not pending,
+                before any request.
+        """
+        pending = {p.input_id for p in task.pending_inputs}
+        for input_id in answers:
+            if input_id != REPLY or input_id not in pending:
+                raise UnknownInputError(input_id)
+        if REPLY not in answers:
+            raise UnknownInputError("")
+        return await self._send_message(
+            agent, task, str(answers[REPLY]), on=task.backend_state.get("task_id")
+        )
+
+    async def _send_message(
+        self, agent: A2AConfig, task: BackendTask, text: str, *, on: Any = None
+    ) -> TurnResult:
+        """One ``SendMessage`` of ``text``, on the remote task ``on`` when given
+        (BCK-25, BCK-26). With ``sender``, its ``metadata`` names the caller as
+        ``<namespace>/<name>``, and nothing else of who sends (BCK-38)."""
         prior = task.backend_state
         message: dict[str, Any] = {
             "messageId": str(uuid4()),
@@ -299,7 +337,18 @@ class A2ABackend(Backend[A2AConfig]):
         }
         if cursor := prior.get("cursor"):
             message["contextId"] = cursor
-        params = {"message": message, "configuration": {"returnImmediately": True}}
+        if on:
+            message["taskId"] = on
+        params: dict[str, Any] = {
+            "message": message,
+            "configuration": {"returnImmediately": True},
+        }
+        if agent.sender:
+            # Here, not at the top: domain.identity imports the config, which
+            # discovers this module while it loads.
+            from ..domain.identity import plain
+
+            params["metadata"] = {"hotline_sender": plain(task.caller)}
         try:
             found = await self._rpc(agent, "SendMessage", params)
             answer = _answer_of(found)
