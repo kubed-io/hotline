@@ -28,6 +28,11 @@
 > - A load that fails as the server starts leaves that set empty, and the server serves all the
 >   same. An unreachable Redis still fails the boot (STA-15).
 >
+> The epic's agent answered a second question (`live-tools-unselected`): with no
+> `Hotline-Agents`, the `agents` mode lists no live agent's tool, while the index, `GET /agents`
+> and a send to its address still reach it, since one source may add 500 tools. It asked for a
+> test that a `*/*` selection does list them, so the filter is the selection's and not a ban.
+>
 > The spec rows are this plan's. STA-20 (`state.md`) and BCK-39 (`backends.md`) are new, BCK-36
 > is amended, and MAIL-42 (`mail.md`) is written whole with its inbox half. Where another row
 > counts configured agents only, a clause marked *(proposed)* says what a live agent does: TNT-4,
@@ -147,8 +152,9 @@ BCK-33, BCK-34, BCK-36, BCK-39) and `mail.md` (MAIL-34, MAIL-41, MAIL-42), with 
 8. **The directory** gets `Directory.cards(..., live: bool = True)`. With `False` it drops each
    card whose namespace is in `backends.claimed`. `A2A.catalog` and `A2A.default_agent` pass
    `live=False`. `Directory.select(tenant, scope)` with no items (`scope.items is None`) drops
-   them too, so the `agents` mode with no `Hotline-Agents` lists no live agent's tool (MCP-23,
-   question `live-tools-unselected`). `card`, `require` and the index still reach every live
+   them too, in its own step after `_chosen`, never inside `_chosen`, which `cards` reads too, so the `agents` mode with no `Hotline-Agents` lists no live agent's tool (MCP-23,
+   the epic's answer to `live-tools-unselected`). Any item that selects a live agent, `*/*`
+   included, lists its tool. `card`, `require` and the index still reach every live
    agent. Nothing else changes: `_card` already makes a resolved, enabled entry with no
    `accepts` an `online` card of its backends entry's kind.
 9. **Departure** (`hub/hub.py`): `NOT_LISTED = "the agent is no longer listed"` sits beside
@@ -459,8 +465,10 @@ BCK-33, BCK-34, BCK-36, BCK-39) and `mail.md` (MAIL-34, MAIL-41, MAIL-42), with 
   - `test_a_live_agent_is_listed_and_selected`: `a2a://agents/_index.md` lists `cat/x` as
     online, and `Hotline-Agents: cat/*` lists its tool.
   - `test_no_selection_lists_no_live_tool`: with no `Hotline-Agents`, the `agents` mode's
-    `tools/list` has `assistant`'s tool and none for `cat/x`, and `_index.md` still lists
-    `cat/x`.
+    `tools/list` has `assistant`'s tool and none for `cat/x`, while `_index.md` and `GET /agents`
+    still list `cat/x`.
+  - `test_a_star_selection_lists_live_tools`: with `Hotline-Agents: */*`, the `agents` mode's
+    `tools/list` has `cat/x`'s tool beside `assistant`'s.
   - `test_a_live_agent_answers`: `send_message(to="cat/x", ...)` completes with the mock's
     answer, and the mock saw one request.
   - `test_the_a2a_door_serves_a_live_agent`: its card answers `200`, and a JSON-RPC
