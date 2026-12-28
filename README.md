@@ -48,8 +48,9 @@ agents:
 ```
 
 One backend entry serves as many agents as you list. The same `openai_responses` kind talks to
-OpenAI's own Responses API and gateways that speak it, and a Python package of your own can add
-a new kind of backend without touching Hotline.
+OpenAI's own Responses API and gateways that speak it, the `a2a` kind reaches an agent on any
+A2A 1.0 server, such as kagent's, and a Python package of your own can add a new kind of backend
+without touching Hotline.
 
 📖 [Fronting agents][wiki-fronting-agents] · [Configuration][wiki-configuration]
 

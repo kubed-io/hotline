@@ -97,11 +97,21 @@ async def test_an_n8n_entry_never_posts_a_cancel() -> None:
     assert mock.requests == []
 
 
-async def test_cancel_without_background_sends_nothing() -> None:
-    mock, agent = OpenAIMock(), openai_agent(model="gpt-5")
-    task = FakeTask(backend_state={"response_id": "resp_1"})
+@pytest.mark.parametrize(
+    ("body", "state"),
+    [({}, {"response_id": "resp_1"}), (BACKGROUND, {"cursor": "resp_0"})],
+    ids=["no-background", "no-response-id"],
+)
+async def test_cancel_with_no_background_response_sends_nothing(
+    body: dict[str, Any], state: dict[str, Any]
+) -> None:
+    """The hub tells every failed turn's backend to cancel (BCK-33): with no
+    background response running, this one sends nothing."""
+    mock, agent = OpenAIMock(), openai_agent(model="gpt-5", body=body)
     async with client_for(mock.app) as client:
-        await OpenAIResponsesBackend(client).cancel(agent, task)
+        await OpenAIResponsesBackend(client).cancel(
+            agent, FakeTask(backend_state=state)
+        )
     assert mock.requests == []
 
 

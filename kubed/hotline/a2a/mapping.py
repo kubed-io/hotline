@@ -11,11 +11,13 @@ from ..domain import (
     DEFAULT_TENANT,
     AgentCard,
     Artifact,
+    DataPart,
     Message,
     Part,
     TaskRecord,
     TaskState,
     TextPart,
+    utc_now,
 )
 from . import wire
 
@@ -104,6 +106,41 @@ def part_of(part: Part) -> wire.Part:
     if isinstance(part, TextPart):
         return wire.Part(text=part.text)
     return wire.Part(data=part.data, media_type=part.mime_type or JSON)
+
+
+def part_from(part: wire.Part) -> Part | None:
+    """Another server's part as a domain one: ``text``, or ``data`` with its media
+    type; None for a part with neither, such as a file, which is left out
+    (BCK-26)."""
+    if part.text is not None:
+        return TextPart(text=part.text)
+    if part.data is not None:
+        return DataPart(data=part.data, mime_type=part.media_type)
+    return None
+
+
+def message_from(message: wire.Message) -> Message:
+    """Another server's message as the agent's, by its own id, timestamped now
+    (BCK-26)."""
+    parts = [found for p in message.parts if (found := part_from(p)) is not None]
+    return Message(
+        message_id=message.message_id,
+        role="agent",
+        parts=parts,
+        created_at=utc_now(),
+    )
+
+
+def artifact_from(artifact: wire.Artifact) -> Artifact:
+    """Another server's artifact as the turn's, its parts mapped as a message's
+    are (BCK-26)."""
+    parts = [found for p in artifact.parts if (found := part_from(p)) is not None]
+    return Artifact(
+        artifact_id=artifact.artifact_id,
+        name=artifact.name,
+        parts=parts,
+        metadata=artifact.metadata or {},
+    )
 
 
 def message_of(message: Message, record: TaskRecord) -> wire.Message:

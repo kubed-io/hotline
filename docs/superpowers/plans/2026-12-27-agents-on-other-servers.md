@@ -13,12 +13,14 @@
 
 - Wave 1 is merged: #168 (#184) and #183, the outbound guard (#185). #158, the AI Catalog, merged
   ahead of its wave (#186). Dr K closed #174, and merged `main` into `issue-169` on 2026-12-28.
-- Wave 2 is building: #24, the `a2a` backend, and #189, "Agents that come and go".
-- Wave 3 is #159, and "kagent's approvals over the `a2a` backend (BCK-30)", which Dr K ticks once
-  #24 has merged. Once filed, it must end too before the epic's pull request is marked ready.
-- Built rows: CFG-21 to CFG-23 (CFG-2 is gone), BCK-36 and BCK-37 (each with a Mismatch note #24 and
-  #159 take off), A2A-24 and A2A-25, and CFG-7's `public_url` check. Still *(proposed)*: BCK-22's
-  `card_url`, BCK-24 to BCK-26, BCK-28, BCK-30, BCK-38, CFG-15's `a2a` table and MAIL-42, and #189's STA-20 and BCK-39 on its branch.
+- Wave 2: #24, the `a2a` backend, is merged (#190). #189, "Agents that come and go", is building.
+- Wave 3: "kagent's approvals over the `a2a` backend (BCK-30)" is written, and #159 follows #189.
+  Each must end before the epic's pull request is marked ready.
+- Built rows: CFG-21 to CFG-23 (CFG-2 is gone), BCK-36 and BCK-37 (each with a Mismatch note #159
+  takes off), BCK-22's `card_url`, BCK-24 to BCK-26, BCK-38 and CFG-15's `a2a` table, A2A-24 and
+  A2A-25, and CFG-7's `public_url` check. Still *(proposed)*: BCK-28 (#26's), BCK-30 and BCK-24's
+  clause on an unparsable interface URL, DOM-3's `a2a` approvals, MAIL-42, and #189's STA-20 and
+  BCK-39 on its branch.
 - No question waits for Dr K.
 
 ## Decisions
@@ -135,7 +137,8 @@
    A HITL response must list the extension in `extensions`. `ask_user` can now be answered, as
    Hotline has open questions (DOM-7). A URL elicitation is `AUTH_REQUIRED`. kagent serves cards
    only per agent and requires `A2A-Version: 1.0`. BCK-26's own polling predates background turns
-   (BCK-32). The notes marked Unsettled under BCK-26 and BCK-30 list these.
+   (BCK-32). The notes marked Unsettled under BCK-26 and BCK-30 listed these; BCK-30's is settled
+   by its rewrite (log, 2026-12-28).
    #24 settled them:
    - A remote turn still running is pending, and its check is one `GetTask`.
    - `REJECTED` and `AUTH_REQUIRED` fail the turn.
@@ -213,3 +216,14 @@ None open.
   a cancel on another replica or after a restart still reaches the remote (BCK-26, kept). Left for
   "kagent's approvals": a card interface URL that doesn't parse escapes `_rpc` as `InvalidURL`, and
   should make the card offer no interface (BCK-24).
+- 2026-12-28: "kagent's approvals over the `a2a` backend (BCK-30)" is written. BCK-30 is rewritten
+  as it decides, settling its Unsettled note:
+  - tool approvals become approval inputs;
+  - `ask_user` questions become question inputs, a choice taking its options and a multiple one
+    open;
+  - every answer is held, then sent as one response;
+  - the extension is listed in the message's `extensions`;
+  - an unknown payload is BCK-26's open question;
+  - the `a2a` kind's `approvals` is `true` (DOM-3).
+
+  BCK-24 gains the clause that an unparsable interface URL is no interface.

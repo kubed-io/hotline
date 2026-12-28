@@ -1,0 +1,512 @@
+"""``a2a``: an agent on any A2A 1.0 server, kagent's among them, reached over
+JSON-RPC from its card (BCK-24 to BCK-26, BCK-38).
+
+An entry names the card, and its agents are configured by hand, as any backend's
+are (CFG-15).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+import anyio
+import httpx2
+from kubed.mcp import ConfigError
+from pydantic import Field, SecretStr, ValidationError, field_validator
+
+from ..a2a import wire
+from ..a2a.wire import RemoteCard, RemoteInterface
+from ..domain import AgentCapabilities, TaskState
+from .a2a_mapping import (
+    CARD_UNREAD,
+    NO_INTERFACE,
+    NOT_JSON,
+    REFUSED,
+    REPLY,
+    RPC_ERROR,
+    UNREAD_ANSWER,
+    result_of,
+)
+from .base import (
+    ENV_GONE,
+    NO_CREDENTIAL,
+    STRICT,
+    AgentAuth,
+    AgentUrl,
+    Answer,
+    Backend,
+    BackendConfig,
+    BackendTask,
+    NoCredential,
+    Progress,
+    TurnResult,
+    UnknownInputError,
+    auth_headers,
+)
+from .errors import retry_after, timed_out, transport_failure
+from .mapping import failed
+from .outbound import StrangerClient, StrangerRefused, carries_credentials, origin_of
+
+log = logging.getLogger(__name__)
+
+# What a card_url whose path is empty or "/" is read at (BCK-24).
+WELL_KNOWN = "/.well-known/agent-card.json"
+# The longest a failed card read waits before it is tried again (BCK-24).
+RETRY_CARD = 60.0
+
+# Seconds a best-effort cancel may take (BCK-16): a module name, so a test can
+# shorten it.
+CANCEL_TIMEOUT: float = 2.0
+# The remote states after which nothing runs to cancel (BCK-16).
+_ENDED = frozenset(
+    {
+        "TASK_STATE_COMPLETED",
+        "TASK_STATE_FAILED",
+        "TASK_STATE_CANCELED",
+        "TASK_STATE_REJECTED",
+    }
+)
+
+# The clock of the card cache, in seconds: a module name, so a test can move it.
+_clock = time.monotonic
+
+
+class A2AConfig(BackendConfig):
+    """A connection to an A2A server, found from a card (CFG-15). It is
+    ``HttpBackendConfig`` without ``url``: the card says where to send."""
+
+    model_config = STRICT
+
+    kind: Literal["a2a"]
+    card_url: AgentUrl = Field(
+        description="The agent's card, or a base URL it is found under (BCK-24)."
+    )
+    auth: AgentAuth = Field(default_factory=AgentAuth)
+    timeout: float = Field(300, gt=0, description="Seconds per HTTP request.")
+    card_ttl: int = Field(
+        3600,
+        gt=0,
+        description="Seconds a card read is used before it is read again (BCK-24).",
+    )
+    # kubed.mcp.Field refuses json_schema_extra, so "references" is written here as
+    # AgentEntry.params writes it.
+    headers: dict[str, str | SecretStr] = Field(
+        default_factory=dict,
+        description="Sent wherever auth is (BCK-24, BCK-25): each value as written, "
+        "or a reference (env://NAME, file://PATH) read each time it is sent.",
+        json_schema_extra={"references": "optional"},
+    )
+    sender: bool = Field(False, description="Tell the remote who sends (BCK-38).")
+
+    url_fields: ClassVar[tuple[str, ...]] = ("card_url",)
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def _no_env_form(cls, headers: Any) -> Any:
+        """CFG-22: a ``{env: NAME}`` value is refused at the field, so the error
+        names ``headers`` and never the key or the value."""
+        if isinstance(headers, Mapping) and any(
+            isinstance(value, Mapping) for value in headers.values()
+        ):
+            raise ValueError(ENV_GONE)
+        return headers
+
+
+class RpcFailed(Exception):
+    """A request that failed its turn. Its text is the turn's ``status_message``:
+    a fixed text, or BCK-14's, never the remote's own words.
+
+    ``again`` marks a failure a check meets as if the job were unfinished (BCK-33):
+    a transport error, a timeout, a ``429`` or a ``5xx``, and ``check_after`` is a
+    ``429``'s ``Retry-After``."""
+
+    def __init__(
+        self, text: str, *, again: bool = False, check_after: float | None = None
+    ) -> None:
+        super().__init__(text)
+        self.again = again
+        self.check_after = check_after
+
+
+@dataclass
+class _Held:
+    """A card read: the last card read, or None while none ever was, when the next
+    read is due, and why the last read failed, if it did."""
+
+    card: RemoteCard | None
+    due: float
+    failure: str | None = None
+
+
+class _Unread(Exception):
+    """A card read that failed: ``text`` for the turn, ``kind`` for the log."""
+
+    def __init__(self, text: str, kind: str) -> None:
+        super().__init__(text)
+        self.text = text
+        self.kind = kind
+
+
+def _over(given: Mapping[str, str], ours: Mapping[str, str]) -> dict[str, str]:
+    """``ours`` over ``given``, a key of ``given`` dropped whatever its case
+    (BCK-25)."""
+    names = {name.lower() for name in ours}
+    return {
+        **{name: value for name, value in given.items() if name.lower() not in names},
+        **ours,
+    }
+
+
+def credentials(agent: A2AConfig) -> dict[str, str]:
+    """The entry's ``headers``, each reference read now, with its ``auth`` header
+    over them (BCK-24, BCK-25).
+
+    Raises:
+        NoCredential: a reference found nothing (CFG-23). Nothing is sent.
+    """
+    headers: dict[str, str] = {}
+    for name, value in agent.headers.items():
+        if isinstance(value, SecretStr):
+            try:
+                value = value.get_secret_value()
+            except ConfigError:
+                # Its text names the reference: none of it goes on.
+                raise NoCredential(NO_CREDENTIAL) from None
+        headers[name] = value
+    return _over(headers, auth_headers(agent.auth))
+
+
+def card_address(card_url: str) -> str:
+    """BCK-24: ``card_url`` as given, or with the well-known path when its own is
+    empty or ``/``, as ``a2a-go``'s client reads it."""
+    parts = urlsplit(card_url)
+    if parts.path in ("", "/"):
+        return urlunsplit(parts._replace(path=WELL_KNOWN))
+    return card_url
+
+
+def _taken(card: RemoteCard) -> RemoteInterface:
+    """BCK-24: the card's first JSON-RPC interface of A2A 1.0.
+
+    Raises:
+        RpcFailed: the card offers none, naming each binding and version it did.
+    """
+    for offered in card.supported_interfaces:
+        version = offered.protocol_version or ""
+        if offered.protocol_binding == "JSONRPC" and (
+            version == "1.0" or version.startswith("1.0.")
+        ):
+            return offered
+    named = [
+        " ".join(part for part in (i.protocol_binding, i.protocol_version) if part)
+        for i in card.supported_interfaces
+        if i.protocol_binding
+    ]
+    raise RpcFailed(NO_INTERFACE.format(offered=", ".join(named) or "none"))
+
+
+class A2ABackend(Backend[A2AConfig]):
+    kind: ClassVar[str] = "a2a"
+    config = A2AConfig
+    agent_fields: ClassVar[tuple[str, ...]] = ("timeout", "job_timeout", "sender")
+    # BCK-30 is not built: kagent's approvals are not offered yet.
+    capabilities: ClassVar[AgentCapabilities] = AgentCapabilities(approvals=False)
+
+    def __init__(self, client: httpx2.AsyncClient, strangers: StrangerClient) -> None:
+        self._client = client
+        self._strangers = strangers
+        # Each entry's card reads, by its name and filled card_url: two entries
+        # with one card_url and their own credentials each read their own.
+        self._cards: dict[tuple[str | None, str], _Held] = {}
+
+    async def interface(self, agent: A2AConfig) -> RemoteInterface:
+        """The interface ``agent``'s requests go to (BCK-24), from its card, read
+        again once ``card_ttl`` old.
+
+        Raises:
+            RpcFailed: the card was never read, or offers no interface Hotline
+                speaks.
+            NoCredential: a ``headers`` reference found nothing (CFG-23).
+        """
+        key = (agent.backend, agent.card_url)
+        now = _clock()
+        held = self._cards.get(key)
+        if held is None or now >= held.due:
+            held = await self._read(agent, held, now)
+            self._cards[key] = held
+        if held.card is None:
+            raise RpcFailed(held.failure or CARD_UNREAD)
+        return _taken(held.card)
+
+    async def _read(self, agent: A2AConfig, held: _Held | None, now: float) -> _Held:
+        """A read of the card: the new card, or the last one kept and the next read
+        put off (BCK-24). The failure is logged by its type."""
+        try:
+            card = await self._card(agent)
+        except _Unread as unread:
+            log.warning(
+                "agent %s/%s: its card could not be read (%s)",
+                agent.namespace,
+                agent.name,
+                unread.kind,
+            )
+            due = now + min(RETRY_CARD, agent.card_ttl)
+            return _Held(held.card if held else None, due, unread.text)
+        return _Held(card, now + agent.card_ttl)
+
+    async def _card(self, agent: A2AConfig) -> RemoteCard:
+        """One ``GET`` of the card, on ``card_url``'s own origin with the entry's
+        credentials, within ``timeout``, following no redirect (BCK-24)."""
+        headers = credentials(agent)
+        try:
+            with anyio.fail_after(agent.timeout):
+                response = await self._client.get(
+                    card_address(agent.card_url),
+                    headers=headers,
+                    timeout=agent.timeout,
+                    follow_redirects=False,  # BCK-14, whatever the client says
+                )
+        except TimeoutError:
+            raise _Unread(timed_out(agent.timeout), "TimeoutError") from None
+        except httpx2.TransportError as exc:
+            raise _Unread(transport_failure(exc), type(exc).__name__) from None
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+            raise _Unread(CARD_UNREAD, type(exc).__name__) from None
+        if response.status_code != 200:
+            raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
+        try:
+            return RemoteCard.model_validate_json(response.content)
+        except ValidationError:
+            raise _Unread(CARD_UNREAD, "ValidationError") from None
+
+    async def send(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        text: str,
+        *,
+        progress: Progress | None = None,
+    ) -> TurnResult:
+        """A turn: one ``SendMessage``, its context the cursor (BCK-25)."""
+        return await self._send_message(agent, task, text)
+
+    async def answer(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        answers: Mapping[str, Answer],
+        reason: str | None,
+        *,
+        progress: Progress | None = None,
+    ) -> TurnResult:
+        """BCK-26: the answer to the remote's one open question, ``reply``, sent as
+        its text in one ``SendMessage`` on the remote task. ``reason`` adds nothing:
+        an open question's answer is the caller's text already.
+
+        Raises:
+            UnknownInputError: an input other than ``reply``, or one not pending,
+                before any request.
+        """
+        pending = {p.input_id for p in task.pending_inputs}
+        for input_id in answers:
+            if input_id != REPLY or input_id not in pending:
+                raise UnknownInputError(input_id)
+        if REPLY not in answers:
+            raise UnknownInputError("")
+        return await self._send_message(
+            agent, task, str(answers[REPLY]), on=task.backend_state.get("task_id")
+        )
+
+    async def _send_message(
+        self, agent: A2AConfig, task: BackendTask, text: str, *, on: Any = None
+    ) -> TurnResult:
+        """One ``SendMessage`` of ``text``, on the remote task ``on`` when given
+        (BCK-25, BCK-26). With ``sender``, its ``metadata`` names the caller as
+        ``<namespace>/<name>``, and nothing else of who sends (BCK-38)."""
+        prior = task.backend_state
+        message: dict[str, Any] = {
+            "messageId": str(uuid4()),
+            "role": "ROLE_USER",
+            "parts": [{"text": text}],
+        }
+        if cursor := prior.get("cursor"):
+            message["contextId"] = cursor
+        if on:
+            message["taskId"] = on
+        params: dict[str, Any] = {
+            "message": message,
+            "configuration": {"returnImmediately": True},
+        }
+        if agent.sender:
+            # Here, not at the top: domain.identity imports the config, which
+            # discovers this module while it loads.
+            from ..domain.identity import plain
+
+            params["metadata"] = {"hotline_sender": plain(task.caller)}
+        try:
+            found = await self._rpc(agent, "SendMessage", params)
+            answer = _answer_of(found)
+        except RpcFailed as failure:
+            return failed(prior, str(failure))
+        return result_of(answer, prior)
+
+    async def check(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """BCK-33: one ``GetTask`` on the remote task, whose answer maps as a send's
+        does (BCK-26). A transport error, a timeout, a ``429`` or a ``5xx`` is
+        pending again, a ``429``'s wait as ``check_after``. A failed result is not
+        cancelled here: the hub tells ``cancel``. A ``headers`` reference that finds
+        nothing raises ``NoCredential``, and the hub checks again (CFG-23)."""
+        prior = task.backend_state
+        job = prior.get("task_id")
+        if not isinstance(job, str) or not job:
+            return failed(prior, UNREAD_ANSWER)
+        try:
+            remote = _task_of(await self._rpc(agent, "GetTask", {"id": job}))
+        except RpcFailed as failure:
+            if failure.again:
+                log.info("a check of task %s failed; it is checked again", task.task_id)
+                return _still(prior, job, failure.check_after)
+            return failed(prior, str(failure))
+        return result_of(remote, prior)
+
+    async def cancel(self, agent: A2AConfig, task: BackendTask) -> None:
+        """BCK-16: one ``CancelTask`` on the remote task, within
+        ``CANCEL_TIMEOUT``, shielded; whatever it answers is ignored, and it never
+        raises. Nothing is sent once the remote state last seen is terminal. A
+        process that never read the card reads it first, within the same bound:
+        the ``unjob:`` and ``input:`` timers run on any replica (BCK-16)."""
+        state = task.backend_state
+        job = state.get("task_id")
+        if not job or state.get("remote_state") in _ENDED:
+            return
+        try:
+            with anyio.fail_after(CANCEL_TIMEOUT, shield=True):
+                await self._rpc(agent, "CancelTask", {"id": job})
+        except Exception as exc:  # noqa: BLE001 - a cancel is best effort (BCK-16)
+            log.info(
+                "task %s: its remote cancel failed (%s)",
+                task.task_id,
+                type(exc).__name__,
+            )
+
+    async def _rpc(self, agent: A2AConfig, method: str, params: dict[str, Any]) -> Any:
+        """One JSON-RPC request to the card's interface: its ``result`` (BCK-25).
+
+        A request to ``card_url``'s origin goes through the shared client with the
+        entry's credentials; one to any other through the outbound guard with
+        none, reading no credential (BCK-36, BCK-37).
+
+        Raises:
+            RpcFailed: the request failed, with the turn's text.
+            NoCredential: a ``headers`` reference found nothing (CFG-23).
+        """
+        interface = await self.interface(agent)
+        if interface.tenant:
+            params = {"tenant": interface.tenant, **params}
+        body = {
+            "jsonrpc": "2.0",
+            "id": str(uuid4()),
+            "method": method,
+            "params": params,
+        }
+        ours = {
+            "Content-Type": "application/json",
+            "A2A-Version": interface.protocol_version or "",
+        }
+        own_origin = carries_credentials(interface.url, [origin_of(agent.card_url)])
+        if own_origin:
+            client, headers = self._client, _over(credentials(agent), ours)
+        else:
+            client, headers = self._strangers.client(), ours
+        try:
+            with anyio.fail_after(agent.timeout):
+                response = await client.post(
+                    interface.url,
+                    json=body,
+                    headers=headers,
+                    timeout=agent.timeout,
+                    follow_redirects=False,  # BCK-14, whatever the client says
+                )
+        except StrangerRefused as refused:
+            raise RpcFailed(REFUSED.format(reason=refused.reason)) from None
+        except TimeoutError:
+            raise RpcFailed(timed_out(agent.timeout), again=True) from None
+        except httpx2.TransportError as exc:
+            text = transport_failure(exc, quoted=own_origin)
+            raise RpcFailed(text, again=True) from None
+        except (httpx2.HTTPError, httpx2.InvalidURL):
+            raise RpcFailed(UNREAD_ANSWER) from None
+        status = response.status_code
+        if 300 <= status < 400:
+            # BCK-14: never followed.
+            raise RpcFailed(
+                f"the agent answered HTTP {status}; redirects are not followed"
+            )
+        if status == 429:
+            wait = retry_after(response.headers.get("retry-after"))
+            raise RpcFailed(
+                f"the agent answered HTTP {status}", again=True, check_after=wait
+            )
+        if not 200 <= status < 300:
+            raise RpcFailed(f"the agent answered HTTP {status}", again=status >= 500)
+        try:
+            found = response.json()
+        except ValueError:
+            raise RpcFailed(NOT_JSON) from None
+        if not isinstance(found, dict):
+            raise RpcFailed(UNREAD_ANSWER)
+        error = found.get("error")
+        if isinstance(error, dict) and type(error.get("code")) is int:
+            # The code alone: the remote's message may quote anything (BCK-25).
+            raise RpcFailed(RPC_ERROR.format(code=error["code"]))
+        if "result" not in found:
+            raise RpcFailed(UNREAD_ANSWER)
+        return found["result"]
+
+
+def _task_of(result: Any) -> wire.Task:
+    """``GetTask``'s result: a task (BCK-26).
+
+    Raises:
+        RpcFailed: it is none.
+    """
+    try:
+        return wire.Task.model_validate(result)
+    except ValidationError:
+        raise RpcFailed(UNREAD_ANSWER) from None
+
+
+def _still(prior: Mapping[str, Any], job: str, after: float | None) -> TurnResult:
+    """A check that learned nothing new: the job runs on, its state as it was
+    (BCK-33)."""
+    return TurnResult(
+        state=TaskState.WORKING,
+        backend_state=dict(prior),
+        cursor=prior.get("cursor"),
+        job=job,
+        check_after=after,
+    )
+
+
+def _answer_of(result: Any) -> wire.Task | wire.Message:
+    """``SendMessage``'s result: a task or a message (BCK-26).
+
+    Raises:
+        RpcFailed: it is neither.
+    """
+    try:
+        found = wire.SendMessageResult.model_validate(result)
+    except ValidationError:
+        raise RpcFailed(UNREAD_ANSWER) from None
+    return found.task or found.message  # type: ignore[return-value]

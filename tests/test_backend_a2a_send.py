@@ -1,0 +1,236 @@
+"""An `a2a` turn's request, and a `Message` answer (BCK-25)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from kubed.hotline.backends import NoCredential
+from kubed.hotline.domain import DataPart, TaskState, TextPart
+from tests.mock_a2a import (
+    ELSEWHERE,
+    FOO,
+    KAGENT,
+    RPC_URL,
+    A2AMock,
+    backend_on,
+    card_on,
+    http,
+    resolved,
+    said,
+)
+from tests.mock_backends import FakeTask, text
+from tests.stranger import guard
+
+pytestmark = pytest.mark.unit
+
+
+async def test_a_send_is_a_jsonrpc_send_message() -> None:
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("hello")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        await backend.send(agent, FakeTask(), "hi there")
+    (seen,) = mock.seen
+    assert seen.method == "SendMessage"
+    assert seen.headers["a2a-version"] == "1.0"
+    assert seen.headers["content-type"] == "application/json"
+    assert "a2a-extensions" not in seen.headers
+    message = seen.params["message"]
+    assert (message["role"], message["parts"]) == ("ROLE_USER", [{"text": "hi there"}])
+    assert message["messageId"] and "taskId" not in message
+    assert "contextId" not in message, "the first turn has no remote context"
+    assert seen.params["configuration"] == {"returnImmediately": True}
+    assert set(seen.params) == {"message", "configuration"}, "no tenant, no metadata"
+
+
+async def test_the_interfaces_tenant_is_echoed() -> None:
+    mock = A2AMock(card_on(RPC_URL, tenant="t1"))
+    mock.answers["SendMessage"] = [said("hello")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        await backend.send(agent, FakeTask(), "hi")
+    assert mock.seen[0].params["tenant"] == "t1"
+
+
+async def test_a_message_answer_completes_the_turn() -> None:
+    answer = said("the pods are fine")
+    data = {"data": {"pods": 3}, "mediaType": "application/json"}
+    answer["result"]["message"]["parts"] += [data, {"url": "https://x.example/f"}]
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [answer]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(agent, FakeTask(), "how are the pods?")
+    assert (result.state, text(result)) == (TaskState.COMPLETED, "the pods are fine")
+    assert result.message is not None
+    assert result.message.parts == [
+        TextPart(text="the pods are fine"),
+        DataPart(data={"pods": 3}, mime_type="application/json"),
+    ], "a part with neither text nor data is left out"
+    assert result.cursor == "ctx-remote-1"
+    assert result.backend_state == {"cursor": "ctx-remote-1"}
+
+
+async def test_a_message_with_no_context_id_keeps_the_prior_cursor() -> None:
+    """Review Focus 4."""
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("ok", context_id=None)]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        task = FakeTask(backend_state={"cursor": "ctx-0"})
+        result = await backend.send(agent, task, "go on")
+    assert (result.cursor, result.backend_state) == ("ctx-0", {"cursor": "ctx-0"})
+
+
+async def test_the_second_turn_sends_the_cursor_as_context_id() -> None:
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("one"), said("two")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        first = await backend.send(agent, FakeTask(), "one")
+        await backend.send(agent, FakeTask(backend_state=first.backend_state), "two")
+    assert mock.seen[1].params["message"]["contextId"] == "ctx-remote-1"
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (
+            {"error": {"code": -32001, "message": "secret detail"}},
+            "the agent answered an error (-32001)",
+        ),
+        ((200, "<html>busy</html>"), "the agent's response is not JSON"),
+        (
+            (200, {"jsonrpc": "2.0", "id": "1"}),
+            "the agent's response could not be read",
+        ),
+        (
+            {"result": {"message": {"role": "ROLE_AGENT"}}},
+            "the agent's response could not be read",
+        ),
+        ((500, {"error": "secret detail"}), "the agent answered HTTP 500"),
+        ((302, ""), "the agent answered HTTP 302; redirects are not followed"),
+    ],
+    ids=["rpc-error", "not-json", "no-result", "not-a-message", "500", "302"],
+)
+async def test_an_answer_that_is_no_result_fails_the_turn(
+    answer: Any, status: str
+) -> None:
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [answer]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(
+            agent, FakeTask(backend_state={"cursor": "c"}), "hi"
+        )
+    assert (result.state, result.status_message) == (TaskState.FAILED, status)
+    assert result.cursor == "c", "a failed turn keeps the cursor"
+    assert len(mock.seen) == 1, "a redirect is not followed"
+
+
+async def test_a_missing_header_reference_sends_nothing(tmp_path) -> None:
+    mock = A2AMock()
+    entry = {**KAGENT, "headers": {"x-user-id": "env://USER_ID"}}
+    agent = await resolved([entry], [FOO], tmp_path=tmp_path)
+    async with backend_on(mock.app) as backend:
+        with pytest.raises(NoCredential):
+            await backend.send(agent, FakeTask(), "hi")
+    assert (mock.card_reads, mock.seen) == (0, [])
+
+
+async def test_a_rotated_header_file_is_sent_next_time(tmp_path) -> None:
+    """Review Focus 5."""
+    user = tmp_path / "user"
+    user.write_text("one")
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("1"), said("2")]
+    entry = {**KAGENT, "headers": {"x-user-id": f"file://{user}"}}
+    agent = await resolved([entry], [FOO], tmp_path=tmp_path)
+    async with backend_on(mock.app) as backend:
+        await backend.send(agent, FakeTask(), "1")
+        user.write_text("two")
+        await backend.send(agent, FakeTask(), "2")
+    assert [s.headers["x-user-id"] for s in mock.seen] == ["one", "two"]
+
+
+async def test_hotlines_own_headers_win_over_a_header_key() -> None:
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("ok")]
+    headers = {"content-type": "text/plain", "a2a-version": "0.3", "AUTHORIZATION": "x"}
+    agent = await resolved([{**KAGENT, "headers": headers}], [FOO])
+    async with backend_on(mock.app) as backend:
+        await backend.send(agent, FakeTask(), "hi")
+    seen = mock.seen[0].headers
+    assert (seen["content-type"], seen["a2a-version"], seen["authorization"]) == (
+        "application/json",
+        "1.0",
+        "Bearer kagent-token",
+    )
+
+
+async def test_an_interface_on_another_origin_goes_through_the_guard_without_credentials() -> (
+    None
+):
+    mock = A2AMock(card_on(f"https://{ELSEWHERE}/a2a"))
+    strangers, _, network = guard({ELSEWHERE: [["8.8.8.8"]]}, http(said("far away")))
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, text(result)) == (TaskState.COMPLETED, "far away")
+    (stream,) = network.streams
+    written = stream.written.lower()
+    assert b"post /a2a" in written and b"a2a-version: 1.0" in written
+    assert b"authorization" not in written and b"x-user-id" not in written
+    assert mock.seen == [], "the shared client sent nothing"
+
+
+async def test_a_request_to_a_stranger_reads_no_header(tmp_path) -> None:
+    """Only the card read, on card_url's origin, carries the header: once the card is
+    read, a missing reference doesn't stop the stranger's request (BCK-24)."""
+    user = tmp_path / "user"
+    user.write_text("hotline")
+    mock = A2AMock(card_on(f"https://{ELSEWHERE}/a2a"))
+    strangers, _, network = guard(
+        {ELSEWHERE: [["8.8.8.8"], ["8.8.8.8"]]}, http(said("ok"))
+    )
+    entry = {**KAGENT, "headers": {"x-user-id": f"file://{user}"}}
+    agent = await resolved([entry], [FOO], tmp_path=tmp_path)
+    async with backend_on(mock.app, strangers) as backend:
+        await backend.send(agent, FakeTask(), "1")
+        user.unlink()
+        result = await backend.send(agent, FakeTask(), "2")
+    assert result.state is TaskState.COMPLETED
+    assert len(network.streams) == 2
+
+
+async def test_a_strangers_tls_failure_names_no_host() -> None:
+    """Only the guard's WARNING names a stranger's host: a handshake that fails
+    after the dial is named by its type (BCK-37)."""
+    mock = A2AMock(card_on(f"https://{ELSEWHERE}/a2a"))
+    strangers, _, _ = guard(
+        {ELSEWHERE: [["8.8.8.8"]]},
+        tls_failure=f"certificate is not valid for '{ELSEWHERE}'",
+    )
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "could not reach the agent (ConnectError)",
+    )
+
+
+async def test_a_refused_interface_fails_with_the_guards_reason() -> None:
+    """Review Focus 2: no fallback to the shared client, no credential sent."""
+    mock = A2AMock(card_on(f"http://{ELSEWHERE}/a2a"))
+    strangers, resolver, network = guard({ELSEWHERE: [["8.8.8.8"]]})
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent's interface was refused: not https",
+    )
+    assert (mock.seen, network.dialled, dict(resolver.calls)) == ([], [], {})
