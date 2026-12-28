@@ -22,7 +22,7 @@ is the overview.
 | `kubed/hotline/config.py` | The config sections (`hub`, `a2a`, `mail`, and the root's `backends`, `agents` and `notifiers`) |
 | `kubed/hotline/domain/` | Pure models: cards, task states, content, records, commands, refusals; `notifications.py` (`Notification`, `Sender`); `names.py` (`NO_NAMES`, the callers that are no name, and `NOT_JOINED`, MCP-41's words); `identity.py` (the caller's identity: its parts, slugs and subject hash, STA-1, AUTH-3; imported directly, not from `domain`) |
 | `kubed/hotline/backends/` | The `Backend` interface, entry-point discovery, the registry, `openai_responses`, `a2a` |
-| `kubed/hotline/backends/a2a.py`, `a2a_mapping.py` | The `a2a` backend (BCK-24 to BCK-26, BCK-38): its config, the card cache, one JSON-RPC request path (`_rpc`), and what another server's answer comes to (`result_of`) and its texts |
+| `kubed/hotline/backends/a2a.py`, `a2a_mapping.py`, `a2a_hitl.py` | The `a2a` backend (BCK-24 to BCK-26, BCK-38): its config, the card cache, one JSON-RPC request path (`_rpc`), and what another server's answer comes to (`result_of`) and its texts; `a2a_hitl.py` is kagent's pause, pure: its extension, a pause read into inputs (`pause_of`) and the response (`response_of`, BCK-30) |
 | `kubed/hotline/backends/errors.py` | BCK-14's texts (`transport_failure`, `timed_out`) and BCK-33's `retry_after`, which every HTTP backend shares |
 | `kubed/hotline/notifiers/` | The `Notifier` interface, its entry-point group, `webhook`, the registry |
 | `kubed/hotline/hub/` | `Hub` (the one service every front door calls, beside `Mail` from the library and `Listening` from the library and the listen socket), directory, records, turns |
@@ -132,6 +132,11 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   take an unnamed binding for JSON-RPC 1.0. The backend sends no cancel of its own: the hub's
   after a failed turn or check is the one, and `cancel` sends nothing once `remote_state` is
   terminal.
+- **kagent's held answers belong to one pause** (BCK-30). The `a2a` backend keeps a pause and its
+  held answers only in `backend_state["pause"]`, a key of `a2a_mapping._TASK_KEYS`, so every fresh
+  answer of the remote drops them. `answer` sends nothing until each id of the pause has an answer.
+  A payload is read only from the answer to a request that activated the extension
+  (`Answered.activated`). `rejection_reason` goes with a rejection only.
 - **The hub tells every backend to cancel after a failed turn or check it wrote** (BCK-33), whatever
   its kind, so a backend's `cancel` sends nothing when nothing runs at the agent.
 - **A backend module imports `domain.identity` inside the function that needs it.** That module

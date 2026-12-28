@@ -238,8 +238,7 @@ class A2ABackend(Backend[A2AConfig]):
     kind: ClassVar[str] = "a2a"
     config = A2AConfig
     agent_fields: ClassVar[tuple[str, ...]] = ("timeout", "job_timeout", "sender")
-    # BCK-30 is not built: kagent's approvals are not offered yet.
-    capabilities: ClassVar[AgentCapabilities] = AgentCapabilities(approvals=False)
+    capabilities: ClassVar[AgentCapabilities] = AgentCapabilities(approvals=True)
 
     def __init__(self, client: httpx2.AsyncClient, strangers: StrangerClient) -> None:
         self._client = client

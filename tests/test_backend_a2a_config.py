@@ -38,7 +38,7 @@ async def test_the_kagent_entry_of_cfg_15_loads() -> None:
     )
     assert (foo.card_ttl, foo.headers, foo.sender) == (3600, {}, False)
     line = await registry.line("foo", "kagent")
-    assert line.capabilities.approvals is False, "BCK-30 is not built"
+    assert line.capabilities.approvals is True, "BCK-30"
 
 
 @pytest.mark.parametrize(
