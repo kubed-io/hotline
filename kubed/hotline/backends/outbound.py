@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import socket
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from ipaddress import (
     IPv4Address,
     IPv4Network,
@@ -45,6 +46,10 @@ USERINFO = "the address carries userinfo"
 NO_ADDRESS = "the name resolved to no address"
 NOT_PUBLIC = "not a public address"
 REDIRECT = "redirects are not followed"
+
+# A jar that stores nothing, for every client agents share: a server's cookie must not
+# ride on another entry's or caller's request (BCK-36).
+NO_COOKIES = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 
@@ -294,6 +299,7 @@ class StrangerClient:
                 transport=_GuardTransport(backend),
                 trust_env=False,
                 follow_redirects=False,
+                cookies=NO_COOKIES,
                 event_hooks={"response": [_no_redirect]},
             )
             self._clients[key] = client
