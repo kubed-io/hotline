@@ -7,6 +7,7 @@ fails a test. Reach it with ``tests.mock_backends.client_for(mock.app)``.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -91,7 +92,8 @@ async def backend_on(
 
 
 # An answer: a JSON-RPC ``{"result": ...}`` or ``{"error": ...}``, a raw
-# ``(status, body)``, or a callable given the params that returns one of those.
+# ``(status, body)`` or ``(status, body, headers)``, or a callable given the params
+# that returns one of those, or awaits it.
 Answer = dict[str, Any] | tuple[int, Any] | Callable[[dict[str, Any]], Any]
 
 
@@ -110,10 +112,10 @@ def _headers(request: Request) -> dict[str, str]:
     return {name: ", ".join(request.headers.getlist(name)) for name in request.headers}
 
 
-def _raw(status: int, body: Any) -> Response:
+def _raw(status: int, body: Any, headers: dict[str, str] | None = None) -> Response:
     if isinstance(body, (bytes, str)):
-        return Response(body, status)
-    return JSONResponse(body, status)
+        return Response(body, status, headers=headers)
+    return JSONResponse(body, status, headers=headers)
 
 
 class A2AMock:
@@ -162,6 +164,8 @@ class A2AMock:
         answer = queued.pop(0)
         if callable(answer):
             answer = answer(params)
+            if inspect.isawaitable(answer):
+                answer = await answer
         if isinstance(answer, tuple):
             return _raw(*answer)
         return JSONResponse({"jsonrpc": "2.0", "id": call.get("id"), **answer})

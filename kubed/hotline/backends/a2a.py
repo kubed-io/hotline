@@ -22,7 +22,7 @@ from pydantic import Field, SecretStr, ValidationError, field_validator
 
 from ..a2a import wire
 from ..a2a.wire import RemoteCard, RemoteInterface
-from ..domain import AgentCapabilities
+from ..domain import AgentCapabilities, TaskState
 from .a2a_mapping import (
     CARD_UNREAD,
     NO_INTERFACE,
@@ -46,7 +46,7 @@ from .base import (
     TurnResult,
     auth_headers,
 )
-from .errors import timed_out, transport_failure
+from .errors import retry_after, timed_out, transport_failure
 from .mapping import failed
 from .outbound import StrangerClient, StrangerRefused, carries_credentials, origin_of
 
@@ -56,6 +56,19 @@ log = logging.getLogger(__name__)
 WELL_KNOWN = "/.well-known/agent-card.json"
 # The longest a failed card read waits before it is tried again (BCK-24).
 RETRY_CARD = 60.0
+
+# Seconds a best-effort cancel may take (BCK-16): a module name, so a test can
+# shorten it.
+CANCEL_TIMEOUT: float = 2.0
+# The remote states after which nothing runs to cancel (BCK-16).
+_ENDED = frozenset(
+    {
+        "TASK_STATE_COMPLETED",
+        "TASK_STATE_FAILED",
+        "TASK_STATE_CANCELED",
+        "TASK_STATE_REJECTED",
+    }
+)
 
 # The clock of the card cache, in seconds: a module name, so a test can move it.
 _clock = time.monotonic
@@ -104,7 +117,18 @@ class A2AConfig(BackendConfig):
 
 class RpcFailed(Exception):
     """A request that failed its turn. Its text is the turn's ``status_message``:
-    a fixed text, or BCK-14's, never the remote's own words."""
+    a fixed text, or BCK-14's, never the remote's own words.
+
+    ``again`` marks a failure a check meets as if the job were unfinished (BCK-33):
+    a transport error, a timeout, a ``429`` or a ``5xx``, and ``check_after`` is a
+    ``429``'s ``Retry-After``."""
+
+    def __init__(
+        self, text: str, *, again: bool = False, check_after: float | None = None
+    ) -> None:
+        super().__init__(text)
+        self.again = again
+        self.check_after = check_after
 
 
 @dataclass
@@ -283,6 +307,52 @@ class A2ABackend(Backend[A2AConfig]):
             return failed(prior, str(failure))
         return result_of(answer, prior)
 
+    async def check(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        payload: Mapping[str, Any] | None = None,
+    ) -> TurnResult:
+        """BCK-33: one ``GetTask`` on the remote task, whose answer maps as a send's
+        does (BCK-26). A transport error, a timeout, a ``429`` or a ``5xx`` is
+        pending again, a ``429``'s wait as ``check_after``. A failed result is not
+        cancelled here: the hub tells ``cancel``. A ``headers`` reference that finds
+        nothing raises ``NoCredential``, and the hub checks again (CFG-23)."""
+        prior = task.backend_state
+        job = prior.get("task_id")
+        if not isinstance(job, str) or not job:
+            return failed(prior, UNREAD_ANSWER)
+        try:
+            remote = _task_of(await self._rpc(agent, "GetTask", {"id": job}))
+        except RpcFailed as failure:
+            if failure.again:
+                log.info("a check of task %s failed; it is checked again", task.task_id)
+                return _still(prior, job, failure.check_after)
+            return failed(prior, str(failure))
+        return result_of(remote, prior)
+
+    async def cancel(self, agent: A2AConfig, task: BackendTask) -> None:
+        """BCK-16: one ``CancelTask`` on the remote task, within
+        ``CANCEL_TIMEOUT``, shielded; whatever it answers is ignored, and it never
+        raises. Nothing is sent once the remote state last seen is terminal, nor
+        before the card was ever read."""
+        state = task.backend_state
+        job = state.get("task_id")
+        if not job or state.get("remote_state") in _ENDED:
+            return
+        held = self._cards.get((agent.backend, agent.card_url))
+        if held is None or held.card is None:
+            return
+        try:
+            with anyio.fail_after(CANCEL_TIMEOUT, shield=True):
+                await self._rpc(agent, "CancelTask", {"id": job})
+        except Exception as exc:  # noqa: BLE001 - a cancel is best effort (BCK-16)
+            log.info(
+                "task %s: its remote cancel failed (%s)",
+                task.task_id,
+                type(exc).__name__,
+            )
+
     async def _rpc(self, agent: A2AConfig, method: str, params: dict[str, Any]) -> Any:
         """One JSON-RPC request to the card's interface: its ``result`` (BCK-25).
 
@@ -323,9 +393,9 @@ class A2ABackend(Backend[A2AConfig]):
         except StrangerRefused as refused:
             raise RpcFailed(REFUSED.format(reason=refused.reason)) from None
         except TimeoutError:
-            raise RpcFailed(timed_out(agent.timeout)) from None
+            raise RpcFailed(timed_out(agent.timeout), again=True) from None
         except httpx2.TransportError as exc:
-            raise RpcFailed(transport_failure(exc)) from None
+            raise RpcFailed(transport_failure(exc), again=True) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise RpcFailed(UNREAD_ANSWER) from None
         status = response.status_code
@@ -334,8 +404,13 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(
                 f"the agent answered HTTP {status}; redirects are not followed"
             )
+        if status == 429:
+            wait = retry_after(response.headers.get("retry-after"))
+            raise RpcFailed(
+                f"the agent answered HTTP {status}", again=True, check_after=wait
+            )
         if not 200 <= status < 300:
-            raise RpcFailed(f"the agent answered HTTP {status}")
+            raise RpcFailed(f"the agent answered HTTP {status}", again=status >= 500)
         try:
             found = response.json()
         except ValueError:
@@ -349,6 +424,30 @@ class A2ABackend(Backend[A2AConfig]):
         if "result" not in found:
             raise RpcFailed(UNREAD_ANSWER)
         return found["result"]
+
+
+def _task_of(result: Any) -> wire.Task:
+    """``GetTask``'s result: a task (BCK-26).
+
+    Raises:
+        RpcFailed: it is none.
+    """
+    try:
+        return wire.Task.model_validate(result)
+    except ValidationError:
+        raise RpcFailed(UNREAD_ANSWER) from None
+
+
+def _still(prior: Mapping[str, Any], job: str, after: float | None) -> TurnResult:
+    """A check that learned nothing new: the job runs on, its state as it was
+    (BCK-33)."""
+    return TurnResult(
+        state=TaskState.WORKING,
+        backend_state=dict(prior),
+        cursor=prior.get("cursor"),
+        job=job,
+        check_after=after,
+    )
 
 
 def _answer_of(result: Any) -> wire.Task | wire.Message:
