@@ -3,7 +3,7 @@ from BCK-24 to BCK-26."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from ..a2a import wire
@@ -52,10 +52,16 @@ _UNSAID: dict[str, str] = {
 _TASK_KEYS = ("task_id", "remote_state")
 
 
-def result_of(answer: wire.Task | wire.Message, prior: Mapping[str, Any]) -> TurnResult:
+def result_of(
+    answer: wire.Task | wire.Message,
+    prior: Mapping[str, Any],
+    *,
+    activated: Collection[str] = (),
+) -> TurnResult:
     """The turn another server's answer comes to (BCK-26). ``prior`` is the task's
     ``backend_state``; the result keeps its ``cursor`` unless the answer names
-    another context."""
+    another context. ``activated`` lists the extensions the request that was
+    answered activated (BCK-30)."""
     if isinstance(answer, wire.Message):
         # A message ends the turn, and leaves no remote task open.
         state = {k: v for k, v in prior.items() if k not in _TASK_KEYS}

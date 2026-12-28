@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from pydantic import Field, SecretStr, ValidationError, field_validator
 from ..a2a import wire
 from ..a2a.wire import RemoteCard, RemoteInterface
 from ..domain import AgentCapabilities, TaskState
+from .a2a_hitl import HITL
 from .a2a_mapping import (
     CARD_UNREAD,
     NO_INTERFACE,
@@ -191,16 +192,38 @@ def card_address(card_url: str) -> str:
     return card_url
 
 
+class Answered(NamedTuple):
+    """A request's ``result``, and the extensions the request activated (BCK-30)."""
+
+    result: Any
+    activated: tuple[str, ...]
+
+
+def _usable(url: str) -> bool:
+    """BCK-24: an absolute ``http://`` or ``https://`` URL with a host, which
+    httpx2 reads too."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises on a port that isn't one
+        httpx2.URL(url)
+    except (ValueError, httpx2.InvalidURL):
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
 def _taken(card: RemoteCard) -> RemoteInterface:
-    """BCK-24: the card's first JSON-RPC interface of A2A 1.0.
+    """BCK-24: the card's first JSON-RPC interface of A2A 1.0 whose ``url`` is
+    usable.
 
     Raises:
         RpcFailed: the card offers none, naming each binding and version it did.
     """
     for offered in card.supported_interfaces:
         version = offered.protocol_version or ""
-        if offered.protocol_binding == "JSONRPC" and (
-            version == "1.0" or version.startswith("1.0.")
+        if (
+            offered.protocol_binding == "JSONRPC"
+            and (version == "1.0" or version.startswith("1.0."))
+            and _usable(offered.url)
         ):
             return offered
     named = [
@@ -234,6 +257,16 @@ class A2ABackend(Backend[A2AConfig]):
                 speaks.
             NoCredential: a ``headers`` reference found nothing (CFG-23).
         """
+        return _taken(await self._held_card(agent))
+
+    async def _held_card(self, agent: A2AConfig) -> RemoteCard:
+        """``agent``'s card, from the cache, read again once ``card_ttl`` old
+        (BCK-24).
+
+        Raises:
+            RpcFailed: the card was never read.
+            NoCredential: a ``headers`` reference found nothing (CFG-23).
+        """
         key = (agent.backend, agent.card_url)
         now = _clock()
         held = self._cards.get(key)
@@ -242,7 +275,7 @@ class A2ABackend(Backend[A2AConfig]):
             self._cards[key] = held
         if held.card is None:
             raise RpcFailed(held.failure or CARD_UNREAD)
-        return _taken(held.card)
+        return held.card
 
     async def _read(self, agent: A2AConfig, held: _Held | None, now: float) -> _Held:
         """A read of the card: the new card, or the last one kept and the next read
@@ -351,10 +384,10 @@ class A2ABackend(Backend[A2AConfig]):
             params["metadata"] = {"hotline_sender": plain(task.caller)}
         try:
             found = await self._rpc(agent, "SendMessage", params)
-            answer = _answer_of(found)
+            answer = _answer_of(found.result)
         except RpcFailed as failure:
             return failed(prior, str(failure))
-        return result_of(answer, prior)
+        return result_of(answer, prior, activated=found.activated)
 
     async def check(
         self,
@@ -372,13 +405,14 @@ class A2ABackend(Backend[A2AConfig]):
         if not isinstance(job, str) or not job:
             return failed(prior, UNREAD_ANSWER)
         try:
-            remote = _task_of(await self._rpc(agent, "GetTask", {"id": job}))
+            found = await self._rpc(agent, "GetTask", {"id": job})
+            remote = _task_of(found.result)
         except RpcFailed as failure:
             if failure.again:
                 log.info("a check of task %s failed; it is checked again", task.task_id)
                 return _still(prior, job, failure.check_after)
             return failed(prior, str(failure))
-        return result_of(remote, prior)
+        return result_of(remote, prior, activated=found.activated)
 
     async def cancel(self, agent: A2AConfig, task: BackendTask) -> None:
         """BCK-16: one ``CancelTask`` on the remote task, within
@@ -400,8 +434,12 @@ class A2ABackend(Backend[A2AConfig]):
                 type(exc).__name__,
             )
 
-    async def _rpc(self, agent: A2AConfig, method: str, params: dict[str, Any]) -> Any:
-        """One JSON-RPC request to the card's interface: its ``result`` (BCK-25).
+    async def _rpc(
+        self, agent: A2AConfig, method: str, params: dict[str, Any]
+    ) -> Answered:
+        """One JSON-RPC request to the card's interface: its ``result`` (BCK-25),
+        and the extensions it activated: kagent's when the card declares it
+        (BCK-30), on any interface, as it carries no credential.
 
         A request to ``card_url``'s origin goes through the shared client with the
         entry's credentials; one to any other through the outbound guard with
@@ -411,7 +449,9 @@ class A2ABackend(Backend[A2AConfig]):
             RpcFailed: the request failed, with the turn's text.
             NoCredential: a ``headers`` reference found nothing (CFG-23).
         """
-        interface = await self.interface(agent)
+        card = await self._held_card(agent)
+        interface = _taken(card)
+        activated = (HITL,) if card.declares(HITL) else ()
         if interface.tenant:
             params = {"tenant": interface.tenant, **params}
         body = {
@@ -424,6 +464,8 @@ class A2ABackend(Backend[A2AConfig]):
             "Content-Type": "application/json",
             "A2A-Version": interface.protocol_version or "",
         }
+        if activated:
+            ours["A2A-Extensions"] = ", ".join(activated)
         own_origin = carries_credentials(interface.url, [origin_of(agent.card_url)])
         if own_origin:
             client, headers = self._client, _over(credentials(agent), ours)
@@ -472,7 +514,7 @@ class A2ABackend(Backend[A2AConfig]):
             raise RpcFailed(RPC_ERROR.format(code=error["code"]))
         if "result" not in found:
             raise RpcFailed(UNREAD_ANSWER)
-        return found["result"]
+        return Answered(found["result"], activated)
 
 
 def _task_of(result: Any) -> wire.Task:

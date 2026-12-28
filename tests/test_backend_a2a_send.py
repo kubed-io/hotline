@@ -11,14 +11,18 @@ from kubed.hotline.domain import DataPart, TaskState, TextPart
 from tests.mock_a2a import (
     ELSEWHERE,
     FOO,
+    HITL_CARD,
+    HITL_URI,
     KAGENT,
     RPC_URL,
     A2AMock,
     backend_on,
+    bare,
     card_on,
     http,
     resolved,
     said,
+    task,
 )
 from tests.mock_backends import FakeTask, text
 from tests.stranger import guard
@@ -168,6 +172,33 @@ async def test_hotlines_own_headers_win_over_a_header_key() -> None:
         "1.0",
         "Bearer kagent-token",
     )
+
+
+async def test_a_card_that_declares_the_extension_has_it_activated() -> None:
+    """BCK-30 on every request, and neither of kagent's call-chain ids."""
+    mock = A2AMock(HITL_CARD)
+    mock.answers["SendMessage"] = [task("WORKING")]
+    mock.answers["GetTask"] = [bare("COMPLETED", "done")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        sent = await backend.send(agent, FakeTask(), "hi")
+        await backend.check(agent, FakeTask(backend_state=sent.backend_state))
+    assert [(s.method, s.headers["a2a-extensions"]) for s in mock.seen] == [
+        ("SendMessage", HITL_URI),
+        ("GetTask", HITL_URI),
+    ]
+    chain = {"x-kagent-parent-context-id", "x-kagent-root-context-id"}
+    assert not any(chain & set(s.headers) for s in mock.seen)
+
+
+async def test_an_a2a_extensions_header_key_does_not_win() -> None:
+    mock = A2AMock(HITL_CARD)
+    mock.answers["SendMessage"] = [said("ok")]
+    entry = {**KAGENT, "headers": {"A2A-Extensions": "other"}}
+    agent = await resolved([entry], [FOO])
+    async with backend_on(mock.app) as backend:
+        await backend.send(agent, FakeTask(), "hi")
+    assert mock.seen[0].headers["a2a-extensions"] == HITL_URI
 
 
 async def test_an_interface_on_another_origin_goes_through_the_guard_without_credentials() -> (
