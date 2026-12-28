@@ -3,12 +3,13 @@ from BCK-24 to BCK-26."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from ..a2a import wire
 from ..a2a.mapping import artifact_from, message_from
 from ..domain import Message, PendingInput, TaskState, TextPart
+from .a2a_hitl import HITL, Pause, pause_of
 from .base import TurnResult
 
 # BCK-24: a card with no interface Hotline speaks. {offered} lists each binding and
@@ -48,14 +49,22 @@ _UNSAID: dict[str, str] = {
     "TASK_STATE_REJECTED": REJECTED,
 }
 
-# The keys of backend_state that name an open remote task (BCK-26).
-_TASK_KEYS = ("task_id", "remote_state")
+# The keys of backend_state a fresh answer of the remote replaces: the open remote
+# task (BCK-26), and the pause with its held answers, which belong to that pause
+# alone (BCK-30).
+_TASK_KEYS = ("task_id", "remote_state", "pause")
 
 
-def result_of(answer: wire.Task | wire.Message, prior: Mapping[str, Any]) -> TurnResult:
+def result_of(
+    answer: wire.Task | wire.Message,
+    prior: Mapping[str, Any],
+    *,
+    activated: Collection[str] = (),
+) -> TurnResult:
     """The turn another server's answer comes to (BCK-26). ``prior`` is the task's
     ``backend_state``; the result keeps its ``cursor`` unless the answer names
-    another context."""
+    another context. ``activated`` lists the extensions the request that was
+    answered activated (BCK-30)."""
     if isinstance(answer, wire.Message):
         # A message ends the turn, and leaves no remote task open.
         state = {k: v for k, v in prior.items() if k not in _TASK_KEYS}
@@ -68,7 +77,7 @@ def result_of(answer: wire.Task | wire.Message, prior: Mapping[str, Any]) -> Tur
             backend_state=state,
             cursor=cursor,
         )
-    return _task_result(answer, prior)
+    return _task_result(answer, prior, activated)
 
 
 def _said(message: Message | None) -> str | None:
@@ -79,7 +88,18 @@ def _said(message: Message | None) -> str | None:
     return words or None
 
 
-def _task_result(task: wire.Task, prior: Mapping[str, Any]) -> TurnResult:
+def _pause(task: wire.Task, activated: Collection[str]) -> Pause | None:
+    """kagent's pause in an input-required task's status message, read only from
+    the answer to a request that activated the extension (BCK-30)."""
+    message = task.status.message
+    if HITL not in activated or message is None or not message.metadata:
+        return None
+    return pause_of(message.metadata.get(HITL))
+
+
+def _task_result(
+    task: wire.Task, prior: Mapping[str, Any], activated: Collection[str]
+) -> TurnResult:
     """BCK-26: a remote task by its state. Its id and state stay in
     ``backend_state``, its ``contextId`` is the next cursor, and its status
     message and artifacts are the turn's."""
@@ -104,6 +124,12 @@ def _task_result(task: wire.Task, prior: Mapping[str, Any]) -> TurnResult:
         # A pending result: the hub's check: timer follows it (BCK-32).
         return TurnResult(state=TaskState.WORKING, job=task.id, **turn)
     if remote == "TASK_STATE_INPUT_REQUIRED":
+        if (pause := _pause(task, activated)) is not None:
+            # BCK-30 in place of BCK-26's one open question.
+            state["pause"] = pause.state
+            return TurnResult(
+                state=TaskState.INPUT_REQUIRED, pending_inputs=pause.inputs, **turn
+            )
         asked = PendingInput(input_id=REPLY, kind="question", prompt=words or ASKS)
         return TurnResult(
             state=TaskState.INPUT_REQUIRED, pending_inputs=[asked], **turn

@@ -272,6 +272,18 @@ def live_agents_key(source: str) -> str:
     return f"l:{source}:agents"
 
 
+def live_read_key(source: str) -> str:
+    """The Docket key ``l:<source>:read``: a catalog's next read (BCK-40). A catalog
+    belongs to the config, as its set does, so the key has no tenant segment (STA-1).
+
+    Raises:
+        ValueError: ``source`` is no slug.
+    """
+    if not re.fullmatch(SLUG, source):
+        raise ValueError("a source's name is a slug")
+    return f"l:{source}:read"
+
+
 def live_agents_topic(source: str) -> str:
     """The bus topic a write of a source's set notifies, kubed-mcp's own ``changed:``
     topic of its key (STA-20). Hotline publishes nothing on it."""

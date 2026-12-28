@@ -12,17 +12,21 @@ from tests.mock_a2a import (
     CARD_PATH,
     ELSEWHERE,
     FOO,
+    HITL_CARD,
+    HITL_URI,
     KAGENT,
     RPC_URL,
     SOURCE,
     SOURCE_RPC,
     A2AMock,
     backend_on,
+    bare,
     card_on,
     http,
     live,
     resolved,
     said,
+    task,
 )
 from tests.mock_backends import FakeTask, text
 from tests.stranger import guard
@@ -160,18 +164,41 @@ async def test_a_rotated_header_file_is_sent_next_time(tmp_path) -> None:
 
 
 async def test_hotlines_own_headers_win_over_a_header_key() -> None:
-    mock = A2AMock()
+    mock = A2AMock(HITL_CARD)
     mock.answers["SendMessage"] = [said("ok")]
-    headers = {"content-type": "text/plain", "a2a-version": "0.3", "AUTHORIZATION": "x"}
+    headers = {
+        "content-type": "text/plain",
+        "a2a-version": "0.3",
+        "AUTHORIZATION": "x",
+        "A2A-Extensions": "other",
+    }
     agent = await resolved([{**KAGENT, "headers": headers}], [FOO])
     async with backend_on(mock.app) as backend:
         await backend.send(agent, FakeTask(), "hi")
     seen = mock.seen[0].headers
-    assert (seen["content-type"], seen["a2a-version"], seen["authorization"]) == (
-        "application/json",
-        "1.0",
-        "Bearer kagent-token",
-    )
+    assert (
+        seen["content-type"],
+        seen["a2a-version"],
+        seen["authorization"],
+        seen["a2a-extensions"],
+    ) == ("application/json", "1.0", "Bearer kagent-token", HITL_URI)
+
+
+async def test_a_card_that_declares_the_extension_has_it_activated() -> None:
+    """BCK-30 on every request, and neither of kagent's call-chain ids."""
+    mock = A2AMock(HITL_CARD)
+    mock.answers["SendMessage"] = [task("WORKING")]
+    mock.answers["GetTask"] = [bare("COMPLETED", "done")]
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app) as backend:
+        sent = await backend.send(agent, FakeTask(), "hi")
+        await backend.check(agent, FakeTask(backend_state=sent.backend_state))
+    assert [(s.method, s.headers["a2a-extensions"]) for s in mock.seen] == [
+        ("SendMessage", HITL_URI),
+        ("GetTask", HITL_URI),
+    ]
+    chain = {"x-kagent-parent-context-id", "x-kagent-root-context-id"}
+    assert not any(chain & set(s.headers) for s in mock.seen)
 
 
 async def test_an_interface_on_another_origin_goes_through_the_guard_without_credentials() -> (

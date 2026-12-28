@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .addresses import Addresses
+from .catalogs import Catalogs
 from .directory import Directory
 from .hub import Accepted, Hub
 from .inboxes import Inboxes
@@ -18,6 +19,7 @@ from .turns import Turns, turn_key
 __all__ = [
     "Accepted",
     "Addresses",
+    "Catalogs",
     "Directory",
     "Hub",
     "InboxRecords",

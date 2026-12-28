@@ -46,6 +46,19 @@ CARD: dict[str, Any] = {
     "skills": [],
 }
 
+# kagent's approvals extension (BCK-30), written out: a drifted constant fails a test.
+HITL_URI = "https://kagent.dev/extensions/hitl/v1"
+# CARD as kagent serves it for an agent with approvals: it declares the extension.
+HITL_CARD: dict[str, Any] = {
+    **CARD,
+    "capabilities": {
+        "streaming": True,
+        "extensions": [
+            {"uri": HITL_URI, "description": "Human-in-the-loop tool approvals"}
+        ],
+    },
+}
+
 # CFG-15's kagent entry, with credentials, and its agent kagent/foo.
 KAGENT: dict[str, Any] = {
     "name": "kagent",
@@ -110,6 +123,23 @@ def bare(state: str, words: str | None = None) -> dict[str, Any]:
     """A JSON-RPC answer whose result is the bare remote task rt-1, as GetTask and
     CancelTask answer one."""
     return {"result": task(state, words)["result"]["task"]}
+
+
+def paused(
+    payload: Any, words: str = "I need your approval", state: str = "INPUT_REQUIRED"
+) -> dict[str, Any]:
+    """``task(state, words)`` whose status message is kagent's pause: it lists the
+    extension and holds ``payload`` under its URI (BCK-30)."""
+    answer = task(state, words)
+    message = answer["result"]["task"]["status"]["message"]
+    message["extensions"] = [HITL_URI]
+    message["metadata"] = {HITL_URI: payload}
+    return answer
+
+
+def bare_paused(payload: Any, **more: Any) -> dict[str, Any]:
+    """``paused`` as GetTask answers it: the bare task."""
+    return {"result": paused(payload, **more)["result"]["task"]}
 
 
 def http(answer: dict[str, Any]) -> bytes:

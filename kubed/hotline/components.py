@@ -184,20 +184,24 @@ class HubComponent(Component):
     ``TasksComponent``'s, which resolves only while serving. So ``Turns`` is given a
     closure that resolves it on use, as ``BackendsComponent`` does for its backends.
     It starts after ``BackendsComponent``, so ``LiveAgents`` loads the live sets
-    (STA-20) into a built registry before the server serves.
+    (STA-20) into a built registry before the server serves; then ``Catalogs`` arms
+    each catalog's read (BCK-40).
     """
 
     section = HubSettings
-    # Set by ``register``: resolves the one ``LiveAgents``; one entry per start not
-    # yet stopped.
+    # Set by ``register``: resolve the one ``LiveAgents`` and the one ``Catalogs``;
+    # one list per start not yet stopped, of what that start started.
     _live: Callable[[], Awaitable[Any]] | None = None
-    _started: list[Any] | None = None
+    _catalogs: Callable[[], Awaitable[Any]] | None = None
+    _started: list[list[Any]] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        import httpx2
         from kubed.mcp.tasks import Docket
 
         from .hub import (
             Addresses,
+            Catalogs,
             Directory,
             Hub,
             Inboxes,
@@ -234,22 +238,43 @@ class HubComponent(Component):
         mcp.singleton(Hub)
         mcp.singleton(LiveAgents)
 
+        # Resolved by hand, as ``BackendRegistry`` is: its Docket is a closure, which
+        # the container can't build.
+        async def catalogs() -> Catalogs:
+            return Catalogs(
+                await mcp.resolve(httpx2.AsyncClient),
+                await mcp.resolve(LiveRecords),
+                await mcp.resolve(HotlineConfig),
+                lambda: mcp.resolve(Docket),
+            )
+
+        mcp.singleton(Catalogs, catalogs)
+
         async def live() -> LiveAgents:
             return await mcp.resolve(LiveAgents)
 
-        self._live, self._started = live, []
+        async def read() -> Catalogs:
+            return await mcp.resolve(Catalogs)
+
+        self._live, self._catalogs, self._started = live, read, []
 
     async def start(self, section: BaseModel | None) -> None:
-        """Loads every live set, then follows them (STA-20)."""
-        if self._live is not None and self._started is not None:
-            agents = await self._live()
-            await agents.start()
-            self._started.append(agents)
+        """Loads every live set, then follows them (STA-20); then arms the catalogs'
+        reads (BCK-40), which never wait on a catalog."""
+        if self._live is None or self._catalogs is None or self._started is None:
+            return
+        started: list[Any] = []
+        self._started.append(started)
+        for part in (self._live, self._catalogs):
+            running = await part()
+            await running.start()
+            started.append(running)
 
     async def stop(self) -> None:
-        """Stops what ``start`` started, and builds nothing."""
+        """Stops what ``start`` started, the catalogs first, and builds nothing."""
         if self._started:
-            await self._started.pop().stop()
+            for running in reversed(self._started.pop()):
+                await running.stop()
 
 
 def plugin_path() -> Path:
