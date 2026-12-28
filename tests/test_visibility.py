@@ -706,7 +706,7 @@ async def test_the_listen_skill_readies_the_listener_before_the_address(mcp) -> 
         "`NotificationTimeoutSeconds` 1800",
         "a2a://agents/_me",
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
-        "don't work around it",
+        "Don't work around it",
         "claude -p",
     ):
         assert fact in text, fact
