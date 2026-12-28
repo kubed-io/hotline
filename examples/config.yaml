@@ -57,6 +57,27 @@ backends:
   card_url: https://gateway.example.com/kagent/agents/{namespace}/{name}/.well-known/agent-card.json
   # headers:                  # sent wherever auth is; a value is text or a reference
   #   x-user-id: env://KAGENT_USER
+# The agents a catalog lists (below) are reached through an a2a entry whose card_url is
+# exactly "{card}": the catalog gives each agent's card.
+- name: research-a2a
+  kind: a2a
+  card_url: "{card}"
+  auth:
+    type: bearer
+    token: env://RESEARCH_TOKEN
+
+# AI Catalogs Hotline reads. Their A2A agents are reached at <name>/<agent>, here
+# research/<agent>. Another Hotline's url is its base URL and
+# /.well-known/ai-catalog.json, with ?tenant=<tenant> for one of its tenants.
+catalogs:
+- name: research
+  url: https://agents.example.com/.well-known/ai-catalog.json
+  auth:                       # sent with the read, only to url's origin
+    type: bearer
+    token: env://RESEARCH_TOKEN
+  backend: research-a2a
+  # agents: research/summarizer, research/review-*   # every agent when unset
+  # every: 300                # seconds between two reads
 
 # Agents. Each names a backend; model and body may also be set here, and win.
 agents:

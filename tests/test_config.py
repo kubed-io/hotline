@@ -927,7 +927,7 @@ def test_the_example_config_loads() -> None:
     assert config.transport == "http"
     assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
     by_name = {b.name: b for b in config.backends}
-    assert set(by_name) == {"n8n", "openai", "kagent"}
+    assert set(by_name) == {"n8n", "openai", "kagent", "research-a2a"}
     n8n, openai = by_name["n8n"], by_name["openai"]
     assert n8n.continuity == "conversation"
     assert n8n.auth.token.get_secret_value() == "a"

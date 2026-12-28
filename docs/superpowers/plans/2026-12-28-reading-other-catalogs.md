@@ -50,6 +50,10 @@
 > - STA-1 (`state.md`) names the new Docket key.
 >
 > The spec carries no history: this plan holds the order and the decisions.
+>
+> Built on `issue-159` in seven tasks: the `catalogs` config and the whole-URL placeholder, catalogs
+> as live sources, the `a2a` backend's origins, the parse, the reader, the end-to-end tests and the
+> docs. **Do not execute: this plan is history.**
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://ultrapowers/superpowers/subagent-driven-development/SKILL.md (recommended) or skill://ultrapowers/superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
