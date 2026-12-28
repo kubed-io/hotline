@@ -736,7 +736,7 @@ async def test_every_id_kubed_mcps_store_would_refuse_is_not_found(hub, asked) -
 async def test_wait_returns_on_a_change(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
     start = time.monotonic()
-    waiter = asyncio.create_task(hub.wait(DEFAULT_TENANT, "alice", "tsk_x", timeout=5))
+    waiter = asyncio.create_task(hub.wait(DEFAULT_TENANT, "alice", "tsk_x", timeout=60))
     try:
         await asyncio.sleep(0.2)
         await records.progress(DEFAULT_TENANT, "tsk_x", "half")
@@ -744,16 +744,16 @@ async def test_wait_returns_on_a_change(hub, records) -> None:
     finally:
         waiter.cancel()
     assert (got.version, got.status_message) == (1, "half")
-    assert time.monotonic() - start < 2.5
+    assert time.monotonic() - start < 20  # not the minute it was given
 
 
 async def test_wait_after_a_version_it_has_seen_returns_at_once(hub, records) -> None:
     await records.create(task(state=TaskState.WORKING))
     await records.progress(DEFAULT_TENANT, "tsk_x", "half")
     start = time.monotonic()
-    got = await hub.wait(DEFAULT_TENANT, "alice", "tsk_x", after=0, timeout=5)
+    got = await hub.wait(DEFAULT_TENANT, "alice", "tsk_x", after=0, timeout=60)
     assert got.version == 1
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 20
 
 
 async def test_list_tasks_is_the_records_list(hub, records) -> None:

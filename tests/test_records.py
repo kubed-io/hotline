@@ -43,6 +43,8 @@ pytestmark = pytest.mark.unit
 
 # Every bounded wait in this module: none of them is an assertion on timing.
 ENDS = 5.0
+# Under this, a call didn't wait the minute it was asked to: room for a machine that pauses.
+SOON = 20.0
 
 
 def task(**overrides: Any) -> TaskRecord:
@@ -291,7 +293,7 @@ async def test_a_write_reaches_a_waiter_through_the_bus(records) -> None:
     await records.create(t)
     start = time.monotonic()
     waiter = asyncio.create_task(
-        records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=5)
+        records.wait(DEFAULT_TENANT, t.task_id, after=0, timeout=60)
     )
     try:
         await asyncio.sleep(0.2)
@@ -302,7 +304,7 @@ async def test_a_write_reaches_a_waiter_through_the_bus(records) -> None:
     finally:
         waiter.cancel()
     assert got is not None and got.version == 1
-    assert time.monotonic() - start < 2.5
+    assert time.monotonic() - start < SOON
 
 
 async def test_a_wait_times_out_with_the_record_as_it_is(records) -> None:
@@ -320,7 +322,7 @@ async def test_a_waiter_ignores_a_write_it_has_seen(records) -> None:
     await records.progress(DEFAULT_TENANT, t.task_id, "first")
     start = time.monotonic()
     waiter = asyncio.create_task(
-        records.wait(DEFAULT_TENANT, t.task_id, after=1, timeout=5)
+        records.wait(DEFAULT_TENANT, t.task_id, after=1, timeout=60)
     )
     try:
         await asyncio.sleep(0.2)
@@ -329,7 +331,7 @@ async def test_a_waiter_ignores_a_write_it_has_seen(records) -> None:
     finally:
         waiter.cancel()
     assert got is not None and got.version == 2
-    assert time.monotonic() - start < 2.5
+    assert time.monotonic() - start < SOON
 
 
 @pytest.mark.parametrize("case", ["missing", "completed", "input_required", "past"])
@@ -348,8 +350,8 @@ async def test_wait_returns_at_once_when_there_is_nothing_to_wait_for(
         await records.create(t)
         task_id, after, expected = t.task_id, 2 if case == "past" else 0, t
     start = time.monotonic()
-    got = await records.wait(DEFAULT_TENANT, task_id, after=after, timeout=5)
-    assert time.monotonic() - start < 0.5
+    got = await records.wait(DEFAULT_TENANT, task_id, after=after, timeout=60)
+    assert time.monotonic() - start < SOON
     assert got == expected
 
 

@@ -122,14 +122,17 @@ packages = [
   "kubed.hotline.hub",
   "kubed.hotline.mcp",
   "kubed.hotline.notifiers",
-  # The plugin's directories, its commands and the hotline skill's, are data with
-  # no __init__.py; they are listed so setuptools ships them without a warning.
+  # The plugin's directories, its commands and its skills', are data with no
+  # __init__.py; they are listed so setuptools ships them without a warning.
+  "kubed.hotline.plugin",
   "kubed.hotline.plugin.commands",
   "kubed.hotline.plugin.skills.hotline",
+  "kubed.hotline.plugin.skills.listen",
+  "kubed.hotline.plugin.skills.listen.scripts",
 ]
 
 [tool.setuptools.package-dir]
-# plugin/ is the hotline skill (MCP-21) and the prompts (MCP-42, MCP-45). It reads as
+# plugin/ is the skills (MCP-21, MCP-45) and the prompts (MCP-42, MCP-45). It reads as
 # documentation at the repo root, and has to install inside the package, or a wheel
 # serves none of it: built from ./plugin, installed as kubed/hotline/plugin/.
 "kubed.hotline.plugin" = "plugin"
@@ -138,8 +141,12 @@ packages = [
 # Data, not code, so plugin/ has no __init__.py; each directory that holds its files
 # is listed in `packages`.
 "kubed.hotline" = ["py.typed"]
+# The manifest's folder starts with a dot, which no package name can.
+"kubed.hotline.plugin" = [".claude-plugin/*"]
 "kubed.hotline.plugin.commands" = ["*"]
 "kubed.hotline.plugin.skills.hotline" = ["*"]
+"kubed.hotline.plugin.skills.listen" = ["*"]
+"kubed.hotline.plugin.skills.listen.scripts" = ["*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"

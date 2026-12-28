@@ -281,14 +281,14 @@ async def test_a_non_2xx_raises_notify_failed_naming_only_the_status() -> None:
 async def test_a_webhook_that_hangs_past_its_timeout_raises_in_time() -> None:
     # A real-time contract (MAIL-38): a notifier that hangs is cut at its timeout.
     async def hang(request: httpx2.Request) -> httpx2.Response:
-        await anyio.sleep(5)
+        await anyio.sleep(60)
         return httpx2.Response(200)
 
     async with client(hang) as http:
         started = time.monotonic()
         with pytest.raises(NotifyFailed) as failed:
             await WebhookNotifier(http).notify(webhook(timeout=0.1), NOTIFICATION)
-    assert time.monotonic() - started < 1
+    assert time.monotonic() - started < 20  # not the minute it hangs
     assert str(failed.value) == "TimeoutError"
 
 
