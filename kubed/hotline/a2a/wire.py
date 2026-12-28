@@ -118,6 +118,25 @@ class AgentCard(Wire):
     skills: list[AgentSkill]
 
 
+# --- Another server's card, as a client reads it (BCK-24) ---
+
+
+class RemoteInterface(Wire):
+    """An interface another server's card offers. Nothing is defaulted: the
+    server's ``AgentInterface`` would take an unnamed binding for JSON-RPC 1.0."""
+
+    url: str
+    protocol_binding: str | None = None
+    protocol_version: str | None = None
+    tenant: str | None = None
+
+
+class RemoteCard(Wire):
+    """Only what a client reads of another server's card."""
+
+    supported_interfaces: list[RemoteInterface] = Field(default_factory=list)
+
+
 # --- AI Catalog (A2A-24) ---
 
 

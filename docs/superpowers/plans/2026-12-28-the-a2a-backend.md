@@ -352,8 +352,9 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
     origin gives `the agent's interface was refused: not https`, and the shared client saw
     nothing (Review Focus 2).
 - [ ] **Step 2: Run** `pytest tests/test_backend_a2a_send.py -v`. Expected: FAIL on the blank.
-- [ ] **Step 3: Move** BCK-14's helpers into `backends/errors.py` (decision 6), and move the fakes
-  into `tests/stranger.py`. Run `pytest tests/test_backend_send.py tests/test_backend_background.py
+- [ ] **Step 3: Move** the fakes into `tests/stranger.py`. (BCK-14's helpers went into
+  `backends/errors.py` in Task 2, whose card read needs them, with `timed_out(seconds)` beside
+  them.) Run `pytest tests/test_backend_send.py tests/test_backend_background.py
   tests/test_outbound.py`. Expected: PASS, unchanged.
 - [ ] **Step 4: Implement** decisions 3 (`SendMessageResult`), 4, 7, and 8's `Message` branch.
   `send` fills the blank.

@@ -13,8 +13,6 @@ import json
 import logging
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -37,6 +35,7 @@ from .base import (
     UnknownInputError,
 )
 from .base import auth_headers as base_auth_headers
+from .errors import retry_after, timed_out, transport_failure
 from .mapping import failed, map_error, map_response
 from .sanitize import redact
 
@@ -77,22 +76,6 @@ CANCEL_TIMEOUT: float = 2.0
 UNCHECKABLE = "the agent's response id cannot be checked"
 # The status of an unfinished response that nothing could check (BCK-18).
 UNFOLLOWED = "the agent's response is unfinished and has no id to follow"
-
-
-def _retry_after(value: str | None) -> float | None:
-    """BCK-33: the seconds a 429's ``Retry-After`` asks for: whole seconds, or an
-    HTTP date from now (a past one waits nothing). Else None: the hub's own pause.
-    Too many digits is inf, which the hub clamps."""
-    value = (value or "").strip()
-    if value.isascii() and value.isdigit():
-        return float(value)
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None  # 3.11 raises OverflowError for a huge year
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)  # "-0000": a date in UTC
-    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 def _join(base: str, tail: str) -> str:
@@ -281,30 +264,6 @@ def _scrub(agent: OpenAIResponsesConfig, result: TurnResult) -> TurnResult:
     secrets = [secret for secret in (_token(agent),) if secret]
     clean = redact(result.status_message, secrets)
     return result.model_copy(update={"status_message": clean})
-
-
-# The transport errors raised before the request reached the agent (BCK-14).
-_UNREACHED = (
-    httpx2.ConnectError,
-    httpx2.ConnectTimeout,
-    httpx2.PoolTimeout,
-    httpx2.ProxyError,
-    httpx2.UnsupportedProtocol,
-)
-
-
-def _transport_failure(exc: httpx2.TransportError) -> str:
-    """BCK-14: a connect that failed, a slow agent, or a connection lost after the
-    request. A request the client itself refused (``LocalProtocolError``) is named
-    only by its type: its text can only quote what was sent, a header's value, the
-    token's included, escaped past any redaction."""
-    if isinstance(exc, httpx2.LocalProtocolError):
-        return f"the request could not be sent ({type(exc).__name__})"
-    if isinstance(exc, _UNREACHED):
-        return f"could not reach the agent: {exc}"
-    if isinstance(exc, (httpx2.ReadTimeout, httpx2.WriteTimeout)):
-        return f"the agent took too long to answer ({type(exc).__name__})"
-    return f"lost the connection to the agent: {exc}"
 
 
 def _working(prior: Mapping[str, Any]) -> TurnResult:
@@ -614,10 +573,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         except TimeoutError:
             result = failed(
                 seen.kept(prior),
-                f"the agent did not answer within {agent.timeout:g} s",
+                timed_out(agent.timeout),
             )
         except httpx2.TransportError as exc:
-            result = failed(seen.kept(prior), _transport_failure(exc))
+            result = failed(seen.kept(prior), transport_failure(exc))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             # Only the type: the text may quote the URL or the body.
             result = failed(
@@ -656,10 +615,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     follow_redirects=False,  # BCK-14, whatever the client says
                 )
         except TimeoutError:
-            wait = f"the agent did not answer within {agent.timeout:g} s"
+            wait = timed_out(agent.timeout)
             return _scrub(agent, failed(prior, wait))
         except httpx2.TransportError as exc:
-            return _scrub(agent, failed(prior, _transport_failure(exc)))
+            return _scrub(agent, failed(prior, transport_failure(exc)))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             unread = f"the agent's response could not be read: {type(exc).__name__}"
             return _scrub(agent, failed(prior, unread))
@@ -711,7 +670,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 log.info("a check answered HTTP %s", response.status_code)
                 if response.status_code != 429:
                     return _working(prior)
-                wait = _retry_after(response.headers.get("retry-after"))
+                wait = retry_after(response.headers.get("retry-after"))
                 return _working(prior).model_copy(update={"check_after": wait})
             if response.status_code >= 400:
                 return map_error(

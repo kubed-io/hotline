@@ -7,25 +7,47 @@ are (CFG-15).
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
+from urllib.parse import urlsplit, urlunsplit
 
+import anyio
 import httpx2
-from pydantic import Field, SecretStr, field_validator
+from kubed.mcp import ConfigError
+from pydantic import Field, SecretStr, ValidationError, field_validator
 
+from ..a2a.wire import RemoteCard, RemoteInterface
 from ..domain import AgentCapabilities
+from .a2a_mapping import CARD_UNREAD, NO_INTERFACE
 from .base import (
     ENV_GONE,
+    NO_CREDENTIAL,
     STRICT,
     AgentAuth,
     AgentUrl,
     Backend,
     BackendConfig,
     BackendTask,
+    NoCredential,
     Progress,
     TurnResult,
+    auth_headers,
 )
+from .errors import timed_out, transport_failure
 from .outbound import StrangerClient
+
+log = logging.getLogger(__name__)
+
+# What a card_url whose path is empty or "/" is read at (BCK-24).
+WELL_KNOWN = "/.well-known/agent-card.json"
+# The longest a failed card read waits before it is tried again (BCK-24).
+RETRY_CARD = 60.0
+
+# The clock of the card cache, in seconds: a module name, so a test can move it.
+_clock = time.monotonic
 
 
 class A2AConfig(BackendConfig):
@@ -69,6 +91,88 @@ class A2AConfig(BackendConfig):
         return headers
 
 
+class RpcFailed(Exception):
+    """A request that failed its turn. Its text is the turn's ``status_message``:
+    a fixed text, or BCK-14's, never the remote's own words."""
+
+
+@dataclass
+class _Held:
+    """A card read: the last card read, or None while none ever was, when the next
+    read is due, and why the last read failed, if it did."""
+
+    card: RemoteCard | None
+    due: float
+    failure: str | None = None
+
+
+class _Unread(Exception):
+    """A card read that failed: ``text`` for the turn, ``kind`` for the log."""
+
+    def __init__(self, text: str, kind: str) -> None:
+        super().__init__(text)
+        self.text = text
+        self.kind = kind
+
+
+def _over(given: Mapping[str, str], ours: Mapping[str, str]) -> dict[str, str]:
+    """``ours`` over ``given``, a key of ``given`` dropped whatever its case
+    (BCK-25)."""
+    names = {name.lower() for name in ours}
+    return {
+        **{name: value for name, value in given.items() if name.lower() not in names},
+        **ours,
+    }
+
+
+def credentials(agent: A2AConfig) -> dict[str, str]:
+    """The entry's ``headers``, each reference read now, with its ``auth`` header
+    over them (BCK-24, BCK-25).
+
+    Raises:
+        NoCredential: a reference found nothing (CFG-23). Nothing is sent.
+    """
+    headers: dict[str, str] = {}
+    for name, value in agent.headers.items():
+        if isinstance(value, SecretStr):
+            try:
+                value = value.get_secret_value()
+            except ConfigError:
+                # Its text names the reference: none of it goes on.
+                raise NoCredential(NO_CREDENTIAL) from None
+        headers[name] = value
+    return _over(headers, auth_headers(agent.auth))
+
+
+def card_address(card_url: str) -> str:
+    """BCK-24: ``card_url`` as given, or with the well-known path when its own is
+    empty or ``/``, as ``a2a-go``'s client reads it."""
+    parts = urlsplit(card_url)
+    if parts.path in ("", "/"):
+        return urlunsplit(parts._replace(path=WELL_KNOWN))
+    return card_url
+
+
+def _taken(card: RemoteCard) -> RemoteInterface:
+    """BCK-24: the card's first JSON-RPC interface of A2A 1.0.
+
+    Raises:
+        RpcFailed: the card offers none, naming each binding and version it did.
+    """
+    for offered in card.supported_interfaces:
+        version = offered.protocol_version or ""
+        if offered.protocol_binding == "JSONRPC" and (
+            version == "1.0" or version.startswith("1.0.")
+        ):
+            return offered
+    named = [
+        " ".join(part for part in (i.protocol_binding, i.protocol_version) if part)
+        for i in card.supported_interfaces
+        if i.protocol_binding
+    ]
+    raise RpcFailed(NO_INTERFACE.format(offered=", ".join(named) or "none"))
+
+
 class A2ABackend(Backend[A2AConfig]):
     kind: ClassVar[str] = "a2a"
     config = A2AConfig
@@ -79,6 +183,69 @@ class A2ABackend(Backend[A2AConfig]):
     def __init__(self, client: httpx2.AsyncClient, strangers: StrangerClient) -> None:
         self._client = client
         self._strangers = strangers
+        # Each entry's card reads, by its name and filled card_url: two entries
+        # with one card_url and their own credentials each read their own.
+        self._cards: dict[tuple[str | None, str], _Held] = {}
+
+    async def interface(self, agent: A2AConfig) -> RemoteInterface:
+        """The interface ``agent``'s requests go to (BCK-24), from its card, read
+        again once ``card_ttl`` old.
+
+        Raises:
+            RpcFailed: the card was never read, or offers no interface Hotline
+                speaks.
+            NoCredential: a ``headers`` reference found nothing (CFG-23).
+        """
+        key = (agent.backend, agent.card_url)
+        now = _clock()
+        held = self._cards.get(key)
+        if held is None or now >= held.due:
+            held = await self._read(agent, held, now)
+            self._cards[key] = held
+        if held.card is None:
+            raise RpcFailed(held.failure or CARD_UNREAD)
+        return _taken(held.card)
+
+    async def _read(self, agent: A2AConfig, held: _Held | None, now: float) -> _Held:
+        """A read of the card: the new card, or the last one kept and the next read
+        put off (BCK-24). The failure is logged by its type."""
+        try:
+            card = await self._card(agent)
+        except _Unread as unread:
+            log.warning(
+                "agent %s/%s: its card could not be read (%s)",
+                agent.namespace,
+                agent.name,
+                unread.kind,
+            )
+            due = now + min(RETRY_CARD, agent.card_ttl)
+            return _Held(held.card if held else None, due, unread.text)
+        return _Held(card, now + agent.card_ttl)
+
+    async def _card(self, agent: A2AConfig) -> RemoteCard:
+        """One ``GET`` of the card, on ``card_url``'s own origin with the entry's
+        credentials, within ``timeout``, following no redirect (BCK-24)."""
+        headers = credentials(agent)
+        try:
+            with anyio.fail_after(agent.timeout):
+                response = await self._client.get(
+                    card_address(agent.card_url),
+                    headers=headers,
+                    timeout=agent.timeout,
+                    follow_redirects=False,  # BCK-14, whatever the client says
+                )
+        except TimeoutError:
+            raise _Unread(timed_out(agent.timeout), "TimeoutError") from None
+        except httpx2.TransportError as exc:
+            raise _Unread(transport_failure(exc), type(exc).__name__) from None
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+            raise _Unread(CARD_UNREAD, type(exc).__name__) from None
+        if response.status_code != 200:
+            raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
+        try:
+            return RemoteCard.model_validate_json(response.content)
+        except ValidationError:
+            raise _Unread(CARD_UNREAD, "ValidationError") from None
 
     async def send(
         self,

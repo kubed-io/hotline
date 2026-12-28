@@ -11,7 +11,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from kubed.hotline.backends import openai_responses
+from kubed.hotline.backends.errors import retry_after
 from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.domain import TaskState
 from tests.mock_backends import (
@@ -349,10 +349,10 @@ async def test_a_429_on_an_approval_answer_fails_and_is_not_pending() -> None:
 def test_retry_after_is_seconds_or_a_date_else_none(
     value: str | None, wait: float | None
 ) -> None:
-    assert openai_responses._retry_after(value) == wait
+    assert retry_after(value) == wait
 
 
 def test_a_future_retry_after_date_waits_until_then() -> None:
     later = datetime.now(UTC) + timedelta(seconds=30)
-    wait = openai_responses._retry_after(format_datetime(later, usegmt=True))
+    wait = retry_after(format_datetime(later, usegmt=True))
     assert wait is not None and 25 < wait <= 30
