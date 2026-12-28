@@ -29,11 +29,11 @@ written on either path. Every request with a name makes that name's inbox
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING, Any
 
-from kubed.mcp import Middleware, ToolError
+from kubed.mcp import Middleware, ToolError, delivery
 from kubed.mcp.protocol import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -53,6 +53,7 @@ from ..domain import (
 )
 from . import hints
 from .agent_tools import agent_tool
+from .instructions import resource_tool_words
 from .tools import TOOLS, refusals
 
 if TYPE_CHECKING:
@@ -109,6 +110,27 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
     }
 
 
+# The clients known to show their model the server's instructions.
+TELLS = frozenset({"claude"})
+
+
+def _described(tools: Sequence[Any], caller: Caller) -> list[Any]:
+    """``tools``, with kubed-mcp's resource tools described as Hotline's (MCP-46), each
+    a copy: the registered one is every request's. A client in ``TELLS`` has read as
+    much in the instructions, so its tools stay as they are."""
+    if caller.client in TELLS:
+        return list(tools)
+    words = resource_tool_words(caller.tools)
+    return [
+        tool.model_copy(update={"description": words[tool.name]})
+        if tool.name in words
+        else tool
+        for tool in tools
+    ]
+
+
+# The media type of a folder's row, as kubed-mcp lists it.
+FOLDER = "inode/directory"
 # The library's scheme, which reads the caller.
 A2A_SCHEME = "a2a"
 
@@ -266,7 +288,7 @@ class HotlineVisibility(Middleware):
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
-        tools = await call_next(context)
+        tools = _described(await call_next(context), caller)
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
@@ -280,6 +302,15 @@ class HotlineVisibility(Middleware):
         if not tasks_client:
             listed += [tool for tool in tools if tool.name in TASK_TOOLS]
         return listed
+
+    async def on_list_resources(self, context: Any, call_next: Any) -> Any:
+        """A client with resources off is listed no folder (MCP-46): a person there
+        attaches a listed resource by reading it, and a folder's address has no text.
+        ``read_resource``'s description names the folders' indexes instead."""
+        rows = await call_next(context)
+        if context.fastmcp_context is None or delivery.current().resources != "off":
+            return rows
+        return [row for row in rows if row.to_mcp_resource().mime_type != FOLDER]
 
     async def on_read_resource(self, context: Any, call_next: Any) -> Any:
         if _a2a_path(str(context.message.uri)) is not None:

@@ -406,7 +406,7 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools) -> None:
         text = client.instructions or ""
     # MCP-20's figures: the prefix is written into each address, five in the
     # directory mode and four in the agents mode.
-    assert len(text) == {"directory": 799, "agents": 540, "off": 73}[tools]
+    assert len(text) == {"directory": 798, "agents": 539, "off": 73}[tools]
     if tools != "off":
         assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
         assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
@@ -570,6 +570,71 @@ async def test_a_vscode_query_gets_the_resource_tools(mcp) -> None:
         assert {"list_resources", "read_resource"} <= set(await listed(vscode))
 
 
+@pytest.mark.parametrize("prefix", ["", "hl"])
+@pytest.mark.parametrize("mode", ["directory", "agents"])
+async def test_the_resource_tools_say_what_the_instructions_would(
+    mcp, mode: str, prefix: str
+) -> None:
+    """MCP-46: a client with resources off may show its model no instructions, so
+    ``read_resource`` names the directory, the mail where the mode has any, and the
+    guide, each at the address that client reads."""
+    headers = {"Hotline-Tools": mode} | (
+        {"Hotline-Resource-Prefix": f"{prefix}+"} if prefix else {}
+    )
+    async with over_http(mcp, headers, url=VSCODE) as client:
+        told = {t.name: t.description or "" for t in await client.list_tools()}
+    at = f"{prefix}+" if prefix else ""
+    guide = f"skill://{prefix}/hotline" if prefix else "skill://hotline"
+    read = told["read_resource"]
+    assert f"{at}a2a://agents/_index.md" in read
+    assert f"{guide}/hotline/SKILL.md" in read
+    assert (f"{at}a2a://inbox/next" in read) is (mode == "directory")
+    assert ("task_id=<its task_id>" in read) is (mode == "directory")
+    assert "read_resource" in told["list_resources"]
+
+
+@pytest.mark.parametrize(
+    ("info", "agent", "name"),
+    [
+        ("Anthropic/ClaudeAI", "Claude-User", "claude"),
+        ("Gemini", "Google", "gemini"),
+        ("antigravity-client", "antigravity-client/2.43.0", "antigravity"),
+        ("mcp", "Google", "gemini"),
+    ],
+)
+async def test_a_web_client_is_known_by_what_it_says_of_itself(
+    mcp, info: str, agent: str, name: str
+) -> None:
+    """AUTH-4, MCP-46: with no ``client=`` in its address, each is its own client, and
+    only the one that shows its model the instructions keeps the short words."""
+    headers = {"User-Agent": agent, "X-MCP-Resources": "off", "Hotline-Agent": "web"}
+    me = types.Implementation(name=info, version="1")
+    # An address says its client once two clients share the name.
+    async with over_http(mcp, {"Hotline-Agent": "web", "Hotline-Client": "x"}) as two:
+        await two.read_resource("a2a://agents/_me")
+    async with over_http(mcp, headers, client_info=me) as client:
+        told = {t.name: t.description or "" for t in await client.list_tools()}
+        who = json.loads((await client.read_resource("a2a://agents/_me"))[0].text)
+    assert who["address"] == f"web@{name}"
+    assert ("a2a://inbox/next" in told["read_resource"]) is (name != "claude")
+
+
+async def test_a_client_with_resources_off_is_listed_no_folder(mcp) -> None:
+    """MCP-46: a web chat's attach menu reads what it lists, and a folder's own address
+    is refused. Each other client is listed both folders, and every listed row reads."""
+    async with over_http(mcp) as client:
+        every = {str(r.uri) for r in await client.list_resources()}
+    async with over_http(mcp, url=VSCODE) as web:
+        listed_there = {str(r.uri) for r in await web.list_resources()}
+        told = await web.call_tool("list_resources", {})
+        for uri in listed_there:
+            assert (await web.read_resource(uri))[0].text
+    folders = {"a2a://agents", "a2a://inbox"}
+    assert every - listed_there == folders
+    rows = json.loads(told.content[0].text)["resources"]
+    assert {row["uri"] for row in rows} == listed_there
+
+
 async def test_check_inbox_is_gone(mcp) -> None:
     """#65: the inbox is a2a://inbox, so no mode lists check_inbox, and a call of it
     is FastMCP's unknown tool, or in the agents mode the unknown agent."""
@@ -630,10 +695,10 @@ async def test_no_text_names_check_inbox(mcp) -> None:
         for mode, write in INSTRUCTIONS.items()
         for tasks in (False, True)
     }
-    assert max(lengths.values()) == lengths[("directory", True)] == 719
+    assert max(lengths.values()) == lengths[("directory", True)] == 718
 
 
-# The prompts, inbox (MCP-42) and listen (MCP-45).
+# The prompts, check-mail (MCP-42) and listen (MCP-45).
 
 # MCP-42's quoted text, its whitespace collapsed.
 INBOX_PROMPT = (
@@ -660,13 +725,13 @@ async def prompt_text(
 async def test_the_prompts_are_listed_in_every_mode(mcp, tools) -> None:
     async with over_http(mcp, {"Hotline-Tools": tools}) as client:
         prompts = {p.name: p for p in await client.list_prompts()}
-    assert set(prompts) == {"inbox", "listen"}
+    assert set(prompts) == {"check-mail", "listen"}
     assert not any(p.arguments for p in prompts.values())
 
 
 async def test_the_inbox_prompt_reads_the_spec(mcp) -> None:
-    assert await prompt_text(mcp, "inbox") == INBOX_PROMPT
-    assert await prompt_text(mcp, "inbox", NO_NAME) == INBOX_PROMPT
+    assert await prompt_text(mcp, "check-mail") == INBOX_PROMPT
+    assert await prompt_text(mcp, "check-mail", NO_NAME) == INBOX_PROMPT
 
 
 LISTEN = "skill://hotline/listen/"
@@ -748,7 +813,7 @@ async def test_the_listen_script_ends_at_the_first_line_unless_it_stays(
 @pytest.mark.parametrize(
     ("name", "addresses"),
     [
-        ("inbox", ["inbox/_index.md", "inbox/next"]),
+        ("check-mail", ["inbox/_index.md", "inbox/next"]),
         ("listen", ["inbox/next", "inbox/_listen"]),
     ],
 )
