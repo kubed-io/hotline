@@ -256,3 +256,8 @@ None open.
   - card reads stop past 1 MiB, a configured agent's included;
   - a read timer `l:<catalog>:read`, re-armed by every replica each 60 s;
   - names from the identifier's last segment, a clash within one catalog skipped and counted.
+- 2026-12-28: #202's pull request (#204) is approved. BCK-30, BCK-24's clause and DOM-3's `a2a`
+  approvals are built. A tool's shown `args` escape `Cc` and `Cf` characters (Dr K's
+  `escape-args`), and `metadata` keeps them as given. Left as a touch-up for the end: U+2028 and
+  U+2029 still pass raw into names and shown `args`. #159 strips them from a catalog's text, and the
+  epic's pull request escapes them in `a2a_hitl.py` as it escapes `Cc` and `Cf`.
