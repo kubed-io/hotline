@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -34,6 +35,17 @@ AGENTS: list[dict[str, Any]] = [
         "enabled": False,
     },
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _collected() -> Iterator[None]:
+    """Collects garbage between modules, never inside a test: what 3,300 tests leave in
+    one process makes a full collection take seconds late in a run, and a test that
+    waits a short time fails when it lands there. Freezing takes what is left out of
+    every later collection."""
+    yield
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture
