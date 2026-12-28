@@ -50,6 +50,13 @@ backends:
   auth:
     type: bearer
     token: env://OPENAI_API_KEY
+# An agent on another A2A 1.0 server, such as kagent's: Hotline reads its card, and
+# sends to the JSON-RPC interface the card lists.
+- name: kagent
+  kind: a2a
+  card_url: https://gateway.example.com/kagent/agents/{namespace}/{name}/.well-known/agent-card.json
+  # headers:                  # sent wherever auth is; a value is text or a reference
+  #   x-user-id: env://KAGENT_USER
 
 # Agents. Each names a backend; model and body may also be set here, and win.
 agents:
@@ -79,6 +86,10 @@ agents:
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.
     tools: []
+- namespace: kagent
+  name: foo
+  description: Runs cluster checks.
+  backend: kagent
 
 # Notifiers. While mail waits in an inbox nobody reads, each entry that covers its
 # name is told: who waits, and from whom, never the message. Its kind names an

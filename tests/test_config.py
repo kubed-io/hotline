@@ -132,11 +132,11 @@ def test_a_backend_takes_its_kinds_model_and_defaults() -> None:
 @pytest.mark.parametrize(
     ("change", "where"),
     [
-        ({"modle": "gpt-5"}, r"backends\[0\]\.modle"),
+        ({"modle": "gpt-5"}, r"backends\[0\]\.openai_responses\.modle"),
         ({"kind": "nonesuch"}, r"backends\[0\]"),
-        ({"timeout": 0}, r"backends\[0\]\.timeout"),
-        ({"continuity": "session"}, r"backends\[0\]\.continuity"),
-        ({"name": "Main"}, r"backends\[0\]\.name"),
+        ({"timeout": 0}, r"backends\[0\]\.openai_responses\.timeout"),
+        ({"continuity": "session"}, r"backends\[0\]\.openai_responses\.continuity"),
+        ({"name": "Main"}, r"backends\[0\]\.openai_responses\.name"),
     ],
 )
 def test_a_bad_backend_field_fails_naming_it(change: dict, where: str) -> None:
@@ -150,7 +150,8 @@ def test_a_bad_backend_field_fails_naming_it(change: dict, where: str) -> None:
 def test_a_backend_refuses_an_agents_fields(change: dict) -> None:
     (key,) = change
     with pytest.raises(
-        ValueError, match=rf"backends\[0\] .*{key} is an agent's, not a backend's"
+        ValueError,
+        match=rf"backends\[0\]\.openai_responses .*{key} is an agent's, not a backend's",
     ):
         agents(AGENT, backends=[{**BACKEND, **change}])
 
@@ -778,6 +779,12 @@ ENV_FORM = {"type": "bearer", "token": {"env": "SECRET_NAME_ABC"}}
 WEBHOOK = {"kind": "webhook", "addresses": "web/*", "url": "https://ci.example.com/"}
 EVENTS_ENV_FORM = {**BACKEND, "events_secret": {"env": "SECRET_NAME_ABC"}}
 PARAMS_ENV_FORM = {**AGENT, "params": {"sig_key": {"env": "SECRET_NAME_ABC"}}}
+HEADERS_ENV_FORM = {
+    "name": "main",
+    "kind": "a2a",
+    "card_url": "https://gateway.example.com/agents/assistant",
+    "headers": {"x-user-id": {"env": "SECRET_NAME_ABC"}},
+}
 
 
 @pytest.mark.parametrize(
@@ -792,8 +799,9 @@ PARAMS_ENV_FORM = {**AGENT, "params": {"sig_key": {"env": "SECRET_NAME_ABC"}}}
         ),
         ({"backends": [EVENTS_ENV_FORM], "agents": [AGENT]}, {}, "events_secret"),
         ({"backends": [BACKEND], "agents": [PARAMS_ENV_FORM]}, {}, "params"),
+        ({"backends": [HEADERS_ENV_FORM], "agents": [AGENT]}, {}, "headers"),
     ],
-    ids=["backend", "notifier", "hotline-backends", "events-secret", "params"],
+    ids=["backend", "notifier", "hotline-backends", "events-secret", "params", "a2a"],
 )
 def test_env_form_is_refused(
     tmp_path, config: dict[str, Any], environ: dict[str, str], field: str
@@ -821,7 +829,7 @@ def test_env_form_is_refused(
     ids=["empty", "blank", "absent", "header-absent"],
 )
 def test_a_blank_literal_token_fails_the_load(tmp_path, auth: dict) -> None:
-    needs = rf"backends\[0\]\.auth.*auth type {auth['type']} needs a token"
+    needs = rf"backends\[0\]\.openai_responses\.auth.*auth type {auth['type']} needs a token"
     with pytest.raises(ConfigError, match=needs):
         from_file(tmp_path, auth)
 
@@ -850,7 +858,7 @@ def test_a_url_with_userinfo_fails_without_echoing_it(field: str) -> None:
     url = "https://bot:hunter2@agents.example.com/x"
     with pytest.raises(ValueError, match="put it in auth") as info:
         agents(AGENT, backends=[{**BACKEND, field: url}])
-    assert f"backends[0].{field}" in str(info.value)
+    assert f"backends[0].openai_responses.{field}" in str(info.value)
     assert "hunter2" not in str(info.value)
 
 
@@ -866,7 +874,7 @@ def test_a_url_with_userinfo_fails_without_echoing_it(field: str) -> None:
 def test_a_url_that_is_not_http_fails(field: str, url: str) -> None:
     with pytest.raises(ValueError, match="must be an http or https URL") as info:
         agents(AGENT, backends=[{**BACKEND, field: url}])
-    assert f"backends[0].{field}" in str(info.value)
+    assert f"backends[0].openai_responses.{field}" in str(info.value)
 
 
 def test_a_placeholder_is_fine_in_a_url_field_and_in_the_host() -> None:
@@ -906,7 +914,9 @@ def test_a_misplaced_secret_is_never_echoed(
 
 def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
     url = "https://bot:hunter2\uff03@agents.example.com/x"
-    with pytest.raises(ValueError, match=r"backends\[0\]\.url") as info:
+    with pytest.raises(
+        ValueError, match=r"backends\[0\]\.openai_responses\.url"
+    ) as info:
         agents(AGENT, backends=[{**BACKEND, "url": url}])
     assert "hunter2" not in str(info.value)
 
@@ -917,7 +927,7 @@ def test_the_example_config_loads() -> None:
     assert config.transport == "http"
     assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
     by_name = {b.name: b for b in config.backends}
-    assert set(by_name) == {"n8n", "openai"}
+    assert set(by_name) == {"n8n", "openai", "kagent"}
     n8n, openai = by_name["n8n"], by_name["openai"]
     assert n8n.continuity == "conversation"
     assert n8n.auth.token.get_secret_value() == "a"
@@ -926,6 +936,7 @@ def test_the_example_config_loads() -> None:
         ("default", "assistant"),
         ("default", "ops"),
         ("default", "researcher"),
+        ("kagent", "foo"),
     ]
     resolved = {a.name: resolve(a, by_name[a.backend]) for a in config.agents}
     assert resolved["assistant"].approvals_url.endswith("/abc123/approvals")
@@ -934,6 +945,9 @@ def test_the_example_config_loads() -> None:
     assert (researcher.model, researcher.body["tools"]) == ("gpt-5", [])
     assert researcher.url.endswith("/v1/responses?key=c")
     assert researcher.conversations_url.endswith("/v1/conversations?key=c")
+    assert resolved["foo"].card_url.endswith(
+        "/agents/kagent/foo/.well-known/agent-card.json"
+    )
     assert config.a2a.public_url == "https://hotline.example.com"
 
 

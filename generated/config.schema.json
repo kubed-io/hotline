@@ -1,6 +1,106 @@
 {
   "$id": "https://raw.githubusercontent.com/kubed-io/hotline/HEAD/generated/config.schema.json",
   "$defs": {
+    "A2AConfig": {
+      "additionalProperties": false,
+      "description": "A connection to an A2A server, found from a card (CFG-15). It is\n``HttpBackendConfig`` without ``url``: the card says where to send.",
+      "properties": {
+        "name": {
+          "description": "Unique across the backends.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "const": "a2a",
+          "title": "Kind",
+          "type": "string"
+        },
+        "queue": {
+          "default": true,
+          "description": "Whether a second message in a conversation waits for the tasks before it (BCK-31); false sends it at once.",
+          "title": "Queue",
+          "type": "boolean"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
+        },
+        "events_secret": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_, as written or a reference (env://NAME, file://PATH) read for each event.",
+          "references": "optional",
+          "sensitive": true,
+          "title": "Events Secret"
+        },
+        "card_url": {
+          "description": "The agent's card, or a base URL it is found under (BCK-24).",
+          "title": "Card Url",
+          "type": "string"
+        },
+        "auth": {
+          "$ref": "#/$defs/AgentAuth"
+        },
+        "timeout": {
+          "default": 300,
+          "description": "Seconds per HTTP request.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        },
+        "card_ttl": {
+          "default": 3600,
+          "description": "Seconds a card read is used before it is read again (BCK-24).",
+          "exclusiveMinimum": 0,
+          "title": "Card Ttl",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "format": "password",
+                "type": "string",
+                "writeOnly": true
+              }
+            ]
+          },
+          "description": "Sent wherever auth is (BCK-24, BCK-25): each value as written, or a reference (env://NAME, file://PATH) read each time it is sent.",
+          "references": "optional",
+          "sensitive": true,
+          "title": "Headers",
+          "type": "object"
+        },
+        "sender": {
+          "default": false,
+          "description": "Tell the remote who sends (BCK-38).",
+          "title": "Sender",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "card_url"
+      ],
+      "title": "A2AConfig",
+      "type": "object"
+    },
     "A2ASettings": {
       "additionalProperties": false,
       "description": "The A2A front door (CFG-7).",
@@ -194,6 +294,26 @@
           "title": "Skills",
           "type": "array"
         },
+        "timeout": {
+          "default": 300,
+          "description": "Seconds per HTTP request.",
+          "exclusiveMinimum": 0,
+          "title": "Timeout",
+          "type": "number"
+        },
+        "job_timeout": {
+          "default": 3600,
+          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
+          "exclusiveMinimum": 0,
+          "title": "Job Timeout",
+          "type": "number"
+        },
+        "sender": {
+          "default": false,
+          "description": "Tell the remote who sends (BCK-38).",
+          "title": "Sender",
+          "type": "boolean"
+        },
         "model": {
           "anyOf": [
             {
@@ -212,20 +332,6 @@
           "description": "Merged into every request body (BCK-3).",
           "title": "Body",
           "type": "object"
-        },
-        "timeout": {
-          "default": 300,
-          "description": "Seconds per HTTP request.",
-          "exclusiveMinimum": 0,
-          "title": "Timeout",
-          "type": "number"
-        },
-        "job_timeout": {
-          "default": 3600,
-          "description": "Seconds a whole job may take, from its turn's send to its result (BCK-34); it matters only for a turn the agent goes on with in the background.",
-          "exclusiveMinimum": 0,
-          "title": "Job Timeout",
-          "type": "number"
         }
       },
       "required": [
@@ -1042,7 +1148,21 @@
       "description": "The named connections, as a YAML list or a JSON array. An entry's kind names an installed backend, which adds its own fields.",
       "env": "HOTLINE_BACKENDS",
       "items": {
-        "$ref": "#/$defs/OpenAIResponsesConfig"
+        "discriminator": {
+          "mapping": {
+            "a2a": "#/$defs/A2AConfig",
+            "openai_responses": "#/$defs/OpenAIResponsesConfig"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/A2AConfig"
+          },
+          {
+            "$ref": "#/$defs/OpenAIResponsesConfig"
+          }
+        ]
       },
       "title": "Backends",
       "type": "array"

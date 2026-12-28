@@ -16,16 +16,14 @@
 > or a `message`, and `GetTask` and `CancelTask` answer a `Task`. kagent serves a card per agent,
 > with its JSON-RPC interface first and no `tenant`, and requires `A2A-Version: 1.0`.
 >
-> The issue's sketch had eight tasks. This plan has seven: the wire gaps and the mapping go with the
-> first task whose tests reach them.
+> The issue's sketch had eight tasks. This plan had seven, as the wire gaps and the mapping go with the
+> first task whose tests reach them, and has eight since its approval (below).
 >
 > Details the brief left open are settled here, after a check by the docs editor:
 > - `job_timeout` is an agent's own setting too, as it is for `openai_responses`.
 > - The `capabilities` say `approvals: false` until BCK-30 is built.
 > - An `AUTH_REQUIRED` turn also cancels the remote task, as BCK-16 does for a failed background
->   turn. The backend sends that cancel itself on every path. The hub tells a backend to cancel
->   after a failed turn only when its `backend_state` has `response_id`, which is
->   `openai_responses`' key.
+>   turn. That cancel is the hub's, never the backend's own (see the change below).
 > - A failed card read is tried again after 60 seconds, so a remote that is down doesn't cost
 >   every turn a `timeout`.
 > - Hotline's own headers win over a `headers` key of the same name. A request to a stranger reads
@@ -34,6 +32,15 @@
 >   That is stricter than BCK-37 needs.
 > - The rows that list credentials (CFG-21, CFG-23 and BCK-15) gain a *(proposed)* sentence for
 >   `headers`.
+>
+> **Changed at approval** (the agent of epic #169, 2026-12-28,
+> https://github.com/kubed-io/hotline/issues/169#issuecomment-8134913363). The plan had the `a2a`
+> backend send its own `CancelTask` on `AUTH_REQUIRED`, because the hub tells a backend to cancel
+> after a failed turn or check only when its `backend_state` has `response_id` (`hub.py`'s
+> `_store_result`). That made a second cancel path beside the hub's, and the design keeps one
+> (BCK-16, BCK-33). So the hub's gate goes instead (decision 11, Task 6), and the backend sends no
+> cancel of its own on any path. Its `cancel` sends `CancelTask` only while the remote state it last
+> saw was not terminal (decision 10). The plan has eight tasks.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://ultrapowers/superpowers/subagent-driven-development/SKILL.md (recommended) or skill://ultrapowers/superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -130,19 +137,26 @@ without subagents.
      - a JSON-RPC `error` gives `RPC_ERROR` with its `code` alone.
 8. **A result is mapped once.** `result_of(answer: wire.Task | wire.Message, prior: Mapping[str,
    Any]) -> TurnResult` lives in `a2a_mapping.py`.
-   - `prior` is the task's `backend_state`, and the result's `backend_state` keeps its `cursor`
-     and sets `task_id`.
+   - `prior` is the task's `backend_state`, and the result's `backend_state` keeps its `cursor`.
+     A `Task` answer sets `task_id` and `remote_state`, the remote's state as its ProtoJSON name
+     (`TASK_STATE_AUTH_REQUIRED`). A `Message` answer drops both: no remote task is open.
    - A `Task` that is `SUBMITTED` or `WORKING` gives `state=WORKING` and `job=<task id>`: a pending
      result (BCK-32).
-   - `send`, `answer` and `check` all return through `A2ABackend._finish(agent, answer, prior) ->
-     TurnResult`. It calls `result_of`, and for `AUTH_REQUIRED` it also sends one shielded
-     `CancelTask` (`_cancel_remote`).
+   - `send`, `answer` and `check` all return `result_of`'s result. None of them sends a cancel.
 9. **`check` follows BCK-33.** A transport error, a timeout, a `429` or a `5xx` returns the prior
    state again with `job` kept, and a `429` sets `check_after` from `retry_after`.
    `NoCredential` is left to the hub, which arms the check again (CFG-23).
 10. **`cancel`** sends one `CancelTask` within `CANCEL_TIMEOUT = 2.0` seconds, shielded. It
     swallows everything `_rpc` raises, `NoCredential` and `TimeoutError` included, and never
-    raises (BCK-16). With no `task_id` in `backend_state`, or no card read yet, it sends nothing.
+    raises (BCK-16). It sends nothing with no `task_id` in `backend_state`, with no card read yet,
+    or when `remote_state` is terminal: `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`,
+    `TASK_STATE_CANCELED` or `TASK_STATE_REJECTED`. `AUTH_REQUIRED`, `INPUT_REQUIRED`,
+    `SUBMITTED` and `WORKING` are not terminal.
+11. **The hub tells every backend to cancel after a failed turn or check it wrote.**
+    `Hub._store_result` drops its `"response_id" in result.backend_state` condition and keeps the
+    rest (`line`, `wrote or runner is not None`, `FAILED`). A backend with nothing running sends
+    nothing: `openai_responses.cancel` already needs a `response_id` and `background: true`, and
+    the `a2a` backend's cancel follows decision 10.
 
 ### Global Constraints
 
@@ -192,8 +206,9 @@ The code agent writes tests at these seams and no others.
 |---|---|---|
 | The config load: `create_app({...})`, and `BackendRegistry` resolving an agent | An entry that loads or fails, placeholders, an agent's own fields | 1 |
 | `A2ABackend.interface(agent) -> wire.RemoteInterface`, against the mock A2A server | Card URL rules, caching, a failed refetch, the interface pick | 2 |
-| `A2ABackend.send`, `answer`, `check`, `cancel` (BCK-1), against the mock A2A server and a fake guard | What goes out on the wire, and the `TurnResult` that comes back | 3 to 6 |
-| End to end: `tests/served.py`'s `serving` with the mock A2A server, driven by an MCP client | The hub and the backend together: pending checks, an answer, a cancel, an interface on another origin | 7 |
+| `A2ABackend.send`, `answer`, `check`, `cancel` (BCK-1), against the mock A2A server and a fake guard | What goes out on the wire, and the `TurnResult` that comes back | 3 to 5, 7 |
+| The hub's cancel after a failed turn or check: `openai_responses`' existing tests, and the end-to-end seam below | Which failed results reach `cancel`, for each kind | 6 |
+| End to end: `tests/served.py`'s `serving` with the mock A2A server, driven by an MCP client | The hub and the backend together: pending checks, an answer, a cancel, an interface on another origin | 6, 8 |
 
 The mapping functions (`part_from`, `result_of`) are tested only through the backend's methods.
 
@@ -354,8 +369,7 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
 
 **Interfaces:**
 - Consumes: `_rpc`, `result_of` (Task 3).
-- Produces: `result_of` for every state, and the shielded `_cancel_remote(agent, task_id)`, which
-  Task 5's `cancel` reuses.
+- Produces: `result_of` for every state, with `remote_state` in its `backend_state` (decision 8).
 
 - [ ] **Step 1: Write the failing tests**, each a `send` whose answer is a literal `task`:
   - `test_a_completed_task_gives_its_status_message_and_artifacts`. The `backend_state` has
@@ -363,8 +377,10 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
   - `test_a_failed_task_fails_with_its_status_text`, and with none, `the agent's task failed`.
   - `test_a_canceled_task_is_cancelled`.
   - `test_a_rejected_task_fails_with_its_status_text`. The state is `failed`, never `rejected`.
-  - `test_auth_required_fails_and_cancels_the_remote_task`: the text is `the agent asked for an
-    authorization Hotline can't give`, and the mock then saw `CancelTask` with the task's id.
+  - `test_auth_required_fails_and_sends_no_cancel_of_its_own`: the text is `the agent asked for an
+    authorization Hotline can't give`, `backend_state` has `remote_state:
+    TASK_STATE_AUTH_REQUIRED`, and the mock saw only the `SendMessage`. The cancel is the hub's
+    (Task 6).
   - `test_a_working_task_is_pending_on_its_id`: `state` is `working`, `job` is the remote id, and
     nothing else was sent. The same holds for `submitted`.
   - `test_input_required_is_one_open_question`: the input is `reply`, of kind `question`, with no
@@ -383,7 +399,7 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
 - Test: `tests/test_backend_a2a_jobs.py`
 
 **Interfaces:**
-- Consumes: `_rpc`, `result_of` and `_cancel_remote` (Tasks 3 and 4).
+- Consumes: `_rpc` and `result_of` (Tasks 3 and 4).
 - Produces: `check` (decision 9) and `cancel` (decision 10).
 
 - [ ] **Step 1: Write the failing tests**:
@@ -393,15 +409,49 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
   - `test_a_check_that_meets_a_500_or_a_connect_error_stays_pending`.
   - `test_a_429_sets_check_after_from_retry_after`.
   - `test_a_check_answered_an_error_fails`: `-32001` gives `the agent answered an error (-32001)`.
-  - `test_a_check_that_finds_auth_required_fails_and_cancels`: the mock saw one `CancelTask`.
-  - `test_cancel_sends_cancel_task_on_the_remote_task`.
+  - `test_a_check_that_finds_auth_required_fails`: the mock saw the `GetTask` and no `CancelTask`.
+  - `test_cancel_sends_cancel_task_on_a_remote_task_still_open`: after `AUTH_REQUIRED`,
+    `INPUT_REQUIRED` or `WORKING`.
+  - `test_cancel_sends_nothing_after_a_terminal_remote_state`: after `FAILED`, `COMPLETED`,
+    `CANCELED` or `REJECTED`, and after a `Message` answer.
   - `test_cancel_never_raises`: an error answer, a hang past 2 seconds (`anyio` virtual time, or a
     held mock), a missing header reference, and no `task_id`, which sends nothing.
 - [ ] **Step 2: Run** `pytest tests/test_backend_a2a_jobs.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement** decisions 9 and 10.
 - [ ] **Step 4: Run** the global checks.
 
-### Task 6: The answer, and the sender (BCK-26's input, BCK-38)
+### Task 6: The hub's cancel after a failed turn or check (BCK-16, BCK-33)
+
+**Files:**
+- Modify: `kubed/hotline/hub/hub.py` (`_store_result`), `tests/served.py` (`serving` takes any mock
+  with `.app` and `.release()`), `wiki/superpowers/specs/backends.md` (BCK-26, BCK-33)
+- Test: `tests/test_a2a_backend_e2e.py`, and the existing tests of `openai_responses`' cancel
+
+**Interfaces:**
+- Consumes: `cancel` (Task 5).
+- Produces: decision 11.
+
+- [ ] **Step 1: Find the tests that already count `openai_responses`' cancels** after a failed turn
+  and after a failed check, one with a background response and one without. They are Test 1: they
+  pass unchanged before and after. Where one of the four cases has no test, add it at that file's
+  seam.
+- [ ] **Step 2: Write the failing tests** in `tests/test_a2a_backend_e2e.py`, each with `async with
+  serving(app, A2AMock(...))` driven through `Served.mcp()`:
+  - `test_after_auth_required_the_remote_gets_one_cancel_from_the_hub`: the mock saw exactly one
+    `CancelTask`, on the remote task's id.
+  - `test_after_a_remote_failed_it_gets_none`.
+- [ ] **Step 3: Run** both files. Expected: the first new test FAILS (no cancel reaches the
+  backend), the rest PASS.
+- [ ] **Step 4: Implement** decision 11.
+- [ ] **Step 5: Spec**, backend-neutral:
+  - BCK-33: a `failed` result it writes tells the backend to cancel, whatever its kind; a backend
+    with nothing running sends nothing.
+  - BCK-26: `AUTH_REQUIRED`'s remote task is still open, so the hub's cancel after the failed turn
+    or check reaches it as one `CancelTask`; the backend sends none of its own. `cancel` sends
+    nothing once the remote state it last saw is terminal.
+- [ ] **Step 6: Run** the global checks.
+
+### Task 7: The answer, and the sender (BCK-26's input, BCK-38)
 
 **Files:**
 - Modify: `kubed/hotline/backends/a2a.py`, `wiki/superpowers/specs/backends.md`
@@ -427,11 +477,10 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
 - [ ] **Step 4: Spec.** Take *(proposed)* off BCK-26 and BCK-38.
 - [ ] **Step 5: Run** the global checks.
 
-### Task 7: End to end, and the docs
+### Task 8: End to end, and the docs
 
 **Files:**
-- Modify: `tests/served.py` (`serving` takes any mock with `.app` and `.release()`),
-  `wiki/Fronting-Agents.md`, `CHANGELOG.md`, `AGENTS.md`,
+- Modify: `wiki/Fronting-Agents.md`, `CHANGELOG.md`, `AGENTS.md`,
   `wiki/superpowers/specs/backends.md` (the Mismatch notes of BCK-36 and BCK-37)
 - Test: `tests/test_a2a_backend_e2e.py`
 
@@ -454,8 +503,8 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
     stream written has the entry's token.
   - `test_a_missing_header_reference_fails_with_no_credential`: the task fails with `the agent's
     backend has no credential`, and the agent stays `online`.
-- [ ] **Step 2: Run** `pytest tests/test_a2a_backend_e2e.py -v`. Expected: FAIL until `serving`
-  takes the mock, then PASS.
+- [ ] **Step 2: Run** `pytest tests/test_a2a_backend_e2e.py -v`. Expected: PASS, since every piece
+  is built; a FAIL is a gap between the tasks.
 - [ ] **Step 3: Docs.**
   - `wiki/Fronting-Agents.md` gets a section "An A2A agent (kagent)". It covers the entry,
     `headers` as references, a stranger's interface getting no credential, `sender`, and an

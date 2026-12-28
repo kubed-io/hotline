@@ -5,6 +5,8 @@ parameter needs a default:
 
 - ``httpx2.AsyncClient``: one client shared by every backend, closed with the server.
   Each exchange sets its own timeout.
+- ``kubed.hotline.backends.outbound.StrangerClient``: the clients that reach an
+  address Hotline didn't take from its config (BCK-37).
 - any config section class, such as ``kubed.hotline.config.HubSettings``.
 """
 
