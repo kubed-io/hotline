@@ -25,11 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The prompt `inbox` is now `check-mail`: what it does, and no longer the name of the folder beside it.
+- A web chat that shows its model no server instructions, such as Gemini, reads in the tools' own descriptions how to find agents, check its mail and answer it.
+- Claude on the web is known as `claude` and Gemini on the web as `gemini`, with no `client=` in the address.
+- The `listen` skill says how to listen by the tool a chat has, not by its product.
 - Breaking: `{env: NAME}` is refused; write `env://NAME`.
 - An env var's text is used as written, no longer trimmed.
 - A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
 - An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
 - Requires `kubed-mcp` 0.18.2.
+
+### Fixed
+
+- On claude.ai, the folders "Agents" and "Inbox" are no longer offered as attachments that fail.
 
 ## [0.10.0] - 2026-12-28
 

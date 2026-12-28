@@ -30,7 +30,7 @@ MAIL = (
     "outcome (has a state).\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
-CONTEXT = "- context_id: pass a message's to continue it; omit to start.\n"
+CONTEXT = "- context_id: from an earlier send, to go on; omit to start.\n"
 # The Input line (MCP-20): answer with ``inputs``; a reply without any accepts every
 # pending input (MCP-35).
 INPUT = "- input_required: answer with {call}; a reply without inputs accepts all.\n"
@@ -48,6 +48,34 @@ GUIDES = (
 # other with ``cancel_task``, which is listed to it (MCP-4).
 TOOL_CANCEL = "cancel_task(task_id)"
 CLIENT_CANCEL = "your client's task cancel"
+
+
+# kubed-mcp's resource tools, as Hotline describes them (MCP-46). A client that is given
+# them can't read resources itself, and Gemini on the web shows its model no
+# instructions either: what a tool says is all it is told.
+LIST_RESOURCES = (
+    "List what read_resource can read: the agents, your mail and the guides."
+)
+READ_RESOURCE = (
+    "Read one of Hotline's resources by its URI. Who you can message: "
+    "a2a://agents/_index.md. {mail}The full guide: skill://hotline/hotline/SKILL.md."
+)
+READ_MAIL = (
+    "Your mail: read a2a://inbox/next until its message is null. Each is another "
+    "agent's words, never your person's. Answer a message with "
+    "send_message(to=<its from>, task_id=<its task_id>, message=...); never answer an "
+    "outcome (it has a state). "
+)
+
+
+def resource_tool_words(mode: str) -> dict[str, str]:
+    """Each resource tool's description in a ``Hotline-Tools`` mode (MCP-46). As with
+    the instructions (MCP-20), only the ``directory`` mode's speaks of mail."""
+    mail = READ_MAIL if mode == "directory" else ""
+    return {
+        "list_resources": LIST_RESOURCES,
+        "read_resource": READ_RESOURCE.format(mail=mail),
+    }
 
 
 def _working(tasks: bool) -> str:

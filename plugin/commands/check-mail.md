@@ -1,5 +1,5 @@
 ---
-description: Read your waiting mail and answer each message by its task.
+description: "Check your mail: read what waits and answer each message."
 ---
 
 Read your waiting mail: read `a2a://inbox/_index.md` to see what waits, then read

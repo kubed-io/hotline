@@ -216,7 +216,7 @@ def test_the_plugin_is_data_listed_with_its_package_data() -> None:
 
 
 def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> None:
-    """The bundled plugin, the hotline skill (MCP-21) and the inbox prompt (MCP-42),
+    """The bundled plugin, the hotline skill (MCP-21) and the check-mail prompt (MCP-42),
     reaches the wheel, and setuptools has nothing to say about it."""
     done = subprocess.run(
         [
@@ -243,7 +243,7 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
     assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in names
     assert "kubed/hotline/plugin/skills/listen/SKILL.md" in names
     assert "kubed/hotline/plugin/skills/listen/scripts/listen.js" in names
-    assert "kubed/hotline/plugin/commands/inbox.md" in names
+    assert "kubed/hotline/plugin/commands/check-mail.md" in names
     assert "kubed/hotline/plugin/.claude-plugin/plugin.json" in names
 
 
