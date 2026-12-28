@@ -25,6 +25,7 @@ from kubed.hotline.backends import (
     TurnResult,
     discover,
 )
+from kubed.hotline.backends.a2a import A2ABackend
 from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 from kubed.hotline.config import HubSettings
 from kubed.hotline.domain import TaskState
@@ -69,12 +70,16 @@ class Task:
     pending_inputs: ClassVar[list] = []
 
 
-def test_the_built_in_is_registered_through_the_group_like_any_other() -> None:
+def test_the_built_ins_are_registered_through_the_group_like_any_other() -> None:
     project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
     assert project["entry-points"][GROUP] == {
-        "openai_responses": "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend"
+        "openai_responses": "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend",
+        "a2a": "kubed.hotline.backends.a2a:A2ABackend",
     }
-    assert discover() == {"openai_responses": OpenAIResponsesBackend}
+    assert discover() == {
+        "openai_responses": OpenAIResponsesBackend,
+        "a2a": A2ABackend,
+    }
 
 
 def test_an_entry_of_the_config_is_typed_by_its_kind(mcp) -> None:
