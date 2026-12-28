@@ -9,14 +9,18 @@ import pytest
 from kubed.hotline.backends import NoCredential
 from kubed.hotline.domain import DataPart, TaskState, TextPart
 from tests.mock_a2a import (
+    CARD_PATH,
     ELSEWHERE,
     FOO,
     KAGENT,
     RPC_URL,
+    SOURCE,
+    SOURCE_RPC,
     A2AMock,
     backend_on,
     card_on,
     http,
+    live,
     resolved,
     said,
 )
@@ -184,6 +188,18 @@ async def test_an_interface_on_another_origin_goes_through_the_guard_without_cre
     assert b"post /a2a" in written and b"a2a-version: 1.0" in written
     assert b"authorization" not in written and b"x-user-id" not in written
     assert mock.seen == [], "the shared client sent nothing"
+
+
+async def test_a_live_agents_card_on_its_sources_origin_carries_credentials() -> None:
+    mock = A2AMock(card_on(SOURCE_RPC))
+    mock.answers["SendMessage"] = [said("ok")]
+    async with backend_on(mock.app) as backend:
+        result = await backend.send(live(f"{SOURCE}{CARD_PATH}"), FakeTask(), "hi")
+    assert result.state is TaskState.COMPLETED
+    sent = [*mock.card_seen, *(s.headers for s in mock.seen)]
+    assert [(h["authorization"], h["x-user-id"]) for h in sent] == [
+        ("Bearer kagent-token", "hotline")
+    ] * 2
 
 
 async def test_a_request_to_a_stranger_reads_no_header(tmp_path) -> None:

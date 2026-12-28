@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx2
@@ -10,16 +11,24 @@ import pytest
 from kubed.hotline.backends import a2a as a2a_module
 from kubed.hotline.backends.a2a import A2ABackend, RpcFailed
 from kubed.hotline.backends.outbound import StrangerClient
+from kubed.hotline.domain import TaskState
 from tests.mock_a2a import (
     CARD,
     CARD_PATH,
     FOO,
     KAGENT,
     RPC_URL,
+    SOURCE_RPC,
     A2AMock,
     backend_on,
+    card_on,
+    live,
     resolved,
+    said,
+    served,
 )
+from tests.mock_backends import FakeTask
+from tests.stranger import guard
 
 pytestmark = pytest.mark.unit
 
@@ -248,3 +257,83 @@ async def test_two_entries_with_one_card_url_read_their_own() -> None:
         await backend.interface(first)
         await backend.interface(second)
     assert [h["authorization"] for h in mock.card_seen] == ["Bearer t1", "Bearer t2"]
+
+
+def unread(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The backend's WARNINGs."""
+    return [
+        r.getMessage() for r in caplog.records if r.name == "kubed.hotline.backends.a2a"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("card_url", "host", "port"),
+    [
+        ("https://elsewhere.example.net/card.json", "elsewhere.example.net", 443),
+        ("https://agents.example.com:8443/card.json", "agents.example.com", 8443),
+    ],
+    ids=["another-host", "another-port"],
+)
+async def test_a_live_agents_card_on_another_origin_gets_no_credential(
+    card_url: str, host: str, port: int
+) -> None:
+    """BCK-24, BCK-36: the card goes through the guard bare; its interface on the
+    source's origin still carries the credentials."""
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("ok")]
+    strangers, _, network = guard({host: [["8.8.8.8"]]}, served(card_on(SOURCE_RPC)))
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(live(card_url), FakeTask(), "hi")
+    assert result.state is TaskState.COMPLETED
+    (stream,) = network.streams
+    written = stream.written.lower()
+    assert network.dialled == [("8.8.8.8", port)]
+    assert b"authorization" not in written and b"x-user-id" not in written
+    assert b"kagent-token" not in written and b"hotline" not in written
+    assert mock.card_reads == 0
+    assert mock.seen[0].headers["authorization"] == "Bearer kagent-token"
+
+
+@pytest.mark.parametrize(
+    ("networks", "outcome", "logged"),
+    [
+        (
+            (),
+            (TaskState.FAILED, "the agent's card could not be read"),
+            ["agent kagent/foo: its card could not be read (StrangerRefused)"],
+        ),
+        (("10.0.0.0/8",), (TaskState.COMPLETED, None), []),
+    ],
+    ids=["refused", "in-its-networks"],
+)
+async def test_a_private_card_is_read_only_in_its_sources_networks(
+    caplog: pytest.LogCaptureFixture,
+    networks: tuple[str, ...],
+    outcome: tuple[TaskState, str | None],
+    logged: list[str],
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kubed.hotline.backends.a2a")
+    host = "elsewhere.example.net"
+    mock = A2AMock()
+    mock.answers["SendMessage"] = [said("ok")]
+    strangers, _, _ = guard({host: [["10.0.0.5"]]}, served(card_on(SOURCE_RPC)))
+    async with backend_on(mock.app, strangers) as backend:
+        agent = live(f"https://{host}/card.json", networks)
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == outcome
+    assert unread(caplog) == logged
+
+
+async def test_a_card_past_one_mib_is_not_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="kubed.hotline.backends.a2a")
+    mock = A2AMock({**CARD, "description": "x" * 2 * 1_048_576})
+    async with backend_on(mock.app) as backend:
+        agent = await resolved([KAGENT], [FOO])
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "the agent's card could not be read",
+    )
+    assert unread(caplog) == ["agent kagent/foo: its card could not be read (TooLarge)"]

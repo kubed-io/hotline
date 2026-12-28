@@ -59,6 +59,8 @@ log = logging.getLogger(__name__)
 WELL_KNOWN = "/.well-known/agent-card.json"
 # The longest a failed card read waits before it is tried again (BCK-24).
 RETRY_CARD = 60.0
+# The most of a card's body read: past it, the read fails (BCK-24).
+CARD_MAX = 1_048_576
 
 # Seconds a best-effort cancel may take (BCK-16): a module name, so a test can
 # shorten it.
@@ -182,6 +184,15 @@ def credentials(agent: A2AConfig) -> dict[str, str]:
     return _over(headers, auth_headers(agent.auth))
 
 
+def _credentialed(agent: A2AConfig, url: str) -> bool:
+    """Whether a request to ``url`` carries the entry's credentials: its origin is
+    one of the agent's, a live agent's source's or else ``card_url``'s (BCK-36)."""
+    origins = agent.origins
+    if origins is None:
+        origins = (origin_of(agent.card_url),)
+    return carries_credentials(url, origins)
+
+
 def card_address(card_url: str) -> str:
     """BCK-24: ``card_url`` as given, or with the well-known path when its own is
     empty or ``/``, as ``a2a-go``'s client reads it."""
@@ -261,27 +272,44 @@ class A2ABackend(Backend[A2AConfig]):
         return _Held(card, now + agent.card_ttl)
 
     async def _card(self, agent: A2AConfig) -> RemoteCard:
-        """One ``GET`` of the card, on ``card_url``'s own origin with the entry's
-        credentials, within ``timeout``, following no redirect (BCK-24)."""
-        headers = credentials(agent)
+        """One ``GET`` of the card, within ``timeout``, following no redirect, its
+        body read as it comes and stopped past ``CARD_MAX`` (BCK-24). On one of the
+        agent's origins it carries the entry's credentials; on any other it goes
+        through the outbound guard with none (BCK-36, BCK-37)."""
+        url = card_address(agent.card_url)
+        own_origin = False
         try:
+            own_origin = _credentialed(agent, url)
+            if own_origin:
+                client, headers = self._client, credentials(agent)
+            else:
+                client, headers = self._strangers.client(agent.networks or ()), {}
             with anyio.fail_after(agent.timeout):
-                response = await self._client.get(
-                    card_address(agent.card_url),
+                async with client.stream(
+                    "GET",
+                    url,
                     headers=headers,
                     timeout=agent.timeout,
                     follow_redirects=False,  # BCK-14, whatever the client says
-                )
+                ) as response:
+                    if response.status_code != 200:
+                        raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > CARD_MAX:
+                            raise _Unread(CARD_UNREAD, "TooLarge")
+        except StrangerRefused:
+            raise _Unread(CARD_UNREAD, "StrangerRefused") from None
         except TimeoutError:
             raise _Unread(timed_out(agent.timeout), "TimeoutError") from None
         except httpx2.TransportError as exc:
-            raise _Unread(transport_failure(exc), type(exc).__name__) from None
+            text = transport_failure(exc, quoted=own_origin)
+            raise _Unread(text, type(exc).__name__) from None
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             raise _Unread(CARD_UNREAD, type(exc).__name__) from None
-        if response.status_code != 200:
-            raise _Unread(CARD_UNREAD, f"HTTP {response.status_code}")
         try:
-            return RemoteCard.model_validate_json(response.content)
+            return RemoteCard.model_validate_json(bytes(body))
         except ValidationError:
             raise _Unread(CARD_UNREAD, "ValidationError") from None
 
@@ -403,9 +431,9 @@ class A2ABackend(Backend[A2AConfig]):
     async def _rpc(self, agent: A2AConfig, method: str, params: dict[str, Any]) -> Any:
         """One JSON-RPC request to the card's interface: its ``result`` (BCK-25).
 
-        A request to ``card_url``'s origin goes through the shared client with the
-        entry's credentials; one to any other through the outbound guard with
-        none, reading no credential (BCK-36, BCK-37).
+        A request to one of the agent's origins goes through the shared client
+        with the entry's credentials; one to any other through the outbound guard
+        with its networks and none, reading no credential (BCK-36, BCK-37).
 
         Raises:
             RpcFailed: the request failed, with the turn's text.
@@ -424,11 +452,11 @@ class A2ABackend(Backend[A2AConfig]):
             "Content-Type": "application/json",
             "A2A-Version": interface.protocol_version or "",
         }
-        own_origin = carries_credentials(interface.url, [origin_of(agent.card_url)])
+        own_origin = _credentialed(agent, interface.url)
         if own_origin:
             client, headers = self._client, _over(credentials(agent), ours)
         else:
-            client, headers = self._strangers.client(), ours
+            client, headers = self._strangers.client(agent.networks or ()), ours
         try:
             with anyio.fail_after(agent.timeout):
                 response = await client.post(
