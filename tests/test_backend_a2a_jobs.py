@@ -12,17 +12,10 @@ from kubed.hotline.backends import a2a as a2a_module
 from kubed.hotline.backends.a2a import A2ABackend
 from kubed.hotline.backends.outbound import StrangerClient
 from kubed.hotline.domain import TaskState
-from tests.mock_a2a import CARD, FOO, KAGENT, A2AMock, backend_on, resolved
+from tests.mock_a2a import CARD, FOO, KAGENT, A2AMock, backend_on, bare, resolved
 from tests.mock_backends import FakeTask, text
-from tests.test_backend_a2a_tasks import task as sent_task
 
 pytestmark = pytest.mark.unit
-
-
-def task(state: str, words: str | None = None) -> dict[str, Any]:
-    """A JSON-RPC answer whose result is the bare remote task rt-1, as GetTask and
-    CancelTask answer one."""
-    return {"result": sent_task(state, words)["result"]["task"]}
 
 
 def on(remote: str = "WORKING", **more: Any) -> FakeTask:
@@ -37,7 +30,7 @@ def on(remote: str = "WORKING", **more: Any) -> FakeTask:
 
 async def test_a_check_is_one_get_task_on_the_job() -> None:
     mock = A2AMock()
-    mock.answers["GetTask"] = [task("COMPLETED", "done")]
+    mock.answers["GetTask"] = [bare("COMPLETED", "done")]
     agent = await resolved([KAGENT], [FOO])
     async with backend_on(mock.app) as backend:
         result = await backend.check(agent, on())
@@ -51,7 +44,7 @@ async def test_a_check_is_one_get_task_on_the_job() -> None:
 
 async def test_a_check_that_finds_it_working_stays_pending() -> None:
     mock = A2AMock()
-    mock.answers["GetTask"] = [task("WORKING")]
+    mock.answers["GetTask"] = [bare("WORKING")]
     agent = await resolved([KAGENT], [FOO])
     async with backend_on(mock.app) as backend:
         result = await backend.check(agent, on())
@@ -106,7 +99,7 @@ async def test_a_check_that_cannot_reach_the_agent_stays_pending() -> None:
             "the agent answered an error (-32001)",
         ),
         (
-            task("AUTH_REQUIRED"),
+            bare("AUTH_REQUIRED"),
             "the agent asked for an authorization Hotline can't give",
         ),
     ],
@@ -133,7 +126,7 @@ async def test_cancel_sends_cancel_task_on_a_remote_task_still_open(
     remote: str,
 ) -> None:
     mock = A2AMock()
-    mock.answers["CancelTask"] = [task("CANCELED")]
+    mock.answers["CancelTask"] = [bare("CANCELED")]
     agent = await resolved([KAGENT], [FOO])
     async with backend_on(mock.app) as backend:
         await backend.interface(agent)
@@ -161,12 +154,15 @@ async def test_cancel_sends_nothing_once_nothing_runs(pending: FakeTask) -> None
     assert mock.seen == []
 
 
-async def test_cancel_sends_nothing_before_the_card_is_read() -> None:
+async def test_a_fresh_backend_reads_the_card_and_cancels() -> None:
+    """Another replica, or a restart, runs the unjob: timer: it reads the card first."""
     mock = A2AMock()
+    mock.answers["CancelTask"] = [bare("CANCELED")]
     agent = await resolved([KAGENT], [FOO])
     async with backend_on(mock.app) as backend:
         await backend.cancel(agent, on())
-    assert (mock.card_reads, mock.seen) == (0, [])
+    assert mock.card_reads == 1
+    assert [(s.method, s.params) for s in mock.seen] == [("CancelTask", {"id": "rt-1"})]
 
 
 async def test_cancel_never_raises(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

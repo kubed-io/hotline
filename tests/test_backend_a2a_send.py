@@ -2,48 +2,28 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
 
 from kubed.hotline.backends import NoCredential
 from kubed.hotline.domain import DataPart, TaskState, TextPart
-from tests.mock_a2a import CARD, FOO, KAGENT, RPC_URL, A2AMock, backend_on, resolved
+from tests.mock_a2a import (
+    ELSEWHERE,
+    FOO,
+    KAGENT,
+    RPC_URL,
+    A2AMock,
+    backend_on,
+    card_on,
+    http,
+    resolved,
+    said,
+)
 from tests.mock_backends import FakeTask, text
 from tests.stranger import guard
 
 pytestmark = pytest.mark.unit
-
-ELSEWHERE = "agents.elsewhere.example"
-
-
-def said(words: str, context_id: str | None = "ctx-remote-1") -> dict[str, Any]:
-    """A JSON-RPC answer whose result is the agent's message."""
-    message: dict[str, Any] = {
-        "messageId": "m-1",
-        "role": "ROLE_AGENT",
-        "parts": [{"text": words}],
-    }
-    if context_id is not None:
-        message["contextId"] = context_id
-    return {"result": {"message": message}}
-
-
-def card_on(url: str, **more: Any) -> dict[str, Any]:
-    """CARD, its one interface at ``url``."""
-    interface = {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
-    return {**CARD, "supportedInterfaces": [{**interface, **more}]}
-
-
-def http(answer: dict[str, Any]) -> bytes:
-    """``answer`` as the raw HTTP response a stranger's server writes."""
-    body = json.dumps({"jsonrpc": "2.0", "id": "1", **answer}).encode()
-    head = (
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
-        f"Content-Length: {len(body)}\r\n\r\n"
-    )
-    return head.encode() + body
 
 
 async def test_a_send_is_a_jsonrpc_send_message() -> None:
@@ -223,6 +203,23 @@ async def test_a_request_to_a_stranger_reads_no_header(tmp_path) -> None:
         result = await backend.send(agent, FakeTask(), "2")
     assert result.state is TaskState.COMPLETED
     assert len(network.streams) == 2
+
+
+async def test_a_strangers_tls_failure_names_no_host() -> None:
+    """Only the guard's WARNING names a stranger's host: a handshake that fails
+    after the dial is named by its type (BCK-37)."""
+    mock = A2AMock(card_on(f"https://{ELSEWHERE}/a2a"))
+    strangers, _, _ = guard(
+        {ELSEWHERE: [["8.8.8.8"]]},
+        tls_failure=f"certificate is not valid for '{ELSEWHERE}'",
+    )
+    agent = await resolved([KAGENT], [FOO])
+    async with backend_on(mock.app, strangers) as backend:
+        result = await backend.send(agent, FakeTask(), "hi")
+    assert (result.state, result.status_message) == (
+        TaskState.FAILED,
+        "could not reach the agent (ConnectError)",
+    )
 
 
 async def test_a_refused_interface_fails_with_the_guards_reason() -> None:

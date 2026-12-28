@@ -383,14 +383,12 @@ class A2ABackend(Backend[A2AConfig]):
     async def cancel(self, agent: A2AConfig, task: BackendTask) -> None:
         """BCK-16: one ``CancelTask`` on the remote task, within
         ``CANCEL_TIMEOUT``, shielded; whatever it answers is ignored, and it never
-        raises. Nothing is sent once the remote state last seen is terminal, nor
-        before the card was ever read."""
+        raises. Nothing is sent once the remote state last seen is terminal. A
+        process that never read the card reads it first, within the same bound:
+        the ``unjob:`` and ``input:`` timers run on any replica (BCK-16)."""
         state = task.backend_state
         job = state.get("task_id")
         if not job or state.get("remote_state") in _ENDED:
-            return
-        held = self._cards.get((agent.backend, agent.card_url))
-        if held is None or held.card is None:
             return
         try:
             with anyio.fail_after(CANCEL_TIMEOUT, shield=True):
@@ -426,7 +424,8 @@ class A2ABackend(Backend[A2AConfig]):
             "Content-Type": "application/json",
             "A2A-Version": interface.protocol_version or "",
         }
-        if carries_credentials(interface.url, [origin_of(agent.card_url)]):
+        own_origin = carries_credentials(interface.url, [origin_of(agent.card_url)])
+        if own_origin:
             client, headers = self._client, _over(credentials(agent), ours)
         else:
             client, headers = self._strangers.client(), ours
@@ -444,7 +443,8 @@ class A2ABackend(Backend[A2AConfig]):
         except TimeoutError:
             raise RpcFailed(timed_out(agent.timeout), again=True) from None
         except httpx2.TransportError as exc:
-            raise RpcFailed(transport_failure(exc), again=True) from None
+            text = transport_failure(exc, quoted=own_origin)
+            raise RpcFailed(text, again=True) from None
         except (httpx2.HTTPError, httpx2.InvalidURL):
             raise RpcFailed(UNREAD_ANSWER) from None
         status = response.status_code

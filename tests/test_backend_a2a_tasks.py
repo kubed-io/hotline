@@ -8,27 +8,10 @@ import pytest
 
 from kubed.hotline.backends import TurnResult
 from kubed.hotline.domain import Artifact, PendingInput, TaskState, TextPart
-from tests.mock_a2a import FOO, KAGENT, A2AMock, backend_on, resolved
+from tests.mock_a2a import FOO, KAGENT, A2AMock, backend_on, resolved, task
 from tests.mock_backends import FakeTask, text
 
 pytestmark = pytest.mark.unit
-
-
-def task(state: str, words: str | None = None, **more: Any) -> dict[str, Any]:
-    """A JSON-RPC answer whose result is the remote task ``rt-1`` in ``state``,
-    its status message saying ``words`` when given."""
-    status: dict[str, Any] = {"state": f"TASK_STATE_{state}"}
-    if words is not None:
-        status["message"] = {
-            "messageId": "m-1",
-            "role": "ROLE_AGENT",
-            "parts": [{"text": words}],
-        }
-    return {
-        "result": {
-            "task": {"id": "rt-1", "contextId": "rc-1", "status": status, **more}
-        }
-    }
 
 
 async def sent(

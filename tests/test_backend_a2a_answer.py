@@ -9,9 +9,8 @@ import pytest
 
 from kubed.hotline.backends import UnknownInputError
 from kubed.hotline.domain import PendingInput, TaskState
-from tests.mock_a2a import FOO, KAGENT, A2AMock, backend_on, resolved
+from tests.mock_a2a import FOO, KAGENT, A2AMock, backend_on, resolved, task
 from tests.mock_backends import FakeTask, text
-from tests.test_backend_a2a_tasks import task
 
 pytestmark = pytest.mark.unit
 

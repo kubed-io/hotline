@@ -16,11 +16,9 @@ from kubed.hotline.backends.outbound import StrangerClient
 from kubed.hotline.domain import TaskState
 from kubed.hotline.main import build, create_app
 from tests.fakes import load_file, until
-from tests.mock_a2a import FOO, KAGENT, A2AMock
+from tests.mock_a2a import ELSEWHERE, FOO, KAGENT, A2AMock, bare, card_on, http, task
 from tests.served import ENDS, config, serving, stored
 from tests.stranger import guard
-from tests.test_backend_a2a_send import ELSEWHERE, card_on, http
-from tests.test_backend_a2a_tasks import task
 
 pytestmark = pytest.mark.unit
 
@@ -28,12 +26,6 @@ pytestmark = pytest.mark.unit
 def kagent(store: dict[str, Any]) -> dict[str, Any]:
     """An app's config whose one agent is ``kagent/foo`` on the ``a2a`` backend."""
     return {**config(store), "backends": [KAGENT], "agents": [FOO]}
-
-
-def bare(state: str, words: str | None = None) -> dict[str, Any]:
-    """A JSON-RPC answer whose result is the bare remote task rt-1, as GetTask and
-    CancelTask answer one."""
-    return {"result": task(state, words)["result"]["task"]}
 
 
 async def send(client: Client, wait: float = ENDS, **more: Any) -> dict[str, Any]:
@@ -166,7 +158,7 @@ async def test_after_auth_required_the_remote_gets_one_cancel_from_the_hub(
     the hub's cancel after the failed turn is the one (BCK-16, BCK-26)."""
     mock = A2AMock()
     mock.answers["SendMessage"] = [task("AUTH_REQUIRED")]
-    mock.answers["CancelTask"] = [{"result": task("CANCELED")["result"]["task"]}]
+    mock.answers["CancelTask"] = [bare("CANCELED")]
     view = await sent(engine, mock)
     assert view["state"] == TaskState.FAILED
     assert [(s.method, s.params.get("id")) for s in mock.seen] == [

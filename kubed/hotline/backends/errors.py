@@ -18,18 +18,22 @@ UNREACHED = (
 )
 
 
-def transport_failure(exc: httpx2.TransportError) -> str:
+def transport_failure(exc: httpx2.TransportError, *, quoted: bool = True) -> str:
     """BCK-14: a connect that failed, a slow agent, or a connection lost after the
     request. A request the client itself refused (``LocalProtocolError``) is named
     only by its type: its text can only quote what was sent, a header's value, the
-    token's included, escaped past any redaction."""
+    token's included, escaped past any redaction. With ``quoted`` False, as for an
+    address Hotline didn't take from its config, every failure is named by its type:
+    a TLS error's text names the peer, and only the guard's WARNING may (BCK-37)."""
+    kind = type(exc).__name__
     if isinstance(exc, httpx2.LocalProtocolError):
-        return f"the request could not be sent ({type(exc).__name__})"
-    if isinstance(exc, UNREACHED):
-        return f"could not reach the agent: {exc}"
+        return f"the request could not be sent ({kind})"
     if isinstance(exc, (httpx2.ReadTimeout, httpx2.WriteTimeout)):
-        return f"the agent took too long to answer ({type(exc).__name__})"
-    return f"lost the connection to the agent: {exc}"
+        return f"the agent took too long to answer ({kind})"
+    said = f": {exc}" if quoted else f" ({kind})"
+    if isinstance(exc, UNREACHED):
+        return f"could not reach the agent{said}"
+    return f"lost the connection to the agent{said}"
 
 
 def timed_out(seconds: float) -> str:

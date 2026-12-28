@@ -18,8 +18,9 @@ OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 class FakeStream(httpcore2.AsyncMockStream):
     """A connection: it records the TLS it was asked for, what was written, and its close."""
 
-    def __init__(self, response: bytes) -> None:
+    def __init__(self, response: bytes, tls_failure: str | None = None) -> None:
         super().__init__([response])
+        self.tls_failure = tls_failure
         self.server_names: list[str | None] = []
         self.ssl_contexts: list[ssl.SSLContext] = []
         self.written = b""
@@ -36,6 +37,9 @@ class FakeStream(httpcore2.AsyncMockStream):
     ) -> FakeStream:
         self.ssl_contexts.append(ssl_context)
         self.server_names.append(server_hostname)
+        if self.tls_failure is not None:
+            # As httpcore2 maps an ssl.SSLError: its text, the peer's name in it.
+            raise httpcore2.ConnectError(self.tls_failure)
         return self
 
     async def aclose(self) -> None:
@@ -45,12 +49,18 @@ class FakeStream(httpcore2.AsyncMockStream):
 
 class FakeNetwork(httpcore2.AsyncMockBackend):
     """Every dial, refused ones too; a dial to an IP in ``refuse`` fails as a real one
-    does, naming the address."""
+    does, naming the address, and a TLS handshake fails with ``tls_failure``'s text."""
 
-    def __init__(self, response: bytes = OK, refuse: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        response: bytes = OK,
+        refuse: Iterable[str] = (),
+        tls_failure: str | None = None,
+    ) -> None:
         super().__init__([response])
         self.response = response
         self.refuse = set(refuse)
+        self.tls_failure = tls_failure
         self.dialled: list[tuple[str, int]] = []
         self.streams: list[FakeStream] = []
 
@@ -65,7 +75,7 @@ class FakeNetwork(httpcore2.AsyncMockBackend):
         self.dialled.append((host, port))
         if host in self.refuse:
             raise httpcore2.ConnectError(f"Connect call failed ('{host}', {port})")
-        stream = FakeStream(self.response)
+        stream = FakeStream(self.response, self.tls_failure)
         self.streams.append(stream)
         return stream
 
@@ -86,7 +96,8 @@ def guard(
     answers: dict[str, list[list[str]]],
     response: bytes = OK,
     refuse: Iterable[str] = (),
+    tls_failure: str | None = None,
 ) -> tuple[StrangerClient, FakeResolver, FakeNetwork]:
     resolver = FakeResolver(answers)
-    network = FakeNetwork(response, refuse)
+    network = FakeNetwork(response, refuse, tls_failure)
     return StrangerClient(resolve=resolver, network=network), resolver, network

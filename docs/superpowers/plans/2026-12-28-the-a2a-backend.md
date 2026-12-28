@@ -148,8 +148,9 @@ without subagents.
    `NoCredential` is left to the hub, which arms the check again (CFG-23).
 10. **`cancel`** sends one `CancelTask` within `CANCEL_TIMEOUT = 2.0` seconds, shielded. It
     swallows everything `_rpc` raises, `NoCredential` and `TimeoutError` included, and never
-    raises (BCK-16). It sends nothing with no `task_id` in `backend_state`, with no card read yet,
-    or when `remote_state` is terminal: `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`,
+    raises (BCK-16). It sends nothing with no `task_id` in `backend_state`, or when
+    `remote_state` is terminal (with no card read yet, it reads the card first, within the same
+    bound, since the `unjob:` and `input:` timers run on any replica; changed at #190's review): `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`,
     `TASK_STATE_CANCELED` or `TASK_STATE_REJECTED`. `AUTH_REQUIRED`, `INPUT_REQUIRED`,
     `SUBMITTED` and `WORKING` are not terminal.
 11. **The hub tells every backend to cancel after a failed turn or check it wrote.**

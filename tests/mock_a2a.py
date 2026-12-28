@@ -60,6 +60,60 @@ FOO: dict[str, Any] = {
     "backend": "kagent",
 }
 
+# A host other than card_url's: an interface there goes through the outbound guard.
+ELSEWHERE = "agents.elsewhere.example"
+
+
+def card_on(url: str, **more: Any) -> dict[str, Any]:
+    """CARD, its one interface at ``url``."""
+    interface = {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+    return {**CARD, "supportedInterfaces": [{**interface, **more}]}
+
+
+def said(words: str, context_id: str | None = "ctx-remote-1") -> dict[str, Any]:
+    """A JSON-RPC answer whose result is the agent's message."""
+    message: dict[str, Any] = {
+        "messageId": "m-1",
+        "role": "ROLE_AGENT",
+        "parts": [{"text": words}],
+    }
+    if context_id is not None:
+        message["contextId"] = context_id
+    return {"result": {"message": message}}
+
+
+def task(state: str, words: str | None = None, **more: Any) -> dict[str, Any]:
+    """A JSON-RPC answer whose result is the remote task ``rt-1`` in ``state``,
+    its status message saying ``words`` when given, as SendMessage answers one."""
+    status: dict[str, Any] = {"state": f"TASK_STATE_{state}"}
+    if words is not None:
+        status["message"] = {
+            "messageId": "m-1",
+            "role": "ROLE_AGENT",
+            "parts": [{"text": words}],
+        }
+    return {
+        "result": {
+            "task": {"id": "rt-1", "contextId": "rc-1", "status": status, **more}
+        }
+    }
+
+
+def bare(state: str, words: str | None = None) -> dict[str, Any]:
+    """A JSON-RPC answer whose result is the bare remote task rt-1, as GetTask and
+    CancelTask answer one."""
+    return {"result": task(state, words)["result"]["task"]}
+
+
+def http(answer: dict[str, Any]) -> bytes:
+    """``answer`` as the raw HTTP response a stranger's server writes."""
+    body = json.dumps({"jsonrpc": "2.0", "id": "1", **answer}).encode()
+    head = (
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    )
+    return head.encode() + body
+
 
 async def resolved(
     backends: list[dict[str, Any]],
