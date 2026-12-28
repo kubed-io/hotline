@@ -43,8 +43,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The unknown-agent refusal, in Words' placeholders.
-UNKNOWN_AGENT = "Unknown agent '{agent}'. {where}: {listed}. {inspect} to inspect."
+# The unknown-agent refusal with no selection (MCP-9), in Words' placeholders.
+UNKNOWN_AGENT = "Unknown agent '{agent}'. Available agents: {listed}. {unlisted}"
+# Under a selection, which lists the selected inboxes (MCP-24).
+UNKNOWN_SELECTED = (
+    "Unknown agent '{agent}'. Available agents in this session's Hotline-Agents "
+    "selection: {listed}. {inspect} to inspect."
+)
 
 # MAIL-25's refusal of a plain name that names several inboxes, in Words'
 # placeholders: ``listed`` is their shown full addresses (MAIL-24).
@@ -426,11 +431,8 @@ class Directory:
             cards = await self._accepting(tenant, cards, caller)
         online = [display(card.namespace, card.name) for card in cards]
         listed = ", ".join(online) or "none"
-        if scope.items is None:
-            where = "Available agents"
-        else:
-            where = "Available agents in this session's Hotline-Agents selection"
-        return error.worded(UNKNOWN_AGENT, agent=shown, where=where, listed=listed)
+        template = UNKNOWN_AGENT if scope.items is None else UNKNOWN_SELECTED
+        return error.worded(template, agent=shown, listed=listed)
 
     async def cards(
         self,

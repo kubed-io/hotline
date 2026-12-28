@@ -452,6 +452,10 @@ async def test_a_task_reads_as_the_send_result_says_it(app) -> None:
         "assistant",
     )
     assert "backend_state" not in read and "caller" not in read
+    # MCP-18: a task still running says to read it again, as the send's result does.
+    assert read["status_message"] == (
+        f"Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+    )
 
 
 async def test_a_task_waiting_for_approval_says_how_to_answer(app) -> None:
@@ -550,7 +554,10 @@ async def test_a_wait_ends_on_the_next_write(app) -> None:
             read, elapsed = await timed(client, task_id, "60")
         finally:
             writer.cancel()
-    assert (read["state"], read["status_message"]) == ("working", "halfway")
+    assert (read["state"], read["status_message"]) == (
+        "working",
+        f"halfway. Still working; read a2a://tasks/{task_id}?wait=30 for completion.",
+    )
     assert elapsed < SOON
 
 
