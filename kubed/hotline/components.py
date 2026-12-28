@@ -231,7 +231,8 @@ class McpComponent(Component):
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
-        # Its links name a skill, as [listen](hotline:listen): served, each is an address.
+        # Its links name a skill, as [listen](hotline:listen). Served, each is an
+        # address.
         mcp.add_rewriter(to_mcp_form)
         mcp.add_plugin(plugin_path())
 

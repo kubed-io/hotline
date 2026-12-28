@@ -38,8 +38,8 @@ WORKING = (
     "- Still working: read a2a://tasks/<task_id>?wait=30, never resend; "
     "cancel it with {cancel}.\n"
 )
-# The skills, by address: a client need not list what a server serves, so this line is how a
-# model finds them (MCP-21, MCP-45).
+# The skills, by address: a client need not list what a server serves, so these lines
+# are how a model finds them (MCP-21, MCP-45).
 GUIDES = (
     "Guide: skill://hotline/hotline/SKILL.md\n"
     "Go online for mail: skill://hotline/listen/SKILL.md"
