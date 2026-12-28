@@ -248,3 +248,11 @@ None open.
   - a request with a `url_elicitation` tool falls back to the generic question;
   - Hotline adds no chain ids;
   - a card whose `capabilities` don't parse declares no extension.
+- 2026-12-28: the epic's wiki held unresolved conflict markers in MCP-9 from the merge of `main`.
+  They are resolved here as #159 resolved them, keeping `main`'s refusal text and "online: enabled,
+  and resolved (CFG-23)". #159's spec and plan are approved, in seven tasks. Rows:
+  - CFG-24 for the `catalogs` config, and BCK-40 for reading a catalog;
+  - the whole-placeholder `card_url: "{card}"`, which a catalog's `backend` must have;
+  - card reads stop past 1 MiB, a configured agent's included;
+  - a read timer `l:<catalog>:read`, re-armed by every replica each 60 s;
+  - names from the identifier's last segment, a clash within one catalog skipped and counted.
