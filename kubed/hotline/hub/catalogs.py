@@ -17,7 +17,7 @@ import anyio
 import httpx2
 from kubed.mcp.tasks import Docket
 
-from ..backends.base import NoCredential, auth_headers
+from ..backends.base import auth_headers
 from ..backends.catalog import CATALOG_MAX, CatalogEntry, CatalogUnread, parse_catalog
 from ..config import HotlineConfig
 from ..domain import NoScheduler
@@ -39,8 +39,6 @@ def _kind(exc: Exception) -> str:
     """The fixed word a failed read's WARNING gives (BCK-40)."""
     if isinstance(exc, CatalogUnread):
         return exc.kind
-    if isinstance(exc, NoCredential):
-        return "NoCredential"
     return type(exc).__name__
 
 

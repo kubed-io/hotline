@@ -120,8 +120,8 @@ class CatalogEntry(BaseModel):
 
 def source_of(entry: CatalogEntry) -> LiveSource:
     """The catalog as a source (BCK-39): its name as both the source's name and its
-    namespace, its tenants, its ``url``'s one origin, its networks (BCK-37) and its
-    sender switch (BCK-38)."""
+    namespace, its tenants, its ``url``'s one origin, its networks (BCK-37), its
+    sender switch (BCK-38) and which of its agents it takes (CFG-24)."""
     return LiveSource(
         name=entry.name,
         namespace=entry.name,
@@ -129,6 +129,7 @@ def source_of(entry: CatalogEntry) -> LiveSource:
         origins=(origin_of(entry.url),),
         networks=tuple(entry.networks),
         sender=entry.sender,
+        selection=entry.selection,
     )
 
 

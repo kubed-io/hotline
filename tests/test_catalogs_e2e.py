@@ -97,10 +97,15 @@ class Remote:
 
 
 def app_of(
-    store: dict[str, Any], *sources: str, agents: Sequence[str] = (), **catalog: Any
+    store: dict[str, Any],
+    *sources: str,
+    agents: Sequence[str] = (),
+    taken: str | None = None,
+    **catalog: Any,
 ) -> QuickMCP:
     """An app reading the catalog of each of ``sources``, ``catalog`` added to each
-    entry, with a configured agent for each of ``agents``."""
+    entry and ``taken`` its ``agents``, with a configured agent for each of
+    ``agents``."""
     auth = {"type": "bearer", "token": BACKEND_TOKEN}
     backends = [{"name": "hub", "kind": "a2a", "card_url": "{card}", "auth": auth}]
     configured = [
@@ -121,6 +126,7 @@ def app_of(
             "url": f"{SOURCE}/{source}/.well-known/ai-catalog.json",
             "auth": {"type": "bearer", "token": CATALOG_TOKEN},
             "backend": "hub",
+            "agents": taken,
             **catalog,
         }
         for source in sources
@@ -195,6 +201,7 @@ async def test_an_agent_added_appears_and_a_removed_one_goes(engine) -> None:
             remote.listed["research"].remove("bubbles")
             await read(app, remote)
             await listed(client, "research/bubbles", present=False)
+            assert "research/otter" in await index(client)
             with pytest.raises(ToolError, match="Unknown agent 'research/bubbles'"):
                 await send(client, "research/bubbles")
     assert "research/otter" not in before
@@ -295,6 +302,35 @@ async def test_two_catalogs_with_one_agent_name_both_answer(engine) -> None:
     for source in ("research", "ops"):
         seen = remote.agents[source, "bubbles"].seen
         assert [s.method for s in seen] == ["SendMessage"]
+
+
+async def test_an_agent_a_restart_deselects_is_gone_at_once(engine) -> None:
+    """BCK-39: the running config decides, not the set stored under the one before,
+    while the catalog is down."""
+    remote = Remote("research", names=["bubbles", "otter"])
+    remote.status = 500
+    stored = [
+        LiveAgent(
+            name=name,
+            backend="hub",
+            params={
+                "card": f"{SOURCE}{path_of('research', name)}"
+                "/.well-known/agent-card.json"
+            },
+        )
+        for name in ("bubbles", "otter")
+    ]
+    records = await app_of(engine, "research").resolve(LiveRecords)
+    await records.replace("research", stored)
+    app = app_of(engine, "research", taken="research/otter")
+    async with serving(app, remote) as hotline, hotline.mcp(mode="legacy") as client:
+        async with asyncio.timeout(ENDS):
+            await read(app, remote)
+            await listed(client, "research/otter")
+            with pytest.raises(ToolError, match="Unknown agent 'research/bubbles'"):
+                await send(client, "research/bubbles")
+    bubbles = remote.agents["research", "bubbles"]
+    assert (bubbles.card_seen, bubbles.seen) == ([], [])
 
 
 async def test_a_catalog_that_is_down_never_stops_the_start(engine, caplog) -> None:

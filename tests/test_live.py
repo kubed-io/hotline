@@ -35,6 +35,12 @@ def test_a_strangers_text_is_stripped_and_cut():
     assert len(agent(description="d" * 1500).description) == 1000
 
 
+def test_line_and_paragraph_separators_are_spaces():
+    """As a newline is: each breaks the line of a list that shows the text."""
+    got = agent(title="a\u2028b\u2029c", description="a\u2028b\u2029c")
+    assert (got.title, got.description) == ("a b c", "a b c")
+
+
 def test_format_characters_are_taken_out():
     """BCK-39: a ``Cf`` character goes as a ``Cc`` one does, and a ``params`` value is
     cleaned as the title is."""

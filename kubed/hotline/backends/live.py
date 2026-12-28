@@ -25,7 +25,7 @@ from pydantic import (
     model_validator,
 )
 
-from ..domain import AgentSkill
+from ..domain import EVERY, AgentSkill, Selection
 from ..domain.tenant import SLUG
 from .base import PARAM_KEY, AgentEntry
 from .outbound import Origin
@@ -37,7 +37,8 @@ DESCRIPTION_MAX = 1000
 SKILLS_MAX = 20
 TAGS_MAX = 20
 
-_SPACED = {"\t", "\n", "\r"}
+# U+2028 and U+2029, the line and paragraph separators, break a line as a newline does.
+_SPACED = {"\t", "\n", "\r", "\u2028", "\u2029"}
 # Control and format characters (BCK-39): a format one hides or reorders text. A
 # lone surrogate (``Cs``) too: JSON can carry one, and no store write encodes it.
 _TAKEN = frozenset({"Cc", "Cf", "Cs"})
@@ -51,8 +52,9 @@ def _is_slug(value: str) -> bool:
 class LiveSource:
     """Where live agents come from: its name, the namespace it claims, its tenants
     (every tenant when None), the origins its agents' credentials may go to, the
-    networks, as CIDRs, its agents' strangers' addresses may be in (BCK-37), and its
-    agents' ``sender`` setting (BCK-38), none when None."""
+    networks, as CIDRs, its agents' strangers' addresses may be in (BCK-37), its
+    agents' ``sender`` setting (BCK-38), none when None, and which of its agents it
+    takes, matched against ``<namespace>/<name>`` (CFG-24)."""
 
     name: str
     namespace: str
@@ -60,6 +62,7 @@ class LiveSource:
     origins: tuple[Origin, ...]
     networks: tuple[str, ...] = ()
     sender: bool | None = None
+    selection: Selection = EVERY
 
     def __post_init__(self) -> None:
         if not _is_slug(self.name):
@@ -109,8 +112,8 @@ class LiveSources:
 
 
 def _clean(text: Any, limit: int | None) -> Any:
-    """Takes out every control and format character and lone surrogate (a tab, a
-    newline or a return becomes a space), then cuts to ``limit``, if any. Anything but
+    """Takes out every control and format character and lone surrogate (one of
+    ``_SPACED`` becomes a space), then cuts to ``limit``, if any. Anything but
     text is left for the field to refuse."""
     if not isinstance(text, str):
         return text

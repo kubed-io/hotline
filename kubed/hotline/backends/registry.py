@@ -281,7 +281,8 @@ class BackendRegistry:
         """Swaps ``source``'s live set for ``agents`` whole (BCK-39). A set equal to
         the last one is left as it is, and logs nothing again. An agent on an unknown
         backend, or one that doesn't resolve, is left out, with a WARNING naming the
-        source and the agent and never a value.
+        source and the agent and never a value. One the source's ``selection`` doesn't
+        take is left out too: a stored set may be from before the config changed.
 
         Raises:
             KeyError: an undeclared source.
@@ -292,6 +293,8 @@ class BackendRegistry:
             return
         kept: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {}
         for agent in given:
+            if not declared.selection.matches(declared.namespace, agent.name):
+                continue
             entry = entry_of(declared, agent)
             backend = self._backends.get(agent.backend)
             try:
