@@ -585,6 +585,10 @@ async def test_check_inbox_is_gone(mcp) -> None:
     assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
 
 
+# What ends the command at the first frame, for a harness that wakes a chat only then.
+ENDS_AT_MAIL = "s.onmessage = m => { console.log(m.data); s.close() }"
+
+
 def test_the_skill_teaches_listening() -> None:
     """MCP-21: the skill's Listening section holds every fact the row lists."""
     from kubed.hotline.components import plugin_path
@@ -599,6 +603,7 @@ def test_the_skill_teaches_listening() -> None:
         "30 minutes",
         "again",
         "claude -p",
+        ENDS_AT_MAIL,
     ):
         assert fact in flat, fact
 
@@ -700,6 +705,7 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
         "only if they asked you to stay online",
         "NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]);",
+        ENDS_AT_MAIL,
         "don't work around it",
     ):
         assert fact in text, fact
@@ -709,7 +715,10 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
     ("name", "addresses"),
     [
         ("inbox", ["inbox/_index.md", "inbox/next"]),
-        ("listen", ["inbox/_listen", "agents/_me", "inbox/next", "inbox/next"]),
+        (
+            "listen",
+            ["inbox/_listen", "inbox/next", "agents/_me", "inbox/next", "inbox/next"],
+        ),
     ],
 )
 async def test_a_prompt_carries_the_prefix(mcp, name, addresses) -> None:

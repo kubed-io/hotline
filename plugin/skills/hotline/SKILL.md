@@ -94,7 +94,13 @@ To be woken when mail lands, read `a2a://inbox/_listen` and give its `url` to yo
 harness's monitor, such as Claude Code's `Monitor`. Each line names a message or an outcome
 that landed; read it at the address the line gives. The address is good for one minute and
 one use, and a monitor lives at most 30 minutes, so read `_listen` again whenever the socket
-closes. Listen only in a chat that waits for mail, because an open monitor keeps a one-shot
+closes. With no monitor, a background command that ends at the first line wakes you as well:
+
+```bash
+NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]); s.onmessage = m => { console.log(m.data); s.close() }; s.onclose = e => console.log("closed", e.code, e.reason)' '<url>'
+```
+
+Listen only in a chat that waits for mail, because an open monitor keeps a one-shot
 run such as `claude -p` going.
 
 ## When it fails

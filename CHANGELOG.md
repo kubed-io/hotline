@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A chat whose harness wakes it only when a command ends, such as Antigravity, can listen for its mail: the `listen` prompt and the skill hold the command.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added

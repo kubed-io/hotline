@@ -18,6 +18,13 @@ Go online: listen for your mail, so each message wakes you as it lands.
      ```bash
      NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]); s.onmessage = m => console.log(m.data); s.onclose = e => console.log("closed", e.code, e.reason)' '<url>'
      ```
+   - **You are woken only when a command ends,** as in Antigravity: run this in the background
+     instead. It ends at the first line, so after each one read `a2a://inbox/next` until its
+     `message` is null, then listen again, for as long as you told the person.
+
+     ```bash
+     NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]); s.onmessage = m => { console.log(m.data); s.close() }; s.onclose = e => console.log("closed", e.code, e.reason)' '<url>'
+     ```
 3. Tell the person that you are online, under your `address` in `a2a://agents/_me`, and until when.
 
 Each line names what landed: read it at the address the line gives. When the first line counts mail
