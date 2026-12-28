@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Breaking: `{env: NAME}` is refused; write `env://NAME`.
+- An env var's text is used as written, no longer trimmed.
+- A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
+- An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
+- Requires `kubed-mcp` 0.18.2.
+
+## [0.11.0] - 2026-12-28
+
+### Changed
+
 - The prompt `inbox` is now `check-mail`: what it does, and no longer the name of the folder beside it.
 - A web chat that shows its model no server instructions, such as Gemini, reads in the tools' own descriptions how to find agents, check its mail and answer it.
 - Claude on the web is known as `claude` and Gemini on the web as `gemini`, with no `client=` in the address.
@@ -34,11 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading a task that is still running now says to read it again with ?wait=30, after the task's own status.
 - A send without `task_id` is a new message, even to someone with a message open to you: answer a message with its `task_id`.
 - A send that answers a message says so in its result, naming the task and who sent it.
-- Breaking: `{env: NAME}` is refused; write `env://NAME`.
-- An env var's text is used as written, no longer trimmed.
-- A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
-- An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
-- Requires `kubed-mcp` 0.18.2.
 
 ### Fixed
 
