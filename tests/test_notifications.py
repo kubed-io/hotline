@@ -264,12 +264,12 @@ async def test_a_failing_webhook_is_called_again_at_the_next_repeat(
     caplog.set_level(logging.DEBUG)
     await docket.fire(first)
     [warned] = warnings(caplog)
-    text = warned.getMessage()
-    assert text == f"notifiers[0]: notification {nid} wasn't sent (NotifyFailed)"
+    # Exact, so the failure's own text ("answered 503") stays out of the warning.
+    assert warned.getMessage() == (
+        f"notifiers[0]: notification {nid} wasn't sent (NotifyFailed)"
+    )
     assert warned.exc_info is None
-    # The failure's own text ("answered 503") stays out of the warning, and the URL
-    # and its token out of every record.
-    assert "answered" not in text and "503" not in text
+    # The URL and its token stay out of every record.
     for secret in ("hooks.example.com", "key=secret"):
         assert secret not in caplog.text
     await docket.fire(nth(nid, 1))
