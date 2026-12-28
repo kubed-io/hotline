@@ -227,3 +227,24 @@ None open.
   - the `a2a` kind's `approvals` is `true` (DOM-3).
 
   BCK-24 gains the clause that an unparsable interface URL is no interface.
+- 2026-12-28: #189's pull request (#191) is approved. STA-20, BCK-39, MAIL-42's inbox half and
+  BCK-36's amendment are built. `LiveSources()` is empty until #159 declares its catalogs. Calls for
+  #159:
+  - A live agent's `backend` entry is set by #159 from the catalog's config, never read from a
+    stranger's record, so a catalog entry can't choose a URL or a credential.
+  - Nothing reads `BackendConfig.origins` yet. #159 makes the `a2a` backend take a live agent's
+    origins from it, in place of `card_url`'s, and reach every other origin through
+    `StrangerClient` with the catalog's networks.
+  - A stranger's `params` values still keep control characters, and an `env://`-looking value
+    passes CFG-3 as the host `env`. #159 cleans them, and requires a card URL to be an absolute
+    `https` URL.
+  - `LiveAgent` forbids extra keys, so a rolling upgrade that adds a field fails older replicas'
+    loads. #159 makes it ignore keys it doesn't know.
+  - `Directory.unknown` lists every live agent in its refusal. #159 caps the list.
+- 2026-12-28: #202's spec and plan are approved, in four tasks:
+  - `nested` approvals are answered from the block's own `tools`, and the caller's reason goes
+    only with a rejection;
+  - a subagent's name loses control and format characters;
+  - a request with a `url_elicitation` tool falls back to the generic question;
+  - Hotline adds no chain ids;
+  - a card whose `capabilities` don't parse declares no extension.
