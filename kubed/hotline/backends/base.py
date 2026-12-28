@@ -143,6 +143,7 @@ class BackendConfig(BaseModel):
         None,
         description="Set, the entry takes signed events (BCK-35): a Standard "
         "Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+        json_schema_extra={"references": False},  # CFG-2
     )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
@@ -224,7 +225,9 @@ class AgentAuth(BaseModel):
     type: AuthType = "none"
     header: str = "Authorization"
     token: SecretStr | EnvRef | None = Field(
-        None, description="Required unless type is none. A SecretStr once loaded."
+        None,
+        description="Required unless type is none. A SecretStr once loaded.",
+        json_schema_extra={"references": False},  # CFG-2
     )
 
     @field_validator("token")
@@ -320,7 +323,10 @@ class AgentEntry(BaseModel):
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16). A "
         "credential goes through {env: NAME}, which Hotline keeps secret.",
-        json_schema_extra={"propertyNames": {"pattern": PARAM_KEY}},
+        json_schema_extra={
+            "propertyNames": {"pattern": PARAM_KEY},
+            "references": False,  # CFG-2
+        },
     )
     skills: list[AgentSkill] = Field(
         default_factory=list, description="A2A skills; one default when empty."

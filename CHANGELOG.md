@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On claude.ai, attach "Agents" or "Inbox" to put its list in the chat.
+
+### Changed
+
+- **BREAKING:** A web chat known as `<name>@claude` or `<name>@gemini` is now `<name>@claude-ai` or `<name>@gemini-web`. Its open mail and conversations stay at the old address: add `client=claude&resources=off` (or `client=gemini&resources=off`) to the connector's address to reach them, and until it lapses the name shows both full addresses.
+
 ## [0.11.0] - 2026-12-28
 
 ### Changed

@@ -984,6 +984,11 @@ components:
           type: string
         components:
           $ref: '#/components/schemas/HealthComponents'
+        config:
+          anyOf:
+          - $ref: '#/components/schemas/HealthConfig'
+          - type: 'null'
+          default: null
       required:
       - status
       - name
@@ -1128,6 +1133,26 @@ components:
           default: null
           title: Taskscomponent
       title: HealthComponents
+      type: object
+    HealthConfig:
+      description: 'The config''s connections, and the references whose last read failed, counted
+
+        by the item that holds each (HLT-11).'
+      properties:
+        connections:
+          items:
+            type: string
+          title: Connections
+          type: array
+        failed:
+          additionalProperties:
+            type: integer
+          title: Failed
+          type: object
+      required:
+      - connections
+      - failed
+      title: HealthConfig
       type: object
     JsonRpcError:
       properties:
