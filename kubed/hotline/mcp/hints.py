@@ -1,5 +1,5 @@
-"""What a ``send_message`` result says to read next (MCP-33), and Hotline's own writes
-of the gateway prefix (GW-11).
+"""What a ``send_message`` result says to read next (MCP-33), what a task still running
+says on MCP (MCP-13, MCP-18), and Hotline's own writes of the gateway prefix (GW-11).
 
 A result is the ``TaskView`` JSON, then a link to read: the task while it still works.
 The link is kubed-mcp's ``resource_link``: a ``ResourceLink`` and its line of text,
@@ -24,6 +24,12 @@ from ..views import TaskView
 
 log = logging.getLogger(__name__)
 
+# MCP-13: a task still running, read or returned. A template: ``still_working``
+# writes it in the request's prefix (GW-11), as kubed-mcp writes no path A result.
+STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+# The states MCP-13 returns with ``STILL_WORKING``.
+RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
+
 JSON = "application/json"
 AUDIENCE = {"audience": ["assistant"]}
 TASK_HINT = (
@@ -37,6 +43,22 @@ def written(text: str) -> str:
     """``text`` with each address in the request's prefix (GW-11), as kubed-mcp writes
     a path B result's; ``text`` itself with no prefix."""
     return gateway.prefixed(text, gateway.prefix())
+
+
+def still_working(view: TaskView) -> TaskView:
+    """``view``, its status ``STILL_WORKING`` after its own while it runs (MCP-13,
+    MCP-18). Only the hint is written: the own status may be a backend's text."""
+    if view.state not in RUNNING:
+        return view
+    hint = written(STILL_WORKING.format(task_id=view.task_id))
+    own = (view.status_message or "").rstrip()
+    if not own:
+        shown = hint
+    elif own.endswith((".", "!", "?")):
+        shown = f"{own} {hint}"
+    else:
+        shown = f"{own}. {hint}"
+    return view.model_copy(update={"status_message": shown})
 
 
 def task_link(task_id: str) -> list[Link]:
@@ -67,7 +89,7 @@ async def links(view: TaskView) -> list[Link]:
 
 
 async def _links(view: TaskView) -> list[Link]:
-    if view.state in (TaskState.SUBMITTED, TaskState.WORKING):
+    if view.state in RUNNING:
         return task_link(view.task_id)
     return []
 

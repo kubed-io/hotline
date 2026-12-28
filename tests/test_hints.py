@@ -198,3 +198,47 @@ async def test_a_cancel_under_a_link_propagates(monkeypatch) -> None:
     )
     with pytest.raises(asyncio.CancelledError):
         await hints.links(view)
+
+
+def view_of(state: TaskState, own: str | None) -> TaskView:
+    return TaskView(
+        task_id="tsk_1",
+        context_id="ctx_1",
+        agent="ops/y",
+        state=state,
+        message=None,
+        artifacts=[],
+        pending_inputs=[],
+        status_message=own,
+    )
+
+
+H = "Still working; read a2a://tasks/tsk_1?wait=30 for completion."
+
+
+@pytest.mark.parametrize(
+    ("state", "own", "shown"),
+    [
+        (TaskState.WORKING, None, H),
+        (
+            TaskState.SUBMITTED,
+            "waiting for the tasks before it in this conversation",
+            "waiting for the tasks before it in this conversation. " + H,
+        ),
+        (TaskState.WORKING, "halfway?", "halfway? " + H),
+        (TaskState.WORKING, "done!", "done! " + H),
+        (TaskState.WORKING, "step 2.", "step 2. " + H),
+        (TaskState.WORKING, "halfway\n  ", "halfway. " + H),
+        (TaskState.WORKING, "   ", H),
+        (TaskState.INPUT_REQUIRED, "approve the deploy", "approve the deploy"),
+        (TaskState.COMPLETED, "ok", "ok"),
+    ],
+)
+def test_a_running_task_s_own_status_comes_before_the_hint(
+    state: TaskState, own: str | None, shown: str
+) -> None:
+    """MCP-13, MCP-18: the hint follows the task's own status, trimmed, with one stop
+    between; a task waiting for an input (MCP-11) or ended shows its own alone."""
+    from kubed.hotline.mcp.hints import still_working
+
+    assert still_working(view_of(state, own)).status_message == shown

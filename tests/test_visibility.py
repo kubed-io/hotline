@@ -128,7 +128,7 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
     """MCP-13, MCP-20, MCP-21, MCP-22: every text a model reads names a2a://
     addresses, never list_agents or get_task."""
     from kubed.hotline.components import plugin_path
-    from kubed.hotline.mcp import tools
+    from kubed.hotline.mcp import hints, tools
 
     skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
     written = {mode: write() for mode, write in INSTRUCTIONS.items()}
@@ -138,7 +138,7 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
         "skill": skill,
         "send_message": send.description or "",
         "fields": json.dumps(send.parameters),
-        "still": tools.STILL_WORKING,
+        "still": hints.STILL_WORKING,
         "polls": tools.POLL_BUSY + tools.POLL_DOWN + tools.POLL_FAILED,
     }
     for name, text in texts.items():
@@ -159,7 +159,7 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
         in flat_skill
     )
     assert "decision" not in skill
-    assert tools.STILL_WORKING == (
+    assert hints.STILL_WORKING == (
         "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
     )
     assert tools.POLL_BUSY == "Hotline's store is busy; read a2a://tasks/{task_id}."

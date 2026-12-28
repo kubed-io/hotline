@@ -33,7 +33,7 @@ from kubed.hotline.domain import (
     utc_now,
 )
 from kubed.hotline.hub import Hub, TaskRecords, Turns
-from kubed.hotline.mcp.tools import STILL_WORKING
+from kubed.hotline.mcp.hints import STILL_WORKING
 from kubed.hotline.views import TaskView
 from tests.conftest import UNKEYABLE
 from tests.fakes import (

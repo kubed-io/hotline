@@ -63,6 +63,7 @@ from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
+from .hints import RUNNING
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -82,12 +83,6 @@ FAILED = "Hotline couldn't take the call ({type}); try again."
 POLL_BUSY = "Hotline's store is busy; read a2a://tasks/{task_id}."
 POLL_DOWN = "Hotline's store can't be reached; read a2a://tasks/{task_id}."
 POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task_id}."
-
-# MCP-13: a send that took longer than the wait. A template: ``_answer`` writes it in
-# the request's prefix (GW-11), as kubed-mcp writes no path A result.
-STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
-# The states MCP-13 returns with ``STILL_WORKING``.
-RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -459,11 +454,7 @@ async def _view(
 
 async def _answer(hub: Hub, caller: Caller, record: TaskRecord, via: str) -> TaskView:
     """The view of a send's task, which names how to poll one still running."""
-    view = await _view(hub, caller.tenant, record, via)
-    if record.state in RUNNING:
-        text = STILL_WORKING.format(task_id=record.task_id)
-        return view.model_copy(update={"status_message": hints.written(text)})
-    return view
+    return hints.still_working(await _view(hub, caller.tenant, record, via))
 
 
 async def _abandon(

@@ -29,7 +29,7 @@ from kubed.hotline.hub import Hub, Inboxes, Mail
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import READER, expire_key, no_answer
 from kubed.hotline.hub.records import box_name
-from kubed.hotline.mcp.tools import STILL_WORKING
+from kubed.hotline.mcp.hints import STILL_WORKING
 from tests.a2a_client import rpc
 from tests.conftest import covering
 from tests.fakes import CALLER, FakeDocket, Scripted, seconds_left, wire

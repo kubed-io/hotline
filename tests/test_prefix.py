@@ -101,6 +101,22 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
         assert PLAIN.search(said) is None, said
 
 
+async def test_a_working_task_s_read_carries_the_prefix(
+    served, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP-18: the read's hint is written once, as kubed-mcp writes the library's
+    JSON too."""
+    await inbox_x(served)
+    r = await still_working(served, "B", P, monkeypatch)
+    task_id = r.structured_content["task_id"]
+    async with over_http(served, {**P, **OFF}) as client:
+        [got] = await client.read_resource(f"{PREFIX}a2a://tasks/{task_id}")
+    assert json.loads(got.text)["status_message"] == (
+        f"Still working; read {PREFIX}a2a://tasks/{task_id}?wait=30 for completion."
+    )
+    assert "hl+hl+" not in got.text
+
+
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_with_no_prefix_nothing_is_written(
     served, path: str, monkeypatch: pytest.MonkeyPatch
