@@ -111,7 +111,7 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
 
 
 # The clients known to show their model the server's instructions.
-TELLS = frozenset({"claude"})
+TELLS = frozenset({"claude-ai"})
 
 
 def _described(tools: Sequence[Any], caller: Caller) -> list[Any]:

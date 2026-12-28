@@ -1014,6 +1014,34 @@ def test_an_events_secret_is_read_from_the_environment(monkeypatch) -> None:
     assert secret.get_secret_value() == "whsec_dGVzdC1zZWNyZXQ="
 
 
+def test_a_credential_field_takes_no_kubed_mcp_reference(monkeypatch) -> None:
+    """CFG-2: ``{env: NAME}`` is Hotline's one reference, so ``env://`` is text."""
+    variables = {"ASSISTANT_TOKEN": "tok", "SIG": "sv"}
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    backend = {
+        **SAS_BACKEND,
+        "auth": {"type": "bearer", "token": "env://ASSISTANT_TOKEN"},
+    }
+    agent = {**AGENT, "params": {"sig": "env://SIG"}}
+    config = load(
+        environ={
+            **variables,
+            "HOTLINE_BACKENDS": json.dumps([backend]),
+            "HOTLINE_AGENTS": json.dumps([agent]),
+        }
+    )
+    assert config.backends[0].auth.token.get_secret_value() == "env://ASSISTANT_TOKEN"
+    assert config.agents[0].params["sig"] == "env://SIG"
+
+
+def test_an_events_secret_takes_no_kubed_mcp_reference() -> None:
+    backend = {**N8N, "events_secret": "file://secret"}
+    with pytest.raises(ValueError, match="events_secret is not a Standard") as i:
+        load(environ={"HOTLINE_BACKENDS": json.dumps([backend])})
+    assert "no file" not in str(i.value)
+
+
 def test_an_events_secret_that_is_not_base64_fails_without_quoting_it() -> None:
     with pytest.raises(
         ValueError, match="events_secret is not a Standard Webhooks"

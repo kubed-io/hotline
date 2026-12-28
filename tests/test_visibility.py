@@ -596,10 +596,9 @@ async def test_the_resource_tools_say_what_the_instructions_would(
 @pytest.mark.parametrize(
     ("info", "agent", "name"),
     [
-        ("Anthropic/ClaudeAI", "Claude-User", "claude"),
-        ("Gemini", "Google", "gemini"),
+        ("Anthropic/ClaudeAI", "Claude-User", "claude-ai"),
+        ("Gemini", "Google", "gemini-web"),
         ("antigravity-client", "antigravity-client/2.43.0", "antigravity"),
-        ("mcp", "Google", "gemini"),
     ],
 )
 async def test_a_web_client_is_known_by_what_it_says_of_itself(
@@ -616,7 +615,29 @@ async def test_a_web_client_is_known_by_what_it_says_of_itself(
         told = {t.name: t.description or "" for t in await client.list_tools()}
         who = json.loads((await client.read_resource("a2a://agents/_me"))[0].text)
     assert who["address"] == f"web@{name}"
-    assert ("a2a://inbox/next" in told["read_resource"]) is (name != "claude")
+    assert ("a2a://inbox/next" in told["read_resource"]) is (name != "claude-ai")
+
+
+@pytest.mark.parametrize(
+    ("info", "agent", "old"),
+    [("Anthropic/ClaudeAI", "Claude-User", "claude"), ("Gemini", "Google", "gemini")],
+)
+async def test_an_old_client_name_keeps_its_address_and_the_resource_tools(
+    mcp, info: str, agent: str, old: str
+) -> None:
+    """AUTH-4: a web chat that Hotline 0.11 named ``claude`` or ``gemini`` reaches its
+    old address by naming that client, and keeps the resource tools with
+    ``resources=off``."""
+    headers = {"User-Agent": agent, "Hotline-Agent": "web"}
+    me = types.Implementation(name=info, version="1")
+    url = f"http://test/mcp?client={old}&resources=off"
+    # An address says its client once two clients share the name.
+    async with over_http(mcp, {"Hotline-Agent": "web", "Hotline-Client": "x"}) as two:
+        await two.read_resource("a2a://agents/_me")
+    async with over_http(mcp, headers, url=url, client_info=me) as client:
+        who = json.loads((await client.read_resource("a2a://agents/_me"))[0].text)
+        assert {"list_resources", "read_resource"} <= set(await listed(client))
+    assert who["address"] == f"web@{old}"
 
 
 async def test_a_client_with_resources_off_is_listed_no_folder(mcp) -> None:
