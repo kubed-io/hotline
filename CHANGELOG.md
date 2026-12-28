@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-28
+
 ### Added
 
 - A `listen` skill has a chat go online in Claude Code, Antigravity or Claude on the web, and the `listen` prompt points at it.
