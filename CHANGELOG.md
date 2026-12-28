@@ -20,11 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `listen` skill has a chat go online in Claude Code, Antigravity or Claude on the web, and the `listen` prompt points at it.
 - `GET /.well-known/ai-catalog.json` is an AI Catalog of the tenant's agents, each a link to its A2A card.
 - A token, an `events_secret` or a `params` value may be `file://PATH`, and a token file is read again when it changes, with no restart.
 
 ### Changed
 
+- The `hotline` skill is less than half as long: it holds only what the server's instructions don't say.
 - Breaking: `{env: NAME}` is refused; write `env://NAME`.
 - An env var's text is used as written, no longer trimmed.
 - A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
