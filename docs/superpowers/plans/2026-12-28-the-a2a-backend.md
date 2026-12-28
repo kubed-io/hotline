@@ -358,8 +358,8 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
   tests/test_outbound.py`. Expected: PASS, unchanged.
 - [ ] **Step 4: Implement** decisions 3 (`SendMessageResult`), 4, 7, and 8's `Message` branch.
   `send` fills the blank.
-- [ ] **Step 5: Spec.** Take *(proposed)* off BCK-25, and off the `headers` sentences in CFG-21,
-  CFG-23 and BCK-15.
+- [ ] **Step 5: Spec.** Take *(proposed)* off BCK-25, and off the `headers` sentences in CFG-21
+  and BCK-15. CFG-23's waits for Task 5: it also says what a check and a cancel do.
 - [ ] **Step 6: Run** the global checks.
 
 ### Task 4: A `Task` answer (BCK-26's states)
@@ -419,7 +419,8 @@ The mapping functions (`part_from`, `result_of`) are tested only through the bac
     held mock), a missing header reference, and no `task_id`, which sends nothing.
 - [ ] **Step 2: Run** `pytest tests/test_backend_a2a_jobs.py -v`. Expected: FAIL.
 - [ ] **Step 3: Implement** decisions 9 and 10.
-- [ ] **Step 4: Run** the global checks.
+- [ ] **Step 4: Spec.** Take *(proposed)* off CFG-23's `headers` sentence.
+- [ ] **Step 5: Run** the global checks.
 
 ### Task 6: The hub's cancel after a failed turn or check (BCK-16, BCK-33)
 

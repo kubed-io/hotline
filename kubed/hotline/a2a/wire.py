@@ -9,7 +9,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 PROTOCOL_VERSION = "1.0"
@@ -172,6 +180,20 @@ class SendMessageResponse(Wire):
     """Hotline always answers with the task, never a bare message (A2A-9)."""
 
     task: Task
+
+
+class SendMessageResult(Wire):
+    """What another server's ``SendMessage`` answers, as a client reads it
+    (BCK-26): a task or a message, exactly one."""
+
+    task: Task | None = None
+    message: Message | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> SendMessageResult:
+        if (self.task is None) == (self.message is None):
+            raise ValueError("a SendMessage result is a task or a message")
+        return self
 
 
 class GetTaskRequest(Wire):

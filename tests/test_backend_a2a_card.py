@@ -2,54 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
 import pytest
 
-from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.backends import a2a as a2a_module
-from kubed.hotline.backends.a2a import A2ABackend, A2AConfig, RpcFailed
+from kubed.hotline.backends.a2a import A2ABackend, RpcFailed
 from kubed.hotline.backends.outbound import StrangerClient
-from kubed.hotline.main import create_app
-from tests.mock_a2a import CARD, CARD_PATH, RPC_URL, A2AMock
-from tests.mock_backends import client_for
+from tests.mock_a2a import (
+    CARD,
+    CARD_PATH,
+    FOO,
+    KAGENT,
+    RPC_URL,
+    A2AMock,
+    backend_on,
+    resolved,
+)
 
 pytestmark = pytest.mark.unit
-
-KAGENT: dict[str, Any] = {
-    "name": "kagent",
-    "kind": "a2a",
-    "card_url": "https://gateway.example.com/kagent/agents/{namespace}/{name}"
-    "/.well-known/agent-card.json",
-    "auth": {"type": "bearer", "token": "t"},
-    "headers": {"x-user-id": "hotline"},
-}
-FOO: dict[str, Any] = {
-    "namespace": "kagent",
-    "name": "foo",
-    "description": "Runs cluster checks.",
-    "backend": "kagent",
-}
-
-
-async def resolved(
-    backends: list[dict[str, Any]], agents: list[dict[str, Any]], name: str = "foo"
-) -> A2AConfig:
-    registry = await create_app({"backends": backends, "agents": agents}).resolve(
-        BackendRegistry
-    )
-    agent = registry.resolved(name, "kagent")
-    assert isinstance(agent, A2AConfig)
-    return agent
-
-
-@asynccontextmanager
-async def backend_on(app: Any) -> AsyncIterator[A2ABackend]:
-    async with client_for(app) as client:
-        yield A2ABackend(client, StrangerClient())
 
 
 def interfaces(*offered: dict[str, Any]) -> dict[str, Any]:

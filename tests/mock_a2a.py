@@ -8,14 +8,23 @@ fails a test. Reach it with ``tests.mock_backends.client_for(mock.app)``.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+
+from kubed.hotline.backends import BackendRegistry
+from kubed.hotline.backends.a2a import A2ABackend, A2AConfig
+from kubed.hotline.backends.outbound import StrangerClient
+from kubed.hotline.main import build, create_app
+from tests.fakes import load_file
+from tests.mock_backends import client_for
 
 CARD_PATH = "/kagent/agents/kagent/foo/.well-known/agent-card.json"
 RPC_URL = "https://gateway.example.com/kagent/api/a2a/kagent/foo/"
@@ -34,6 +43,53 @@ CARD: dict[str, Any] = {
     "skills": [],
 }
 
+# CFG-15's kagent entry, with credentials, and its agent kagent/foo.
+KAGENT: dict[str, Any] = {
+    "name": "kagent",
+    "kind": "a2a",
+    "card_url": "https://gateway.example.com/kagent/agents/{namespace}/{name}"
+    "/.well-known/agent-card.json",
+    "auth": {"type": "bearer", "token": "t"},
+    "headers": {"x-user-id": "hotline"},
+}
+FOO: dict[str, Any] = {
+    "namespace": "kagent",
+    "name": "foo",
+    "description": "Runs cluster checks.",
+    "backend": "kagent",
+}
+
+
+async def resolved(
+    backends: list[dict[str, Any]],
+    agents: list[dict[str, Any]],
+    name: str = "foo",
+    *,
+    tmp_path: Path | None = None,
+    **environ: str,
+) -> A2AConfig:
+    """The agent ``kagent/<name>`` as the registry resolves it: from a config file
+    under ``tmp_path`` when given, so its references are read (CFG-21)."""
+    config = {"backends": backends, "agents": agents}
+    app = (
+        create_app(config)
+        if tmp_path is None
+        else build(load_file(tmp_path, json.dumps(config), **environ))
+    )
+    agent = (await app.resolve(BackendRegistry)).resolved(name, "kagent")
+    assert isinstance(agent, A2AConfig)
+    return agent
+
+
+@asynccontextmanager
+async def backend_on(
+    app: Any, strangers: StrangerClient | None = None
+) -> AsyncIterator[A2ABackend]:
+    """An ``a2a`` backend whose shared client reaches ``app``."""
+    async with client_for(app) as client:
+        yield A2ABackend(client, strangers or StrangerClient())
+
+
 # An answer: a JSON-RPC ``{"result": ...}`` or ``{"error": ...}``, a raw
 # ``(status, body)``, or a callable given the params that returns one of those.
 Answer = dict[str, Any] | tuple[int, Any] | Callable[[dict[str, Any]], Any]
@@ -46,6 +102,12 @@ class Seen:
     method: str
     params: dict[str, Any]
     headers: dict[str, str]
+
+
+def _headers(request: Request) -> dict[str, str]:
+    """Each header by its lowercase name, every value it was sent with joined by
+    ", ", so a header sent twice shows."""
+    return {name: ", ".join(request.headers.getlist(name)) for name in request.headers}
 
 
 def _raw(status: int, body: Any) -> Response:
@@ -85,7 +147,7 @@ class A2AMock:
         """Nothing to let go: no handler is ever held. ``serving`` calls it."""
 
     async def _card(self, request: Request) -> Response:
-        self.card_seen.append(dict(request.headers))
+        self.card_seen.append(_headers(request))
         if isinstance(self.card, tuple):
             return _raw(*self.card)
         return JSONResponse(self.card)
@@ -93,7 +155,7 @@ class A2AMock:
     async def _rpc(self, request: Request) -> Response:
         call = json.loads(await request.body())
         method, params = call["method"], call.get("params", {})
-        self.seen.append(Seen(method, params, dict(request.headers)))
+        self.seen.append(Seen(method, params, _headers(request)))
         queued = self.answers.get(method) or []
         if not queued:
             return _raw(500, {"unexpected": method})

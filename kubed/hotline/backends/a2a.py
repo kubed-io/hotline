@@ -13,15 +13,25 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import anyio
 import httpx2
 from kubed.mcp import ConfigError
 from pydantic import Field, SecretStr, ValidationError, field_validator
 
+from ..a2a import wire
 from ..a2a.wire import RemoteCard, RemoteInterface
 from ..domain import AgentCapabilities
-from .a2a_mapping import CARD_UNREAD, NO_INTERFACE
+from .a2a_mapping import (
+    CARD_UNREAD,
+    NO_INTERFACE,
+    NOT_JSON,
+    REFUSED,
+    RPC_ERROR,
+    UNREAD_ANSWER,
+    result_of,
+)
 from .base import (
     ENV_GONE,
     NO_CREDENTIAL,
@@ -37,7 +47,8 @@ from .base import (
     auth_headers,
 )
 from .errors import timed_out, transport_failure
-from .outbound import StrangerClient
+from .mapping import failed
+from .outbound import StrangerClient, StrangerRefused, carries_credentials, origin_of
 
 log = logging.getLogger(__name__)
 
@@ -255,4 +266,99 @@ class A2ABackend(Backend[A2AConfig]):
         *,
         progress: Progress | None = None,
     ) -> TurnResult:
-        raise NotImplementedError("BCK-24, BCK-25, BCK-26: kubed-io/hotline#24")
+        """A turn: one ``SendMessage``, its context the cursor (BCK-25)."""
+        prior = task.backend_state
+        message: dict[str, Any] = {
+            "messageId": str(uuid4()),
+            "role": "ROLE_USER",
+            "parts": [{"text": text}],
+        }
+        if cursor := prior.get("cursor"):
+            message["contextId"] = cursor
+        params = {"message": message, "configuration": {"returnImmediately": True}}
+        try:
+            found = await self._rpc(agent, "SendMessage", params)
+            answer = _answer_of(found)
+        except RpcFailed as failure:
+            return failed(prior, str(failure))
+        return result_of(answer, prior)
+
+    async def _rpc(self, agent: A2AConfig, method: str, params: dict[str, Any]) -> Any:
+        """One JSON-RPC request to the card's interface: its ``result`` (BCK-25).
+
+        A request to ``card_url``'s origin goes through the shared client with the
+        entry's credentials; one to any other through the outbound guard with
+        none, reading no credential (BCK-36, BCK-37).
+
+        Raises:
+            RpcFailed: the request failed, with the turn's text.
+            NoCredential: a ``headers`` reference found nothing (CFG-23).
+        """
+        interface = await self.interface(agent)
+        if interface.tenant:
+            params = {"tenant": interface.tenant, **params}
+        body = {
+            "jsonrpc": "2.0",
+            "id": str(uuid4()),
+            "method": method,
+            "params": params,
+        }
+        ours = {
+            "Content-Type": "application/json",
+            "A2A-Version": interface.protocol_version or "",
+        }
+        if carries_credentials(interface.url, [origin_of(agent.card_url)]):
+            client, headers = self._client, _over(credentials(agent), ours)
+        else:
+            client, headers = self._strangers.client(), ours
+        try:
+            with anyio.fail_after(agent.timeout):
+                response = await client.post(
+                    interface.url,
+                    json=body,
+                    headers=headers,
+                    timeout=agent.timeout,
+                    follow_redirects=False,  # BCK-14, whatever the client says
+                )
+        except StrangerRefused as refused:
+            raise RpcFailed(REFUSED.format(reason=refused.reason)) from None
+        except TimeoutError:
+            raise RpcFailed(timed_out(agent.timeout)) from None
+        except httpx2.TransportError as exc:
+            raise RpcFailed(transport_failure(exc)) from None
+        except (httpx2.HTTPError, httpx2.InvalidURL):
+            raise RpcFailed(UNREAD_ANSWER) from None
+        status = response.status_code
+        if 300 <= status < 400:
+            # BCK-14: never followed.
+            raise RpcFailed(
+                f"the agent answered HTTP {status}; redirects are not followed"
+            )
+        if not 200 <= status < 300:
+            raise RpcFailed(f"the agent answered HTTP {status}")
+        try:
+            found = response.json()
+        except ValueError:
+            raise RpcFailed(NOT_JSON) from None
+        if not isinstance(found, dict):
+            raise RpcFailed(UNREAD_ANSWER)
+        error = found.get("error")
+        if isinstance(error, dict) and type(error.get("code")) is int:
+            # The code alone: the remote's message may quote anything (BCK-25).
+            raise RpcFailed(RPC_ERROR.format(code=error["code"]))
+        if "result" not in found:
+            raise RpcFailed(UNREAD_ANSWER)
+        return found["result"]
+
+
+def _answer_of(result: Any) -> wire.Task | wire.Message:
+    """``SendMessage``'s result: a task or a message (BCK-26).
+
+    Raises:
+        RpcFailed: it is neither.
+    """
+    try:
+        found = wire.SendMessageResult.model_validate(result)
+    except ValidationError:
+        raise RpcFailed(UNREAD_ANSWER) from None
+    return found.task or found.message  # type: ignore[return-value]
