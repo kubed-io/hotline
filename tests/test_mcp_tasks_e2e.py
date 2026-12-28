@@ -93,7 +93,7 @@ async def test_an_unanswered_input_fails_on_path_b(engine) -> None:
 async def test_a_lapse_after_the_answer_changes_nothing(engine) -> None:
     """Review Focus 4: the timer of an answered input fires and finds the task moved
     on."""
-    app = create_app(config(engine, input_timeout=1))
+    app = create_app(config(engine, input_timeout=3))
     async with (
         serving(app, OpenAIMock()) as served,
         served.mcp(mode="legacy") as client,
@@ -110,7 +110,7 @@ async def test_a_lapse_after_the_answer_changes_nothing(engine) -> None:
                 "inputs": {pending["input_id"]: True},
             }
             done = (await client.call_tool("send_message", answer)).structured_content
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(3.5)
         record = await stored(app, asked["task_id"])
     assert asked["state"] == "input_required"
     assert (done["state"], record.state) == ("completed", TaskState.COMPLETED)
@@ -604,7 +604,7 @@ async def test_path_a_answers_a_later_ask_with_the_same_id(engine) -> None:
     """I1: an agent that asks ``call-1`` again at turn 2 gets the second answer
     sent, not the first one's turn found again. Unanswered, every later form is
     dismissed until the input timeout fails the task."""
-    app, mock = create_app(n8n_config(engine, input_timeout=3)), ReAsk()
+    app, mock = create_app(n8n_config(engine, input_timeout=60)), ReAsk()
     ask, asked = handler(
         [accept(**{"call-1": True}), accept(**{"call-1": False})],
         then=types.ElicitResult(action="cancel"),

@@ -204,6 +204,8 @@ async def test_an_approval_round_trip_over_mcp(app, queued) -> None:
         "completed",
         "deployed",
     )
+    # An answer to an input answered no message: no line says so (MCP-11).
+    assert done["status_message"] is None
     assert (record.state, record.agent) == (TaskState.COMPLETED, "default/deployer")
     assert queued == [(asked["task_id"], 1), (asked["task_id"], 2)]
     first, second = seen

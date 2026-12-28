@@ -445,9 +445,12 @@ async def test_open_lists_and_answers_never_cross(
         assert await open_ids(records, tenant) == opened[tenant]
         assert f"t:{tenant}:expire:{opened[tenant][0]}" in docket.timers
     assert len([k for k in docket.timers if ":expire:" in k]) == 2
-    # B's send to A in personal completes personal's task only.
+    # B's answer to A in personal completes personal's task only.
     answered = await hub.send(
-        PERSONAL, PEER, SendRequest(to="repo/asker", message="a"), wait=0
+        PERSONAL,
+        PEER,
+        SendRequest(to="repo/asker", message="a", task_id=opened[PERSONAL][0]),
+        wait=0,
     )
     assert answered.task_id == opened[PERSONAL][0]
     assert answered.state == TaskState.COMPLETED
