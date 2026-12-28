@@ -321,3 +321,31 @@ async def test_the_server_owns_one_stranger_client() -> None:
         assert stranger is await app.resolve(StrangerClient)
         held = stranger.client()
     assert held.is_closed
+
+
+@pytest.mark.parametrize("which", ["shared", "stranger"])
+async def test_no_cookie_a_server_set_is_sent_again(which, monkeypatch) -> None:
+    sent: list[str | None] = []
+
+    async def answer(self, request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers.get("cookie"))
+        cookies = ["host=1; Path=/", "wide=2; Domain=example.com; Path=/"]
+        return httpx2.Response(200, headers=[("set-cookie", c) for c in cookies])
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", answer)
+    app = create_app()
+    asgi = app.server.http_app()
+    async with asgi.router.lifespan_context(asgi):
+        if which == "shared":
+            client = await app.resolve(httpx2.AsyncClient)
+        else:
+            client = (await app.resolve(StrangerClient)).client()
+        for url in [
+            "https://agents.example.com/one",
+            "https://agents.example.com/two",
+            "https://agents.example.com:8443/",
+            "https://other.example.com/",
+        ]:
+            await client.get(url)
+        await client.get(URL, headers={"Cookie": "mine=3"})
+    assert sent == [None, None, None, None, "mine=3"]

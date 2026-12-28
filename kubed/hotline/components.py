@@ -78,13 +78,14 @@ class BackendsComponent(Component):
         # this module, where nothing imported inside register is a name. Redirects
         # are never followed (BCK-14): httpx2 strips only Authorization on a
         # cross-origin redirect, so a custom auth.header (Azure's api-key) would go.
+        from .backends.outbound import NO_COOKIES, StrangerClient
+
         mcp.singleton(
-            httpx2.AsyncClient, lambda: httpx2.AsyncClient(follow_redirects=False)
+            httpx2.AsyncClient,
+            lambda: httpx2.AsyncClient(follow_redirects=False, cookies=NO_COOKIES),
         )
         # The one way to an address no config entry names (BCK-37), closed with the
         # server as the shared client is.
-        from .backends.outbound import StrangerClient
-
         mcp.singleton(StrangerClient, lambda: StrangerClient())
         # httpx2 logs each request's full URL at INFO, and kubed-mcp opens it at
         # DEBUG; an agent's query can carry a secret (CFG-16's `params`). httpcore2's
