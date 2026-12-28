@@ -1308,7 +1308,7 @@ async def test_a_hang_up_while_it_waits_mails_the_end(
             "default/alice",
             SendRequest(to="assistant", message="hi"),
             wait=ENDS,
-            accepted=lambda record: ids.append(record.task_id),
+            accepted=lambda a: ids.append(a.record.task_id),
         ),
         sent,
     )

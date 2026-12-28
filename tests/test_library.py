@@ -538,18 +538,22 @@ async def test_a_wait_ends_on_the_next_write(app) -> None:
     task_id = await working(app)
     records = await app.resolve(TaskRecords)
 
-    async def write_later() -> None:
-        await asyncio.sleep(0.1)
-        await records.update(
-            DEFAULT_TENANT,
-            task_id,
-            lambda old: old.model_copy(update={"status_message": "halfway"}),
-        )
+    async def keep_writing() -> None:
+        """Again and again: a write that lands before the read ends no wait."""
+        while True:
+            await asyncio.sleep(0.1)
+            await records.update(
+                DEFAULT_TENANT,
+                task_id,
+                lambda old: old.model_copy(update={"status_message": "halfway"}),
+            )
 
-    writer = asyncio.ensure_future(write_later())
     async with Client(app.server) as client:
-        read, elapsed = await timed(client, task_id, "60")
-    await writer
+        writer = asyncio.create_task(keep_writing())
+        try:
+            read, elapsed = await timed(client, task_id, "60")
+        finally:
+            writer.cancel()
     assert (read["state"], read["status_message"]) == (
         "working",
         f"halfway. Still working; read a2a://tasks/{task_id}?wait=30 for completion.",

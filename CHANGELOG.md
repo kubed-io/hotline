@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `listen` skill says how to listen by the tool a chat has, not by its product.
 - Sending to an unknown agent now says that chats' inboxes take mail too, and where to see them all.
 - Reading a task that is still running now says to read it again with ?wait=30, after the task's own status.
+- A send without `task_id` is a new message, even to someone with a message open to you: answer a message with its `task_id`.
+- A send that answers a message says so in its result, naming the task and who sent it.
 
 ### Fixed
 
