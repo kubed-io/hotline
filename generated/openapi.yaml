@@ -2,7 +2,8 @@ openapi: 3.1.0
 info:
   title: hotline
   version: 0.0.0
-  description: Reach n8n and Responses API agents over MCP and A2A, and give every connection an inbox.
+  description: Reach n8n, Responses API and A2A agents over MCP and A2A, and give every connection an
+    inbox.
   license:
     name: MIT
     identifier: MIT
