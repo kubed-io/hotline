@@ -593,6 +593,32 @@ async def test_the_resource_tools_say_what_the_instructions_would(
     assert "read_resource" in told["list_resources"]
 
 
+@pytest.mark.parametrize(
+    ("info", "agent", "name"),
+    [
+        ("Anthropic/ClaudeAI", "Claude-User", "claude"),
+        ("Gemini", "Google", "gemini"),
+        ("antigravity-client", "antigravity-client/2.43.0", "antigravity"),
+        ("mcp", "Google", "gemini"),
+    ],
+)
+async def test_a_web_client_is_known_by_what_it_says_of_itself(
+    mcp, info: str, agent: str, name: str
+) -> None:
+    """AUTH-4, MCP-46: with no ``client=`` in its address, each is its own client, and
+    only the one that shows its model the instructions keeps the short words."""
+    headers = {"User-Agent": agent, "X-MCP-Resources": "off", "Hotline-Agent": "web"}
+    me = types.Implementation(name=info, version="1")
+    # An address says its client once two clients share the name.
+    async with over_http(mcp, {"Hotline-Agent": "web", "Hotline-Client": "x"}) as two:
+        await two.read_resource("a2a://agents/_me")
+    async with over_http(mcp, headers, client_info=me) as client:
+        told = {t.name: t.description or "" for t in await client.list_tools()}
+        who = json.loads((await client.read_resource("a2a://agents/_me"))[0].text)
+    assert who["address"] == f"web@{name}"
+    assert ("a2a://inbox/next" in told["read_resource"]) is (name != "claude")
+
+
 async def test_a_client_with_resources_off_is_listed_no_folder(mcp) -> None:
     """MCP-46: a web chat's attach menu reads what it lists, and a folder's own address
     is refused. Each other client is listed both folders, and every listed row reads."""

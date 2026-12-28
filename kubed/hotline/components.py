@@ -181,6 +181,16 @@ def plugin_path() -> Path:
     return packaged if packaged.is_dir() else package.parents[1] / "plugin"
 
 
+# Clients kubed-mcp's own table misses (kubed-io/quick-mcp#283): the short name, how it
+# names itself over MCP, and its User-Agent. ``claude`` here is claude.ai; ``Google`` is
+# all that Gemini on the web sends.
+CLIENTS = (
+    ("antigravity", "antigravity-client", "antigravity-client"),
+    ("claude", "Anthropic/ClaudeAI", "Claude-User"),
+    ("gemini", "Gemini", "Google"),
+)
+
+
 class McpComponent(Component):
     """The MCP front door: the tools, the ``a2a://`` library, the hotline skill, and
     what a caller is shown and may call, an agent's own tool included.
@@ -231,6 +241,8 @@ class McpComponent(Component):
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
+        for name, info, product in CLIENTS:
+            mcp.add_client(name, client_info=(info,), user_agent=(product,))
         # Its links name a skill, as [listen](hotline:listen). Served, each is an
         # address.
         mcp.add_rewriter(to_mcp_form)

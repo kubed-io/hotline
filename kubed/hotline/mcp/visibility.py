@@ -110,10 +110,17 @@ def _strip_tasks(meta: dict[str, Any] | None) -> None:
     }
 
 
-def _described(tools: Sequence[Any], mode: str) -> list[Any]:
+# The clients known to show their model the server's instructions.
+TELLS = frozenset({"claude"})
+
+
+def _described(tools: Sequence[Any], caller: Caller) -> list[Any]:
     """``tools``, with kubed-mcp's resource tools described as Hotline's (MCP-46), each
-    a copy: the registered one is every request's."""
-    words = resource_tool_words(mode)
+    a copy: the registered one is every request's. A client in ``TELLS`` has read as
+    much in the instructions, so its tools stay as they are."""
+    if caller.client in TELLS:
+        return list(tools)
+    words = resource_tool_words(caller.tools)
     return [
         tool.model_copy(update={"description": words[tool.name]})
         if tool.name in words
@@ -281,7 +288,7 @@ class HotlineVisibility(Middleware):
         tasks_client = (
             caller.tasks == "auto" and ctx.client_extension_settings(TASKS) is not None
         )
-        tools = _described(await call_next(context), caller.tools)
+        tools = _described(await call_next(context), caller)
         if caller.tools != "agents":
             shown = set(
                 LISTINGS[caller.tools](tuple(t.name for t in tools), tasks_client)
