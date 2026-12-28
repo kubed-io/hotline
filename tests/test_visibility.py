@@ -698,7 +698,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     assert max(lengths.values()) == lengths[("directory", True)] == 718
 
 
-# The prompts, inbox (MCP-42) and listen (MCP-45).
+# The prompts, check-mail (MCP-42) and listen (MCP-45).
 
 # MCP-42's quoted text, its whitespace collapsed.
 INBOX_PROMPT = (
@@ -725,13 +725,13 @@ async def prompt_text(
 async def test_the_prompts_are_listed_in_every_mode(mcp, tools) -> None:
     async with over_http(mcp, {"Hotline-Tools": tools}) as client:
         prompts = {p.name: p for p in await client.list_prompts()}
-    assert set(prompts) == {"inbox", "listen"}
+    assert set(prompts) == {"check-mail", "listen"}
     assert not any(p.arguments for p in prompts.values())
 
 
 async def test_the_inbox_prompt_reads_the_spec(mcp) -> None:
-    assert await prompt_text(mcp, "inbox") == INBOX_PROMPT
-    assert await prompt_text(mcp, "inbox", NO_NAME) == INBOX_PROMPT
+    assert await prompt_text(mcp, "check-mail") == INBOX_PROMPT
+    assert await prompt_text(mcp, "check-mail", NO_NAME) == INBOX_PROMPT
 
 
 LISTEN = "skill://hotline/listen/"
@@ -813,7 +813,7 @@ async def test_the_listen_script_ends_at_the_first_line_unless_it_stays(
 @pytest.mark.parametrize(
     ("name", "addresses"),
     [
-        ("inbox", ["inbox/_index.md", "inbox/next"]),
+        ("check-mail", ["inbox/_index.md", "inbox/next"]),
         ("listen", ["inbox/next", "inbox/_listen"]),
     ],
 )
