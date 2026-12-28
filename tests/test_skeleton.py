@@ -123,6 +123,7 @@ async def test_the_resources(mcp) -> None:
         "a2a://inbox",
         "a2a://inbox/next",
         "skill://hotline/hotline/SKILL.md",
+        "skill://hotline/listen/SKILL.md",
     ]
 
 

@@ -57,12 +57,15 @@ def test_kubed_is_pep420_namespace() -> None:
 
 
 def _plugin_data_packages() -> set[str]:
-    """The packages that the directories under ``plugin/`` holding a file install as."""
+    """The packages that the directories under ``plugin/`` holding a file install as.
+    The manifest's folder is none: ``plugin`` ships it."""
     plugin = REPO / "plugin"
     return {
         ".".join(("kubed", "hotline", *d.relative_to(REPO).parts))
         for d in [plugin, *plugin.rglob("*")]
-        if d.is_dir() and any(f.is_file() for f in d.iterdir())
+        if d.is_dir()
+        and not d.name.startswith(".")
+        and any(f.is_file() for f in d.iterdir())
     }
 
 
@@ -74,7 +77,7 @@ def test_every_subpackage_is_declared() -> None:
         for p in (REPO / "kubed").rglob("__init__.py")
     }
     data_dirs = _plugin_data_packages()
-    assert declared == discovered | data_dirs, (
+    assert declared == discovered | data_dirs | {"kubed.hotline.plugin"}, (
         f"pyproject.toml [tool.setuptools].packages ({sorted(declared)}) "
         f"must match actual packages ({sorted(discovered)}) "
         f"plus the skill's data directories ({sorted(data_dirs)})"
@@ -238,7 +241,10 @@ def test_the_wheel_ships_the_skill_without_a_warning(tmp_path: pathlib.Path) -> 
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
     assert "kubed/hotline/plugin/skills/hotline/SKILL.md" in names
+    assert "kubed/hotline/plugin/skills/listen/SKILL.md" in names
+    assert "kubed/hotline/plugin/skills/listen/scripts/listen.js" in names
     assert "kubed/hotline/plugin/commands/inbox.md" in names
+    assert "kubed/hotline/plugin/.claude-plugin/plugin.json" in names
 
 
 def test_the_stand_in_package_is_gone() -> None:

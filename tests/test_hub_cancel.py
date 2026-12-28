@@ -2103,10 +2103,10 @@ def said_at_stop(caplog: pytest.LogCaptureFixture) -> list[str]:
 async def test_stop_gives_up_its_writes_after_one_bound(
     hub, records, scripted, monkeypatch, caplog, unreachable, written: int
 ) -> None:
-    """The store goes away after ``written`` of five writes: ``stop`` returns after one
+    """The store goes away after ``written`` of sixteen writes: ``stop`` returns after one
     bound, not one a task, and says how many tasks it didn't fail."""
-    turns = await running(hub, scripted, 5)
-    bound = 0.3  # wide enough to tell one from five
+    turns = await running(hub, scripted, 16)
+    bound = 0.3  # sixteen are 4.8 s: one a task is told from a slow machine
     monkeypatch.setattr(cleanup, "CLEANUP_TIMEOUT", bound)
     real, wrote = records.update, []
 
@@ -2119,14 +2119,14 @@ async def test_stop_gives_up_its_writes_after_one_bound(
     monkeypatch.setattr(records, "update", update)
     began = monotonic()
     await hub.stop()
-    assert bound * 0.9 <= monotonic() - began < bound * 4
+    assert bound * 0.9 <= monotonic() - began < bound * 12
     assert said_at_stop(caplog) == [
-        f"the stop ran out of time; running tasks not failed: {5 - written}"
+        f"the stop ran out of time; running tasks not failed: {16 - written}"
     ]
     unreachable.down = False
     monkeypatch.setattr(records, "update", real)
     states = [(await records.get(DEFAULT_TENANT, task_id)).state for task_id in turns]
-    assert states == [TaskState.FAILED] * written + [TaskState.WORKING] * (5 - written)
+    assert states == [TaskState.FAILED] * written + [TaskState.WORKING] * (16 - written)
     await drained(turns)
 
 
