@@ -118,6 +118,23 @@ def bare(state: str, words: str | None = None) -> dict[str, Any]:
     return {"result": task(state, words)["result"]["task"]}
 
 
+def paused(
+    payload: Any, words: str = "I need your approval", state: str = "INPUT_REQUIRED"
+) -> dict[str, Any]:
+    """``task(state, words)`` whose status message is kagent's pause: it lists the
+    extension and holds ``payload`` under its URI (BCK-30)."""
+    answer = task(state, words)
+    message = answer["result"]["task"]["status"]["message"]
+    message["extensions"] = [HITL_URI]
+    message["metadata"] = {HITL_URI: payload}
+    return answer
+
+
+def bare_paused(payload: Any, **more: Any) -> dict[str, Any]:
+    """``paused`` as GetTask answers it: the bare task."""
+    return {"result": paused(payload, **more)["result"]["task"]}
+
+
 def http(answer: dict[str, Any]) -> bytes:
     """``answer`` as the raw HTTP response a stranger's server writes."""
     body = json.dumps({"jsonrpc": "2.0", "id": "1", **answer}).encode()
