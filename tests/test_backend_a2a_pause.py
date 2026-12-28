@@ -134,17 +134,19 @@ async def test_a_nested_question_names_the_subagent() -> None:
     )
 
 
-async def test_a_subagents_name_is_plain_text() -> None:
+async def test_a_remotes_names_are_plain_text_and_its_args_escaped() -> None:
     dirty = "k8s\x1b[31m-agent‮"
-    tool = {"id": "c", "name": dirty, "args": {}}
+    args = {"note": "a‮b\x7fc"}
+    tool = {"id": "c", "name": dirty, "args": args}
     result = await sent(
         paused(approval(nested={"subagent_name": dirty, "tools": [tool]}))
     )
     (asked,) = result.pending_inputs
     assert asked.prompt == (
-        "the agent's subagent k8s[31m-agent asks to run the tool k8s[31m-agent with {}"
+        "the agent's subagent k8s[31m-agent asks to run the tool k8s[31m-agent "
+        'with {"note": "a\\u202eb\\u007fc"}'
     )
-    assert asked.metadata["name"] == dirty, "metadata is data, as given"
+    assert asked.metadata == {"name": dirty, "args": args}, "metadata is data, as given"
     result = await sent(
         paused(questions({"question": "Go?"}, nested={"subagent_name": "\x07"}))
     )

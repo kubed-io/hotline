@@ -120,6 +120,15 @@ def _plain(text: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
 
 
+def _shown(args: dict[str, Any]) -> str:
+    """A tool's arguments as JSON, each control and format character escaped as
+    ``\\uXXXX`` (BCK-30); JSON's own escapes only the C0 ones."""
+    return "".join(
+        json.dumps(c)[1:-1] if unicodedata.category(c) in ("Cc", "Cf") else c
+        for c in json.dumps(args, ensure_ascii=False)
+    )
+
+
 def _asker(nested: _Nested | None) -> str:
     if nested is None:
         return AGENT
@@ -142,7 +151,7 @@ def _tools(request: _ToolRequest) -> Pause | None:
     inputs = []
     for tool in tools:
         args = tool.args or {}
-        shown = json.dumps(args, ensure_ascii=False)
+        shown = _shown(args)
         name = _plain(tool.name)
         prompt = (
             ASKS_TOOL.format(asker=asker, name=name, args=shown)
