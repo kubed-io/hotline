@@ -25,6 +25,8 @@ from .base import (
     TurnResult,
 )
 from .discovery import discover
+from .live import LiveAgent, LiveSources, entry_of
+from .outbound import Origin
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +68,7 @@ def resolve(
     kinds: Mapping[str, type[Backend]] | None = None,
     *,
     read: bool = True,
+    origins: tuple[Origin, ...] | None = None,
 ) -> BackendConfig:
     """The agent ``entry`` on ``backend``: one value of the backend's own model
     (BCK-27).
@@ -74,6 +77,8 @@ def resolve(
     its URL fields is filled from ``params``, then the agent's ``name`` and
     ``namespace`` (CFG-16), and it carries the agent's ``name``, ``title`` and
     ``namespace``. ``backend`` itself is left as it is.
+
+    A live agent is given its source's ``origins`` (BCK-36); a configured one has none.
 
     With ``read`` False, as at load, a ``params`` reference is never read: it fills
     its placeholder with ``UNREAD``, and every check still runs (CFG-21).
@@ -104,6 +109,8 @@ def resolve(
         "namespace": entry.namespace,
         "backend": backend.name,
     }
+    if origins is not None:
+        data["origins"] = origins
 
     used: set[str] = set()
 
@@ -187,6 +194,9 @@ class BackendRegistry:
     agent whose value isn't read, or leaves a URL that is refused, keeps its entry
     with no resolved config, and is offline until a restart (CFG-23).
 
+    Beside them it keeps one live set of agents for each source (BCK-39), swapped
+    whole by ``replace_live``; a lookup finds a live agent as a configured one.
+
     A backend is built on the first use of an agent of its kind, so a kind nobody
     configured is never built.
     """
@@ -197,6 +207,7 @@ class BackendRegistry:
         agents: Sequence[AgentEntry],
         kinds: Mapping[str, type[Backend]],
         build: Build,
+        sources: LiveSources | None = None,
     ) -> None:
         named = {backend.name: backend for backend in backends}
         self._backends = named
@@ -204,40 +215,105 @@ class BackendRegistry:
             (agent.namespace, agent.name): _resolved(agent, named, kinds)
             for agent in agents
         }
+        for source in sources or ():
+            if any(namespace == source.namespace for namespace, _ in self._agents):
+                raise ValueError(
+                    f"source {source.name} claims the namespace {source.namespace}, "
+                    "which a configured agent is in"
+                )
         self._kinds = kinds
         self._build = build
+        self._sources = sources or LiveSources()
+        self._claimed = self._sources.namespaces
+        self._live: dict[
+            str, dict[tuple[str, str], tuple[AgentEntry, BackendConfig]]
+        ] = {source.name: {} for source in self._sources}
+        self._given: dict[str, tuple[LiveAgent, ...]] = {}
 
     @property
     def agents(self) -> tuple[AgentEntry, ...]:
-        """Every agent's entry, in config order."""
+        """Every configured agent's entry, in config order."""
         return tuple(entry for entry, _ in self._agents.values())
 
     @property
-    def addresses(self) -> frozenset[str]:
-        """Every agent's address, ``<namespace>/<name>``, whatever its ``tenants``
-        and whether or not it is enabled: names no inbox takes, in any tenant
-        (MAIL-15)."""
-        return frozenset(f"{namespace}/{name}" for namespace, name in self._agents)
+    def claimed(self) -> frozenset[str]:
+        """The namespaces the sources claim (BCK-39)."""
+        return self._claimed
+
+    def has_no_inbox(self, address: str) -> bool:
+        """Whether ``address``, a plain ``<namespace>/<name>``, is a configured
+        agent's or in a claimed namespace: no inbox takes it (MAIL-42)."""
+        namespace, _, name = address.partition("/")
+        return (namespace, name) in self._agents or namespace in self._claimed
 
     def agents_in(self, tenant: str) -> tuple[AgentEntry, ...]:
         """The agents that live in ``tenant`` (TNT-5): those that list it, and those
-        that list none, which are in every tenant."""
+        that list none, which are in every tenant. The configured ones come first, in
+        config order, then each source's live agents, in source order and set
+        order."""
+        live = (entry for agents in self._live.values() for entry, _ in agents.values())
         return tuple(
             entry
-            for entry in self.agents
+            for entry in (*self.agents, *live)
             if entry.tenants is None or tenant in entry.tenants
         )
+
+    def replace_live(self, source: str, agents: Sequence[LiveAgent]) -> None:
+        """Swaps ``source``'s live set for ``agents`` whole (BCK-39). A set equal to
+        the last one is left as it is, and logs nothing again. An agent on an unknown
+        backend, or one that doesn't resolve, is left out, with a WARNING naming the
+        source and the agent and never a value.
+
+        Raises:
+            KeyError: an undeclared source.
+        """
+        declared = self._sources.named(source)
+        given = tuple(agents)
+        if self._given.get(source) == given:
+            return
+        kept: dict[tuple[str, str], tuple[AgentEntry, BackendConfig]] = {}
+        for agent in given:
+            entry = entry_of(declared, agent)
+            backend = self._backends.get(agent.backend)
+            try:
+                if backend is None:
+                    raise ValueError
+                config = resolve(entry, backend, self._kinds, origins=declared.origins)
+            except ValueError:
+                log.warning(
+                    "source %s: agent %s is left out: its backend is unknown or its "
+                    "params don't resolve",
+                    source,
+                    agent.name,
+                )
+                continue
+            kept[(entry.namespace, entry.name)] = (entry, config)
+        self._live[source] = kept
+        self._given[source] = given
+
+    def _find(
+        self, name: str, namespace: str
+    ) -> tuple[AgentEntry, BackendConfig | None]:
+        """The agent's entry and resolved config, configured first, then live.
+        ``KeyError``."""
+        key = (namespace, name)
+        if key in self._agents:
+            return self._agents[key]
+        for agents in self._live.values():
+            if key in agents:
+                return agents[key]
+        raise KeyError(key)
 
     def kind(self, name: str, namespace: str = "default") -> type[Backend]:
         """The backend class of the agent at ``namespace``/``name``, unbuilt, read
         from its backends entry, so an unresolved agent has one too. ``KeyError``."""
-        entry, _ = self._agents[(namespace, name)]
+        entry, _ = self._find(name, namespace)
         return self._kinds[self._backends[entry.backend].kind]
 
     def is_resolved(self, name: str, namespace: str = "default") -> bool:
         """Whether the agent has a resolved config: False for one whose ``params``
         weren't read, or left a URL that is refused (CFG-23). ``KeyError``."""
-        return self._agents[(namespace, name)][1] is not None
+        return self._find(name, namespace)[1] is not None
 
     def resolved(self, name: str, namespace: str = "default") -> BackendConfig:
         """The agent's resolved config (BCK-27). Builds nothing.
@@ -246,7 +322,7 @@ class BackendRegistry:
             KeyError: an unknown agent.
             NoCredential: an unresolved agent (CFG-23).
         """
-        resolved = self._agents[(namespace, name)][1]
+        resolved = self._find(name, namespace)[1]
         if resolved is None:
             raise NoCredential from None
         return resolved
@@ -271,7 +347,7 @@ class BackendRegistry:
             KeyError: an unknown agent.
             NoCredential: an unresolved agent (CFG-23): nothing is built.
         """
-        entry, _ = self._agents[(namespace, name)]
+        entry, _ = self._find(name, namespace)
         resolved = self.resolved(name, namespace)
         return Line(resolved, entry, await self._build(self._kinds[resolved.kind]))
 

@@ -262,14 +262,18 @@ class A2A:
         """The AI Catalog of ``tenant`` (A2A-24): the configured agents whose card
         ``card`` serves, so every one but an offline one, in config order. It is the
         one place the catalog's agents are chosen."""
-        cards = await self._hub.directory.cards(tenant, status="all", inboxes=False)
+        cards = await self._hub.directory.cards(
+            tenant, status="all", inboxes=False, live=False
+        )
         served = [card for card in cards if card.status != "offline"]
         return catalog_of(served, base_url=base_url, tenant=tenant)
 
     async def default_agent(self, tenant: str) -> str | None:
         """The canonical address of ``a2a.default_agent`` when ``tenant`` has it, or of
         the sole configured agent of ``tenant`` whatever its status, or None (A2A-6)."""
-        cards = await self._hub.directory.cards(tenant, status="all", inboxes=False)
+        cards = await self._hub.directory.cards(
+            tenant, status="all", inboxes=False, live=False
+        )
         if self.settings.default_agent is not None:
             chosen = canonical(self.settings.default_agent)
             held = {canonical(f"{c.namespace}/{c.name}") for c in cards}

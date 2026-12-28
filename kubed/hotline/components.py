@@ -18,7 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -58,7 +58,7 @@ class BackendsComponent(Component):
     # The root section has no key, so this is what the agents report health under.
     name = "agents"
     # Set by ``register``: the ``BackendRegistry``'s one builder, and what it built.
-    _registry: Callable[[], Any] | None = None
+    _registry: Callable[[], Awaitable[Any]] | None = None
     _built: list[Any] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
@@ -66,6 +66,7 @@ class BackendsComponent(Component):
         from kubed.mcp.entrypoints import Implementations
 
         from .backends import BACKENDS, Backend, BackendRegistry, discover
+        from .backends.live import LiveSources
 
         kinds = discover()
         backends = tuple(getattr(section, "backends", ()))
@@ -101,9 +102,16 @@ class BackendsComponent(Component):
         # unresolved agent (CFG-23) show as the server starts.
         built: list[BackendRegistry] = []
 
-        def registry() -> BackendRegistry:
+        # The sources are the container's: a test sets them with ``override``.
+        mcp.singleton(LiveSources, lambda: LiveSources())
+
+        async def registry() -> BackendRegistry:
             if not built:
-                built.append(BackendRegistry(backends, agents, kinds, build))
+                sources = await mcp.resolve(LiveSources)
+                if not built:
+                    built.append(
+                        BackendRegistry(backends, agents, kinds, build, sources)
+                    )
             return built[0]
 
         self._registry, self._built = registry, built
@@ -120,14 +128,18 @@ class BackendsComponent(Component):
         async def notifier(kind: str) -> Notifier:
             return await (await mcp.resolve(Implementations[Notifier])).load(kind)
 
-        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
+        async def notifier_registry() -> NotifierRegistry:
+            claimed = (await mcp.resolve(LiveSources)).namespaces
+            return NotifierRegistry(notifiers, notifier, claimed=claimed)
+
+        mcp.singleton(NotifierRegistry, notifier_registry)
 
     async def start(self, section: BaseModel | None) -> None:
         """Builds the ``BackendRegistry``, which reads each ``params`` reference
         (CFG-21): an agent whose read fails is offline, and the server still starts
         (CFG-23)."""
         if self._registry is not None:
-            self._registry()
+            await self._registry()
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
@@ -166,9 +178,15 @@ class HubComponent(Component):
     The ``Store``, ``Bus`` and ``Docket`` are kubed-mcp's: the store built-in's, and
     ``TasksComponent``'s, which resolves only while serving. So ``Turns`` is given a
     closure that resolves it on use, as ``BackendsComponent`` does for its backends.
+    It starts after ``BackendsComponent``, so ``LiveAgents`` loads the live sets
+    (STA-20) into a built registry before the server serves.
     """
 
     section = HubSettings
+    # Set by ``register``: resolves the one ``LiveAgents``; one entry per start not
+    # yet stopped.
+    _live: Callable[[], Awaitable[Any]] | None = None
+    _started: list[Any] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         from kubed.mcp.tasks import Docket
@@ -182,6 +200,8 @@ class HubComponent(Component):
             InputTimers,
             Jobs,
             Listening,
+            LiveAgents,
+            LiveRecords,
             Mail,
             MailTimers,
             Notifications,
@@ -192,6 +212,7 @@ class HubComponent(Component):
 
         mcp.singleton(TaskRecords)
         mcp.singleton(InboxRecords)
+        mcp.singleton(LiveRecords)
         mcp.singleton(Addresses)
         mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
@@ -206,6 +227,24 @@ class HubComponent(Component):
         mcp.singleton(Listening)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
+        mcp.singleton(LiveAgents)
+
+        async def live() -> LiveAgents:
+            return await mcp.resolve(LiveAgents)
+
+        self._live, self._started = live, []
+
+    async def start(self, section: BaseModel | None) -> None:
+        """Loads every live set, then follows them (STA-20)."""
+        if self._live is not None and self._started is not None:
+            agents = await self._live()
+            await agents.start()
+            self._started.append(agents)
+
+    async def stop(self) -> None:
+        """Stops what ``start`` started, and builds nothing."""
+        if self._started:
+            await self._started.pop().stop()
 
 
 def plugin_path() -> Path:
