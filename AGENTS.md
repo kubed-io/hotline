@@ -32,6 +32,7 @@ is the overview.
 | `kubed/hotline/http/events.py` | `POST /backends/{name}/events` (HTTP-7), public: a backend's signed events, handed to `Hub.job_event` |
 | `kubed/hotline/backends/webhooks.py` | The Standard Webhooks signature (`verify`, `key_of`), pure (BCK-35) |
 | `kubed/hotline/backends/outbound.py` | The outbound guard (BCK-36, BCK-37): `origin_of`, `carries_credentials`, `refusal_of`, `StrangerRefused` and `StrangerClient` |
+| `kubed/hotline/backends/live.py` | The pure models of live agents (BCK-39): `LiveSource`, `LiveSources`, `LiveAgent` (a stranger's text, stripped and cut) and `entry_of` |
 | `kubed/hotline/http/errors.py` | The plain routes' refusals: `refusals()`, the table of a refusal's type to its status, and `read_body` |
 | `kubed/hotline/hub/cleanup.py` | `shielded`, the bound on every shielded cleanup, and `CLEANUP_TIMEOUT` |
 | `kubed/hotline/hub/jobs.py` | `Jobs`: a pending task's `check:`, `job:` and `unjob:` Docket timers (BCK-32), and their keys |
