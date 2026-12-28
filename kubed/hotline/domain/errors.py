@@ -20,6 +20,9 @@ class Words:
     context_id: str
     inputs: str  # the answers to a task's pending inputs
     inspect: str  # how to inspect the agents: an imperative
+    # the unselected unknown-agent refusal's end: that inboxes take mail too, and
+    # where to see them all
+    unlisted: str
     page_token: str
     given: str  # an argument with its value: "{name}" and "{value}"
 
@@ -38,6 +41,9 @@ MCP_WORDS = Words(
     context_id="context_id",
     inputs="inputs",
     inspect="Read a2a://agents/_index.md",
+    unlisted=(
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
+    ),
     page_token="page_token",
     given="{name}='{value}'",
 )

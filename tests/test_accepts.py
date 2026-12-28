@@ -100,7 +100,7 @@ async def test_a_caller_outside_accepts_is_refused_as_a_ghost(hub) -> None:
     refused = await refused_text(hub, "ops/y", "guarded")
     assert refused == (
         "Unknown agent 'guarded'. Available agents: assistant. "
-        "Read a2a://agents/_index.md to inspect."
+        "Chats' inboxes take mail too. Read a2a://agents/_index.md to see them all."
     )
     assert refused == ghost_of(
         await ghost_text(hub, "ops/y", "ghost"), "ghost", "guarded"

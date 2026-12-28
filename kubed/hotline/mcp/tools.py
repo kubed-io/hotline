@@ -63,6 +63,7 @@ from ..hub.hub import MCP_RUNNER, message_id_for, turn_of
 from ..views import TaskView
 from . import hints
 from . import inputs as forms  # ``inputs`` is send_message's argument
+from .hints import RUNNING
 
 if TYPE_CHECKING:
     from kubed.mcp import QuickMCP
@@ -83,11 +84,6 @@ POLL_BUSY = "Hotline's store is busy; read a2a://tasks/{task_id}."
 POLL_DOWN = "Hotline's store can't be reached; read a2a://tasks/{task_id}."
 POLL_FAILED = "Hotline couldn't finish the call ({type}); read a2a://tasks/{task_id}."
 
-# MCP-13: a send that took longer than the wait. A template: ``_answer`` writes it in
-# the request's prefix (GW-11), as kubed-mcp writes no path A result.
-STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
-# The states MCP-13 returns with ``STILL_WORKING``.
-RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 # MCP-11: a send that answered a mail task (MAIL-33). It names no address, so it
 # needs no prefix.
 ANSWERED_MAIL = (
@@ -480,14 +476,11 @@ async def _answer(
     when the send ``answered`` it, the task it answered and its asker as shown
     (MCP-11, MAIL-24). An answered task is completed, so never both."""
     view = await _view(hub, caller.tenant, record, via)
-    if record.state in RUNNING:
-        text = STILL_WORKING.format(task_id=record.task_id)
-        return view.model_copy(update={"status_message": hints.written(text)})
-    if answered:
+    if answered and record.state not in RUNNING:
         shown = await hub.shown(caller.tenant, record.caller, soft=True)
         text = ANSWERED_MAIL.format(task_id=record.task_id, asker=shown[record.caller])
         return view.model_copy(update={"status_message": text})
-    return view
+    return hints.still_working(view)
 
 
 async def _abandon(

@@ -74,6 +74,11 @@ async def test_a_second_message_runs_after_the_first(app) -> None:
             await until(both, timeout=ENDS)
         seen = posts(mock)
     assert (second["state"], waiting.turn) == ("submitted", 0)
+    # MCP-13: its own status, then the hint, which is never stored.
+    assert second["status_message"] == (
+        f"{WAITING}. Still working; read a2a://tasks/{second['task_id']}?wait=30 "
+        "for completion."
+    )
     assert mailed == [first["task_id"], second["task_id"]]
     assert (waiting.state, waiting.status_message) == (TaskState.SUBMITTED, WAITING)
     assert second["context_id"] == first["context_id"]

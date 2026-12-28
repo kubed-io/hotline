@@ -101,6 +101,22 @@ async def test_a_working_task_s_addresses_carry_the_prefix_on_both_paths(
         assert PLAIN.search(said) is None, said
 
 
+async def test_a_working_task_s_read_carries_the_prefix(
+    served, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP-18: the read's hint is written once, as kubed-mcp writes the library's
+    JSON too."""
+    await inbox_x(served)
+    r = await still_working(served, "B", P, monkeypatch)
+    task_id = r.structured_content["task_id"]
+    async with over_http(served, {**P, **OFF}) as client:
+        [got] = await client.read_resource(f"{PREFIX}a2a://tasks/{task_id}")
+    assert json.loads(got.text)["status_message"] == (
+        f"Still working; read {PREFIX}a2a://tasks/{task_id}?wait=30 for completion."
+    )
+    assert "hl+hl+" not in got.text
+
+
 @pytest.mark.parametrize("path", ["A", "B"])
 async def test_with_no_prefix_nothing_is_written(
     served, path: str, monkeypatch: pytest.MonkeyPatch
@@ -129,6 +145,8 @@ async def test_next_s_uri_carries_the_prefix(served) -> None:
     assert json.loads(got[0].text)["uri"] == f"{PREFIX}a2a://inbox/{task_id}"
 
 
+UNLISTED = f"Read {PREFIX}a2a://agents/_index.md to see them all."
+# Under a selection, as the agents mode is (MCP-24).
 INSPECT = f"Read {PREFIX}a2a://agents/_index.md to inspect."
 
 
@@ -140,7 +158,7 @@ async def test_the_unknown_agent_refusal_carries_the_prefix(mcp, path: str) -> N
         with pytest.raises(ToolError) as refused:
             await client.call_tool("send_message", sent)
     assert str(refused.value).startswith("Unknown agent 'nobody'.")
-    assert str(refused.value).endswith(INSPECT)
+    assert str(refused.value).endswith(UNLISTED)
 
 
 async def test_the_agents_mode_s_unknown_agent_carries_the_prefix(mcp) -> None:
