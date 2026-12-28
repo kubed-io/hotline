@@ -129,7 +129,7 @@ packages = [
 ]
 
 [tool.setuptools.package-dir]
-# plugin/ is the hotline skill (MCP-21) and the inbox prompt (MCP-42). It reads as
+# plugin/ is the hotline skill (MCP-21) and the prompts (MCP-42, MCP-45). It reads as
 # documentation at the repo root, and has to install inside the package, or a wheel
 # serves none of it: built from ./plugin, installed as kubed/hotline/plugin/.
 "kubed.hotline.plugin" = "plugin"

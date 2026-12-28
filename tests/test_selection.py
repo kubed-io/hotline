@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import time
+import timeit
 
 import pytest
 
@@ -98,9 +98,10 @@ def test_no_item_is_refused():
 def test_a_glob_never_backtracks_exponentially(glob, name):
     parsed = Selection.parse(glob)
     namespace = "a" * 63 if glob.startswith("*a") else "ops"
-    started = time.perf_counter()
     assert parsed.matches(namespace, name) is False
-    assert time.perf_counter() - started < 0.5
+    # The fastest of a few: backtracking slows every run, a pause of the machine only one.
+    runs = timeit.repeat(lambda: parsed.matches(namespace, name), number=1, repeat=5)
+    assert min(runs) < 0.5
 
 
 @pytest.mark.parametrize(
