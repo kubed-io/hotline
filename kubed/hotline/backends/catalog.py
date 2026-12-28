@@ -15,6 +15,8 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator
 from ..domain import InvalidSelection, Selection, catalog_agents_of
 from ..domain.tenant import SLUG
 from .base import PLACEHOLDER, STRICT, AgentAuth
+from .live import LiveSource
+from .outbound import origin_of
 
 
 def _https_url(value: str) -> str:
@@ -108,3 +110,17 @@ class CatalogEntry(BaseModel):
     def selection(self) -> Selection:
         """``agents``, parsed."""
         return catalog_agents_of(self.agents)
+
+
+def source_of(entry: CatalogEntry) -> LiveSource:
+    """The catalog as a source (BCK-39): its name as both the source's name and its
+    namespace, its tenants, its ``url``'s one origin, its networks (BCK-37) and its
+    sender switch (BCK-38)."""
+    return LiveSource(
+        name=entry.name,
+        namespace=entry.name,
+        tenants=None if entry.tenants is None else tuple(entry.tenants),
+        origins=(origin_of(entry.url),),
+        networks=tuple(entry.networks),
+        sender=entry.sender,
+    )

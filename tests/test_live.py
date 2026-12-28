@@ -8,13 +8,16 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from kubed.hotline.backends import AgentEntry, BackendConfig, BackendRegistry, discover
+from kubed.hotline.backends.a2a import A2AConfig
+from kubed.hotline.backends.catalog import CatalogEntry, source_of
 from kubed.hotline.backends.live import LiveAgent, LiveSource, LiveSources, entry_of
 from kubed.hotline.backends.openai_responses import (
     OpenAIResponsesBackend,
     OpenAIResponsesConfig,
 )
-from kubed.hotline.backends.outbound import Origin
+from kubed.hotline.backends.outbound import Origin, origin_of
 from kubed.hotline.backends.registry import resolve
+from kubed.hotline.hub.records import _LiveSet
 from kubed.hotline.main import create_app
 from kubed.hotline.notifiers import NotifierRegistry
 from tests.conftest import covering
@@ -30,6 +33,35 @@ def test_a_strangers_text_is_stripped_and_cut():
     assert agent(title="a\x07b" + "c" * 300).title == "ab" + "c" * 198
     assert agent(description="x\ny").description == "x y"
     assert len(agent(description="d" * 1500).description) == 1000
+
+
+def test_format_characters_are_taken_out():
+    """BCK-39: a ``Cf`` character goes as a ``Cc`` one does, and a ``params`` value is
+    cleaned as the title is."""
+    hidden = "a\u200bb\u202ec"
+    got = agent(
+        title=hidden,
+        description=hidden,
+        params={"card": "https://a.example.com/\u200bx"},
+    )
+    assert (got.title, got.description) == ("abc", "abc")
+    assert got.params == {"card": "https://a.example.com/x"}
+
+
+def test_a_live_agent_ignores_keys_it_does_not_know():
+    """A set a newer Hotline stored, with a key this one doesn't know, still loads
+    (BCK-39)."""
+    skill = {"id": "i", "name": "n", "description": "d", "examples": ["e"]}
+    stored = {"name": "x", "backend": "b", "icon": "y", "skills": [skill]}
+    (got,) = _LiveSet.model_validate({"entries": [stored]}).entries
+    assert got.name == "x"
+    assert "icon" not in got.model_dump()
+    assert got.skills[0].model_dump() == {
+        "id": "i",
+        "name": "n",
+        "description": "d",
+        "tags": [],
+    }
 
 
 def test_skills_and_tags_are_cut():
@@ -102,6 +134,25 @@ def test_an_entry_takes_the_sources_namespace_and_tenants():
     assert entry.title == "x"
 
 
+def test_a_catalog_is_a_source():
+    catalog = CatalogEntry.model_validate(
+        {
+            "name": "research",
+            "url": "https://agents.example.com:443/c.json",
+            "backend": "research-a2a",
+            "networks": ["10.0.0.0/8"],
+            "sender": True,
+            "tenants": ["acme"],
+        }
+    )
+    source = source_of(catalog)
+    assert (source.name, source.namespace) == ("research", "research")
+    assert source.origins == (origin_of("https://agents.example.com/"),)
+    assert source.networks == ("10.0.0.0/8",)
+    assert source.sender is True
+    assert source.tenants == ("acme",)
+
+
 ORIGINS = (Origin("https", "api.example.com", 443),)
 
 
@@ -112,7 +163,9 @@ def llm() -> OpenAIResponsesConfig:
 
 
 def registry(
-    source: LiveSource | None = None, agents: list[AgentEntry] | None = None
+    source: LiveSource | None = None,
+    agents: list[AgentEntry] | None = None,
+    backends: list[BackendConfig] | None = None,
 ) -> BackendRegistry:
     async def build(cls):
         raise AssertionError("nothing is built")
@@ -130,7 +183,7 @@ def registry(
         ]
     )
     return BackendRegistry(
-        [llm()],
+        backends or [llm()],
         given,
         discover(),
         build,
@@ -216,6 +269,32 @@ def test_a_live_agents_origins_are_its_sources():
     assert got.url == "https://evil.example.net/v1"
 
 
+def test_a_live_agent_carries_its_sources_networks_and_sender():
+    """BCK-38, BCK-39: the sender is its catalog's, whatever its backends entry says."""
+    remote = A2AConfig.model_validate(
+        {"name": "remote", "kind": "a2a", "card_url": "{card}", "sender": True}
+    )
+    source = LiveSource(
+        "research", "research", None, ORIGINS, ("10.0.0.0/8",), sender=False
+    )
+    reg = registry(source, [], [remote])
+    reg.replace_live(
+        "research",
+        [
+            LiveAgent(
+                name="x",
+                backend="remote",
+                params={"card": "https://a.example.com/card.json"},
+            )
+        ],
+    )
+
+    got = reg.resolved("x", "research")
+    assert got.origins == (Origin("https", "api.example.com", 443),)
+    assert got.networks == ("10.0.0.0/8",)
+    assert got.sender is False
+
+
 def test_a_reference_in_params_is_text(caplog):
     reg = registry()
     with caplog.at_level(logging.WARNING):
@@ -228,16 +307,21 @@ def test_a_reference_in_params_is_text(caplog):
 def test_a_configured_agent_has_no_origins():
     reg = registry()
     assert reg.resolved("assistant").origins is None
+    assert reg.resolved("assistant").networks is None
     entry = AgentEntry(
         name="a", description="d", backend="llm", params={"host": "h.example.com"}
     )
     assert resolve(entry, llm(), discover()).origins is None
 
 
-def test_origins_are_refused_on_a_backends_entry():
+def test_origins_and_networks_are_refused_on_a_backends_entry():
     with pytest.raises(ValidationError, match="origins is an agent's"):
         BackendConfig.model_validate(
             {"name": "b", "kind": "x", "origins": [("https", "a.example.com", 443)]}
+        )
+    with pytest.raises(ValidationError, match="networks is an agent's"):
+        BackendConfig.model_validate(
+            {"name": "b", "kind": "x", "networks": ["10.0.0.0/8"]}
         )
 
 
@@ -252,6 +336,23 @@ def test_a_source_may_not_claim_a_configured_namespace():
     with pytest.raises(ValueError, match="ops") as bad:
         registry(LiveSource("cat", "ops", None, ORIGINS), [ops])
     assert "h.example.com" not in str(bad.value)
+
+
+async def test_create_app_makes_each_catalog_a_source():
+    app = create_app(
+        {
+            "backends": [{"name": "remote", "kind": "a2a", "card_url": "{card}"}],
+            "catalogs": [
+                {
+                    "name": "research",
+                    "url": "https://agents.example.com/c.json",
+                    "backend": "remote",
+                }
+            ],
+        }
+    )
+
+    assert (await app.resolve(LiveSources)).named("research").namespace == "research"
 
 
 async def test_the_container_hands_the_sources_on():

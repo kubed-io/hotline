@@ -179,6 +179,9 @@ class BackendConfig(BaseModel):
     origins: SkipJsonSchema[tuple[Origin, ...] | None] = Field(
         None, description="Set when a live agent resolves it: its source's."
     )
+    networks: SkipJsonSchema[tuple[str, ...] | None] = Field(
+        None, description="Set when a live agent resolves it: its source's (BCK-37)."
+    )
 
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
@@ -205,7 +208,7 @@ class BackendConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _agents_fields_only_by_resolving(cls, data: Any, info: ValidationInfo) -> Any:
-        """An unknown key fails the load (CFG-1), and these four are an agent's: a
+        """An unknown key fails the load (CFG-1), and these five are an agent's: a
         value other than the default is refused unless ``resolve`` is validating."""
         if not isinstance(data, Mapping) or (info.context or {}).get("resolving"):
             return data
@@ -214,6 +217,7 @@ class BackendConfig(BaseModel):
             ("namespace", "default"),
             ("backend", None),
             ("origins", None),
+            ("networks", None),
         ):
             if key in data and data[key] != default:
                 raise ValueError(f"{key} is an agent's, not a backend's")

@@ -1,8 +1,10 @@
 """Live agents: agents that come and go, kept beside the configured ones (BCK-39).
 
-Pure models. A source names the one namespace it claims, its tenants and the origins
-its agents' credentials may go to (BCK-36). A live agent's text is a stranger's, so
-control characters are taken out and the text is cut as it is read.
+Pure models. A source names the one namespace it claims, its tenants, the origins
+its agents' credentials may go to (BCK-36), the networks its agents' strangers'
+addresses may be in (BCK-37) and whether its agents tell who sends (BCK-38). A live
+agent's text is a stranger's, so control and format characters are taken out and the
+text is cut as it is read.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from pydantic import (
 
 from ..domain import AgentSkill
 from ..domain.tenant import SLUG
-from .base import PARAM_KEY, STRICT, AgentEntry
+from .base import PARAM_KEY, AgentEntry
 from .outbound import Origin
 
 TITLE_MAX = 200
@@ -36,6 +38,8 @@ SKILLS_MAX = 20
 TAGS_MAX = 20
 
 _SPACED = {"\t", "\n", "\r"}
+# Control and format characters (BCK-39): a format one hides or reorders text.
+_TAKEN = frozenset({"Cc", "Cf"})
 
 
 def _is_slug(value: str) -> bool:
@@ -45,12 +49,16 @@ def _is_slug(value: str) -> bool:
 @dataclass(frozen=True)
 class LiveSource:
     """Where live agents come from: its name, the namespace it claims, its tenants
-    (every tenant when None) and the origins its agents' credentials may go to."""
+    (every tenant when None), the origins its agents' credentials may go to, the
+    networks, as CIDRs, its agents' strangers' addresses may be in (BCK-37), and its
+    agents' ``sender`` setting (BCK-38), none when None."""
 
     name: str
     namespace: str
     tenants: tuple[str, ...] | None
     origins: tuple[Origin, ...]
+    networks: tuple[str, ...] = ()
+    sender: bool | None = None
 
     def __post_init__(self) -> None:
         if not _is_slug(self.name):
@@ -99,15 +107,16 @@ class LiveSources:
         raise KeyError(name)
 
 
-def _clean(text: Any, limit: int) -> Any:
-    """Takes out every control character (a tab, a newline or a return becomes a
-    space), then cuts. Anything but text is left for the field to refuse."""
+def _clean(text: Any, limit: int | None) -> Any:
+    """Takes out every control and format character (a tab, a newline or a return
+    becomes a space), then cuts to ``limit``, if any. Anything but text is left for
+    the field to refuse."""
     if not isinstance(text, str):
         return text
     kept = "".join(
         " " if c in _SPACED else c
         for c in text
-        if c in _SPACED or unicodedata.category(c) != "Cc"
+        if c in _SPACED or unicodedata.category(c) not in _TAKEN
     )
     return kept[:limit]
 
@@ -125,7 +134,9 @@ def _skill(skill: Any) -> Any:
         skill = skill.model_dump()
     if not isinstance(skill, Mapping):
         return skill
-    cut = dict(skill)
+    # A key AgentSkill doesn't know is left out, as LiveAgent ignores its own: a set
+    # a newer Hotline stored still loads (BCK-39).
+    cut = {key: value for key, value in skill.items() if key in AgentSkill.model_fields}
     for key, limit in (
         ("id", TITLE_MAX),
         ("name", TITLE_MAX),
@@ -141,9 +152,10 @@ def _skill(skill: Any) -> Any:
 
 class LiveAgent(BaseModel):
     """One live agent, as its source gave it (BCK-39). Its namespace and tenants are
-    its source's."""
+    its source's. A key it doesn't know is ignored, so a set a newer Hotline stored
+    still loads."""
 
-    model_config = ConfigDict(**STRICT, frozen=True)
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True, frozen=True)
 
     name: str = Field(pattern=SLUG)
     title: str | None = None
@@ -176,12 +188,16 @@ class LiveAgent(BaseModel):
         skills = _first(cut.get("skills"), SKILLS_MAX)
         if skills is not None:
             cut["skills"] = [_skill(s) for s in skills]
+        params = cut.get("params")
+        if isinstance(params, Mapping):
+            cut["params"] = {key: _clean(value, None) for key, value in params.items()}
         return cut
 
 
 def entry_of(source: LiveSource, agent: LiveAgent) -> AgentEntry:
     """The agent as an entry: its source's namespace and tenants, enabled, no accept
-    list (BCK-39)."""
+    list, and its source's ``sender`` as its own setting when the source has one
+    (BCK-38, BCK-39)."""
     return AgentEntry(
         name=agent.name,
         title=agent.title,
@@ -191,4 +207,5 @@ def entry_of(source: LiveSource, agent: LiveAgent) -> AgentEntry:
         tenants=None if source.tenants is None else list(source.tenants),
         params=dict(agent.params),
         skills=list(agent.skills),
+        settings={} if source.sender is None else {"sender": source.sender},
     )

@@ -72,6 +72,7 @@ def resolve(
     *,
     read: bool = True,
     origins: tuple[Origin, ...] | None = None,
+    networks: tuple[str, ...] | None = None,
 ) -> BackendConfig:
     """The agent ``entry`` on ``backend``: one value of the backend's own model
     (BCK-27).
@@ -81,7 +82,8 @@ def resolve(
     ``namespace`` (CFG-16), and it carries the agent's ``name``, ``title`` and
     ``namespace``. ``backend`` itself is left as it is.
 
-    A live agent is given its source's ``origins`` (BCK-36); a configured one has none.
+    A live agent is given its source's ``origins`` (BCK-36) and ``networks``
+    (BCK-37); a configured one has neither.
 
     With ``read`` False, as at load, a ``params`` reference is never read: it fills
     its placeholder with ``UNREAD``, or a URL field that is that one placeholder with
@@ -115,6 +117,8 @@ def resolve(
     }
     if origins is not None:
         data["origins"] = origins
+    if networks is not None:
+        data["networks"] = networks
 
     used: set[str] = set()
 
@@ -293,7 +297,13 @@ class BackendRegistry:
             try:
                 if backend is None:
                     raise ValueError
-                config = resolve(entry, backend, self._kinds, origins=declared.origins)
+                config = resolve(
+                    entry,
+                    backend,
+                    self._kinds,
+                    origins=declared.origins,
+                    networks=declared.networks,
+                )
             except ValueError:
                 log.warning(
                     "source %s: agent %s is left out: its backend is unknown or its "

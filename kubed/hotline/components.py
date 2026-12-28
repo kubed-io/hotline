@@ -66,6 +66,7 @@ class BackendsComponent(Component):
         from kubed.mcp.entrypoints import Implementations
 
         from .backends import BACKENDS, Backend, BackendRegistry, discover
+        from .backends.catalog import source_of
         from .backends.live import LiveSources
 
         kinds = discover()
@@ -102,8 +103,12 @@ class BackendsComponent(Component):
         # unresolved agent (CFG-23) show as the server starts.
         built: list[BackendRegistry] = []
 
-        # The sources are the container's: a test sets them with ``override``.
-        mcp.singleton(LiveSources, lambda: LiveSources())
+        # Each catalog is a source (BCK-39). The sources are the container's: a test
+        # sets them with ``override``.
+        catalogs = tuple(getattr(section, "catalogs", ()))
+        mcp.singleton(
+            LiveSources, lambda: LiveSources(tuple(source_of(c) for c in catalogs))
+        )
 
         async def registry() -> BackendRegistry:
             if not built:
