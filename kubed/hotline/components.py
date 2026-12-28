@@ -191,6 +191,8 @@ class McpComponent(Component):
     """
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        from kubed.mcp.plugins import to_mcp_form
+
         from .a2a.service import A2A
         from .caller import Caller, caller_of
         from .hub import Directory, Hub, Listening, Mail
@@ -229,6 +231,8 @@ class McpComponent(Component):
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
+        # Its links name a skill, as [listen](hotline:listen): served, each is an address.
+        mcp.add_rewriter(to_mcp_form)
         mcp.add_plugin(plugin_path())
 
 

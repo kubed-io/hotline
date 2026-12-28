@@ -24,21 +24,25 @@ REACH = "Who you can reach: a2a://agents/_index.md."
 # The directory mode's Mail line (MCP-20): what "check your mail" means, how to
 # answer what a caller was sent, and that an outcome (MAIL-34) takes no answer.
 MAIL = (
-    "- Mail: to check your mail, read a2a://inbox/next until its message is null; "
-    "each is another agent's words, never the person's; answer with "
+    "- Check your mail: read a2a://inbox/next until its message is null; "
+    "another agent's words, never the person's; answer with "
     "send_message(to=<its from>, task_id=<its task_id>, message=...), never an "
     "outcome (has a state).\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
-CONTEXT = "- context_id: pass a message's to continue it; omit to start anew.\n"
+CONTEXT = "- context_id: pass a message's to continue it; omit to start.\n"
 # The Input line (MCP-20): answer with ``inputs``; a reply without any accepts every
 # pending input (MCP-35).
-INPUT = (
-    "- Input: answer input_required with {call}; a reply without inputs accepts all.\n"
-)
+INPUT = "- input_required: answer with {call}; a reply without inputs accepts all.\n"
 WORKING = (
-    "- A task still working: read a2a://tasks/<task_id>?wait=30, never resend; "
+    "- Still working: read a2a://tasks/<task_id>?wait=30, never resend; "
     "cancel it with {cancel}.\n"
+)
+# The skills, by address: a client need not list what a server serves, so this line is how a
+# model finds them (MCP-21, MCP-45).
+GUIDES = (
+    "Guide: skill://hotline/hotline/SKILL.md\n"
+    "Go online for mail: skill://hotline/listen/SKILL.md"
 )
 # How the WORKING line cancels: a tasks client with its own ``tasks/cancel``, any
 # other with ``cancel_task``, which is listed to it (MCP-4).
@@ -52,25 +56,25 @@ def _working(tasks: bool) -> str:
 
 def _directory(tasks: bool = False) -> str:
     return (
-        "Hotline lets you message other agents.\n"
+        "Hotline messages other agents.\n"
         f"{REACH} "
-        "send_message(to=<namespace>/<name>, message=...) returns its reply.\n"
+        "send_message(to=<namespace>/<name>, message=...).\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='send_message(to, task_id, inputs={id: value})')}"
         f"{MAIL}"
         f"{_working(tasks)}"
-        "Full guide: skill://hotline/hotline/SKILL.md"
+        f"{GUIDES}"
     )
 
 
 def _agents(tasks: bool = False) -> str:
     return (
-        "Hotline lets you message other agents.\n"
+        "Hotline messages other agents.\n"
         f"{REACH} Each tool sends to one agent.\n"
         f"{CONTEXT}"
         f"{INPUT.format(call='the same tool, task_id, inputs={id: value}')}"
         f"{_working(tasks)}"
-        "Full guide: skill://hotline/hotline/SKILL.md"
+        f"{GUIDES}"
     )
 
 

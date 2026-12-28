@@ -1101,7 +1101,7 @@ async def test_a_plugin_named_as_the_target_is_not_written() -> None:
         told = client.instructions or ""
         with pytest.raises(MCPError):
             await client.read_resource("skill://hotline/hotline/SKILL.md")
-    assert told.endswith("skill://hotline/hotline/SKILL.md")
+    assert "Guide: skill://hotline/hotline/SKILL.md" in told
 
 
 async def test_a_route_streams_chunk_by_chunk() -> None:

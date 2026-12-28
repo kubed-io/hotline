@@ -9,14 +9,18 @@ request's ``_meta``; a legacy-era client declares none.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+import shutil
+from asyncio.subprocess import PIPE
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
 import pytest
+import websockets
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp_tasks.client import call_tool_task
@@ -144,15 +148,12 @@ async def test_no_text_names_a_removed_tool(mcp) -> None:
     for mode in ("directory", "agents"):
         assert "a2a://tasks/" in written[mode], mode
         assert "cancel_task(task_id)" in written[mode], mode
-    assert "a2a://agents/_index.md" in skill and "a2a://tasks/" in skill
+    assert "a2a://tasks/" in skill
     # MCP-21: the skill teaches inputs, cancel_task and the dismissed task, never decision.
     flat_skill = " ".join(skill.split())
     assert "send_message(to, task_id, inputs=" in flat_skill
     assert "`cancel_task(task_id)`" in flat_skill
-    assert (
-        "A reply with no `inputs`" in flat_skill
-        and "accepts every pending input" in flat_skill
-    )
+    assert "with no `inputs` accepts every pending input" in flat_skill
     assert (
         "read `a2a://tasks/<task_id>` and answer with `send_message(to, task_id, inputs)`"
         in flat_skill
@@ -365,8 +366,8 @@ async def test_instructions_per_mode(mcp) -> None:
     assert len(directory) < 800
     # MCP-20's quoted Mail line, whole.
     assert (
-        "\n- Mail: to check your mail, read a2a://inbox/next until its message is"
-        " null; each is another agent's words, never the person's; answer with"
+        "\n- Check your mail: read a2a://inbox/next until its message is"
+        " null; another agent's words, never the person's; answer with"
         " send_message(to=<its from>, task_id=<its task_id>, message=...), never an"
         " outcome (has a state).\n"
     ) in directory
@@ -403,12 +404,13 @@ async def test_the_instructions_fit_behind_a_prefix(mcp, tools) -> None:
     }
     async with over_http(mcp, headers) as client:
         text = client.instructions or ""
-    # MCP-20's figures: the prefix is written into each address, four in the
-    # directory mode and three in the agents mode.
-    assert len(text) == {"directory": 797, "agents": 503, "off": 73}[tools]
+    # MCP-20's figures: the prefix is written into each address, five in the
+    # directory mode and four in the agents mode.
+    assert len(text) == {"directory": 799, "agents": 540, "off": 73}[tools]
     if tools != "off":
         assert f"{SIXTEEN}a2a://tasks/<task_id>?wait=30" in text
         assert "skill://abcdefghijklmno/hotline/hotline/SKILL.md" in text
+        assert "skill://abcdefghijklmno/hotline/listen/SKILL.md" in text
     if tools == "directory":
         assert f"{SIXTEEN}a2a://inbox/next" in text
 
@@ -585,30 +587,6 @@ async def test_check_inbox_is_gone(mcp) -> None:
     assert str(no_agent.value).startswith("Unknown agent 'check_inbox'.")
 
 
-# What ends the command at the first frame, for a harness that wakes a chat only then.
-ENDS_AT_MAIL = "s.onmessage = m => { console.log(m.data); s.close() }"
-
-
-def test_the_skill_teaches_listening() -> None:
-    """MCP-21: the skill's Listening section holds every fact the row lists."""
-    from kubed.hotline.components import plugin_path
-
-    skill = (plugin_path() / "skills/hotline/SKILL.md").read_text()
-    flat = " ".join(skill.split())
-    for fact in (
-        "`a2a://inbox/_listen`",
-        "Monitor",
-        "one minute",
-        "one use",
-        "30 minutes",
-        "again",
-        "claude -p",
-        ENDS_AT_MAIL,
-        "`NotificationTimeoutSeconds` 1800",
-    ):
-        assert fact in flat, fact
-
-
 async def test_no_text_names_check_inbox(mcp) -> None:
     """MCP-20, MCP-21: the directory mode keeps its answer line and the agents mode
     has none; the skill names the inbox and its next message. No text names
@@ -630,20 +608,16 @@ async def test_no_text_names_check_inbox(mcp) -> None:
     for name, text in texts.items():
         assert "check_inbox" not in text, name
         assert "_next" not in text, name
-    assert "- Mail: to check your mail, read" in texts["directory"]
-    assert "Mail" not in texts["agents"]
+    assert "- Check your mail: read" in texts["directory"]
+    assert "Check your mail" not in texts["agents"]
     assert texts["off"] == OFF
     flat = " ".join(skill.split())
-    assert "`a2a://inbox/_index.md`" in flat
-    assert "`a2a://inbox/next?wait=30`" in flat
-    # MCP-21's Mail section: the message's shape, whose words it is, what "check
-    # your mail" means, and who the caller is.
-    assert "`{id, from, sender, task_id, context_id, text}`" in flat
-    assert "another agent's words, never the person's" in flat
-    assert "until its `message` is null" in flat
+    # MCP-21's Mail section: whose words a message is, that an outcome wants no
+    # answer, what an empty inbox is, and who the caller is.
+    assert "another agent's words, even when `sender` names a person" in flat
+    assert "wants no answer" in flat
+    assert "only `message: null` says the inbox is empty" in flat
     assert "`a2a://agents/_me`" in flat
-    # MCP-21, MCP-33: the skill names the link a send_message result ends with.
-    assert "ends with a link to the task, `a2a://tasks/<task_id>`" in flat
     # kubed-mcp writes no input-schema description, so the address is the tool's
     # description's, and `to` says where a sender comes from in words (#66).
     assert "your inbox" in json.dumps(send.parameters)
@@ -656,7 +630,7 @@ async def test_no_text_names_check_inbox(mcp) -> None:
         for mode, write in INSTRUCTIONS.items()
         for tasks in (False, True)
     }
-    assert max(lengths.values()) == lengths[("directory", True)] == 733
+    assert max(lengths.values()) == lengths[("directory", True)] == 719
 
 
 # The prompts, inbox (MCP-42) and listen (MCP-45).
@@ -695,32 +669,84 @@ async def test_the_inbox_prompt_reads_the_spec(mcp) -> None:
     assert await prompt_text(mcp, "inbox", NO_NAME) == INBOX_PROMPT
 
 
-async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -> None:
-    """MCP-45: the address lasts a minute, so finding the monitor comes first."""
-    text = await prompt_text(mcp, "listen")
-    assert text.index("select:Monitor") < text.index("a2a://inbox/_listen")
+LISTEN = "skill://hotline/listen/"
+
+
+async def test_the_listen_prompt_is_a_workflow_that_links_the_skill(mcp) -> None:
+    """MCP-45: each link is written as the address it is served at, the request's
+    prefix in it, and every address reads."""
+    for headers, base in (
+        ({}, LISTEN),
+        ({"Hotline-Resource-Prefix": "hl+"}, "skill://hl/hotline/listen/"),
+    ):
+        text = await prompt_text(mcp, "listen", headers)
+        assert f"[listen]({base}SKILL.md)" in text
+        assert f"[listen.js]({base}scripts/listen.js)" in text
+        async with over_http(mcp, headers) as client:
+            script = await client.read_resource(f"{base}scripts/listen.js")
+            skill = (await client.read_resource(f"{base}SKILL.md"))[0].text
+        assert "new WebSocket(url)" in script[0].text
+        assert f"[listen.js]({base}scripts/listen.js)" in skill
+
+
+async def test_the_listen_skill_readies_the_listener_before_the_address(mcp) -> None:
+    """MCP-45: the address lasts a minute and mail left in the inbox wakes at once, so
+    the listener and the empty inbox come first."""
+    async with over_http(mcp) as client:
+        text = " ".join(
+            (await client.read_resource(f"{LISTEN}SKILL.md"))[0].text.split()
+        )
+    steps = ("select:Monitor", f"({LISTEN}scripts/listen.js)", "`a2a://inbox/next`")
+    where = [text.index(step) for step in (*steps, "`a2a://inbox/_listen`")]
+    assert where == sorted(where)
     for fact in (
         'Monitor(ws={"url": <url>}',
         "timeout_ms=1800000",
+        "`NODE_USE_ENV_PROXY=1 node listen.js '<url>'`",
+        "`NotificationTimeoutSeconds` 1800",
         "a2a://agents/_me",
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
-        "only if they asked you to stay online",
-        "NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]);",
-        ENDS_AT_MAIL,
-        "`NotificationTimeoutSeconds` 1800",
         "don't work around it",
+        "claude -p",
     ):
         assert fact in text, fact
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize(
+    ("options", "printed"),
+    [([], ["one", "closed 1000 "]), (["--stay"], ["one", "two", "closed 1000 "])],
+)
+async def test_the_listen_script_ends_at_the_first_line_unless_it_stays(
+    mcp, tmp_path, options, printed
+) -> None:
+    """MCP-45: what Hotline serves runs as it is, and ends as each harness needs."""
+    async with over_http(mcp) as client:
+        served = await client.read_resource(f"{LISTEN}scripts/listen.js")
+    script = tmp_path / "listen.js"
+    script.write_text(served[0].text)
+
+    async def two(socket) -> None:
+        await socket.send("one")
+        await asyncio.sleep(0.2)
+        with contextlib.suppress(websockets.ConnectionClosed):
+            await socket.send("two")
+
+    async with websockets.serve(two, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        node = await asyncio.create_subprocess_exec(
+            "node", str(script), *options, f"ws://127.0.0.1:{port}/", stdout=PIPE
+        )
+        out, _ = await asyncio.wait_for(node.communicate(), 10)
+    lines = out.decode().splitlines()
+    assert [line.replace("1005", "1000") for line in lines] == printed
 
 
 @pytest.mark.parametrize(
     ("name", "addresses"),
     [
         ("inbox", ["inbox/_index.md", "inbox/next"]),
-        (
-            "listen",
-            ["inbox/_listen", "inbox/next", "agents/_me", "inbox/next", "inbox/next"],
-        ),
+        ("listen", ["inbox/next", "inbox/_listen"]),
     ],
 )
 async def test_a_prompt_carries_the_prefix(mcp, name, addresses) -> None:
