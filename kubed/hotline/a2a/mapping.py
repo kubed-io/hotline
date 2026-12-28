@@ -131,6 +131,18 @@ def message_from(message: wire.Message) -> Message:
     )
 
 
+def artifact_from(artifact: wire.Artifact) -> Artifact:
+    """Another server's artifact as the turn's, its parts mapped as a message's
+    are (BCK-26)."""
+    parts = [found for p in artifact.parts if (found := part_from(p)) is not None]
+    return Artifact(
+        artifact_id=artifact.artifact_id,
+        name=artifact.name,
+        parts=parts,
+        metadata=artifact.metadata or {},
+    )
+
+
 def message_of(message: Message, record: TaskRecord) -> wire.Message:
     return wire.Message(
         message_id=message.message_id,
