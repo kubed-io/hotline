@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
 ### Changed
 
 - The prompt `inbox` is now `check-mail`: what it does, and no longer the name of the folder beside it.
