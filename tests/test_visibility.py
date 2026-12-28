@@ -604,6 +604,7 @@ def test_the_skill_teaches_listening() -> None:
         "again",
         "claude -p",
         ENDS_AT_MAIL,
+        "`NotificationTimeoutSeconds` 1800",
     ):
         assert fact in flat, fact
 
@@ -706,6 +707,7 @@ async def test_the_listen_prompt_has_the_monitor_ready_before_the_address(mcp) -
         "only if they asked you to stay online",
         "NODE_USE_ENV_PROXY=1 node -e 'const s = new WebSocket(process.argv[1]);",
         ENDS_AT_MAIL,
+        "`NotificationTimeoutSeconds` 1800",
         "don't work around it",
     ):
         assert fact in text, fact
