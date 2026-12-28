@@ -7,8 +7,11 @@ import contextlib
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+
+from kubed.mcp import LoadedConfig, load_config
 
 from kubed.hotline.backends import (
     Backend,
@@ -26,6 +29,7 @@ from kubed.hotline.domain import (
     agent_message,
 )
 from kubed.hotline.hub import Hub
+from kubed.hotline.main import components
 
 # The name a test's MCP client sends unless it names its own: a send needs one
 # (MCP-41).
@@ -45,6 +49,17 @@ def naming(
     if "agent" not in parse_qs(urlsplit(url).query):
         merged.setdefault("Hotline-Agent", CALLER)
     return {name: value for name, value in merged.items() if value is not None}
+
+
+def load_file(tmp_path: Path, text: str, **environ: str) -> LoadedConfig:
+    """The config ``text`` loads as ``config.yaml`` under ``tmp_path``, with
+    ``environ`` the whole environment: a reference is read only from a file (CFG-21),
+    which a config given in code can't hold. An app is ``build(load_file(...))``."""
+    path = tmp_path / "config.yaml"
+    path.write_text(text)
+    return load_config(
+        components=components(), environ={"CONFIG_FILE": str(path), **environ}
+    )
 
 
 def failing_once(real: Any, failure: Exception) -> Any:
@@ -69,10 +84,12 @@ async def seconds_left(app: Any, key: str) -> int:
     return await conn.ttl(store._full(key))
 
 
-async def new_task(hub: Hub, text: str = "hello", caller: str = "alice") -> TaskRecord:
+async def new_task(
+    hub: Hub, text: str = "hello", caller: str = "alice", to: str = "assistant"
+) -> TaskRecord:
     """A submitted task, as ``accept`` leaves it."""
     accepted = await hub.accept(
-        DEFAULT_TENANT, caller, SendRequest(to="assistant", message=text)
+        DEFAULT_TENANT, caller, SendRequest(to=to, message=text)
     )
     return accepted.record
 

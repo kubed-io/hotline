@@ -18,6 +18,7 @@ The rules these follow, for the next component:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,12 +57,17 @@ class BackendsComponent(Component):
     section = HotlineConfig
     # The root section has no key, so this is what the agents report health under.
     name = "agents"
+    # Set by ``register``: the ``BackendRegistry``'s one builder, and what it built.
+    _registry: Callable[[], Awaitable[Any]] | None = None
+    _built: list[Any] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
         import httpx2
         from kubed.mcp.entrypoints import Implementations
 
         from .backends import BACKENDS, Backend, BackendRegistry, discover
+        from .backends.catalog import source_of
+        from .backends.live import LiveSources
 
         kinds = discover()
         backends = tuple(getattr(section, "backends", ()))
@@ -75,6 +81,11 @@ class BackendsComponent(Component):
         mcp.singleton(
             httpx2.AsyncClient, lambda: httpx2.AsyncClient(follow_redirects=False)
         )
+        # The one way to an address no config entry names (BCK-37), closed with the
+        # server as the shared client is.
+        from .backends.outbound import StrangerClient
+
+        mcp.singleton(StrangerClient, lambda: StrangerClient())
         # httpx2 logs each request's full URL at INFO, and kubed-mcp opens it at
         # DEBUG; an agent's query can carry a secret (CFG-16's `params`). httpcore2's
         # DEBUG traces show response headers. Held whatever `--log-levels` says.
@@ -87,9 +98,31 @@ class BackendsComponent(Component):
         async def build(cls: type[Backend]) -> Backend:
             return await (await mcp.resolve(Implementations[Backend])).load(cls.kind)
 
+        # Built once, by ``start`` or the first resolve, whichever runs first: the
+        # two share this holder, so they share the instance, and the WARNINGs of an
+        # unresolved agent (CFG-23) show as the server starts.
+        built: list[BackendRegistry] = []
+
+        # Each catalog is a source (BCK-39). The sources are the container's: a test
+        # sets them with ``override``.
+        catalogs = tuple(getattr(section, "catalogs", ()))
         mcp.singleton(
-            BackendRegistry, lambda: BackendRegistry(backends, agents, kinds, build)
+            LiveSources, lambda: LiveSources(tuple(source_of(c) for c in catalogs))
         )
+
+        async def registry() -> BackendRegistry:
+            if not built:
+                sources = await mcp.resolve(LiveSources)
+                if not built:
+                    built.append(
+                        BackendRegistry(backends, agents, kinds, build, sources)
+                    )
+            return built[0]
+
+        self._registry, self._built = registry, built
+        # Itself: it takes no parameter, and the container never reads a factory's
+        # return annotation, a name this module doesn't have.
+        mcp.singleton(BackendRegistry, registry)
 
         # The notifiers are the root section's too (MAIL-38), and share the client.
         from .notifiers import NOTIFIERS, Notifier, NotifierRegistry
@@ -100,19 +133,38 @@ class BackendsComponent(Component):
         async def notifier(kind: str) -> Notifier:
             return await (await mcp.resolve(Implementations[Notifier])).load(kind)
 
-        mcp.singleton(NotifierRegistry, lambda: NotifierRegistry(notifiers, notifier))
+        async def notifier_registry() -> NotifierRegistry:
+            claimed = (await mcp.resolve(LiveSources)).namespaces
+            return NotifierRegistry(notifiers, notifier, claimed=claimed)
+
+        mcp.singleton(NotifierRegistry, notifier_registry)
+
+    async def start(self, section: BaseModel | None) -> None:
+        """Builds the ``BackendRegistry``, which reads each ``params`` reference
+        (CFG-21): an agent whose read fails is offline, and the server still starts
+        (CFG-23)."""
+        if self._registry is not None:
+            await self._registry()
 
     def health(self, section: BaseModel | None) -> dict[str, Any]:
         """Each agent's kind, its backend's, and whether it takes messages (HTTP-1),
         keyed by its address: the bare name in ``default``, ``namespace/name``
-        otherwise (MAIL-2)."""
+        otherwise (MAIL-2). An agent is offline when disabled, or unresolved once the
+        registry is built (CFG-23); before that, by ``enabled`` alone."""
         kinds = {
             backend.name: backend.kind for backend in getattr(section, "backends", ())
         }
+        registry = self._built[0] if self._built else None
+
+        def online(agent: Any) -> bool:
+            return agent.enabled and (
+                registry is None or registry.is_resolved(agent.name, agent.namespace)
+            )
+
         return {
             display(agent.namespace, agent.name): {
                 "kind": kinds[agent.backend],
-                "status": "online" if agent.enabled else "offline",
+                "status": "online" if online(agent) else "offline",
             }
             for agent in getattr(section, "agents", ())
         }
@@ -131,15 +183,25 @@ class HubComponent(Component):
     The ``Store``, ``Bus`` and ``Docket`` are kubed-mcp's: the store built-in's, and
     ``TasksComponent``'s, which resolves only while serving. So ``Turns`` is given a
     closure that resolves it on use, as ``BackendsComponent`` does for its backends.
+    It starts after ``BackendsComponent``, so ``LiveAgents`` loads the live sets
+    (STA-20) into a built registry before the server serves; then ``Catalogs`` arms
+    each catalog's read (BCK-40).
     """
 
     section = HubSettings
+    # Set by ``register``: resolve the one ``LiveAgents`` and the one ``Catalogs``;
+    # one list per start not yet stopped, of what that start started.
+    _live: Callable[[], Awaitable[Any]] | None = None
+    _catalogs: Callable[[], Awaitable[Any]] | None = None
+    _started: list[list[Any]] | None = None
 
     def register(self, mcp: QuickMCP, section: BaseModel | None) -> None:
+        import httpx2
         from kubed.mcp.tasks import Docket
 
         from .hub import (
             Addresses,
+            Catalogs,
             Directory,
             Hub,
             Inboxes,
@@ -147,6 +209,8 @@ class HubComponent(Component):
             InputTimers,
             Jobs,
             Listening,
+            LiveAgents,
+            LiveRecords,
             Mail,
             MailTimers,
             Notifications,
@@ -157,6 +221,7 @@ class HubComponent(Component):
 
         mcp.singleton(TaskRecords)
         mcp.singleton(InboxRecords)
+        mcp.singleton(LiveRecords)
         mcp.singleton(Addresses)
         mcp.singleton(Inboxes)
         mcp.singleton(Turns, lambda: Turns(lambda: mcp.resolve(Docket)))
@@ -171,6 +236,45 @@ class HubComponent(Component):
         mcp.singleton(Listening)
         mcp.singleton(Directory)
         mcp.singleton(Hub)
+        mcp.singleton(LiveAgents)
+
+        # Resolved by hand, as ``BackendRegistry`` is: its Docket is a closure, which
+        # the container can't build.
+        async def catalogs() -> Catalogs:
+            return Catalogs(
+                await mcp.resolve(httpx2.AsyncClient),
+                await mcp.resolve(LiveRecords),
+                await mcp.resolve(HotlineConfig),
+                lambda: mcp.resolve(Docket),
+            )
+
+        mcp.singleton(Catalogs, catalogs)
+
+        async def live() -> LiveAgents:
+            return await mcp.resolve(LiveAgents)
+
+        async def read() -> Catalogs:
+            return await mcp.resolve(Catalogs)
+
+        self._live, self._catalogs, self._started = live, read, []
+
+    async def start(self, section: BaseModel | None) -> None:
+        """Loads every live set, then follows them (STA-20); then arms the catalogs'
+        reads (BCK-40), which never wait on a catalog."""
+        if self._live is None or self._catalogs is None or self._started is None:
+            return
+        started: list[Any] = []
+        self._started.append(started)
+        for part in (self._live, self._catalogs):
+            running = await part()
+            await running.start()
+            started.append(running)
+
+    async def stop(self) -> None:
+        """Stops what ``start`` started, the catalogs first, and builds nothing."""
+        if self._started:
+            for running in reversed(self._started.pop()):
+                await running.stop()
 
 
 def plugin_path() -> Path:

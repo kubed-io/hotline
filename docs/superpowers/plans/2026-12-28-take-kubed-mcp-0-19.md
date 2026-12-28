@@ -9,6 +9,9 @@
 > MCP-46 (`mcp-surface.md`), each with its Mismatch where the code differs, and rewords MCP-20's and
 > MCP-42's reason for naming an index. The spec carries no history; this plan holds the order and
 > the decisions. Line numbers were checked against the branch at planning time.
+> When `main` was merged into epic #169, decision 2 gave way to #168: a backend's token, its events
+> secret and `params` take `env://` and `file://` references there, `{env: NAME}` is refused, and
+> CFG-2 is gone from the spec (CFG-21 to CFG-23 in its place).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use skill://ultrapowers/superpowers/subagent-driven-development/SKILL.md (recommended) or skill://ultrapowers/superpowers/executing-plans/SKILL.md to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

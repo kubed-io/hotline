@@ -5,12 +5,15 @@ parameter needs a default:
 
 - ``httpx2.AsyncClient``: one client shared by every backend, closed with the server.
   Each exchange sets its own timeout.
+- ``kubed.hotline.backends.outbound.StrangerClient``: the clients that reach an
+  address Hotline didn't take from its config (BCK-37).
 - any config section class, such as ``kubed.hotline.config.HubSettings``.
 """
 
 from __future__ import annotations
 
 from .base import (
+    NO_CREDENTIAL,
     STRICT,
     AgentAuth,
     AgentEntry,
@@ -20,9 +23,9 @@ from .base import (
     Backend,
     BackendConfig,
     BackendTask,
-    EnvRef,
     HttpBackendConfig,
     JobEvent,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -33,6 +36,7 @@ from .registry import BackendRegistry, Line, resolve
 __all__ = [
     "BACKENDS",
     "GROUP",
+    "NO_CREDENTIAL",
     "STRICT",
     "AgentAuth",
     "AgentEntry",
@@ -44,10 +48,10 @@ __all__ = [
     "BackendError",
     "BackendRegistry",
     "BackendTask",
-    "EnvRef",
     "HttpBackendConfig",
     "JobEvent",
     "Line",
+    "NoCredential",
     "Progress",
     "TurnResult",
     "UnknownInputError",

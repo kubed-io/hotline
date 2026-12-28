@@ -9,7 +9,7 @@ from typing import Any
 
 import anyio
 import pytest
-from kubed.mcp import load_config
+from kubed.mcp import ConfigError, load_config
 from pydantic import SecretStr, ValidationError
 
 from kubed.hotline.backends import (
@@ -17,12 +17,13 @@ from kubed.hotline.backends import (
     AgentEntry,
     BackendConfig,
     BackendRegistry,
-    EnvRef,
     HttpBackendConfig,
     discover,
     resolve,
 )
+from kubed.hotline.backends.base import ENV_GONE, auth_headers
 from kubed.hotline.backends.openai_responses import OpenAIResponsesConfig
+from kubed.hotline.backends.registry import UnreadParam
 from kubed.hotline.config import (
     A2ASettings,
     HotlineConfig,
@@ -35,7 +36,10 @@ from kubed.hotline.config import (
     job_timeouts,
 )
 from kubed.hotline.domain import Selection
-from kubed.hotline.main import cli, components, create_app
+from kubed.hotline.main import build, cli, components, create_app
+from tests.fakes import load_file
+from tests.mock_backends import OpenAIMock
+from tests.served import serving
 
 pytestmark = pytest.mark.unit
 
@@ -56,7 +60,6 @@ N8N: dict[str, Any] = {
     "continuity": "conversation",
 }
 
-BEARER_REF = {"type": "bearer", "token": {"env": "ASSISTANT_TOKEN"}}
 URL_FIELDS = ["url", "approvals_url", "conversations_url"]
 CONVERSATIONS = "https://openai.example.com/v1/conversations"
 
@@ -129,11 +132,11 @@ def test_a_backend_takes_its_kinds_model_and_defaults() -> None:
 @pytest.mark.parametrize(
     ("change", "where"),
     [
-        ({"modle": "gpt-5"}, r"backends\[0\]\.modle"),
+        ({"modle": "gpt-5"}, r"backends\[0\]\.openai_responses\.modle"),
         ({"kind": "nonesuch"}, r"backends\[0\]"),
-        ({"timeout": 0}, r"backends\[0\]\.timeout"),
-        ({"continuity": "session"}, r"backends\[0\]\.continuity"),
-        ({"name": "Main"}, r"backends\[0\]\.name"),
+        ({"timeout": 0}, r"backends\[0\]\.openai_responses\.timeout"),
+        ({"continuity": "session"}, r"backends\[0\]\.openai_responses\.continuity"),
+        ({"name": "Main"}, r"backends\[0\]\.openai_responses\.name"),
     ],
 )
 def test_a_bad_backend_field_fails_naming_it(change: dict, where: str) -> None:
@@ -147,7 +150,8 @@ def test_a_bad_backend_field_fails_naming_it(change: dict, where: str) -> None:
 def test_a_backend_refuses_an_agents_fields(change: dict) -> None:
     (key,) = change
     with pytest.raises(
-        ValueError, match=rf"backends\[0\] .*{key} is an agent's, not a backend's"
+        ValueError,
+        match=rf"backends\[0\]\.openai_responses .*{key} is an agent's, not a backend's",
     ):
         agents(AGENT, backends=[{**BACKEND, **change}])
 
@@ -349,42 +353,73 @@ def test_the_filled_url_is_checked_and_never_echoed() -> None:
 
 
 SAS_BACKEND = {**BACKEND, "url": "https://agents.example.com/{name}?sig={sig}"}
-SAS_AGENT = {**AGENT, "params": {"sig": {"env": "SIG"}}}
 
 
-def test_a_params_env_reference_is_a_secret_and_fills_the_url(monkeypatch) -> None:
-    monkeypatch.setenv("SIG", " sv=abc \n")
-    config = agents(SAS_AGENT, backends=[SAS_BACKEND])
+def sas_file(tmp_path: pathlib.Path, params: dict[str, Any], **environ: str):
+    """The config of ``AGENT`` with ``params`` on ``SAS_BACKEND``, from a file, so a
+    ``params`` reference is held (CFG-21)."""
+    text = json.dumps(
+        {"backends": [SAS_BACKEND], "agents": [{**AGENT, "params": params}]}
+    )
+    return load_file(tmp_path, text, **environ).config
+
+
+def test_a_params_env_reference_is_a_secret_and_fills_the_url(tmp_path) -> None:
+    config = sas_file(tmp_path, {"sig": "env://SIG"}, SIG="sv=abc")
     sig = config.agents[0].params["sig"]
     assert isinstance(sig, SecretStr)
-    assert sig.get_secret_value() == "sv=abc"
     assert "sv=abc" not in repr(config)
     resolved = resolve(config.agents[0], config.backends[0])
     assert resolved.url == "https://agents.example.com/assistant?sig=sv=abc"
 
 
-def test_a_plain_params_value_stays_a_str() -> None:
-    agent = {**AGENT, "params": {"sig": "plain"}}
-    config = agents(agent, backends=[SAS_BACKEND])
-    assert config.agents[0].params["sig"] == "plain"
+@pytest.mark.parametrize(
+    ("url", "refused"),
+    [
+        ("https://agents.example.com/r", "params key key is used by no placeholder"),
+        (
+            "https://agents.example.com/{key}/{other}",
+            r"placeholder \{other\} has no value",
+        ),
+    ],
+    ids=["unused-key", "unfilled-placeholder"],
+)
+def test_held_params_are_still_checked(tmp_path, url: str, refused: str) -> None:
+    """A held value fills nothing at load, and is checked as any other (CFG-16)."""
+    agent = {**AGENT, "params": {"key": "env://NOPE"}}
+    text = json.dumps({"backends": [{**BACKEND, "url": url}], "agents": [agent]})
+    with pytest.raises(ConfigError, match=f"agent assistant: {refused}"):
+        load_file(tmp_path, text)
 
 
-def test_an_unset_params_env_reference_fails_naming_the_variable(monkeypatch) -> None:
-    monkeypatch.delenv("SIG", raising=False)
-    with pytest.raises(ValueError, match="environment variable SIG is not set"):
-        agents(SAS_AGENT, backends=[SAS_BACKEND])
+def test_a_url_param_is_text(tmp_path) -> None:
+    """A value is a reference only when a connection answers its scheme (CFG-21)."""
+    config = sas_file(tmp_path, {"sig": "https://example.com/x"})
+    assert config.agents[0].params["sig"] == "https://example.com/x"
+    resolved = resolve(config.agents[0], config.backends[0])
+    assert (
+        resolved.url == "https://agents.example.com/assistant?sig=https://example.com/x"
+    )
 
 
-@pytest.mark.parametrize("value", ["", "  "])
-def test_an_empty_params_env_reference_fails(monkeypatch, value: str) -> None:
-    monkeypatch.setenv("SIG", value)
-    with pytest.raises(ValueError, match="environment variable SIG is empty"):
-        agents(SAS_AGENT, backends=[SAS_BACKEND])
+def test_resolve_without_read_reads_nothing(tmp_path) -> None:
+    """A ``params`` reference that finds nothing still loads (CFG-21). Unread, it fills
+    its placeholder with ``UNREAD``; read, it is ``UnreadParam``, which names no
+    reference (CFG-21, CFG-22)."""
+    missing = tmp_path / "missing-sig"
+    config = sas_file(tmp_path, {"sig": f"file://{missing}"})
+    entry, backend = config.agents[0], config.backends[0]
+    unread = resolve(entry, backend, read=False)
+    assert unread.url == "https://agents.example.com/assistant?sig=unread"
+    with pytest.raises(UnreadParam) as refused:
+        resolve(entry, backend)
+    assert (refused.value.agent, refused.value.key) == ("assistant", "sig")
+    assert str(missing) not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
 
 
-def test_a_params_key_error_names_no_key_or_value(monkeypatch) -> None:
-    monkeypatch.setenv("SIG", "sv=abc")
-    agent = {**AGENT, "params": {"bad key": {"env": "SIG"}}}
+def test_a_params_key_error_names_no_key_or_value() -> None:
+    agent = {**AGENT, "params": {"bad key": "sv=abc"}}
     with pytest.raises(ValueError, match="a params key must be") as info:
         agents(agent, backends=[SAS_BACKEND])
     assert "bad key" not in str(info.value)
@@ -416,7 +451,6 @@ def test_every_backend_model_forbids_unknown_keys_and_hides_input() -> None:
         BackendConfig,
         HttpBackendConfig,
         AgentAuth,
-        EnvRef,
         OpenAIResponsesConfig,
         AgentEntry,
     ):
@@ -668,35 +702,35 @@ def test_default_agent_is_an_address() -> None:
         agents(ops, a2a={"default_agent": "assistant"})
 
 
-def test_an_env_reference_resolves_and_never_shows(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
-    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
-    token = config.backends[0].auth.token
-    assert isinstance(token, SecretStr)
-    assert token.get_secret_value() == "tok-123"
-    assert "tok-123" not in repr(config)
-    assert "tok-123" not in config.model_dump_json()
+@pytest.mark.parametrize(
+    "url",
+    [
+        "hub.example.com",
+        "/x",
+        "ftp://example.com",
+        "https://:8443/x",
+        "https://[::1",
+        "https://hub.example.com:abc",
+    ],
+)
+def test_a_public_url_that_is_no_absolute_http_url_fails_the_load(url: str) -> None:
+    refused = r"a2a\.public_url must be an absolute http:// or https:// URL with a host"
+    with pytest.raises(ValueError, match=refused) as failed:
+        agents(AGENT, a2a={"public_url": url})
+    assert url not in str(failed.value)
 
 
-def test_an_env_reference_in_hotline_backends_resolves(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
-    backends = json.dumps([with_auth(BEARER_REF)])
-    config = load(environ={"HOTLINE_BACKENDS": backends})
-    assert config.backends[0].auth.token.get_secret_value() == "tok-123"
-
-
-def test_an_env_token_is_stripped(monkeypatch) -> None:
-    """A secret file's trailing newline never reaches a header (BCK-2)."""
-    monkeypatch.setenv("ASSISTANT_TOKEN", "tok\n")
-    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
-    assert config.backends[0].auth.token.get_secret_value() == "tok"
-
-
-def test_a_resolved_agent_keeps_the_secret(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "tok-123")
-    config = agents(AGENT, backends=[with_auth(BEARER_REF)])
-    resolved = resolve(config.agents[0], config.backends[0])
-    assert resolved.auth.token.get_secret_value() == "tok-123"
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hub.example.com/hotline",
+        "http://127.0.0.1:8000",
+        "https://[2001:db8::1]:8443/",
+        "",
+    ],
+)
+def test_an_absolute_public_url_loads(url: str) -> None:
+    assert agents(AGENT, a2a={"public_url": url}).a2a.public_url == url
 
 
 def test_a_literal_token_is_a_secret() -> None:
@@ -706,35 +740,117 @@ def test_a_literal_token_is_a_secret() -> None:
     assert token.get_secret_value() == "tok-456"
 
 
-def test_an_unset_env_reference_fails_naming_the_variable(monkeypatch) -> None:
-    monkeypatch.delenv("ASSISTANT_TOKEN", raising=False)
-    with pytest.raises(
-        ValueError, match="environment variable ASSISTANT_TOKEN is not set"
-    ):
-        agents(AGENT, backends=[with_auth(BEARER_REF)])
+def from_file(tmp_path: pathlib.Path, auth: dict[str, Any], **environ: str):
+    """The config of ``AGENT`` on ``BACKEND`` with ``auth``, loaded from a file, so a
+    reference is followed (CFG-21)."""
+    text = json.dumps({"backends": [with_auth(auth)], "agents": [AGENT]})
+    return load_file(tmp_path, text, **environ).config
 
 
-@pytest.mark.parametrize("value", ["", "  "])
-def test_an_empty_env_reference_fails(monkeypatch, value: str) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", value)
-    with pytest.raises(
-        ValueError, match="environment variable ASSISTANT_TOKEN is empty"
-    ):
-        agents(AGENT, backends=[with_auth(BEARER_REF)])
+def headers_of(config: Any) -> dict[str, str]:
+    """What the resolved agent sends (BCK-2), read as a turn reads it."""
+    return auth_headers(resolve(config.agents[0], config.backends[0]).auth)
+
+
+def test_a_token_follows_a_file_and_reads_it_again(tmp_path) -> None:
+    """A rotated secret file is seen with no reload (CFG-21)."""
+    token = tmp_path / "tok"
+    token.write_text("one\n")
+    config = from_file(tmp_path, {"type": "bearer", "token": f"file://{token}"})
+    assert headers_of(config) == {"Authorization": "Bearer one"}
+    token.write_text("two")
+    assert headers_of(config) == {"Authorization": "Bearer two"}
+
+
+def test_an_env_token_is_taken_as_written(tmp_path) -> None:
+    auth = {"type": "bearer", "token": "env://TOK"}
+    config = from_file(tmp_path, auth, TOK=" tok ")
+    assert headers_of(config) == {"Authorization": "Bearer  tok "}
+
+
+def test_an_env_token_in_hotline_backends_is_followed(tmp_path) -> None:
+    backends = json.dumps([with_auth({"type": "bearer", "token": "env://TOK"})])
+    text = json.dumps({"agents": [AGENT]})
+    loaded = load_file(tmp_path, text, HOTLINE_BACKENDS=backends, TOK="tok-1")
+    assert headers_of(loaded.config) == {"Authorization": "Bearer tok-1"}
+
+
+ENV_FORM = {"type": "bearer", "token": {"env": "SECRET_NAME_ABC"}}
+WEBHOOK = {"kind": "webhook", "addresses": "web/*", "url": "https://ci.example.com/"}
+EVENTS_ENV_FORM = {**BACKEND, "events_secret": {"env": "SECRET_NAME_ABC"}}
+PARAMS_ENV_FORM = {**AGENT, "params": {"sig_key": {"env": "SECRET_NAME_ABC"}}}
+HEADERS_ENV_FORM = {
+    "name": "main",
+    "kind": "a2a",
+    "card_url": "https://gateway.example.com/agents/assistant",
+    "headers": {"x-user-id": {"env": "SECRET_NAME_ABC"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "environ", "field"),
+    [
+        ({"backends": [with_auth(ENV_FORM)], "agents": [AGENT]}, {}, "auth.token"),
+        ({"notifiers": [{**WEBHOOK, "auth": ENV_FORM}]}, {}, "auth.token"),
+        (
+            {"agents": [AGENT]},
+            {"HOTLINE_BACKENDS": json.dumps([with_auth(ENV_FORM)])},
+            "auth.token",
+        ),
+        ({"backends": [EVENTS_ENV_FORM], "agents": [AGENT]}, {}, "events_secret"),
+        ({"backends": [BACKEND], "agents": [PARAMS_ENV_FORM]}, {}, "params"),
+        ({"backends": [HEADERS_ENV_FORM], "agents": [AGENT]}, {}, "headers"),
+    ],
+    ids=["backend", "notifier", "hotline-backends", "events-secret", "params", "a2a"],
+)
+def test_env_form_is_refused(
+    tmp_path, config: dict[str, Any], environ: dict[str, str], field: str
+) -> None:
+    """CFG-22: ``{env: NAME}`` is no longer read, and the refusal quotes nothing."""
+    with pytest.raises(ConfigError) as refused:
+        load_file(
+            tmp_path, json.dumps(config), SECRET_NAME_ABC="sk-live-VALUE", **environ
+        )
+    assert ENV_GONE in str(refused.value)
+    assert field in str(refused.value)
+    assert "sig_key" not in str(refused.value)
+    assert "SECRET_NAME_ABC" not in str(refused.value)
+    assert "sk-live-VALUE" not in str(refused.value)
 
 
 @pytest.mark.parametrize(
     "auth",
     [
+        {"type": "bearer", "token": ""},
+        {"type": "bearer", "token": "   "},
         {"type": "bearer"},
         {"type": "header"},
-        {"type": "bearer", "token": ""},
-        {"type": "bearer", "token": "  "},
     ],
+    ids=["empty", "blank", "absent", "header-absent"],
 )
-def test_bearer_and_header_need_a_token(auth: dict) -> None:
-    with pytest.raises(ValueError, match=r"backends\[0\]\.auth.*needs a token"):
-        agents(AGENT, backends=[with_auth(auth)])
+def test_a_blank_literal_token_fails_the_load(tmp_path, auth: dict) -> None:
+    needs = rf"backends\[0\]\.openai_responses\.auth.*auth type {auth['type']} needs a token"
+    with pytest.raises(ConfigError, match=needs):
+        from_file(tmp_path, auth)
+
+
+def test_the_server_token_reference_must_be_found(tmp_path) -> None:
+    """The server's own token is kubed-mcp's: a missing one fails the load."""
+    with pytest.raises(ConfigError, match=r"auth\.token"):
+        load_file(tmp_path, json.dumps({"auth": {"token": "env://NOPE"}}))
+
+
+async def test_an_unknown_scheme_is_refused_at_the_start(tmp_path) -> None:
+    """CON-6: a token's unknown scheme loads, and fails as serving starts, quoting
+    nothing of it."""
+    auth = {"type": "bearer", "token": "vault://a/b"}
+    text = json.dumps({"backends": [with_auth(auth)], "agents": [AGENT]})
+    app = build(load_file(tmp_path, text))
+    with pytest.raises(ConfigError) as refused:
+        async with serving(app, OpenAIMock()):
+            pass
+    assert "auth.token" in str(refused.value)
+    assert "vault" not in str(refused.value)
 
 
 @pytest.mark.parametrize("field", URL_FIELDS)
@@ -742,7 +858,7 @@ def test_a_url_with_userinfo_fails_without_echoing_it(field: str) -> None:
     url = "https://bot:hunter2@agents.example.com/x"
     with pytest.raises(ValueError, match="put it in auth") as info:
         agents(AGENT, backends=[{**BACKEND, field: url}])
-    assert f"backends[0].{field}" in str(info.value)
+    assert f"backends[0].openai_responses.{field}" in str(info.value)
     assert "hunter2" not in str(info.value)
 
 
@@ -758,7 +874,7 @@ def test_a_url_with_userinfo_fails_without_echoing_it(field: str) -> None:
 def test_a_url_that_is_not_http_fails(field: str, url: str) -> None:
     with pytest.raises(ValueError, match="must be an http or https URL") as info:
         agents(AGENT, backends=[{**BACKEND, field: url}])
-    assert f"backends[0].{field}" in str(info.value)
+    assert f"backends[0].openai_responses.{field}" in str(info.value)
 
 
 def test_a_placeholder_is_fine_in_a_url_field_and_in_the_host() -> None:
@@ -782,15 +898,10 @@ def test_a_conversations_url_is_a_backend_setting_not_an_agents() -> None:
 @pytest.mark.parametrize(
     ("secret", "agent", "backend"),
     [
-        (
-            "sk-live-SECRETVALUE123",
-            AGENT,
-            with_auth({"type": "bearer", "token": {"env": "sk-live-SECRETVALUE123"}}),
-        ),
         ("sk-live-OTHERSECRET", {**AGENT, "backend": "sk-live-OTHERSECRET"}, BACKEND),
         ("sk-live-KEY!", {**AGENT, "params": {"sk-live-KEY!": "x"}}, BACKEND),
     ],
-    ids=["env-name", "backend", "params-key"],
+    ids=["backend", "params-key"],
 )
 def test_a_misplaced_secret_is_never_echoed(
     secret: str, agent: dict[str, Any], backend: dict[str, Any]
@@ -803,20 +914,20 @@ def test_a_misplaced_secret_is_never_echoed(
 
 def test_a_url_urllib_cannot_parse_fails_without_echoing_it() -> None:
     url = "https://bot:hunter2\uff03@agents.example.com/x"
-    with pytest.raises(ValueError, match=r"backends\[0\]\.url") as info:
+    with pytest.raises(
+        ValueError, match=r"backends\[0\]\.openai_responses\.url"
+    ) as info:
         agents(AGENT, backends=[{**BACKEND, "url": url}])
     assert "hunter2" not in str(info.value)
 
 
-def test_the_example_config_loads(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
-    monkeypatch.setenv("OPENAI_API_KEY", "b")
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
-    config = load(["--config-file", str(EXAMPLE)])
+def test_the_example_config_loads() -> None:
+    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b", "RESEARCHER_KEY": "c"}
+    config = load(["--config-file", str(EXAMPLE)], environ)
     assert config.transport == "http"
     assert (config.server.host, config.server.port) == ("0.0.0.0", 8000)
     by_name = {b.name: b for b in config.backends}
-    assert set(by_name) == {"n8n", "openai"}
+    assert set(by_name) == {"n8n", "openai", "kagent", "research-a2a"}
     n8n, openai = by_name["n8n"], by_name["openai"]
     assert n8n.continuity == "conversation"
     assert n8n.auth.token.get_secret_value() == "a"
@@ -825,6 +936,7 @@ def test_the_example_config_loads(monkeypatch) -> None:
         ("default", "assistant"),
         ("default", "ops"),
         ("default", "researcher"),
+        ("kagent", "foo"),
     ]
     resolved = {a.name: resolve(a, by_name[a.backend]) for a in config.agents}
     assert resolved["assistant"].approvals_url.endswith("/abc123/approvals")
@@ -833,14 +945,15 @@ def test_the_example_config_loads(monkeypatch) -> None:
     assert (researcher.model, researcher.body["tools"]) == ("gpt-5", [])
     assert researcher.url.endswith("/v1/responses?key=c")
     assert researcher.conversations_url.endswith("/v1/conversations?key=c")
+    assert resolved["foo"].card_url.endswith(
+        "/agents/kagent/foo/.well-known/agent-card.json"
+    )
     assert config.a2a.public_url == "https://hotline.example.com"
 
 
-def test_hotline_check_loads_the_example(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
-    monkeypatch.setenv("OPENAI_API_KEY", "b")
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
-    assert cli(["check", "--config-file", str(EXAMPLE)], {}) == 0
+def test_hotline_check_loads_the_example() -> None:
+    environ = {"ASSISTANT_TOKEN": "a", "OPENAI_API_KEY": "b", "RESEARCHER_KEY": "c"}
+    assert cli(["check", "--config-file", str(EXAMPLE)], environ) == 0
 
 
 @pytest.mark.parametrize(
@@ -961,10 +1074,7 @@ def test_the_schema_lists_tenants_on_agents(capsys) -> None:
     assert "tenants" in on_disk["$defs"]["AgentEntry"]["properties"]
 
 
-def test_the_example_config_lists_tenants_on_one_agent(monkeypatch) -> None:
-    monkeypatch.setenv("ASSISTANT_TOKEN", "a")
-    monkeypatch.setenv("OPENAI_API_KEY", "b")
-    monkeypatch.setenv("RESEARCHER_KEY", "c")
+def test_the_example_config_lists_tenants_on_one_agent() -> None:
     config = load(["--config-file", str(EXAMPLE)])
     listed = [a for a in config.agents if a.tenants]
     assert len(listed) == 1 and listed[0].tenants
@@ -1002,44 +1112,6 @@ def test_an_agents_job_timeout_must_be_under_the_default_task_ttl() -> None:
         ValueError, match=r"hub\.task_ttl must be greater than every job_timeout"
     ):
         agents(n8n("a", "a", job_timeout=90000), backends=[N8N])
-
-
-def test_an_events_secret_is_read_from_the_environment(monkeypatch) -> None:
-    monkeypatch.setenv("EVENTS_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
-    config = agents(
-        n8n("a", "a"), backends=[{**N8N, "events_secret": {"env": "EVENTS_SECRET"}}]
-    )
-    secret = config.backends[0].events_secret
-    assert isinstance(secret, SecretStr)
-    assert secret.get_secret_value() == "whsec_dGVzdC1zZWNyZXQ="
-
-
-def test_a_credential_field_takes_no_kubed_mcp_reference(monkeypatch) -> None:
-    """CFG-2: ``{env: NAME}`` is Hotline's one reference, so ``env://`` is text."""
-    variables = {"ASSISTANT_TOKEN": "tok", "SIG": "sv"}
-    for name, value in variables.items():
-        monkeypatch.setenv(name, value)
-    backend = {
-        **SAS_BACKEND,
-        "auth": {"type": "bearer", "token": "env://ASSISTANT_TOKEN"},
-    }
-    agent = {**AGENT, "params": {"sig": "env://SIG"}}
-    config = load(
-        environ={
-            **variables,
-            "HOTLINE_BACKENDS": json.dumps([backend]),
-            "HOTLINE_AGENTS": json.dumps([agent]),
-        }
-    )
-    assert config.backends[0].auth.token.get_secret_value() == "env://ASSISTANT_TOKEN"
-    assert config.agents[0].params["sig"] == "env://SIG"
-
-
-def test_an_events_secret_takes_no_kubed_mcp_reference() -> None:
-    backend = {**N8N, "events_secret": "file://secret"}
-    with pytest.raises(ValueError, match="events_secret is not a Standard") as i:
-        load(environ={"HOTLINE_BACKENDS": json.dumps([backend])})
-    assert "no file" not in str(i.value)
 
 
 def test_an_events_secret_that_is_not_base64_fails_without_quoting_it() -> None:

@@ -1,6 +1,6 @@
 [project]
 name = "kubed-hotline"
-description = "Reach n8n and Responses API agents over MCP and A2A, and give every connection an inbox."
+description = "Reach n8n, Responses API and A2A agents over MCP and A2A, and give every connection an inbox."
 readme = "README.md"
 dynamic = ["version"]
 requires-python = ">=3.11"
@@ -101,6 +101,7 @@ kubed-hotline = "kubed.hotline.main:cli"
 # Backend. Another distribution adds a kind by naming its own class in this group.
 [project.entry-points."backends.hotline.kubed.io"]
 openai_responses = "kubed.hotline.backends.openai_responses:OpenAIResponsesBackend"
+a2a = "kubed.hotline.backends.a2a:A2ABackend"
 
 # The notifiers: one class per kind, each a kubed.hotline.notifiers Notifier (MAIL-38).
 # Another distribution adds a kind by naming its own class in this group (PKG-12).

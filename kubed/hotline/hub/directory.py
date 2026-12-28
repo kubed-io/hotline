@@ -51,6 +51,10 @@ UNKNOWN_SELECTED = (
     "selection: {listed}. {inspect} to inspect."
 )
 
+# The most live agents the unknown-agent refusal names (BCK-39): a catalog may list
+# hundreds.
+LIVE_LISTED = 20
+
 # MAIL-25's refusal of a plain name that names several inboxes, in Words'
 # placeholders: ``listed`` is their shown full addresses (MAIL-24).
 SHARED = "'{agent}' names several inboxes. Send to one of: {listed}."
@@ -115,12 +119,13 @@ class Directory:
     async def _reaches(self, tenant: str, namespace: str, name: str) -> list[str]:
         """The inboxes a name an exact item or a lookup gives has: its plain one when a
         notifier covers it (MAIL-41), else the identities of those that exist. A
-        configured agent's name, the two no names (``NO_NAMES``, MCP-41) and anything
+        configured agent's name, a claimed namespace's (MAIL-42), the two no names
+        (``NO_NAMES``, MCP-41) and anything
         not a slug have none, and ask no store."""
         if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
             return []
         where = f"{namespace}/{name}"
-        if where in self._backends.addresses or where in NO_NAMES:
+        if where in NO_NAMES or self._backends.has_no_inbox(where):
             return []
         if self._notifiers.covers(namespace, name):
             return [where]
@@ -216,27 +221,35 @@ class Directory:
         )
 
     def _card(self, entry: AgentEntry) -> AgentCard:
-        """One configured agent's card (DOM-1 to DOM-3). Builds no backend."""
-        resolved = self._backends.resolved(entry.name, entry.namespace)
-        kind = self._backends.kind(entry.name, entry.namespace)
+        """One configured agent's card (DOM-1 to DOM-3). Builds no backend. An agent
+        that is disabled or unresolved (CFG-23) is ``offline``; an unresolved one's
+        ``kind`` and ``stream`` are its backends entry's."""
+        named = (entry.name, entry.namespace)
+        resolved = self._backends.is_resolved(*named)
+        config = (
+            self._backends.resolved(*named)
+            if resolved
+            else self._backends.entry(entry.backend)[0]
+        )
+        kind = self._backends.kind(*named)
         title = entry.title or entry.name
         skills = entry.skills or [
             AgentSkill(id="default", name=title, description=entry.description)
         ]
-        fields = type(resolved).model_fields
+        fields = type(config).model_fields
         return AgentCard(
             namespace=entry.namespace,
             name=entry.name,
             title=title,
             description=entry.description,
-            kind=resolved.kind,
-            status="online" if entry.enabled else "offline",
+            kind=config.kind,
+            status="online" if entry.enabled and resolved else "offline",
             skills=list(skills),
             capabilities=kind.capabilities.model_copy(update={"streaming": True}),
             accepts=entry.accepts,
             given_title=title,
             metadata=(
-                {"backend_streaming": resolved.stream} if "stream" in fields else {}
+                {"backend_streaming": config.stream} if "stream" in fields else {}
             ),
         )
 
@@ -245,12 +258,12 @@ class Directory:
     ) -> tuple[list[tuple[AgentCard, list[SelectionItem]]], dict[str, str]]:
         """The candidates ``scope`` selects, each with the items that select it, in
         item order (MCP-23, MCP-24), and each inbox's canonical full address by
-        identity. With no selection, only the configured agents, and no item. With
-        items: the configured agents in config order, then the tenant's inboxes, most
-        recently kept first, whatever their liveness; then the inbox of each exact
-        item that is neither and has one, or that a notifier covers (MAIL-41). A glob
-        reaches only the inboxes there are. A full address matches an inbox by its
-        own full address, never the shown one (MAIL-25)."""
+        identity. With no selection, only the configured and live agents, and no
+        item. With items: those agents in ``agents_in``'s order, then the tenant's
+        inboxes, most recently kept first, whatever their liveness; then the inbox of
+        each exact item that is neither and has one, or that a notifier covers
+        (MAIL-41). A glob reaches only the inboxes there are. A full address matches
+        an inbox by its own full address, never the shown one (MAIL-25)."""
         configured = list(self._backends.agents_in(tenant))
         cards = list(map(self._card, configured))
         if scope.items is None:
@@ -298,7 +311,8 @@ class Directory:
     async def select(self, tenant: str, scope: Selection) -> list[AgentTool]:
         """The agents ``scope`` selects, each as a tool, configured agents first
         (MCP-23 to MCP-25). Whatever their status counts. With no selection, the
-        configured agents only; any item reaches the inboxes too.
+        configured agents only, no live one (BCK-39); any item reaches the live
+        agents it selects and the inboxes too.
 
         A tool is its alias, else its name; an inbox shown by its full address, that
         address with ``/`` written ``__`` and ``@`` and ``.`` written ``_`` (MCP-25).
@@ -311,6 +325,9 @@ class Directory:
                 exact items give two agents one tool name.
         """
         chosen, fulls = await self._chosen(tenant, scope)
+        if scope.items is None:
+            claimed = self._backends.claimed
+            chosen = [given for given in chosen if given[0].namespace not in claimed]
         tools = []
         for i, tool, _ in self._named(chosen, strict=True):
             card = chosen[i][0]
@@ -410,14 +427,26 @@ class Directory:
         """The refusal for an address outside the directory, or outside ``scope``
         (MCP-9, MCP-24). The one place that writes its text. For a ``caller``, the
         agents it lists leave out those whose ``accepts`` refuse it (TNT-13), so a
-        refusal and a ghost list the same agents."""
+        refusal and a ghost list the same agents. Of the live agents it lists only
+        the first ``LIVE_LISTED``, then how many more there are (BCK-39)."""
         shown = display(*address(agent))
         # Under a selection, the selected inboxes are agents too (MCP-24).
         cards = await self.cards(tenant, scope=scope, inboxes=scope.items is not None)
         if caller is not None:
             cards = await self._accepting(tenant, cards, caller)
-        online = [display(card.namespace, card.name) for card in cards]
+        claimed = self._backends.claimed
+        named: list[AgentCard] = []
+        live = 0
+        for card in cards:
+            if card.namespace in claimed:
+                live += 1
+                if live > LIVE_LISTED:
+                    continue
+            named.append(card)
+        online = [display(card.namespace, card.name) for card in named]
         listed = ", ".join(online) or "none"
+        if live > LIVE_LISTED:
+            listed += f" and {live - LIVE_LISTED} more"
         template = UNKNOWN_AGENT if scope.items is None else UNKNOWN_SELECTED
         return error.worded(template, agent=shown, listed=listed)
 
@@ -430,22 +459,26 @@ class Directory:
         scope: Selection = EVERY,
         namespace: str | None = None,
         inboxes: bool = True,
+        live: bool = True,
     ) -> list[AgentCard]:
-        """The cards that match: the configured agents in config order, then the
-        inboxes, most recently kept first. A ``scope`` with items selects among them
-        (a covered name too, when an exact item names it); ``inboxes=False`` leaves
-        every inbox out. Only ``namespace``'s are kept when it is given."""
+        """The cards that match: the configured agents in config order, then the live
+        ones (BCK-39), then the inboxes, most recently kept first. A ``scope`` with
+        items selects among them (a covered name too, when an exact item names it);
+        ``inboxes=False`` leaves every inbox out, and ``live=False`` every live
+        agent. Only ``namespace``'s are kept when it is given."""
         cards = await self._candidates(tenant, scope, inboxes=inboxes)
         if inboxes and scope.items is None and kind in (None, "inbox"):
             cards += await self._inbox_cards(
                 tenant, await self._inboxes.listing(tenant)
             )
+        claimed = frozenset() if live else self._backends.claimed
         return [
             card
             for card in cards
             if status in ("all", card.status)
             and kind in (None, card.kind)
             and namespace in (None, card.namespace)
+            and card.namespace not in claimed
         ]
 
     async def card(

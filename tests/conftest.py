@@ -245,6 +245,37 @@ def scripted() -> Scripted:
 
 
 @pytest.fixture
+def sourced(app) -> None:
+    """A live source `cat` claims the namespace `cat`; before ``hub`` resolves."""
+    from kubed.hotline.backends.live import LiveSource, LiveSources
+
+    app.override(LiveSources, LiveSources((LiveSource("cat", "cat", None, ()),)))
+
+
+@pytest.fixture(params=["cat/x", "assistant"])
+async def leaving(request, sourced, hub, monkeypatch):
+    """`(agent, leave, text)`: a live `cat/x`, then the configured `assistant`; `leave()`
+    takes it away, and `text` is what a task of it is failed with."""
+    from kubed.hotline.backends import BackendRegistry
+    from kubed.hotline.backends.live import LiveAgent
+
+    registry = hub._backends
+    assert isinstance(registry, BackendRegistry)
+    registry.replace_live("cat", [LiveAgent(name="x", backend="main")])
+    if request.param == "cat/x":
+        return (
+            "cat/x",
+            lambda: registry.replace_live("cat", []),
+            "the agent is no longer listed",
+        )
+    return (
+        "assistant",
+        lambda: monkeypatch.delitem(registry._agents, ("default", "assistant")),
+        "the agent's backend failed (KeyError)",
+    )
+
+
+@pytest.fixture
 def docket() -> FakeDocket:
     """The Docket ``hub``'s turns are queued on. It runs nothing unless given ``run``."""
     return FakeDocket()

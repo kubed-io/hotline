@@ -3,8 +3,9 @@
 A keyed section belongs to the component that takes it (``Component.section``), which
 is how it joins the config: nothing lists the sections in one place but ``main``.
 The root section holds ``backends``, each entry typed by the installed backend its
-``kind`` names (``backends.discover``), ``agents``, each naming one of them, and
-``notifiers``, each typed by the installed notifier its ``kind`` names.
+``kind`` names (``backends.discover``), ``agents``, each naming one of them,
+``notifiers``, each typed by the installed notifier its ``kind`` names, and
+``catalogs``, the AI Catalogs Hotline reads (CFG-24).
 Loading, precedence (flag > env > file > default), the schema and the boot line are
 ``kubed.mcp.load_config``'s.
 The composed config also holds kubed-mcp's own ``server``, ``transport``,
@@ -18,12 +19,14 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlsplit
 
 from kubed.mcp import Field as Item
 from kubed.mcp import config
 from pydantic import BaseModel, model_validator
 
 from .backends import BACKENDS, STRICT, AgentEntry, discover, resolve
+from .backends.catalog import CatalogEntry
 from .notifiers import NOTIFIERS, discover_notifiers
 
 
@@ -153,7 +156,10 @@ class A2ASettings(BaseModel):
     )
     public_url: str | None = Item(
         None,
-        doc="The base URL a card advertises; the request's own when unset.",
+        doc=(
+            "The base URL the cards and the catalog advertise; the request's own "
+            "when unset."
+        ),
         env="A2A_PUBLIC_URL",
         arg="--a2a-public-url",
     )
@@ -164,6 +170,23 @@ class A2ASettings(BaseModel):
         env="A2A_DEFAULT_AGENT",
         arg="--a2a-default-agent",
     )
+
+    @model_validator(mode="after")
+    def _public_url_is_absolute(self) -> A2ASettings:
+        """CFG-7: an empty one is unset. A parse error, the port's too, quotes the
+        value, so every one is the same fixed text (CFG-1)."""
+        if not self.public_url:
+            return self
+        try:
+            parts = urlsplit(self.public_url)
+            parts.port  # noqa: B018 - a bad port raises only when read
+        except ValueError:
+            parts = None
+        if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(
+                "a2a.public_url must be an absolute http:// or https:// URL with a host"
+            )
+        return self
 
 
 def public_base(settings: A2ASettings, own: str) -> str:
@@ -226,8 +249,8 @@ NotifierEntry = _notifier_entry()
 
 @config()
 class HotlineConfig(BaseModel):
-    """The root section: the connections, the agents this hub fronts, and the
-    notifiers."""
+    """The root section: the connections, the agents this hub fronts, the
+    notifiers, and the catalogs it reads."""
 
     model_config = STRICT
 
@@ -253,11 +276,20 @@ class HotlineConfig(BaseModel):
         env="HOTLINE_NOTIFIERS",
         arg="--notifiers",
     )
+    catalogs: list[CatalogEntry] = Item(
+        default_factory=list,
+        doc="The AI Catalogs Hotline reads, as a YAML list or a JSON array. Each "
+        "catalog's agents are in the namespace of its name, carried by its a2a "
+        "backend.",
+        env="HOTLINE_CATALOGS",
+        arg="--catalogs",
+    )
 
     @model_validator(mode="after")
     def _entries_hold_together(self) -> HotlineConfig:
         """CFG-9's unique names, CFG-8's known backend, and every agent resolved on
-        its backend (BCK-27), so a bad agent fails the load naming it."""
+        its backend (BCK-27), so a bad agent fails the load naming it. No ``params``
+        reference is read (CFG-21)."""
         backends: dict[str, Any] = {}
         for backend in self.backends:
             if backend.name in backends:
@@ -278,7 +310,7 @@ class HotlineConfig(BaseModel):
                     "configured"
                 )
         for agent in self.agents:
-            resolve(agent, backends[agent.backend])
+            resolve(agent, backends[agent.backend], read=False)
         return self
 
     @model_validator(mode="after")
@@ -294,6 +326,49 @@ class HotlineConfig(BaseModel):
                         f"notifiers[{index}].addresses item {item.position} names a "
                         "configured agent"
                     )
+        return self
+
+    @model_validator(mode="after")
+    def _catalogs_hold_together(self) -> HotlineConfig:
+        """CFG-24, MAIL-42: a catalog's name is its own namespace, which no other
+        catalog, no configured agent and no exact item of a notifier's ``addresses``
+        takes, and never ``default``; its ``backend`` is an ``a2a`` entry whose
+        ``card_url`` is ``"{card}"``. Names the entry by position, never a value."""
+        backends = {backend.name: backend for backend in self.backends}
+        namespaces = {agent.namespace for agent in self.agents}
+        named: dict[str, int] = {}
+        for index, catalog in enumerate(self.catalogs):
+            if catalog.name in named:
+                raise ValueError(
+                    f"catalogs[{index}] has the name of catalogs[{named[catalog.name]}]"
+                )
+            named[catalog.name] = index
+            if catalog.name == "default":
+                raise ValueError(f"catalogs[{index}] can't be named default")
+            if catalog.name in namespaces:
+                raise ValueError(
+                    f"catalogs[{index}] is named for the namespace of a configured "
+                    "agent"
+                )
+            for at, notifier in enumerate(self.notifiers):
+                for item in notifier.selection.items or ():
+                    exact = item.exact
+                    if exact is not None and address(exact)[0] == catalog.name:
+                        raise ValueError(
+                            f"notifiers[{at}].addresses item {item.position} names an "
+                            f"address in the namespace of catalogs[{index}]"
+                        )
+            backend = backends.get(catalog.backend)
+            if backend is None:
+                raise ValueError(f"catalogs[{index}].backend names no backends entry")
+            if backend.kind != "a2a":
+                raise ValueError(
+                    f"catalogs[{index}].backend names a backend whose kind is not a2a"
+                )
+            if backend.card_url != "{card}":
+                raise ValueError(
+                    f'catalogs[{index}].backend\'s card_url must be "{{card}}"'
+                )
         return self
 
     @model_validator(mode="after")
@@ -366,8 +441,14 @@ class HotlineConfig(BaseModel):
 
 
 def job_timeouts(config: HotlineConfig) -> list[float]:
-    """The resolved ``job_timeout`` of each configured agent (CFG-15)."""
+    """The ``job_timeout`` of every agent there is or may be (CFG-15): each configured
+    agent's, resolved with no ``params`` reference read (CFG-21), and each catalog's
+    ``backend`` entry's, since a live agent sets none of its own."""
     backends = {backend.name: backend for backend in config.backends}
     return [
-        resolve(agent, backends[agent.backend]).job_timeout for agent in config.agents
+        *(
+            resolve(agent, backends[agent.backend], read=False).job_timeout
+            for agent in config.agents
+        ),
+        *(backends[catalog.backend].job_timeout for catalog in config.catalogs),
     ]

@@ -2,7 +2,8 @@ openapi: 3.1.0
 info:
   title: hotline
   version: 0.0.0
-  description: Reach n8n and Responses API agents over MCP and A2A, and give every connection an inbox.
+  description: Reach n8n, Responses API and A2A agents over MCP and A2A, and give every connection an
+    inbox.
   license:
     name: MIT
     identifier: MIT
@@ -57,6 +58,51 @@ paths:
                 $ref: '#/components/schemas/Error'
         '404':
           description: No default agent.
+          content:
+            application/json:
+              schema: *id001
+  /.well-known/ai-catalog.json:
+    get:
+      operationId: ai_catalog
+      summary: The tenant's configured agents as an AI Catalog, each a link to its card.
+      tags:
+      - a2a
+      parameters:
+      - name: Hotline-Tenant
+        in: header
+        required: false
+        description: 'The tenant the call is in: a slug. Defaults to default. Inboxes, mail and the directory
+          are each tenant''s own.'
+        schema:
+          type: string
+      - name: tenant
+        in: query
+        required: false
+        description: The tenant, where a header can't be sent. Defaults to default.
+        schema:
+          type: string
+      - name: Hotline-Agent
+        in: header
+        required: false
+        description: 'The caller''s name: a name, or namespace/name; a bare name is in default. A name
+          makes its inbox.'
+        schema:
+          type: string
+      - name: agent
+        in: query
+        required: false
+        description: The caller's name, where a header can't be sent.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The tenant's configured agents as an AI Catalog, each a link to its card.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AiCatalog'
+        '400':
+          description: The tenant isn't a slug.
           content:
             application/json:
               schema: *id001
@@ -261,7 +307,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such agent, or it is disabled.
+          description: No such agent, or it is offline.
           content:
             application/json:
               schema: *id001
@@ -401,7 +447,7 @@ paths:
             application/json:
               schema: *id001
         '404':
-          description: No such agent, or it is disabled.
+          description: No such agent, or it is offline.
           content:
             application/json:
               schema: *id001
@@ -850,6 +896,21 @@ components:
       - capabilities
       title: AgentView
       type: object
+    AiCatalog:
+      properties:
+        specVersion:
+          title: Specversion
+          type: string
+        entries:
+          items:
+            $ref: '#/components/schemas/CatalogEntry'
+          title: Entries
+          type: array
+      required:
+      - specVersion
+      - entries
+      title: AiCatalog
+      type: object
     Artifact:
       additionalProperties: false
       properties:
@@ -882,6 +943,31 @@ components:
       - artifact_id
       - parts
       title: Artifact
+      type: object
+    CatalogEntry:
+      properties:
+        identifier:
+          title: Identifier
+          type: string
+        type:
+          title: Type
+          type: string
+        url:
+          title: Url
+          type: string
+        displayName:
+          title: Displayname
+          type: string
+        description:
+          title: Description
+          type: string
+      required:
+      - identifier
+      - type
+      - url
+      - displayName
+      - description
+      title: CatalogEntry
       type: object
     ComponentFailed:
       description: What ``/health`` reports for a component whose ``health()`` failed.

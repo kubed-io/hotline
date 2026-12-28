@@ -163,10 +163,12 @@ def pause_of(docket: FakeDocket, task_id: str, since: datetime) -> float:
     return (docket.whens[check_key(task_id)] - since).total_seconds()
 
 
-async def pending_task(hub: Hub, scripted: Scripted) -> TaskRecord:
+async def pending_task(
+    hub: Hub, scripted: Scripted, to: str = "assistant"
+) -> TaskRecord:
     """A task whose turn came back pending on ``resp_1``, its first check armed."""
     scripted.results = [pending_result()]
-    record = await new_task(hub)
+    record = await new_task(hub, to=to)
     return await run(hub, record.task_id)
 
 
@@ -587,12 +589,13 @@ async def test_a_lost_unjob_keeps_the_end(
 
 @pytest.mark.parametrize("fire", ["check", "limit"])
 async def test_a_pending_task_whose_agent_left_the_config_fails(
-    hub, records, scripted, docket, monkeypatch, fire: str
+    leaving, hub, records, scripted, docket, fire: str
 ) -> None:
-    """BCK-33, BCK-34: the agent is gone from the config while its job runs."""
-    record = await pending_task(hub, scripted)
+    """BCK-33, BCK-34, BCK-39: the agent is gone while its job runs."""
+    agent, leave, text = leaving
+    record = await pending_task(hub, scripted, agent)
     tid = record.task_id
-    monkeypatch.delitem(hub._backends._agents, ("default", "assistant"))
+    leave()
     replaced = list(docket.replaced)
     if fire == "check":
         await check(hub, tid)
@@ -602,7 +605,7 @@ async def test_a_pending_task_whose_agent_left_the_config_fails(
     assert done is not None
     assert (done.state, done.status_message, done.pending_inputs) == (
         TaskState.FAILED,
-        "the agent's backend failed (KeyError)",
+        text,
         [],
     )
     assert docket.replaced == replaced, "no check is armed again"

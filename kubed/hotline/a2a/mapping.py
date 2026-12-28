@@ -1,17 +1,23 @@
-"""The domain, as A2A 1.0's wire: an agent's card (A2A-5), and a task (A2A-12)."""
+"""The domain, as A2A 1.0's wire: an agent's card (A2A-5), a task (A2A-12), and the
+AI Catalog of a tenant's agents (A2A-24, A2A-25)."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from urllib.parse import urlsplit
 
 from ..domain import (
     A2A_STATE,
     DEFAULT_TENANT,
     AgentCard,
     Artifact,
+    DataPart,
     Message,
     Part,
     TaskRecord,
     TaskState,
     TextPart,
+    utc_now,
 )
 from . import wire
 
@@ -23,6 +29,12 @@ AWAITING = (
 )
 JSON = "application/json"
 _STATE: dict[str, TaskState] = {name: state for state, name in A2A_STATE.items()}
+# An agent's card, under its namespaced path or the root: the card routes and the
+# catalog's entries share it.
+CARD = "/.well-known/agent-card.json"
+CARD_TYPE = "application/a2a-agent-card+json"
+CATALOG_TYPE = "application/ai-catalog+json"
+CATALOG_VERSION = "0.9"
 
 
 def card_of(
@@ -58,11 +70,77 @@ def card_of(
     )
 
 
+def identifier_of(base_url: str, tenant: str, namespace: str, name: str) -> str:
+    """A catalog entry's identifier (A2A-25). ``hostname`` lowercases the host and
+    drops its port and an IPv6 literal's brackets; a colon would split the URN."""
+    publisher = (urlsplit(base_url).hostname or "").replace(":", "-")
+    path = f"{namespace}/{name}"
+    if tenant != DEFAULT_TENANT:
+        path = f"{tenant}/{path}"
+    return f"urn:air:{publisher}:{path}:a2a"
+
+
+def catalog_of(
+    cards: Sequence[AgentCard], *, base_url: str, tenant: str
+) -> wire.AiCatalog:
+    """The AI Catalog of ``cards``, in their order (A2A-24). It lists every card it is
+    given: the caller chooses them."""
+    query = "" if tenant == DEFAULT_TENANT else f"?tenant={tenant}"
+    return wire.AiCatalog(
+        spec_version=CATALOG_VERSION,
+        entries=[
+            wire.CatalogEntry(
+                identifier=identifier_of(base_url, tenant, card.namespace, card.name),
+                type=CARD_TYPE,
+                url=f"{base_url}/agents/{card.namespace}/{card.name}{CARD}{query}",
+                display_name=card.title,
+                description=card.description,
+            )
+            for card in cards
+        ],
+    )
+
+
 def part_of(part: Part) -> wire.Part:
     """A domain part as A2A 1.0's: ``text``, or ``data`` with its media type."""
     if isinstance(part, TextPart):
         return wire.Part(text=part.text)
     return wire.Part(data=part.data, media_type=part.mime_type or JSON)
+
+
+def part_from(part: wire.Part) -> Part | None:
+    """Another server's part as a domain one: ``text``, or ``data`` with its media
+    type; None for a part with neither, such as a file, which is left out
+    (BCK-26)."""
+    if part.text is not None:
+        return TextPart(text=part.text)
+    if part.data is not None:
+        return DataPart(data=part.data, mime_type=part.media_type)
+    return None
+
+
+def message_from(message: wire.Message) -> Message:
+    """Another server's message as the agent's, by its own id, timestamped now
+    (BCK-26)."""
+    parts = [found for p in message.parts if (found := part_from(p)) is not None]
+    return Message(
+        message_id=message.message_id,
+        role="agent",
+        parts=parts,
+        created_at=utc_now(),
+    )
+
+
+def artifact_from(artifact: wire.Artifact) -> Artifact:
+    """Another server's artifact as the turn's, its parts mapped as a message's
+    are (BCK-26)."""
+    parts = [found for p in artifact.parts if (found := part_from(p)) is not None]
+    return Artifact(
+        artifact_id=artifact.artifact_id,
+        name=artifact.name,
+        parts=parts,
+        metadata=artifact.metadata or {},
+    )
 
 
 def message_of(message: Message, record: TaskRecord) -> wire.Message:

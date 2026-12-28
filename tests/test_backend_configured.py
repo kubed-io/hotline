@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx2
@@ -9,7 +10,8 @@ import pytest
 
 from kubed.hotline.backends import BackendRegistry
 from kubed.hotline.domain import TaskState
-from kubed.hotline.main import create_app
+from kubed.hotline.main import build, create_app
+from tests.fakes import load_file
 from tests.mock_backends import FakeTask, N8nMock, OpenAIMock, client_for, text
 
 pytestmark = pytest.mark.unit
@@ -60,12 +62,11 @@ async def test_a_configured_agent_takes_a_turn_and_an_answer() -> None:
     ids=["debug", "debug-and-levels"],
 )
 async def test_a_query_secret_is_in_no_log_record_at_debug(
-    monkeypatch, caplog, debug_logging, levels
+    tmp_path, caplog, debug_logging, levels
 ) -> None:
     """httpx2 logs each request's full URL at INFO, and kubed-mcp opens it at DEBUG:
     an agent's ``params`` secret in the query (an Azure SAS ``sig``) is never logged,
     not even with ``logging.levels`` opening the client's loggers."""
-    monkeypatch.setenv("SIG", "sv-secret-sig")
     backend = {
         "name": "azure",
         "kind": "openai_responses",
@@ -76,9 +77,10 @@ async def test_a_query_secret_is_in_no_log_record_at_debug(
         "name": "assistant",
         "description": "An agent behind a SAS URL.",
         "backend": "azure",
-        "params": {"sig": {"env": "SIG"}},
+        "params": {"sig": "env://SIG"},
     }
-    mcp = create_app({"backends": [backend], "agents": [agent]})
+    text = json.dumps({"backends": [backend], "agents": [agent]})
+    mcp = build(load_file(tmp_path, text, SIG="sv-secret-sig"))
     debug_logging(**levels)
     mock = OpenAIMock(require_auth=False)
     async with client_for(mock.app) as client:

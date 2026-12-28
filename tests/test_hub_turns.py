@@ -4,6 +4,7 @@ BCK-17, BCK-19, #32), and ``send`` accepts, starts and waits (STA-7, MCP-13)."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 from kubed.mcp.bus import Bus
 
 from kubed.hotline.backends import TurnResult
+from kubed.hotline.backends.live import LiveAgent
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     Artifact,
@@ -33,13 +35,14 @@ from kubed.hotline.hub import Accepted, Hub, Inboxes, TaskRecords, Turns, turn_k
 from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.hub.records import task_key
 from kubed.hotline.hub.turns import queued_key
-from kubed.hotline.main import create_app
+from kubed.hotline.main import build, create_app
 from tests.conftest import AGENTS
 from tests.fakes import (
     FakeDocket,
     Scripted,
     closed,
     completed,
+    load_file,
     lost_cancel,
     new_task,
     pending,
@@ -575,14 +578,14 @@ async def test_inputs_and_artifacts_are_redacted_for_any_backend(
 
 
 @pytest.fixture
-async def sas(engine, scripted: Scripted, monkeypatch) -> Hub:
-    """A hub whose agent's URL holds a credential given to it as a ``params`` env."""
+async def sas(engine, scripted: Scripted, tmp_path) -> Hub:
+    """A hub whose agent's URL holds a credential given to it as a ``params``
+    reference, loaded from a file as only a reference can be (CFG-21)."""
     from kubed.mcp.tasks import Docket
 
     from kubed.hotline.backends.openai_responses import OpenAIResponsesBackend
 
-    monkeypatch.setenv("SIG", "sv-secret-sig")
-    app = create_app(
+    text = json.dumps(
         {
             **engine,
             "backends": [
@@ -597,11 +600,12 @@ async def sas(engine, scripted: Scripted, monkeypatch) -> Hub:
                     "name": "assistant",
                     "description": "A general assistant.",
                     "backend": "main",
-                    "params": {"sig": {"env": "SIG"}},
+                    "params": {"sig": "env://SIG"},
                 }
             ],
         }
     )
+    app = build(load_file(tmp_path, text, SIG="sv-secret-sig"))
     app.override(OpenAIResponsesBackend, scripted)
     app.override(Docket, FakeDocket())
     return await app.resolve(Hub)
@@ -670,6 +674,56 @@ async def test_an_unknown_input_fails_the_turn(hub, records, scripted) -> None:
     done = await run(hub, record.task_id, 2)
     assert done.state == TaskState.FAILED
     assert done.status_message == "that input is no longer pending; send again"
+
+
+async def test_a_turn_of_an_agent_that_left_fails(
+    leaving, hub, records, scripted
+) -> None:
+    """BCK-39: a turn that finds its agent gone fails, with no send."""
+    agent, leave, text = leaving
+    scripted.results = [completed()]
+    record = await new_task(hub, to=agent)
+    leave()
+    done = await run(hub, record.task_id)
+    assert (done.state, done.status_message, done.pending_inputs) == (
+        TaskState.FAILED,
+        text,
+        [],
+    )
+    assert scripted.sent == []
+
+
+async def test_a_turn_already_sent_runs_to_its_end(
+    sourced, hub, records, scripted
+) -> None:
+    """BCK-39: only the next turn fails; a sent one is stored."""
+    hub._backends.replace_live("cat", [LiveAgent(name="x", backend="main")])
+    scripted.results = [completed("done")]
+    scripted.gate = asyncio.Event()
+    record = await new_task(hub, to="cat/x")
+    turn = asyncio.create_task(run(hub, record.task_id))
+    await until(lambda: scripted.sent)
+    try:
+        hub._backends.replace_live("cat", [])
+    finally:
+        scripted.gate.set()
+    await turn
+    assert scripted.sent == ["hello"]
+    stored = await records.get(DEFAULT_TENANT, record.task_id)
+    assert stored is not None and stored.state == TaskState.COMPLETED
+    assert stored.messages[-1].parts == [TextPart(text="done")]
+
+
+async def test_a_backends_own_keyerror_is_a_backend_failure(
+    sourced, hub, scripted
+) -> None:
+    """BCK-39: a KeyError from the backend is not a departure."""
+    hub._backends.replace_live("cat", [LiveAgent(name="x", backend="main")])
+    scripted.raises = KeyError("x")
+    record = await new_task(hub, to="cat/x")
+    done = await run(hub, record.task_id)
+    assert done.state == TaskState.FAILED
+    assert done.status_message == "the agent's backend failed (KeyError)"
 
 
 # Progress (ruling 2).
@@ -1144,7 +1198,7 @@ async def test_a_stale_runner_never_reclaims_an_answered_task(
 
 
 async def test_a_raising_backends_log_is_redacted(guarded, scripted, caplog) -> None:
-    """CFG-2: the traceback is logged, without the agent's secrets or userinfo."""
+    """BCK-15: the traceback is logged, without the agent's secrets or userinfo."""
     scripted.raises = RuntimeError("https://u:p@h sk-1")
     record = await new_task(guarded)
     with caplog.at_level(logging.WARNING, logger="kubed.hotline.hub.hub"):

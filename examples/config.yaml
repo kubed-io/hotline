@@ -36,22 +36,48 @@ backends:
   continuity: conversation    # n8n ignores previous_response_id (BCK-29)
   auth:
     type: bearer
-    token:
-      env: ASSISTANT_TOKEN    # read from the environment at load
+    token: env://ASSISTANT_TOKEN  # read from the environment each time it is sent
   # n8n serves no stream, background or cancel: leave those unset.
 # An OpenAI-style Responses endpoint. OpenAI never makes a conversation, so Hotline
 # does, once per context, at conversations_url.
 - name: openai
   kind: openai_responses
   # A credential an endpoint takes in the query (a SAS sig=, an n8n ?token=) is a
-  # placeholder too: the agent's params give it through {env: NAME}.
+  # placeholder too: the agent's params give it as a reference (env://NAME).
   url: https://openai.example.com/v1/responses?key={key}
   conversations_url: https://openai.example.com/v1/conversations?key={key}
   continuity: conversation
   auth:
     type: bearer
-    token:
-      env: OPENAI_API_KEY
+    token: env://OPENAI_API_KEY
+# An agent on another A2A 1.0 server, such as kagent's: Hotline reads its card, and
+# sends to the JSON-RPC interface the card lists.
+- name: kagent
+  kind: a2a
+  card_url: https://gateway.example.com/kagent/agents/{namespace}/{name}/.well-known/agent-card.json
+  # headers:                  # sent wherever auth is; a value is text or a reference
+  #   x-user-id: env://KAGENT_USER
+# The agents a catalog lists (below) are reached through an a2a entry whose card_url is
+# exactly "{card}": the catalog gives each agent's card.
+- name: research-a2a
+  kind: a2a
+  card_url: "{card}"
+  auth:
+    type: bearer
+    token: env://RESEARCH_TOKEN
+
+# AI Catalogs Hotline reads. Their A2A agents are reached at <name>/<agent>, here
+# research/<agent>. Another Hotline's url is its base URL and
+# /.well-known/ai-catalog.json, with ?tenant=<tenant> for one of its tenants.
+catalogs:
+- name: research
+  url: https://agents.example.com/.well-known/ai-catalog.json
+  auth:                       # sent with the read, only to url's origin
+    type: bearer
+    token: env://RESEARCH_TOKEN
+  backend: research-a2a
+  # agents: research/summarizer, research/review-*   # every agent when unset
+  # every: 300                # seconds between two reads
 
 # Agents. Each names a backend; model and body may also be set here, and win.
 agents:
@@ -76,11 +102,15 @@ agents:
   description: Research agent that answers with sources.
   backend: openai
   params:
-    key: {env: RESEARCHER_KEY}  # any credential in params goes through {env:}
+    key: env://RESEARCHER_KEY  # read once by the running server, and kept secret
   model: gpt-5
   body:                       # merged into every request body; Hotline's own keys win
     instructions: Answer with sources.
     tools: []
+- namespace: kagent
+  name: foo
+  description: Runs cluster checks.
+  backend: kagent
 
 # Notifiers. While mail waits in an inbox nobody reads, each entry that covers its
 # name is told: who waits, and from whom, never the message. Its kind names an
@@ -95,6 +125,5 @@ agents:
 #   url: https://ci.example.com/hooks/agent-mail
 #   auth:
 #     type: bearer
-#     token:
-#       env: NOTIFY_TOKEN
+#     token: env://NOTIFY_TOKEN
 #   timeout: 10               # seconds the POST may take

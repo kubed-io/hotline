@@ -13,13 +13,12 @@ import json
 import logging
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import anyio
 import httpx2
+from kubed.mcp import ConfigError
 from pydantic import Field, SecretStr, ValidationInfo, model_validator
 
 from ..domain import PendingInput, TaskState
@@ -30,11 +29,13 @@ from .base import (
     BackendTask,
     HttpBackendConfig,
     JobEvent,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
 )
 from .base import auth_headers as base_auth_headers
+from .errors import retry_after, timed_out, transport_failure
 from .mapping import failed, map_error, map_response
 from .sanitize import redact
 
@@ -75,22 +76,6 @@ CANCEL_TIMEOUT: float = 2.0
 UNCHECKABLE = "the agent's response id cannot be checked"
 # The status of an unfinished response that nothing could check (BCK-18).
 UNFOLLOWED = "the agent's response is unfinished and has no id to follow"
-
-
-def _retry_after(value: str | None) -> float | None:
-    """BCK-33: the seconds a 429's ``Retry-After`` asks for: whole seconds, or an
-    HTTP date from now (a past one waits nothing). Else None: the hub's own pause.
-    Too many digits is inf, which the hub clamps."""
-    value = (value or "").strip()
-    if value.isascii() and value.isdigit():
-        return float(value)
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None  # 3.11 raises OverflowError for a huge year
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)  # "-0000": a date in UTC
-    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 def _join(base: str, tail: str) -> str:
@@ -212,10 +197,16 @@ class OpenAIResponsesConfig(HttpBackendConfig):
 
 
 def _token(agent: OpenAIResponsesConfig) -> str | None:
-    """The agent's token. An ``EnvRef`` is resolved at load (CFG-2), so a token that
-    isn't a ``SecretStr`` is no token."""
+    """The agent's token, as ``_scrub`` takes it out. A reference is read now, and
+    one that finds nothing is no token (CFG-21): there is nothing of it to take out,
+    and ``_scrub`` never raises."""
     token = agent.auth.token
-    return token.get_secret_value() if isinstance(token, SecretStr) else None
+    if not isinstance(token, SecretStr):
+        return None
+    try:
+        return token.get_secret_value()
+    except ConfigError:
+        return None
 
 
 def auth_headers(agent: OpenAIResponsesConfig) -> dict[str, str]:
@@ -273,26 +264,6 @@ def _scrub(agent: OpenAIResponsesConfig, result: TurnResult) -> TurnResult:
     secrets = [secret for secret in (_token(agent),) if secret]
     clean = redact(result.status_message, secrets)
     return result.model_copy(update={"status_message": clean})
-
-
-# The transport errors raised before the request reached the agent (BCK-14).
-_UNREACHED = (
-    httpx2.ConnectError,
-    httpx2.ConnectTimeout,
-    httpx2.PoolTimeout,
-    httpx2.ProxyError,
-    httpx2.UnsupportedProtocol,
-)
-
-
-def _transport_failure(exc: httpx2.TransportError) -> str:
-    """BCK-14: a connect that failed, a slow agent, or a connection lost after the
-    request."""
-    if isinstance(exc, _UNREACHED):
-        return f"could not reach the agent: {exc}"
-    if isinstance(exc, (httpx2.ReadTimeout, httpx2.WriteTimeout)):
-        return f"the agent took too long to answer ({type(exc).__name__})"
-    return f"lost the connection to the agent: {exc}"
 
 
 def _working(prior: Mapping[str, Any]) -> TurnResult:
@@ -602,10 +573,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
         except TimeoutError:
             result = failed(
                 seen.kept(prior),
-                f"the agent did not answer within {agent.timeout:g} s",
+                timed_out(agent.timeout),
             )
         except httpx2.TransportError as exc:
-            result = failed(seen.kept(prior), _transport_failure(exc))
+            result = failed(seen.kept(prior), transport_failure(exc))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             # Only the type: the text may quote the URL or the body.
             result = failed(
@@ -644,10 +615,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     follow_redirects=False,  # BCK-14, whatever the client says
                 )
         except TimeoutError:
-            wait = f"the agent did not answer within {agent.timeout:g} s"
+            wait = timed_out(agent.timeout)
             return _scrub(agent, failed(prior, wait))
         except httpx2.TransportError as exc:
-            return _scrub(agent, failed(prior, _transport_failure(exc)))
+            return _scrub(agent, failed(prior, transport_failure(exc)))
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             unread = f"the agent's response could not be read: {type(exc).__name__}"
             return _scrub(agent, failed(prior, unread))
@@ -699,7 +670,7 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                 log.info("a check answered HTTP %s", response.status_code)
                 if response.status_code != 429:
                     return _working(prior)
-                wait = _retry_after(response.headers.get("retry-after"))
+                wait = retry_after(response.headers.get("retry-after"))
                 return _working(prior).model_copy(update={"check_after": wait})
             if response.status_code >= 400:
                 return map_error(
@@ -784,7 +755,8 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
     async def _post_cancel(
         self, agent: OpenAIResponsesConfig, response_id: str
     ) -> None:
-        """Best effort: any status, a transport error and a timeout are swallowed."""
+        """Best effort: any status, a transport error, a timeout and a token that
+        can't be read (``NoCredential``, before any request) are swallowed."""
         base = _response_url(agent, response_id)
         if base is None:
             # A dot segment would be normalized out of the responses path.
@@ -800,5 +772,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     follow_redirects=False,  # BCK-14, whatever the client says
                 )
             log.debug("cancel of %s answered %s", response_id, response.status_code)
-        except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as exc:
+        except (
+            httpx2.HTTPError,
+            httpx2.InvalidURL,
+            TimeoutError,
+            NoCredential,
+        ) as exc:
             log.debug("cancel of %s failed: %s", response_id, type(exc).__name__)
