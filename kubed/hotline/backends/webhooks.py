@@ -29,20 +29,26 @@ _SECONDS = re.compile(r"[0-9]{1,12}")
 
 def key_of(secret: SecretStr) -> bytes:
     """The HMAC key of an ``events_secret``: the secret after an optional ``whsec_``,
-    base64-decoded, as OpenAI gives it. The load has already checked it decodes.
+    base64-decoded, as OpenAI gives it. A reference is read here, so this is where one
+    that finds nothing fails (CFG-23).
 
     Raises:
-        ValueError: the secret is not base64 after its prefix.
+        ValueError: the secret is not base64 after its prefix, empty, or its reference
+            finds nothing (``kubed.mcp.ConfigError``).
     """
-    text = secret.get_secret_value().strip().removeprefix("whsec_")
+    text = secret.get_secret_value().removeprefix("whsec_")
     try:
-        return base64.b64decode(text, validate=True)
+        key = base64.b64decode(text, validate=True)
     except binascii.Error:
         raise ValueError("events_secret is not base64") from None
+    if not key:
+        # An empty key signs for anyone: refuse it as the load refuses a literal.
+        raise ValueError("events_secret is not base64")
+    return key
 
 
-def verify(secret: SecretStr, delivery: Delivery, now: float) -> None:
-    """Accepts ``delivery`` when one ``v1`` signature is its HMAC under ``secret`` and
+def verify(key: bytes, delivery: Delivery, now: float) -> None:
+    """Accepts ``delivery`` when one ``v1`` signature is its HMAC under ``key`` and
     its timestamp is within ``TOLERANCE`` of ``now``.
 
     Raises:
@@ -56,7 +62,7 @@ def verify(secret: SecretStr, delivery: Delivery, now: float) -> None:
     if abs(now - int(delivery.timestamp)) > TOLERANCE:
         raise BadSignature(UNSIGNED)
     signed = f"{delivery.webhook_id}.{delivery.timestamp}.".encode() + delivery.body
-    digest = hmac.new(key_of(secret), signed, hashlib.sha256).digest()
+    digest = hmac.new(key, signed, hashlib.sha256).digest()
     expected = base64.b64encode(digest)
     matched = False
     for entry in delivery.signature.split(" "):

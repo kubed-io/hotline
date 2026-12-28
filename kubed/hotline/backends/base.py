@@ -24,7 +24,6 @@ it the part of a task it needs and stores what comes back.
 from __future__ import annotations
 
 import binascii
-import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -41,6 +40,8 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from kubed.mcp import ConfigError
+from kubed.mcp import Field as Item
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -109,6 +110,17 @@ def _no_placeholder(value: str) -> str:
 
 NOT_A_SECRET = "events_secret is not a Standard Webhooks secret"
 
+# CFG-22: the old way to name a variable, refused where it is still written.
+ENV_GONE = "{env: NAME} is no longer read: write env://NAME in its place"
+
+# CFG-23: what a turn that needs a credential it can't read fails with.
+NO_CREDENTIAL = "the agent's backend has no credential"
+
+
+class NoCredential(Exception):
+    """A credential that can't be read: its reference found nothing (CFG-21, CFG-23).
+    It never carries the read's own error, whose text names the reference."""
+
 
 class BackendConfig(BaseModel):
     """A connection: one entry of the config's ``backends``, what every kind has
@@ -139,10 +151,12 @@ class BackendConfig(BaseModel):
         "result (BCK-34); it matters only for a turn the agent goes on with in the "
         "background.",
     )
-    events_secret: SecretStr | EnvRef | None = Field(
+    events_secret: SecretStr | None = Item(
         None,
-        description="Set, the entry takes signed events (BCK-35): a Standard "
-        "Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+        doc="Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, "
+        "base64 after an optional whsec_, as written or a reference (env://NAME, "
+        "file://PATH) read for each event.",
+        references="optional",
     )
     # Not in the schema, and refused on a backends entry: only resolving sets them.
     title: SkipJsonSchema[str | None] = Field(
@@ -158,18 +172,17 @@ class BackendConfig(BaseModel):
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
 
-    @field_validator("events_secret")
+    @field_validator("events_secret", mode="before")
     @classmethod
-    def _resolve_events_secret(
-        cls, secret: SecretStr | EnvRef | None
-    ) -> SecretStr | None:
-        """CFG-2 and CFG-15: an ``EnvRef`` becomes the variable's value, which, after
-        an optional ``whsec_``, must be base64. The text quotes nothing."""
-        if isinstance(secret, EnvRef):
-            secret = read_env(secret)
-        if secret is not None:
-            value = secret.get_secret_value().strip()
-            value = value.removeprefix("whsec_")
+    def _check_events_secret(cls, secret: Any) -> Any:
+        """CFG-15, CFG-22: ``{env: NAME}`` is refused. Only a literal is checked, as
+        written: after an optional ``whsec_`` it is base64 and not empty. A reference
+        arrives as a ``SecretStr`` and is never read here (CFG-21). The text quotes
+        nothing."""
+        if isinstance(secret, Mapping):
+            raise ValueError(ENV_GONE)
+        if isinstance(secret, str):
+            value = secret.removeprefix("whsec_")
             try:
                 binascii.a2b_base64(value, strict_mode=True)
             except (binascii.Error, ValueError):
@@ -195,27 +208,6 @@ class BackendConfig(BaseModel):
         return data
 
 
-class EnvRef(BaseModel):
-    """``{env: NAME}``: a credential read from the environment at load (CFG-2)."""
-
-    model_config = STRICT
-
-    env: str = Field(
-        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", description="The variable's name."
-    )
-
-
-def read_env(ref: EnvRef) -> SecretStr:
-    """CFG-2: the variable's value, stripped. It reads ``os.environ`` because
-    kubed-mcp hands a validator no environ."""
-    if ref.env not in os.environ:
-        raise ValueError(f"environment variable {ref.env} is not set")
-    value = os.environ[ref.env]
-    if not value.strip():
-        raise ValueError(f"environment variable {ref.env} is empty")
-    return SecretStr(value.strip())
-
-
 class AgentAuth(BaseModel):
     """How Hotline authenticates to an agent's endpoint."""
 
@@ -223,34 +215,52 @@ class AgentAuth(BaseModel):
 
     type: AuthType = "none"
     header: str = "Authorization"
-    token: SecretStr | EnvRef | None = Field(
-        None, description="Required unless type is none. A SecretStr once loaded."
+    token: SecretStr | None = Item(
+        None,
+        doc="Required unless type is none: the token as written, or a reference "
+        "(env://NAME, file://PATH) read each time it is sent.",
+        references="optional",
     )
 
-    @field_validator("token")
+    @field_validator("token", mode="before")
     @classmethod
-    def _resolve(cls, token: SecretStr | EnvRef | None) -> SecretStr | None:
-        """CFG-2: an ``EnvRef`` becomes the variable's value. A ``SecretStr`` (a
-        literal, or an earlier validation) is returned unchanged."""
-        return read_env(token) if isinstance(token, EnvRef) else token
+    def _no_env_form(cls, token: Any) -> Any:
+        """CFG-22: ``{env: NAME}`` is refused, quoting nothing of it."""
+        if isinstance(token, Mapping):
+            raise ValueError(ENV_GONE)
+        return token
 
-    @model_validator(mode="after")
-    def _a_type_needs_its_token(self) -> AgentAuth:
-        if self.type != "none" and (
-            self.token is None or not self.token.get_secret_value().strip()
-        ):
-            raise ValueError(f"auth type {self.type} needs a token")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _a_type_needs_its_token(cls, data: Any) -> Any:
+        """Only a literal is checked: a reference arrives as a ``SecretStr``, and is
+        never read here (CFG-21). The token kept is the token as written."""
+        if not isinstance(data, Mapping):
+            return data
+        kind = data.get("type", "none")
+        if kind not in ("bearer", "header"):
+            return data  # none needs no token; an unknown type fails at its field
+        token = data.get("token")
+        if token is None or (isinstance(token, str) and not token.strip()):
+            raise ValueError(f"auth type {kind} needs a token")
+        return data
 
 
 def auth_headers(auth: AgentAuth) -> dict[str, str]:
-    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. An
-    ``EnvRef`` is resolved at load (CFG-2), so a token that isn't a ``SecretStr`` is no
-    token."""
+    """BCK-2: ``bearer`` sends ``Bearer <token>``, ``header`` the bare token. A
+    reference is read here, on each call, so a rotated secret is seen (CFG-21).
+
+    Raises:
+        NoCredential: the token's reference found nothing (CFG-23). Nothing is sent.
+    """
     token = auth.token
-    if auth.type == "none" or not isinstance(token, SecretStr):
+    if auth.type == "none" or token is None:
         return {}
-    secret = token.get_secret_value()
+    try:
+        secret = token.get_secret_value()
+    except ConfigError:
+        # Its text names the reference: none of it goes on.
+        raise NoCredential(NO_CREDENTIAL) from None
     return {auth.header: f"Bearer {secret}" if auth.type == "bearer" else secret}
 
 
@@ -316,11 +326,17 @@ class AgentEntry(BaseModel):
         "Hotline-Agents' grammar, matched against the caller's address. "
         "Every caller in its tenant when unset; an answer always passes.",
     )
-    params: dict[str, str | SecretStr | EnvRef] = Field(
+    # kubed.mcp.Field refuses json_schema_extra, so "references" is written here as
+    # it writes it: a value is a reference only when a connection answers its scheme.
+    params: dict[str, str | SecretStr] = Field(
         default_factory=dict,
         description="Values for the backend's {key} placeholders (CFG-16). A "
-        "credential goes through {env: NAME}, which Hotline keeps secret.",
-        json_schema_extra={"propertyNames": {"pattern": PARAM_KEY}},
+        "credential goes in as a reference (env://NAME, file://PATH), which Hotline "
+        "keeps secret.",
+        json_schema_extra={
+            "propertyNames": {"pattern": PARAM_KEY},
+            "references": "optional",
+        },
     )
     skills: list[AgentSkill] = Field(
         default_factory=list, description="A2A skills; one default when empty."
@@ -355,20 +371,28 @@ class AgentEntry(BaseModel):
             raise ValueError(str(refused)) from None
         return accepts
 
+    @field_validator("params", mode="before")
+    @classmethod
+    def _no_env_form(cls, params: Any) -> Any:
+        """CFG-22: a ``{env: NAME}`` value is refused at the field, so the error names
+        ``params`` and never the key or the value."""
+        if isinstance(params, Mapping) and any(
+            isinstance(value, Mapping) for value in params.values()
+        ):
+            raise ValueError(ENV_GONE)
+        return params
+
     @field_validator("params")
     @classmethod
     def _params_keys_are_placeholder_keys(
-        cls, params: dict[str, str | SecretStr | EnvRef]
+        cls, params: dict[str, str | SecretStr]
     ) -> dict[str, str | SecretStr]:
         """A key's own pattern error would put the key in its location, so this
-        checks them, and names none: a misplaced secret is never echoed. An
-        ``EnvRef`` value becomes a ``SecretStr`` (CFG-16)."""
+        checks them, and names none: a misplaced secret is never echoed. A value
+        is never read here (CFG-21)."""
         if not all(re.fullmatch(PARAM_KEY, key) for key in params):
             raise ValueError("a params key must be letters, digits or underscores")
-        return {
-            key: read_env(value) if isinstance(value, EnvRef) else value
-            for key, value in params.items()
-        }
+        return params
 
     @model_validator(mode="after")
     def _title_defaults_to_name(self) -> AgentEntry:

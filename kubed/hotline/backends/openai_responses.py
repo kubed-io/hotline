@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import anyio
 import httpx2
+from kubed.mcp import ConfigError
 from pydantic import Field, SecretStr, ValidationInfo, model_validator
 
 from ..domain import PendingInput, TaskState
@@ -30,6 +31,7 @@ from .base import (
     BackendTask,
     HttpBackendConfig,
     JobEvent,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -212,10 +214,16 @@ class OpenAIResponsesConfig(HttpBackendConfig):
 
 
 def _token(agent: OpenAIResponsesConfig) -> str | None:
-    """The agent's token. An ``EnvRef`` is resolved at load (CFG-2), so a token that
-    isn't a ``SecretStr`` is no token."""
+    """The agent's token, as ``_scrub`` takes it out. A reference is read now, and
+    one that finds nothing is no token (CFG-21): there is nothing of it to take out,
+    and ``_scrub`` never raises."""
     token = agent.auth.token
-    return token.get_secret_value() if isinstance(token, SecretStr) else None
+    if not isinstance(token, SecretStr):
+        return None
+    try:
+        return token.get_secret_value()
+    except ConfigError:
+        return None
 
 
 def auth_headers(agent: OpenAIResponsesConfig) -> dict[str, str]:
@@ -287,7 +295,11 @@ _UNREACHED = (
 
 def _transport_failure(exc: httpx2.TransportError) -> str:
     """BCK-14: a connect that failed, a slow agent, or a connection lost after the
-    request."""
+    request. A request the client itself refused (``LocalProtocolError``) is named
+    only by its type: its text can only quote what was sent, a header's value, the
+    token's included, escaped past any redaction."""
+    if isinstance(exc, httpx2.LocalProtocolError):
+        return f"the request could not be sent ({type(exc).__name__})"
     if isinstance(exc, _UNREACHED):
         return f"could not reach the agent: {exc}"
     if isinstance(exc, (httpx2.ReadTimeout, httpx2.WriteTimeout)):
@@ -784,7 +796,8 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
     async def _post_cancel(
         self, agent: OpenAIResponsesConfig, response_id: str
     ) -> None:
-        """Best effort: any status, a transport error and a timeout are swallowed."""
+        """Best effort: any status, a transport error, a timeout and a token that
+        can't be read (``NoCredential``, before any request) are swallowed."""
         base = _response_url(agent, response_id)
         if base is None:
             # A dot segment would be normalized out of the responses path.
@@ -800,5 +813,10 @@ class OpenAIResponsesBackend(Backend[OpenAIResponsesConfig]):
                     follow_redirects=False,  # BCK-14, whatever the client says
                 )
             log.debug("cancel of %s answered %s", response_id, response.status_code)
-        except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as exc:
+        except (
+            httpx2.HTTPError,
+            httpx2.InvalidURL,
+            TimeoutError,
+            NoCredential,
+        ) as exc:
             log.debug("cancel of %s failed: %s", response_id, type(exc).__name__)

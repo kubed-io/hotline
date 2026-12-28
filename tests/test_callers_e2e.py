@@ -327,7 +327,7 @@ async def test_a_full_item_names_its_tool_by_what_is_shown(
 
 CARD = "/.well-known/agent-card.json"
 NO_AGENT = {"error": "not_found", "detail": "No such agent."}
-NO_CARD = {"error": "not_found", "detail": "No such agent, or it is disabled."}
+NO_CARD = {"error": "not_found", "detail": "No such agent, or it is offline."}
 
 
 async def a2a(

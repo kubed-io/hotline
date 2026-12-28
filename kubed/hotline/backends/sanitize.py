@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from kubed.mcp import ConfigError
 from pydantic import BaseModel, SecretStr
 
 # The userinfo of a URL: everything between ``://`` and the ``@`` before the host.
@@ -35,12 +36,18 @@ def redact_data(value: Any, secrets: Iterable[str] = ()) -> Any:
 
 def secrets_of(config: BaseModel) -> list[str]:
     """Every ``SecretStr`` value in ``config``, through its nested models, lists and
-    dicts, once each and in order: what ``redact`` takes out for any backend."""
+    dicts, once each and in order: what ``redact`` takes out for any backend.
+
+    A reference is read now; one that finds nothing has nothing to take out, and is
+    skipped (CFG-21), so redaction never fails what it guards."""
     found: list[str] = []
 
     def walk(value: Any) -> None:
         if isinstance(value, SecretStr):
-            secret = value.get_secret_value()
+            try:
+                secret = value.get_secret_value()
+            except ConfigError:
+                return  # its text names the reference: nothing of it goes on
             if secret and secret not in found:
                 found.append(secret)
         elif isinstance(value, BaseModel):

@@ -34,14 +34,15 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from kubed.mcp.bus import Bus
 from kubed.mcp.store import StoreConflict, StoreUnavailable
-from pydantic import SecretStr
 
 from ..backends import (
+    NO_CREDENTIAL,
     Answer,
     Backend,
     BackendRegistry,
     JobEvent,
     Line,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -293,7 +294,9 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
 
 def _secrets_of(line: Line) -> list[str]:
     """What a text about this agent must not show: the resolved config's secrets
-    and its entry's (a ``params`` value given as ``{env: NAME}``)."""
+    and its entry's (a ``params`` value given as a reference, as the registry read
+    it once: the value in the URL). It never raises: a token reference that finds
+    nothing is skipped (``secrets_of``)."""
     return secrets_of(line.agent) + secrets_of(line.entry)
 
 
@@ -349,7 +352,7 @@ def _log_failure(
     secrets: Iterable[str] = (),
 ) -> None:
     """Logs ``exc`` with its traceback, redacted: an exception's text may carry a
-    credential, and none is ever logged (CFG-2)."""
+    credential, and none is ever logged (BCK-15)."""
     trace = redact("".join(traceback.format_exception(exc)), secrets)
     log.log(level, "task %s: %s\n%s", task_id, what, trace.rstrip("\n"))
 
@@ -1413,6 +1416,15 @@ class Hub:
                     result = await line.send(marked, text, progress=report)
             except UnknownInputError:
                 result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
+            except NoCredential:
+                # CFG-23: only the type, with no traceback; this request was not
+                # sent (an earlier one of the same turn may have been).
+                log.warning(
+                    "task %s: the agent's backend failed (NoCredential)", task_id
+                )
+                result = TurnResult(
+                    state=TaskState.FAILED, status_message=NO_CREDENTIAL
+                )
             except Exception as exc:  # noqa: BLE001 - a backend's failure fails the task (MCP-22)
                 _log_failure(
                     logging.ERROR, task_id, "the agent's backend failed", exc, secrets
@@ -1673,8 +1685,10 @@ class Hub:
         unfinished job, or a check that failed, arms check ``attempt + 1`` under the
         same key. A task still under its runner, its pending write not landed yet, is
         armed again without a call while ``attempt < EARLY_CHECKS``. A task whose
-        agent left the config is failed with ``AGENT_GONE`` and its job limit
-        dropped. Anything else ends the chain."""
+        agent left the config is failed with ``AGENT_GONE``, and one that is
+        unresolved with ``NO_CREDENTIAL`` (CFG-23), its job limit dropped. A token that
+        can't be read on a resolved agent is a failed check: armed again. Anything else
+        ends the chain."""
         after: float | None = None
         try:
             record = await self._records.get(tenant, task_id)
@@ -1692,6 +1706,9 @@ class Hub:
                     line = await self._line(record.agent)
                 except KeyError:
                     await self._fail_job(record, AGENT_GONE, limit=True)
+                    return
+                except NoCredential:
+                    await self._fail_job(record, NO_CREDENTIAL, limit=True)
                     return
                 async with self._slots:
                     result = await line.check(record)
@@ -1739,8 +1756,9 @@ class Hub:
     ) -> TaskRecord | None:
         """``job:<task_id>:<turn>`` fired: a pending job outlived the agent's
         ``job_timeout`` (BCK-34). A task still ``working`` at ``turn`` on the job it
-        was read with is failed (``_fail_job``) with ``JOB_LATE``, or ``AGENT_GONE``
-        when its agent left the config. Then its ``check:`` timer is dropped, never
+        was read with is failed (``_fail_job``) with ``JOB_LATE``, ``AGENT_GONE``
+        when its agent left the config, or ``NO_CREDENTIAL`` when it is unresolved
+        (CFG-23). Then its ``check:`` timer is dropped, never
         this ``job:``: cancelling it would cut this run (BCK-32). A task that moved
         on, or is missing, is left as it is. Returns the task as written, or None
         when nothing was."""
@@ -1751,6 +1769,8 @@ class Hub:
             line = await self._line(record.agent)
         except KeyError:
             late = AGENT_GONE
+        except NoCredential:
+            late = NO_CREDENTIAL
         else:
             late = JOB_LATE.format(seconds=f"{line.agent.job_timeout:g}")
         return await self._fail_job(record, late, check=True)
@@ -1813,8 +1833,9 @@ class Hub:
         have failed on another delivery's.
 
         Raises:
-            EventsOff: no entry ``backend``, one without ``events_secret``, or a kind
-                whose ``event`` is ``Backend``'s, which reads nothing.
+            EventsOff: no entry ``backend``, one without ``events_secret`` or whose
+                secret can't be read, or a kind whose ``event`` is ``Backend``'s, which
+                reads nothing.
             BadSignature: a header is missing, the signature wrong or stale.
             StoreUnavailable: the store failed, or the check couldn't be armed. The
                 note, when this delivery wrote it, is forgotten, best effort, so the
@@ -1826,9 +1847,19 @@ class Hub:
         except KeyError:
             raise EventsOff(EVENTS_OFF) from None
         secret = entry.events_secret
-        if not isinstance(secret, SecretStr) or kind.event is Backend.event:
+        if secret is None or kind.event is Backend.event:
             raise EventsOff(EVENTS_OFF)
-        webhooks.verify(secret, delivery, now)
+        try:
+            key = webhooks.key_of(secret)
+        except ValueError as exc:
+            # A ConfigError's text names the reference: only the type is logged.
+            log.warning(
+                "backend %s: its events_secret can't be read (%s)",
+                backend,
+                type(exc).__name__,
+            )
+            raise EventsOff(EVENTS_OFF) from None
+        webhooks.verify(key, delivery, now)
         noted = False
         try:
             noted = await self._records.first_delivery(backend, delivery.webhook_id)
@@ -1899,11 +1930,12 @@ class Hub:
 
     def _on_backend(self, agent: str, backend: str) -> bool:
         """Whether the configured agent at ``agent`` is on the backends entry
-        ``backend``; never for an agent the config no longer has."""
+        ``backend``; never for an agent the config no longer has, nor for an
+        unresolved one (CFG-23), whose ``check:`` timer fails its task instead."""
         namespace, name = address(agent)
         try:
             return self._backends.resolved(name, namespace).backend == backend
-        except KeyError:
+        except (KeyError, NoCredential):
             return False
 
     async def _forget_delivery(self, backend: str, webhook_id: str) -> None:

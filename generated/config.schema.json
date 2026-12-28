@@ -74,13 +74,11 @@
               "writeOnly": true
             },
             {
-              "$ref": "#/$defs/EnvRef"
-            },
-            {
               "type": "null"
             }
           ],
-          "description": "Required unless type is none. A SecretStr once loaded.",
+          "description": "Required unless type is none: the token as written, or a reference (env://NAME, file://PATH) read each time it is sent.",
+          "references": "optional",
           "sensitive": true,
           "title": "Token"
         }
@@ -176,16 +174,14 @@
                 "format": "password",
                 "type": "string",
                 "writeOnly": true
-              },
-              {
-                "$ref": "#/$defs/EnvRef"
               }
             ]
           },
-          "description": "Values for the backend's {key} placeholders (CFG-16). A credential goes through {env: NAME}, which Hotline keeps secret.",
+          "description": "Values for the backend's {key} placeholders (CFG-16). A credential goes in as a reference (env://NAME, file://PATH), which Hotline keeps secret.",
           "propertyNames": {
             "pattern": "^\\w+$"
           },
+          "references": "optional",
           "sensitive": true,
           "title": "Params",
           "type": "object"
@@ -289,6 +285,7 @@
           "arg": "--auth-token",
           "description": "The bearer token an admin caller sends; none leaves the server open.",
           "env": "AUTH_TOKEN",
+          "references": true,
           "sensitive": true,
           "title": "Token"
         }
@@ -380,23 +377,6 @@
         }
       },
       "title": "DeliverySettings",
-      "type": "object"
-    },
-    "EnvRef": {
-      "additionalProperties": false,
-      "description": "``{env: NAME}``: a credential read from the environment at load (CFG-2).",
-      "properties": {
-        "env": {
-          "description": "The variable's name.",
-          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-          "title": "Env",
-          "type": "string"
-        }
-      },
-      "required": [
-        "env"
-      ],
-      "title": "EnvRef",
       "type": "object"
     },
     "HubSettings": {
@@ -677,13 +657,11 @@
               "writeOnly": true
             },
             {
-              "$ref": "#/$defs/EnvRef"
-            },
-            {
               "type": "null"
             }
           ],
-          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_. A SecretStr once loaded.",
+          "description": "Set, the entry takes signed events (BCK-35): a Standard Webhooks secret, base64 after an optional whsec_, as written or a reference (env://NAME, file://PATH) read for each event.",
+          "references": "optional",
           "sensitive": true,
           "title": "Events Secret"
         },
@@ -839,6 +817,7 @@
           "arg": "--redis-password",
           "description": "The password.",
           "env": "REDIS_PASSWORD",
+          "references": true,
           "sensitive": true,
           "title": "Password"
         },

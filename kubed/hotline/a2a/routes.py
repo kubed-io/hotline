@@ -53,7 +53,7 @@ CALLER_QUERY = Param(
 )
 
 # A card route's 404. An RPC route's is ``rpc.NO_RPC_AGENT``.
-NO_AGENT = "No such agent, or it is disabled."
+NO_AGENT = "No such agent, or it is offline."
 BAD_TENANT_CARD = "The tenant isn't a slug."
 BAD_RPC = (
     "The body isn't JSON, or isn't a JSON-RPC 2.0 request.",

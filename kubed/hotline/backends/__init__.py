@@ -11,6 +11,7 @@ parameter needs a default:
 from __future__ import annotations
 
 from .base import (
+    NO_CREDENTIAL,
     STRICT,
     AgentAuth,
     AgentEntry,
@@ -20,9 +21,9 @@ from .base import (
     Backend,
     BackendConfig,
     BackendTask,
-    EnvRef,
     HttpBackendConfig,
     JobEvent,
+    NoCredential,
     Progress,
     TurnResult,
     UnknownInputError,
@@ -33,6 +34,7 @@ from .registry import BackendRegistry, Line, resolve
 __all__ = [
     "BACKENDS",
     "GROUP",
+    "NO_CREDENTIAL",
     "STRICT",
     "AgentAuth",
     "AgentEntry",
@@ -44,10 +46,10 @@ __all__ = [
     "BackendError",
     "BackendRegistry",
     "BackendTask",
-    "EnvRef",
     "HttpBackendConfig",
     "JobEvent",
     "Line",
+    "NoCredential",
     "Progress",
     "TurnResult",
     "UnknownInputError",

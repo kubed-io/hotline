@@ -38,8 +38,7 @@ backends:
   continuity: conversation
   auth:
     type: bearer
-    token:
-      env: N8N_AGENT_TOKEN
+    token: env://N8N_AGENT_TOKEN
 agents:
 - name: triage
   description: Sorts incoming support mail.
@@ -161,8 +160,7 @@ backends:
   continuity: conversation
   auth:
     type: bearer
-    token:
-      env: ASSISTANT_TOKEN
+    token: env://ASSISTANT_TOKEN
 agents:
 - name: assistant
   description: General-purpose assistant.

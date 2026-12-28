@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /backends/{name}/events` takes OpenAI's signed `response.*` webhooks when the backend entry has an `events_secret`.
 - A `notifiers` config: a `webhook` is told, again and again, while mail waits for a name it covers and nobody reads its inbox. A covered name takes mail before anyone has used it.
 - `POST /inbox/refuse` refuses a message with a reason; its task ends `rejected` (A2A `TASK_STATE_REJECTED`, MCP tasks `failed`).
+- A token, an `events_secret` or a `params` value may be `file://PATH`, and a token file is read again when it changes, with no restart.
 - Responses requests carry Hotline's context id, task id and sender in `metadata`; `metadata: false` on the backend entry turns it off.
 - `a2a://inbox/next` takes the next message, and waits for one with `?wait=`; the inbox lists taken messages until they are answered.
 - Sign-in: set `auth.token`, or `oidc`, and every door asks for a bearer; a gateway in front must pass the bearer on.
@@ -45,10 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Breaking: `{env: NAME}` is refused; write `env://NAME`.
+- An env var's text is used as written, no longer trimmed.
+- A missing credential no longer stops the server. It stops only its backend's requests, or takes only its agent offline.
 - An `a2a.public_url` that isn't an absolute `http://` or `https://` URL with a host now fails the load.
 - `hub.task_ttl` must now be greater than every agent's `job_timeout` (3600 by default), or the config fails to load.
 - An `openai_responses` agent's `timeout` now bounds one HTTP request; a background job is bounded by `job_timeout`.
-- Requires `kubed-mcp` 0.17.
+- Requires `kubed-mcp` 0.18.2.
 - The task workers rise to 256, so waiting sends never delay a turn.
 - A connection's name is its inbox: any MCP or A2A request with a name makes it, and mail to the name waits there. An MCP connection needs a name to send: name it with `Hotline-Agent`, `HOTLINE_AGENT` on stdio, or the plugin's `agent` option, in place of joining.
 - Each message to an inbox is a task of its own, answered with its `task_id`, and a second no longer cancels the first. An A2A send to an inbox nobody reads returns at once, `submitted`.
