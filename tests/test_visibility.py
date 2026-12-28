@@ -702,7 +702,7 @@ async def test_the_listen_skill_readies_the_listener_before_the_address(mcp) -> 
     for fact in (
         'Monitor(ws={"url": <url>}',
         "timeout_ms=1800000",
-        "`NODE_USE_ENV_PROXY=1 node listen.js '<url>'`",
+        "`NODE_USE_ENV_PROXY=1 node <path>/listen.js '<url>'`",
         "`NotificationTimeoutSeconds` 1800",
         "a2a://agents/_me",
         "send_message(to=<its from>, task_id=<its task_id>, message=...)",
