@@ -1521,14 +1521,14 @@ class Hub:
             ),
         )
 
-        # #32: a failed turn may have left a background response running. A check
-        # that lost tells nothing: whoever ended the task tells the backend (BCK-16),
-        # and a task that moved on may wait on another job.
+        # #32: a failed turn may have left work running at the agent, whatever its
+        # kind; a backend with nothing running sends nothing (BCK-33). A check that
+        # lost tells nothing: whoever ended the task tells the backend (BCK-16), and
+        # a task that moved on may wait on another job.
         if (
             line is not None
             and (wrote or runner is not None)
             and result.state == TaskState.FAILED
-            and "response_id" in result.backend_state
         ):
             try:
                 await line.cancel(applied)

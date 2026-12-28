@@ -1,6 +1,6 @@
 """The end-to-end harness: Hotline's real composition served in process, its lifespan
-and Docket worker running, and its ``openai_responses`` backend reaching an
-``OpenAIMock``, or an ``N8nMock`` with ``n8n_config``.
+and Docket worker running, and its backend reaching a mock: an ``OpenAIMock``,
+an ``N8nMock`` with ``n8n_config``, or an ``A2AMock``.
 
 The only override is the backend's HTTP client (``httpx2.AsyncClient``). Imported as
 ``tests.served`` by every end-to-end and replica test, with the read they share.
@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import httpx2
 import pytest
@@ -23,7 +23,7 @@ from kubed.mcp import QuickMCP
 from kubed.hotline.domain import DEFAULT_TENANT, TaskRecord
 from kubed.hotline.hub import Hub
 from tests.fakes import CALLER_ID, naming
-from tests.mock_backends import N8nMock, OpenAIMock, Seen, client_for
+from tests.mock_backends import OpenAIMock, Seen, client_for
 from tests.streaming_asgi import StreamingASGITransport
 
 # Every bounded wait of an end-to-end test, and the hub's waits: none is an assertion
@@ -120,6 +120,15 @@ def n8n_config(store: dict[str, Any], **hub: Any) -> dict[str, Any]:
     }
 
 
+class Mock(Protocol):
+    """What ``serving`` needs of a mock backend: its ASGI app, and a way to let go
+    of what it holds (``OpenAIMock``, ``N8nMock``, ``tests.mock_a2a.A2AMock``)."""
+
+    app: Any
+
+    def release(self) -> None: ...
+
+
 @dataclass
 class Served:
     """An app being served: its ASGI app, and a client of it at ``http://test``."""
@@ -151,7 +160,7 @@ class Served:
 @asynccontextmanager
 async def serving(
     app: QuickMCP,
-    mock: OpenAIMock | N8nMock,
+    mock: Mock,
     *,
     streaming: bool = False,
     release: bool = True,
