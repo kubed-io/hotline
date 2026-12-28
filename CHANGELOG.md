@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The `listen` prompt has a chat go online: mail wakes it as it lands, for up to 30 minutes.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
