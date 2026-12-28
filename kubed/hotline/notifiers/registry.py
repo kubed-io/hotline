@@ -21,9 +21,16 @@ class NotifierRegistry:
     built.
     """
 
-    def __init__(self, entries: Sequence[NotifierConfig], build: Build) -> None:
+    def __init__(
+        self,
+        entries: Sequence[NotifierConfig],
+        build: Build,
+        *,
+        claimed: frozenset[str] = frozenset(),
+    ) -> None:
         self._entries = tuple(entries)
         self._build = build
+        self._claimed = claimed
 
     @property
     def entries(self) -> tuple[NotifierConfig, ...]:
@@ -32,7 +39,10 @@ class NotifierRegistry:
 
     def covering(self, namespace: str, name: str) -> list[tuple[int, NotifierConfig]]:
         """Each entry whose ``addresses`` cover ``namespace/name``, with its index,
-        in config order."""
+        in config order. A namespace a live source claims is covered by none
+        (MAIL-42)."""
+        if namespace in self._claimed:
+            return []
         return [
             (index, entry)
             for index, entry in enumerate(self._entries)

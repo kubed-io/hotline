@@ -46,8 +46,9 @@ from fastmcp_tasks.client import call_tool_task
 from kubed.mcp import QuickMCP
 from kubed.mcp.protocol import types
 
+from kubed.hotline.backends.live import LiveSource, LiveSources
 from kubed.hotline.domain import DEFAULT_TENANT, TaskQuery, TaskState
-from kubed.hotline.hub import Hub, turn_key
+from kubed.hotline.hub import Hub, LiveRecords, turn_key
 from kubed.hotline.hub.records import cancel_topic, changed_topic
 from kubed.hotline.main import create_app
 from tests.a2a_sdk import a2a_client, a2a_send, status_of
@@ -57,6 +58,7 @@ from tests.served import BASE, ENDS, Served, config, posts, serving, stored
 from tests.sockets import socket
 from tests.streaming_asgi import StreamingASGITransport
 from tests.test_listen import listened, mail
+from tests.test_live_loader import agents, held
 
 pytestmark = pytest.mark.unit
 
@@ -165,15 +167,18 @@ async def _start(app: QuickMCP, mock: OpenAIMock) -> Replica:
 
 @asynccontextmanager
 async def replicas(
-    shared: dict[str, Any], mock: OpenAIMock
+    shared: dict[str, Any], mock: OpenAIMock, sources: LiveSources | None = None
 ) -> AsyncIterator[tuple[Replica, Replica]]:
-    """Two replicas on ``shared``, both reaching ``mock``. Leaving releases ``mock``,
-    then stops both. A stop's failure is raised only when the body succeeded; else
-    it is a note on the body's."""
+    """Two replicas on ``shared``, both reaching ``mock``, and both declaring
+    ``sources`` when given. Leaving releases ``mock``, then stops both. A stop's
+    failure is raised only when the body succeeded; else it is a note on the body's."""
     started: list[Replica] = []
     try:
         for _ in range(2):
-            started.append(await _start(create_app(config(shared)), mock))
+            app = create_app(config(shared))
+            if sources is not None:
+                app.override(LiveSources, sources)
+            started.append(await _start(app, mock))
         yield started[0], started[1]
     except BaseException as failure:
         for error in await _stop_all(mock, started):
@@ -751,3 +756,14 @@ async def test_a_listen_grant_is_taken_once_across_replicas(shared) -> None:
                 closed = await again.closed()
     assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
     assert closed == (4001, "expired or used: read a2a://inbox/_listen again")
+
+
+CAT = LiveSources((LiveSource("cat", "cat", None, ()),))
+
+
+async def test_a_live_set_written_on_one_replica_is_seen_on_the_other(shared) -> None:
+    """STA-20: A's replace is a message B's loader hears."""
+    async with replicas(shared, OpenAIMock(), CAT) as (a, b):
+        await (await a.app.resolve(LiveRecords)).replace("cat", agents("x"))
+        await until(lambda: held(b.app), timeout=ENDS)
+        assert await held(b.app) == ["x"]

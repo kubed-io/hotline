@@ -129,6 +129,7 @@ BACKGROUND = "the agent is working in the background"
 JOB_LATE = "the agent did not finish within {seconds} s"
 # A pending task whose agent left the config: a turn's text for the same KeyError.
 AGENT_GONE = "the agent's backend failed (KeyError)"
+NOT_LISTED = "the agent is no longer listed"
 
 # The refusal of an event to a backend that takes none (BCK-35): it names nothing.
 EVENTS_OFF = "no such backend takes events"
@@ -1404,16 +1405,24 @@ class Hub:
                         )
 
             try:
-                line = await self._line(marked.agent)
-                secrets = _secrets_of(line)
-                text, inputs = _turn_input(marked, number)
-                sent_at = datetime.now(UTC)
-                if inputs is not None:
-                    result = await line.answer(
-                        marked, inputs, text or None, progress=report
-                    )
+                try:
+                    line = await self._line(marked.agent)
+                except KeyError:
+                    line = None  # BCK-39: gone; a backend's KeyError is not this
+                if line is None:
+                    gone = self._gone(marked.agent)
+                    log.warning("task %s: %s", task_id, gone)
+                    result = TurnResult(state=TaskState.FAILED, status_message=gone)
                 else:
-                    result = await line.send(marked, text, progress=report)
+                    secrets = _secrets_of(line)
+                    text, inputs = _turn_input(marked, number)
+                    sent_at = datetime.now(UTC)
+                    if inputs is not None:
+                        result = await line.answer(
+                            marked, inputs, text or None, progress=report
+                        )
+                    else:
+                        result = await line.send(marked, text, progress=report)
             except UnknownInputError:
                 result = TurnResult(state=TaskState.FAILED, status_message=NOT_PENDING)
             except NoCredential:
@@ -1685,7 +1694,7 @@ class Hub:
         unfinished job, or a check that failed, arms check ``attempt + 1`` under the
         same key. A task still under its runner, its pending write not landed yet, is
         armed again without a call while ``attempt < EARLY_CHECKS``. A task whose
-        agent left the config is failed with ``AGENT_GONE``, and one that is
+        agent left is failed with ``_gone``'s text (BCK-39), and one that is
         unresolved with ``NO_CREDENTIAL`` (CFG-23), its job limit dropped. A token that
         can't be read on a resolved agent is a failed check: armed again. Anything else
         ends the chain."""
@@ -1705,7 +1714,7 @@ class Hub:
                 try:
                     line = await self._line(record.agent)
                 except KeyError:
-                    await self._fail_job(record, AGENT_GONE, limit=True)
+                    await self._fail_job(record, self._gone(record.agent), limit=True)
                     return
                 except NoCredential:
                     await self._fail_job(record, NO_CREDENTIAL, limit=True)
@@ -1756,8 +1765,8 @@ class Hub:
     ) -> TaskRecord | None:
         """``job:<task_id>:<turn>`` fired: a pending job outlived the agent's
         ``job_timeout`` (BCK-34). A task still ``working`` at ``turn`` on the job it
-        was read with is failed (``_fail_job``) with ``JOB_LATE``, ``AGENT_GONE``
-        when its agent left the config, or ``NO_CREDENTIAL`` when it is unresolved
+        was read with is failed (``_fail_job``) with ``JOB_LATE``, ``_gone``'s text
+        when its agent left (BCK-39), or ``NO_CREDENTIAL`` when it is unresolved
         (CFG-23). Then its ``check:`` timer is dropped, never
         this ``job:``: cancelling it would cut this run (BCK-32). A task that moved
         on, or is missing, is left as it is. Returns the task as written, or None
@@ -1768,7 +1777,7 @@ class Hub:
         try:
             line = await self._line(record.agent)
         except KeyError:
-            late = AGENT_GONE
+            late = self._gone(record.agent)
         except NoCredential:
             late = NO_CREDENTIAL
         else:
@@ -2022,6 +2031,12 @@ class Hub:
             await line.cancel(record)
         except Exception as exc:  # noqa: BLE001 - a backend's cancel is best effort
             _log_failure(logging.WARNING, record.task_id, what, exc, secrets)
+
+    def _gone(self, agent: str) -> str:
+        """What a task of an agent that left is failed with: ``NOT_LISTED`` for a live
+        agent no longer in its set (BCK-39), else ``AGENT_GONE``."""
+        namespace, _ = address(agent)
+        return NOT_LISTED if namespace in self._backends.claimed else AGENT_GONE
 
     async def _line(self, agent: str) -> Line:
         namespace, name = address(agent)

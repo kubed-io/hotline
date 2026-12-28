@@ -65,6 +65,7 @@ from ..domain import (
     accepts_of,
 )
 from ..domain.tenant import SLUG
+from .outbound import Origin
 
 # Every config model: an unknown key fails the load, and a rejected value is never
 # echoed into the error (CFG-1). A validator's own text must not quote the value
@@ -168,6 +169,9 @@ class BackendConfig(BaseModel):
     backend: SkipJsonSchema[str | None] = Field(
         None, description="Set when an agent resolves it."
     )
+    origins: SkipJsonSchema[tuple[Origin, ...] | None] = Field(
+        None, description="Set when a live agent resolves it: its source's."
+    )
 
     url_fields: ClassVar[tuple[str, ...]] = ()
     """The fields that may hold placeholders."""
@@ -194,7 +198,7 @@ class BackendConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _agents_fields_only_by_resolving(cls, data: Any, info: ValidationInfo) -> Any:
-        """An unknown key fails the load (CFG-1), and these three are an agent's: a
+        """An unknown key fails the load (CFG-1), and these four are an agent's: a
         value other than the default is refused unless ``resolve`` is validating."""
         if not isinstance(data, Mapping) or (info.context or {}).get("resolving"):
             return data
@@ -202,6 +206,7 @@ class BackendConfig(BaseModel):
             ("title", None),
             ("namespace", "default"),
             ("backend", None),
+            ("origins", None),
         ):
             if key in data and data[key] != default:
                 raise ValueError(f"{key} is an agent's, not a backend's")
