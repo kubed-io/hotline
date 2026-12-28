@@ -324,11 +324,11 @@ async def test_mcp_path_a_holds_and_runs_no_turn(
         # Held past ``wait_seconds``: it settles only once the task is answered.
         await asyncio.sleep(0.2)
         assert (await task.status()).status == "working"
-        assert len(await waiting(inbox, box)) == 1
+        [entry] = await waiting(inbox, box)
         await hub.send(
             DEFAULT_TENANT,
             "ops/x",
-            SendRequest(to=CALLER, message="done"),
+            SendRequest(to=CALLER, message="done", task_id=entry["task_id"]),
             wait=0,
         )
         result = await asyncio.wait_for(task.result(), ENDS)
@@ -934,7 +934,7 @@ def said(record) -> list[str]:
     return [m.parts[0].text for m in record.messages if m.role == "agent"]
 
 
-async def test_a_send_without_task_id_answers_the_only_open_task(
+async def test_a_send_without_task_id_to_an_unknown_asker_answers_the_only_open_task(
     hub: Hub, docket, inbox, records, service
 ) -> None:
     await inboxed(service)
@@ -1038,7 +1038,10 @@ async def test_a_by_the_way_send_with_nothing_open_is_a_new_message(
         DEFAULT_TENANT, "ops/x", SendRequest(to="ops/y", message="q"), wait=0
     )
     answer = await hub.send(
-        DEFAULT_TENANT, "ops/y", SendRequest(to="ops/x", message="a"), wait=0
+        DEFAULT_TENANT,
+        "ops/y",
+        SendRequest(to="ops/x", message="a", task_id=first.task_id),
+        wait=0,
     )
     assert answer.task_id == first.task_id and answer.state == TaskState.COMPLETED
     btw = await hub.send(
@@ -1119,6 +1122,24 @@ async def test_a_send_without_task_id_with_two_open_is_a_new_message(
     assert await open_ids(records) == [one.task_id, two.task_id]
     assert [m["text"] for m in await waiting(inbox, "default/alice")] == ["which?"]
     assert [m["text"] for m in await waiting(inbox, "ops/x")] == ["one", "two"]
+
+
+async def test_a_send_without_task_id_to_an_inbox_is_a_new_message(
+    hub: Hub, inbox, records, service
+) -> None:
+    await inboxed(service)
+    await inboxed(service, "alice", "default")
+    asked = await mailed(hub, "q")
+    new = await hub.send(
+        DEFAULT_TENANT, "ops/x", SendRequest(to="alice", message="new"), wait=0
+    )
+    assert new.task_id != asked.task_id
+    assert (new.state, new.box) == (TaskState.SUBMITTED, "default/alice")
+    stored = await records.get(DEFAULT_TENANT, asked.task_id)
+    assert stored is not None and stored.state == TaskState.SUBMITTED
+    assert said(stored) == []
+    assert await open_ids(records) == [asked.task_id]
+    assert [m["text"] for m in await waiting(inbox, "default/alice")] == ["new"]
 
 
 async def test_several_open_from_an_unknown_asker_is_refused_naming_them(
@@ -1320,7 +1341,7 @@ async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
     await hub.send(
         DEFAULT_TENANT,
         "ops/x",
-        SendRequest(to=CALLER, message="the answer"),
+        SendRequest(to=CALLER, message="the answer", task_id=task_id),
         wait=0,
     )
     async with over_http(app) as client:

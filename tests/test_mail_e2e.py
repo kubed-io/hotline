@@ -78,10 +78,15 @@ async def take(app: QuickMCP, address: str) -> list[dict[str, Any]]:
             await asyncio.sleep(0.05)
 
 
-async def answer(served: Served, name: str, to: str, text: str) -> dict[str, Any]:
-    """``name``'s ``send_message`` to ``to`` over MCP, which answers its open
-    mail (MAIL-33): its structured content."""
+async def answer(
+    served: Served, name: str, to: str, text: str, task_id: str | None = None
+) -> dict[str, Any]:
+    """``name``'s ``send_message`` to ``to`` over MCP, which answers the mail task
+    ``task_id``, or without it the one open from a ``to`` that takes no mail
+    (MAIL-33): its structured content."""
     sent = {"to": to, "message": text, "wait_seconds": 0}
+    if task_id is not None:
+        sent["task_id"] = task_id
     async with served.mcp({"Hotline-Agent": name}, mode="legacy") as client:
         return (await client.call_tool("send_message", sent)).structured_content
 
@@ -161,7 +166,9 @@ async def test_an_mcp_sender_gets_the_inboxs_answer(engine) -> None:
             )
             try:
                 [message] = await take(app, helper)
-                answered = await answer(served, "helper", CALLER, "pong")
+                answered = await answer(
+                    served, "helper", CALLER, "pong", message["task_id"]
+                )
                 assert answered["state"] == "completed"
                 sent = (await sending).structured_content
             finally:
@@ -253,7 +260,7 @@ async def test_an_outcome_is_never_answered(engine) -> None:
             sent = {"to": "docs", "message": "ping", "wait_seconds": 0}
             out = (await c.call_tool("send_message", sent)).structured_content
             task_id, context_id = out["task_id"], out["context_id"]
-            await answer(served, "docs", CALLER, "pong")
+            await answer(served, "docs", CALLER, "pong", task_id)
             thanks = {"to": "docs", "task_id": task_id, "message": "thanks"}
             with pytest.raises(ToolError) as refused:
                 await c.call_tool("send_message", thanks)

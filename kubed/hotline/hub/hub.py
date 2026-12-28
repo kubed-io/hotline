@@ -524,11 +524,13 @@ class Hub:
         so it passes the asker's accept list and the session's selection, and no
         Docket. One already answered, or ended, is ``TaskTerminal``.
 
-        A send without ``task_id`` to the sender of the one open mail task it holds
-        answers it: completes it and returns it (``_complete``). With none or several
-        open, it is a new message, or an unknown agent. Its redelivery (the same
-        ``task_id``) finds the same task for as long as the answered record lives,
-        ``hub.task_ttl`` (``records.answered``), however late Docket redelivers.
+        A send without ``task_id`` answers only a ``to`` the lookup refuses
+        (``_answered``, MAIL-33): the one open mail task from it is completed and
+        returned (``_complete``), and several open are refused. To any other ``to`` it
+        is a new message, even beside one open from it. An answer's redelivery (the
+        same ``task_id``) finds the same task for as long as the answered record
+        lives, ``hub.task_ttl`` (``records.answered``), however late Docket
+        redelivers.
 
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
@@ -537,9 +539,9 @@ class Hub:
         answered = await self._answer_mail(tenant, caller, request, message_id)
         if answered is not None:
             return answered
-        # A send to the sender of an open mail task answers it, before anything else:
-        # the sender needn't be an agent at all. A configured agent never sent mail,
-        # so a send to one asks the store nothing for it.
+        # A send to a `to` the lookup refuses may answer the one open mail task from
+        # it (MAIL-33): its sender needn't be an agent at all. Any other `to` takes a
+        # new message.
         answers = (
             request.task_id is None and request.inputs is None and bool(request.message)
         )
@@ -551,22 +553,11 @@ class Hub:
             asker = await self._asker(tenant, request.to, caller) if answers else None
             if asker is not None:
                 answered = await self._answered(
-                    tenant,
-                    caller,
-                    asker,
-                    request.message or "",
-                    message_id,
-                    refuse_several=True,
+                    tenant, caller, asker, request.message or "", message_id
                 )
                 if answered is not None:
                     return answered
             raise
-        if answers and card.inbox is not None:
-            answered = await self._answered(
-                tenant, caller, card.inbox, request.message or "", message_id
-            )
-            if answered is not None:
-                return answered
         # An inbox's address is the identity ``to`` resolved to (MAIL-25).
         agent = card.inbox or canonical(request.to)
         shown = display(card.namespace, card.name)
@@ -714,22 +705,21 @@ class Hub:
         asker: str,
         text: str,
         message_id: str,
-        refuse_several: bool = False,
     ) -> Accepted | None:
-        """The one open mail task from ``asker`` (the identity a ``to`` resolved to)
-        to ``caller``, completed with ``text`` as its answer, or None when there is
-        none, or several (MAIL-33). With ``refuse_several``, which is for a ``to`` the
-        lookup refuses, several open are ``InvalidRequest`` naming their ids, oldest
-        first: a new message could only be an unknown agent. Of two answers one wins
-        and the other finds nothing open (``_complete``). Nothing is posted and no task
-        is made. Only mail is ever answered: a backend's task is left as it is."""
+        """The one open mail task from ``asker`` (the identity a ``to`` the lookup
+        refused resolved to) to ``caller``, completed with ``text`` as its answer, or
+        None when there is none (MAIL-33). Several open are ``InvalidRequest`` naming
+        their ids, oldest first: a new message could only be an unknown agent. Of two
+        answers one wins and the other finds nothing open (``_complete``). Nothing is
+        posted and no task is made. Only mail is ever answered: a backend's task is
+        left as it is."""
         done = await self._records.answered(tenant, message_id)
         if done is not None and is_key_safe(done):
             again = await self._records.get(tenant, done)
             if again is not None and canonical(again.caller) == canonical(asker):
                 return Accepted(again, 1)  # a redelivery of an answer made
         open_ = await self._records.open_tasks(tenant, asker, caller)
-        if len(open_) > 1 and refuse_several:
+        if len(open_) > 1:
             shown = await self.shown(tenant, asker)
             raise InvalidRequest.worded(
                 SEVERAL_OPEN,

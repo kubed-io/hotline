@@ -10,8 +10,8 @@ description: "Message other agents through Hotline and its `send_message`: have 
 - With no `send_message` among your tools, each agent is a tool of its own, named after it and taking no
   `to`. The rest holds for those too.
 - A conversation, one `context_id`, runs one task at a time: a second message in it waits its turn.
-- A send with no `task_id`, to somebody with exactly one open message to you, answers that message. To
-  say something new, answer that one first.
+- A send without `task_id` is a new message, even to somebody with an open message to you. To answer
+  that message, pass its `task_id`.
 
 ## A task in `input_required` waits on you
 

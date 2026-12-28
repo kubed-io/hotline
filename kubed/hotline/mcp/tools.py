@@ -530,8 +530,8 @@ async def send_message(
         str | None,
         Field(
             description="The task this answers: one of yours waiting on input, or a "
-            "message in your inbox, by its task_id. An answered message is closed: "
-            "to write again, omit it."
+            "message in your inbox, by its task_id. Omit it to send a new message, "
+            "even to an agent whose message to you is still open."
         ),
     ] = None,
     inputs: Annotated[
