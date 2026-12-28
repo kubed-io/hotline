@@ -4,12 +4,21 @@ from BCK-24 to BCK-26."""
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    ValidationError,
+)
 
 from ..a2a import wire
 from ..a2a.mapping import artifact_from, message_from
 from ..domain import Message, PendingInput, TaskState, TextPart
-from .a2a_hitl import HITL, Pause, pause_of
+from .a2a_hitl import HITL, Pause, escaped, pause_of
 from .base import TurnResult
 
 # BCK-24: a card with no interface Hotline speaks. {offered} lists each binding and
@@ -33,6 +42,9 @@ AUTH_REQUIRED = "the agent asked for an authorization Hotline can't give"
 # BCK-26: an input-required task with no status text, and its one input's id.
 ASKS = "the agent asks for more input"
 REPLY = "reply"
+# BCK-26: a pause that lists its inputs in a way Hotline can't read. It fails the
+# turn: another Hotline takes a text alone as accepting every input (A2A-9).
+INPUTS_UNREAD = "the agent's pending inputs could not be read"
 
 # The remote states a turn ends in, as Hotline's (BCK-26). REJECTED and
 # AUTH_REQUIRED fail the turn: Hotline's own rejected is a refused message only.
@@ -50,9 +62,26 @@ _UNSAID: dict[str, str] = {
 }
 
 # The keys of backend_state a fresh answer of the remote replaces: the open remote
-# task (BCK-26), and the pause with its held answers, which belong to that pause
-# alone (BCK-30).
-_TASK_KEYS = ("task_id", "remote_state", "pause")
+# task and whether its pause lists its inputs (BCK-26), and kagent's pause with its
+# held answers, which belong to that pause alone (BCK-30).
+_TASK_KEYS = ("task_id", "remote_state", "inputs", "pause")
+
+
+class _Listed(BaseModel):
+    """A pending input as another Hotline lists it (A2A-9); an unknown field is
+    ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    input_id: StrictStr = Field(alias="inputId", min_length=1)
+    kind: Literal["approval", "question"]
+    prompt: StrictStr
+    options: list[StrictStr] = Field(default_factory=list)
+    required: StrictBool = True
+
+
+class _InputsUnread(Exception):
+    """A pause lists its inputs, and one of them can't be read."""
 
 
 def result_of(
@@ -97,6 +126,39 @@ def _pause(task: wire.Task, activated: Collection[str]) -> Pause | None:
     return pause_of(message.metadata.get(HITL))
 
 
+def _listed(task: wire.Task) -> list[PendingInput]:
+    """The pending inputs an input-required task's status message lists as data
+    parts, as another Hotline's does (BCK-26, A2A-9); none when it lists none.
+
+    Raises:
+        _InputsUnread: one listed doesn't parse, or two have one id.
+    """
+    message = task.status.message
+    given = [
+        part.data
+        for part in (message.parts if message else ())
+        if isinstance(part.data, dict) and {"inputId", "kind"} <= part.data.keys()
+    ]
+    try:
+        listed = [_Listed.model_validate(data) for data in given]
+    except ValidationError:
+        # Its text quotes the remote's values.
+        raise _InputsUnread from None
+    if len({asked.input_id for asked in listed}) < len(listed):
+        raise _InputsUnread
+    return [
+        PendingInput(
+            input_id=asked.input_id,
+            kind=asked.kind,
+            # A question's lines are its own; what is approved hides nothing.
+            prompt=escaped(asked.prompt) if asked.kind == "approval" else asked.prompt,
+            options=asked.options,
+            required=asked.required,
+        )
+        for asked in listed
+    ]
+
+
 def _task_result(
     task: wire.Task, prior: Mapping[str, Any], activated: Collection[str]
 ) -> TurnResult:
@@ -129,6 +191,21 @@ def _task_result(
             state["pause"] = pause.state
             return TurnResult(
                 state=TaskState.INPUT_REQUIRED, pending_inputs=pause.inputs, **turn
+            )
+        try:
+            listed = _listed(task)
+        except _InputsUnread:
+            unread = {**turn, "message": None}
+            return TurnResult(
+                state=TaskState.FAILED, status_message=INPUTS_UNREAD, **unread
+            )
+        if listed:
+            state["inputs"] = True
+            # Its text says how to answer the remote, which the caller never does.
+            return TurnResult(
+                state=TaskState.INPUT_REQUIRED,
+                pending_inputs=listed,
+                **{**turn, "message": None},
             )
         asked = PendingInput(input_id=REPLY, kind="question", prompt=words or ASKS)
         return TurnResult(

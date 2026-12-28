@@ -46,6 +46,10 @@ ASKS = "{asker} asks: {question}"
 # An open question's choices, after its text.
 CHOICES = "{question} (choices: {choices})"
 
+# What a prompt never shows as it is: control and format characters, and the line and
+# paragraph separators U+2028 and U+2029, which break a line as a newline does.
+_HIDDEN = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
 _TOOLS = "tool_approval_request"
 _QUESTIONS = "ask_user_request"
 
@@ -115,18 +119,24 @@ def pause_of(payload: Any) -> Pause | None:
 
 
 def _plain(text: str) -> str:
-    """A name the remote gives, without its control and format characters (Unicode
-    ``Cc`` and ``Cf``, BCK-30)."""
-    return "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
+    """A name the remote gives, without its control and format characters and its
+    line and paragraph separators (BCK-30)."""
+    return "".join(c for c in text if unicodedata.category(c) not in _HIDDEN)
+
+
+def escaped(text: str) -> str:
+    """``text`` with each control and format character, and each line and paragraph
+    separator, written as its JSON escape, so what a person approves hides nothing
+    (BCK-26, BCK-30)."""
+    return "".join(
+        json.dumps(c)[1:-1] if unicodedata.category(c) in _HIDDEN else c for c in text
+    )
 
 
 def _shown(args: dict[str, Any]) -> str:
-    """A tool's arguments as JSON, each control and format character escaped as
-    ``\\uXXXX`` (BCK-30); JSON's own escapes only the C0 ones."""
-    return "".join(
-        json.dumps(c)[1:-1] if unicodedata.category(c) in ("Cc", "Cf") else c
-        for c in json.dumps(args, ensure_ascii=False)
-    )
+    """A tool's arguments as JSON, ``escaped`` (BCK-30): JSON's own escapes only the
+    C0 ones."""
+    return escaped(json.dumps(args, ensure_ascii=False))
 
 
 def _asker(nested: _Nested | None) -> str:

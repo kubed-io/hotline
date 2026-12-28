@@ -22,6 +22,7 @@ from kubed.mcp import ConfigError
 from pydantic import Field, SecretStr, ValidationError, field_validator
 
 from ..a2a import wire
+from ..a2a.mapping import JSON
 from ..a2a.wire import RemoteCard, RemoteInterface
 from ..domain import AgentCapabilities, TaskState
 from .a2a_hitl import HITL, HUMAN_INPUT, response_of
@@ -396,15 +397,18 @@ class A2ABackend(Backend[A2AConfig]):
     ) -> TurnResult:
         """BCK-26: the answer to the remote's one open question, ``reply``, sent as
         its text in one ``SendMessage`` on the remote task. ``reason`` adds nothing:
-        an open question's answer is the caller's text already. A kagent pause in
-        ``backend_state`` is answered as BCK-30 says instead (``_answer_pause``).
+        an open question's answer is the caller's text already. Inputs the remote
+        listed are answered by their ids (``_answer_listed``), and a kagent pause in
+        ``backend_state`` as BCK-30 says (``_answer_pause``).
 
         Raises:
-            UnknownInputError: an input other than ``reply``, or one not pending,
+            UnknownInputError: an input the pause doesn't have, or one not pending,
                 before any request.
         """
         if isinstance(pause := task.backend_state.get("pause"), dict):
             return await self._answer_pause(agent, task, pause, answers, reason)
+        if task.backend_state.get("inputs"):
+            return await self._answer_listed(agent, task, answers, reason)
         pending = {p.input_id for p in task.pending_inputs}
         for input_id in answers:
             if input_id != REPLY or input_id not in pending:
@@ -413,6 +417,35 @@ class A2ABackend(Backend[A2AConfig]):
             raise UnknownInputError("")
         return await self._send_message(
             agent, task, str(answers[REPLY]), on=task.backend_state.get("task_id")
+        )
+
+    async def _answer_listed(
+        self,
+        agent: A2AConfig,
+        task: BackendTask,
+        answers: Mapping[str, Answer],
+        reason: str | None,
+    ) -> TurnResult:
+        """BCK-26: the answers to inputs the remote listed, in one ``inputs`` data
+        part, with ``reason`` as the text. An input left out is the remote's to keep
+        pending. A text never goes alone: another Hotline takes one as accepting
+        every input (A2A-9).
+
+        Raises:
+            UnknownInputError: an input not pending, or none, before any request.
+        """
+        pending = {p.input_id for p in task.pending_inputs}
+        for input_id in answers:
+            if input_id not in pending:
+                raise UnknownInputError(input_id)
+        if not answers:
+            raise UnknownInputError("")
+        return await self._send_message(
+            agent,
+            task,
+            reason,
+            on=task.backend_state.get("task_id"),
+            inputs=answers,
         )
 
     async def _answer_pause(
@@ -466,21 +499,28 @@ class A2ABackend(Backend[A2AConfig]):
         self,
         agent: A2AConfig,
         task: BackendTask,
-        text: str,
+        text: str | None,
         *,
         on: Any = None,
+        inputs: Mapping[str, Answer] | None = None,
         hitl: dict[str, Any] | None = None,
     ) -> TurnResult:
         """One ``SendMessage`` of ``text``, on the remote task ``on`` when given
         (BCK-25, BCK-26). With ``sender``, its ``metadata`` names the caller as
-        ``<namespace>/<name>``, and nothing else of who sends (BCK-38). ``hitl`` is
+        ``<namespace>/<name>``, and nothing else of who sends (BCK-38). ``inputs``
+        go before the text, as one data part (BCK-26). ``hitl`` is
         kagent's response to a pause, which the message carries under the
         extension it lists (BCK-30)."""
         prior = task.backend_state
+        parts: list[dict[str, Any]] = []
+        if inputs is not None:
+            parts.append({"data": {"inputs": dict(inputs)}, "mediaType": JSON})
+        if text or inputs is None:
+            parts.append({"text": text})
         message: dict[str, Any] = {
             "messageId": str(uuid4()),
             "role": "ROLE_USER",
-            "parts": [{"text": text}],
+            "parts": parts,
         }
         if cursor := prior.get("cursor"):
             message["contextId"] = cursor

@@ -143,6 +143,10 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
   answer of the remote drops them. `answer` sends nothing until each id of the pause has an answer.
   A payload is read only from the answer to a request that activated the extension
   (`Answered.activated`). `rejection_reason` goes with a rejection only.
+- **Another Hotline's pause is never answered with a text alone** (BCK-26): its A2A door takes one
+  as accepting every input (A2A-9), so a refusal would approve. A status message whose data parts
+  have an `inputId` and a `kind` lists its inputs (`a2a_mapping._listed`): they are answered in one
+  `inputs` data part, and one that can't be read fails the turn, never the open `reply` question.
 - **The hub tells every backend to cancel after a failed turn or check it wrote** (BCK-33), whatever
   its kind, so a backend's `cancel` sends nothing when nothing runs at the agent.
 - **A backend module imports `domain.identity` inside the function that needs it.** That module
