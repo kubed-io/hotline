@@ -110,12 +110,13 @@ class Directory:
     async def _reaches(self, tenant: str, namespace: str, name: str) -> list[str]:
         """The inboxes a name an exact item or a lookup gives has: its plain one when a
         notifier covers it (MAIL-41), else the identities of those that exist. A
-        configured agent's name, the two no names (``NO_NAMES``, MCP-41) and anything
+        configured agent's name, a claimed namespace's (MAIL-42), the two no names
+        (``NO_NAMES``, MCP-41) and anything
         not a slug have none, and ask no store."""
         if not (re.fullmatch(SLUG, namespace) and re.fullmatch(SLUG, name)):
             return []
         where = f"{namespace}/{name}"
-        if where in self._backends.addresses or where in NO_NAMES:
+        if where in NO_NAMES or self._backends.has_no_inbox(where):
             return []
         if self._notifiers.covers(namespace, name):
             return [where]

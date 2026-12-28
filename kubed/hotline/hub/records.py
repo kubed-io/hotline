@@ -386,8 +386,7 @@ class TaskRecords:
         self._mail = mail
         self._turns = turns
         self._jobs = jobs
-        # The callers that have no inbox, so get no outcome (MAIL-34).
-        self._unmailed = backends.addresses | NO_NAMES
+        self._backends = backends
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -544,10 +543,10 @@ class TaskRecords:
         """Lists the ended ``record`` in its sender's outcome list, once, without the
         ids whose task is gone, the oldest dropped past ``OPEN_MAX``, then publishes
         its landing, so a waiting ``next`` wakes (MAIL-34). Nothing for a caller with
-        no inbox: a no name or a configured agent's. A failure is one warning by type,
-        never raised: the end stands."""
+        no inbox: a no name, a configured agent's or a claimed namespace's (MAIL-42). A
+        failure is one warning by type, never raised: the end stands."""
         tenant, caller = record.tenant, canonical(record.caller)
-        if plain(caller) in self._unmailed:
+        if plain(caller) in NO_NAMES or self._backends.has_no_inbox(plain(caller)):
             return
         try:
             key = outcomes_key(tenant, caller)

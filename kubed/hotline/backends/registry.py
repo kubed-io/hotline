@@ -236,13 +236,6 @@ class BackendRegistry:
         return tuple(entry for entry, _ in self._agents.values())
 
     @property
-    def addresses(self) -> frozenset[str]:
-        """Every configured agent's address, ``<namespace>/<name>``, whatever its
-        ``tenants`` and whether or not it is enabled: names no inbox takes, in any
-        tenant (MAIL-15)."""
-        return frozenset(f"{namespace}/{name}" for namespace, name in self._agents)
-
-    @property
     def claimed(self) -> frozenset[str]:
         """The namespaces the sources claim (BCK-39)."""
         return self._claimed

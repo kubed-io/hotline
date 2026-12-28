@@ -55,10 +55,15 @@ class Inboxes:
         self._addresses = addresses
         # Beside OIDC the token's admin has the user part ``admin`` (MAIL-24).
         self._oidc = oidc.issuer is not None
-        # The names that have no inbox: the configured agents' and the no names.
-        self._configured = backends.addresses | NO_NAMES
+        self._backends = backends
         self._notifications = notifications
         self._touched: dict[tuple[str, str], float] = {}
+
+    def _has_none(self, address: str) -> bool:
+        """Whether ``address`` can have no inbox: a no name, a configured agent's name
+        or a claimed namespace's (MAIL-42)."""
+        name = plain(address)
+        return name in NO_NAMES or self._backends.has_no_inbox(name)
 
     def _written(self, tenant: str, address: str) -> bool:
         """Whether this replica wrote ``address``'s record under ``TOUCH_EVERY``
@@ -95,7 +100,7 @@ class Inboxes:
             address, owner = canonical(caller), None
         else:
             address, owner = caller.agent, self._owner(caller)
-        if plain(address) in self._configured or self._written(tenant, address):
+        if self._has_none(address) or self._written(tenant, address):
             return
         try:
             await self._records.touch(tenant, address, owner=owner)
@@ -118,7 +123,7 @@ class Inboxes:
         """Mail landed in ``address``'s inbox: its record is written again, which
         resets its TTL. Never raises, cancellation aside."""
         address = canonical(address)
-        if plain(address) not in self._configured:
+        if not self._has_none(address):
             await self._refresh(tenant, address)
 
     async def read(self, tenant: str, address: str) -> None:
@@ -126,7 +131,7 @@ class Inboxes:
         for ``LIVE_FOR`` seconds from now, or longer if it already was; its ``lapse:``
         timer follows the expiry kept. Never raises, cancellation aside."""
         address = canonical(address)
-        if plain(address) in self._configured:
+        if self._has_none(address):
             return
         await self._refresh(tenant, address)
         until = records.clock() + timedelta(seconds=LIVE_FOR)
@@ -148,17 +153,14 @@ class Inboxes:
 
     async def listing(self, tenant: str) -> list[str]:
         """The tenant's inboxes, most recently made or kept first, without a
-        configured agent's name or a no name."""
-        return [
-            a
-            for a in await self._records.listing(tenant)
-            if plain(a) not in self._configured
-        ]
+        configured agent's name, a claimed namespace's (MAIL-42) or a no name."""
+        return [a for a in await self._records.listing(tenant) if not self._has_none(a)]
 
     async def named(self, tenant: str, name: str) -> list[str]:
         """The identities of ``name``'s inboxes, most recently made or kept first;
-        none for a configured agent's name or a no name."""
-        if canonical(name) in self._configured:
+        none for a configured agent's name, a claimed namespace's (MAIL-42) or a no
+        name."""
+        if self._has_none(canonical(name)):
             return []
         return [r.address for r in await self._records.named(tenant, name)]
 
