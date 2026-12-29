@@ -119,10 +119,10 @@ INBOX_DESCRIPTION = (
 CHECK_MAIL = "Run the prompt check-mail to read and answer all of it."
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, by its task's id: {id, from, sender, task_id, "
-    "context_id, text, needs_answer}. Reading it takes nothing; unless needs_answer "
-    "is false, answer with send_message(to=<its "
-    "from>, task_id=<its task_id>, message=...). An outcome of your own send reads "
-    "{id, from, task_id, context_id, state, text}, and needs no answer."
+    "conversation_id, text, needs_answer}. Reading it takes nothing; unless "
+    "needs_answer is false, answer with send_message(to=<its from>, task_id=<its "
+    "task_id>, message=...). An outcome of your own send reads {id, from, task_id, "
+    "context_id, state, text}, and needs no answer."
 )
 NEXT_DESCRIPTION = (
     "Takes your next outcome, else your next waiting message: {message, uri, "
@@ -217,7 +217,7 @@ def inbox_entry(record: TaskRecord, sender: str) -> Entry:
         meta={
             f"{META}/from": sender,
             f"{META}/task_id": record.task_id,
-            f"{META}/context_id": record.context_id,
+            f"{META}/conversation_id": record.context_id,
             f"{META}/state": state,
         },
     )

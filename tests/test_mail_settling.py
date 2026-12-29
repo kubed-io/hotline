@@ -216,7 +216,8 @@ async def test_one_bad_id_refuses_the_whole_answer(
     )
     for record in (first, second):
         assert (await held(records, record.task_id)).state == TaskState.SUBMITTED
-    if before is not None:
+    # A turn runs meanwhile, where there is a worker, and moves by itself.
+    if before is not None and kind != "a turn":
         assert await records.get(DEFAULT_TENANT, bad) == before
 
 

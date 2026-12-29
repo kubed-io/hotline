@@ -255,8 +255,8 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **A listen grant is taken once, by compare-and-delete** (`InboxRecords.take_listen`, with
   `create=True`, so a retry that finds the key gone keeps no stale read), and the store keeps
   only its SHA-256. No Hotline log, frame or close reason quotes a grant. A frame's words live
-  only in `hub/listening.py`; a frame is a whole event to a harness, so none is a keep-alive. A
-  listen's address is written as `<prefix>a2a://`, because `gateway.prefixed` off a request
+  only in `hub/listening.py`; a frame is a whole event to a harness, so none is a keep-alive, and
+  each leads to `next`, never to a message's own address, whose read takes nothing. A listen's address is written as `<prefix>a2a://`, because `gateway.prefixed` off a request
   skips `a2a`. A socket lasts at most `LISTEN_FOR`, an hour on `records.clock()`, checked at each
   renewal, because its grant is its only check. A socket test drives the app with `tests/sockets.py` in the test's own loop; a
   test that sends right after the open waits `silent(0.2)` first, since the open count may also

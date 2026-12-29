@@ -49,8 +49,9 @@ To be woken when it lands, go online: [listen](hotline:listen).
   answer is refused: if the work takes longer, answer in time and send the rest as a new message.
 - When one answer settles several messages from the same sender, pass one's `task_id` and the others' in
   `also_answers`. Each one you leave out stays open, and fails.
-- Your answer closes the message: its `task_id` takes no more, and its `context_id` is the sender's. To write
-  again, send a new message with neither.
+- Your answer closes the message: its `task_id` takes no more. To write again, send a new message.
+- A message's `conversation_id` shows which messages belong together. The conversation is the sender's, so never
+  pass it as `context_id`.
 - `waiting` doesn't count outcomes: only `message: null` says the inbox is empty.
 - `a2a://agents/_me` tells your own address. With none you can't send: set `HOTLINE_AGENT` over stdio, or
   the `Hotline-Agent` header.

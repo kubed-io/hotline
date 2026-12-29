@@ -71,6 +71,13 @@ def _at(prefix: str | None) -> str:
     return f"{prefix or ''}{INBOX}"
 
 
+def _take(prefix: str | None) -> str:
+    """What every frame tells its reader to do. Only ``next`` takes, so a message read
+    this way is read once; and it is read until null, since one frame may be all that
+    a listener sees of several landings, and another listener may have taken them."""
+    return f"read {_at(prefix)}/next until its message is null"
+
+
 def open_frame(messages: int, outcomes: int, prefix: str | None) -> str | None:
     """What waits as a socket opens: the counts that aren't zero, or None."""
     counts = [
@@ -81,17 +88,17 @@ def open_frame(messages: int, outcomes: int, prefix: str | None) -> str | None:
     if not counts:
         return None
     verb = "waits" if messages + outcomes == 1 else "wait"
-    return f"{' and '.join(counts)} {verb}: read {_at(prefix)}/next"
+    return f"{' and '.join(counts)} {verb}: {_take(prefix)}"
 
 
-def mail_frame(sender: str, task_id: str, prefix: str | None) -> str:
+def mail_frame(sender: str, prefix: str | None) -> str:
     """A message that landed, from ``sender`` as shown (MAIL-24)."""
-    return f"Mail from {sender}: read {_at(prefix)}/{task_id}"
+    return f"Mail from {sender}: {_take(prefix)}"
 
 
-def outcome_frame(agent: str, state: str, task_id: str, prefix: str | None) -> str:
+def outcome_frame(agent: str, state: str, prefix: str | None) -> str:
     """An outcome that landed (MAIL-34), from ``agent`` as shown."""
-    return f"Your message to {agent} ended ({state}): read {_at(prefix)}/{task_id}"
+    return f"Your message to {agent} ended ({state}): {_take(prefix)}"
 
 
 def stopping(prefix: str | None) -> str:
@@ -224,7 +231,5 @@ class Listening:
         if found is None:
             return None
         if isinstance(found, MessageView):
-            return mail_frame(found.from_, found.task_id, grant.prefix)
-        return outcome_frame(
-            found.from_, found.state.value, found.task_id, grant.prefix
-        )
+            return mail_frame(found.from_, grant.prefix)
+        return outcome_frame(found.from_, found.state.value, grant.prefix)

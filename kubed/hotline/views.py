@@ -157,7 +157,10 @@ class MessageView(BaseModel):
         description="Who signed in to send it (AUTH-7); null with no sign-in."
     )
     task_id: str
-    context_id: str
+    conversation_id: str = Field(
+        description="Which messages belong together. The conversation is the sender's: "
+        "send_message takes no such id."
+    )
     text: str
     needs_answer: bool = Field(
         description="Whether the sender wants an answer; false for a message that is "
@@ -173,7 +176,7 @@ class MessageView(BaseModel):
             from_=from_,
             sender=record.sender,
             task_id=record.task_id,
-            context_id=record.context_id,
+            conversation_id=record.context_id,
             text=sent_text(record),
             needs_answer=record.needs_answer,
         )
