@@ -218,6 +218,9 @@ ALICE = {"Hotline-Agent": "alice"}
 OPS = {"Hotline-Agent": "ops"}
 SECRET = "the launch code is 7"
 EXPIRED = "expired or used: read a2a://inbox/_listen again"
+# What every frame tells its reader to do, plain and behind a gateway.
+READ = "read a2a://inbox/next until its message is null"
+READ_KB = "read kb+a2a://inbox/next until its message is null"
 FAILED = "listening failed: read a2a://inbox/_listen again"
 
 
@@ -257,12 +260,12 @@ async def status(client: Client, name: str = "docs") -> str:
 @pytest.mark.parametrize(
     ("messages", "outcomes", "prefix", "frame"),
     [
-        (2, 1, None, "2 messages and 1 outcome wait: read a2a://inbox/next"),
-        (0, 1, None, "1 outcome waits: read a2a://inbox/next"),
-        (1, 0, None, "1 message waits: read a2a://inbox/next"),
-        (3, 2, None, "3 messages and 2 outcomes wait: read a2a://inbox/next"),
+        (2, 1, None, "2 messages and 1 outcome wait: " + READ),
+        (0, 1, None, "1 outcome waits: " + READ),
+        (1, 0, None, "1 message waits: " + READ),
+        (3, 2, None, "3 messages and 2 outcomes wait: " + READ),
         (0, 0, None, None),
-        (1, 0, "kb+", "1 message waits: read kb+a2a://inbox/next"),
+        (1, 0, "kb+", "1 message waits: " + READ_KB),
     ],
 )
 def test_open_frame_words(
@@ -282,10 +285,10 @@ async def test_a_message_wakes_the_socket(engine) -> None:
     ):
         await ws.accepted()
         await ws.silent(0.2)
-        task_id = await mail(alice)
+        await mail(alice)
         frame = await ws.text()
         await ws.silent(0.2)
-    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert frame == f"Mail from alice: {READ}"
 
 
 async def test_an_outcome_wakes_the_socket(engine) -> None:
@@ -303,7 +306,7 @@ async def test_an_outcome_wakes_the_socket(engine) -> None:
         task_id = await mail(docs, to="ops")
         await mail(ops, to="docs", task_id=task_id)
         frame = await ws.text()
-    assert frame == f"Your message to ops ended (completed): read a2a://inbox/{task_id}"
+    assert frame == f"Your message to ops ended (completed): {READ}"
 
 
 async def test_mail_waiting_at_open_is_counted(engine) -> None:
@@ -320,10 +323,10 @@ async def test_mail_waiting_at_open_is_counted(engine) -> None:
         async with socket(served.asgi, path) as ws:
             await ws.accepted()
             opened = await ws.text()
-            third = await mail(alice)
+            await mail(alice)
             frame = await ws.text()
-    assert opened == "2 messages wait: read a2a://inbox/next"
-    assert frame == f"Mail from alice: read a2a://inbox/{third}"
+    assert opened == f"2 messages wait: {READ}"
+    assert frame == f"Mail from alice: {READ}"
 
 
 async def test_nothing_waiting_sends_nothing_at_open(engine) -> None:
@@ -350,9 +353,9 @@ async def test_frames_carry_the_prefix(engine) -> None:
         async with socket(served.asgi, path) as ws:
             await ws.accepted()
             await ws.silent(0.2)
-            task_id = await mail(alice)
+            await mail(alice)
             frame = await ws.text()
-    assert frame.endswith(f"read {PREFIX}a2a://inbox/{task_id}")
+    assert frame == f"Mail from alice: {READ.replace('a2a:', PREFIX + 'a2a:')}"
 
 
 async def test_a_shared_name_is_shown_in_full(engine) -> None:
@@ -374,7 +377,7 @@ async def test_a_shared_name_is_shown_in_full(engine) -> None:
         rows = json.loads(await read_text(docs, "a2a://inbox/_index.json"))
     [shown] = [r["name"] for r in rows if r["uri"] != "a2a://inbox/next"]
     assert shown != "alice"
-    assert frame.startswith(f"Mail from {shown}: read a2a://inbox/")
+    assert frame == f"Mail from {shown}: {READ}"
 
 
 async def test_only_this_inbox_wakes_the_socket(engine) -> None:
@@ -396,10 +399,10 @@ async def test_only_this_inbox_wakes_the_socket(engine) -> None:
             await mail(alice, to="ops")
             await mail(acme_alice)
             await mail(alice, to="docs@claude")
-            task_id = await mail(alice, to="docs@other")
+            await mail(alice, to="docs@other")
             frame = await ws.text()
             await ws.silent(0.2)
-    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert frame == f"Mail from alice: {READ}"
 
 
 async def test_a_landing_with_no_message_sends_nothing(engine) -> None:
@@ -415,10 +418,10 @@ async def test_a_landing_with_no_message_sends_nothing(engine) -> None:
         await ws.silent(0.2)
         bus = await app.resolve(Bus)
         await bus.publish(landed_topic(DEFAULT_TENANT, DOCS_ID), "tsk_unknown")
-        task_id = await mail(alice)
+        await mail(alice)
         frame = await ws.text()
         await ws.silent(0.2)
-    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert frame == f"Mail from alice: {READ}"
 
 
 async def test_a_used_grant_closes_4001(engine) -> None:
@@ -533,9 +536,45 @@ async def test_two_sockets_on_one_inbox_both_hear(engine) -> None:
             await one.accepted()
             await two.accepted()
             await two.silent(0.2)
-            task_id = await mail(alice)
+            await mail(alice)
             frames = [await one.text(), await two.text()]
-    assert frames == [f"Mail from alice: read a2a://inbox/{task_id}"] * 2
+    assert frames == [f"Mail from alice: {READ}"] * 2
+
+
+async def test_following_each_frame_reads_each_message_once(engine) -> None:
+    """#212: two listeners of one inbox do what each frame says, to the letter, once
+    three messages and an outcome have landed together: each is read once."""
+    app = create_app(config(engine))
+    given: list[str] = []
+
+    async def follow(client: Client, frame: str) -> None:
+        said = re.search(r": read (\S+) until its message is null$", frame)
+        assert said is not None, frame
+        while (read := json.loads(await read_text(client, said[1])))["message"]:
+            given.append(read["message"]["task_id"])
+
+    async with (
+        serving(app, OpenAIMock()) as served,
+        asyncio.timeout(ENDS),
+        served.mcp(DOCS, mode="legacy") as docs,
+        served.mcp(ALICE, mode="legacy") as alice,
+    ):
+        first, second = await listened(docs), await listened(docs)
+        waited = await mail(alice)
+        async with (
+            socket(served.asgi, first) as one,
+            socket(served.asgi, second) as two,
+        ):
+            await one.accepted()
+            await two.accepted()
+            opened = [await one.text(), await two.text()]
+            asked = await mail(docs, to="alice")
+            await mail(alice, task_id=asked)
+            landed = [await mail(alice) for _ in range(2)]
+            frames = [await ws.text() for ws in (one, two) for _ in range(3)]
+            for frame in [*opened, *frames]:
+                await follow(docs, frame)
+    assert sorted(given) == sorted([waited, asked, *landed])
 
 
 async def test_the_name_is_live_while_the_socket_is_open(engine, monkeypatch) -> None:

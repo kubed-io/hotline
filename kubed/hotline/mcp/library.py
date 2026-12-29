@@ -119,9 +119,10 @@ INBOX_DESCRIPTION = (
 CHECK_MAIL = "Run the prompt check-mail to read and answer all of it."
 MESSAGE_DESCRIPTION = (
     "One message in your inbox, by its task's id: {id, from, sender, task_id, "
-    "context_id, text}. Reading it takes nothing; answer with send_message(to=<its "
-    "from>, task_id=<its task_id>, message=...). An outcome of your own send reads "
-    "{id, from, task_id, context_id, state, text}, and needs no answer."
+    "conversation_id, text, needs_answer}. Reading it takes nothing; unless "
+    "needs_answer is false, answer with send_message(to=<its from>, task_id=<its "
+    "task_id>, message=...). An outcome of your own send reads {id, from, task_id, "
+    "context_id, state, text}, and needs no answer."
 )
 NEXT_DESCRIPTION = (
     "Takes your next outcome, else your next waiting message: {message, uri, "
@@ -206,16 +207,17 @@ def inbox_entry(record: TaskRecord, sender: str) -> Entry:
     (MAIL-24), with the user name it signed in as (MCP-39), its task and state,
     never its text, which only a read of the message gives."""
     state = record.state.value
+    wants = "" if record.needs_answer else ", needs no answer"
     signed = "" if record.sender is None else f", signed in as {record.sender.username}"
     return Entry(
         f"inbox/{record.task_id}",
         name=sender,
-        description=f"From {sender}{signed} (task {record.task_id}, {state}).",
+        description=f"From {sender}{signed} (task {record.task_id}, {state}{wants}).",
         mime_type=JSON,
         meta={
             f"{META}/from": sender,
             f"{META}/task_id": record.task_id,
-            f"{META}/context_id": record.context_id,
+            f"{META}/conversation_id": record.context_id,
             f"{META}/state": state,
         },
     )
@@ -393,7 +395,8 @@ class A2ALibrary(Library):
             via = await via_of(hub, who, record.agent)
             shown = await hub.shown(who.tenant, record.agent)
             view = TaskView.of(record, agent=shown[record.agent], via=via)
-            return hints.still_working(view).model_dump(mode="json")
+            shown_view = hints.still_working(view, needs_answer=record.needs_answer)
+            return shown_view.model_dump(mode="json")
 
         return await answered(read())
 

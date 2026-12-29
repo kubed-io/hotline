@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from kubed.mcp.bus import Bus
 from kubed.mcp.queue import Inbox
 from kubed.mcp.store import Store, StoreConflict, StoreUnavailable
@@ -115,7 +116,8 @@ async def test_the_inbox_lists_waiting_and_taken_mail(app) -> None:
         await read_json(docs, NEXT)
         rows = await mail_rows(docs)
         index = await read_text(docs, INDEX_MD)
-    context = rows[0]["_meta"]["io.kubed.hotline/context_id"]
+    record = await (await app.resolve(TaskRecords)).get(T, first)
+    assert record is not None
     assert [(row["uri"], row["name"], row["description"]) for row in rows] == [
         (f"a2a://inbox/{first}", "alice", f"From alice (task {first}, working)."),
         (f"a2a://inbox/{second}", "alice", f"From alice (task {second}, submitted)."),
@@ -123,7 +125,7 @@ async def test_the_inbox_lists_waiting_and_taken_mail(app) -> None:
     assert rows[0]["_meta"] == {
         "io.kubed.hotline/from": "alice",
         "io.kubed.hotline/task_id": first,
-        "io.kubed.hotline/context_id": context,
+        "io.kubed.hotline/conversation_id": record.context_id,
         "io.kubed.hotline/state": "working",
     }
     for text in (json.dumps(rows), index):
@@ -148,11 +150,58 @@ async def test_a_taken_message_stays_readable_until_its_task_ends(app) -> None:
         "id": task_id,
         "from": "alice",
         "task_id": task_id,
-        "context_id": record.context_id,
+        "conversation_id": record.context_id,
         "text": "hello docs",
+        "needs_answer": True,
         "sender": None,
     }
     assert error.message == plain(uri)
+
+
+async def test_a_received_conversation_is_the_senders_to_continue(app) -> None:
+    """MCP-9: a send with the id of a conversation the caller was written in says whose
+    it is, once its message is answered too. To anyone else, and for an id that isn't
+    there, it is the plain refusal."""
+    await inboxed(app)
+
+    async def refused(client: Client, to: str, context_id: str) -> str:
+        sent = {"to": to, "message": "new topic", "context_id": context_id}
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("send_message", {**sent, "wait_seconds": 0})
+        return str(error.value)
+
+    def missing(context_id: str, to: str) -> str:
+        return (
+            f"Context '{context_id}' not found for agent '{to}'; "
+            "omit context_id to start a new conversation."
+        )
+
+    async with connections(app, ALICE, DOCS, BOB) as (alice, docs, bob):
+        task_id = await send(alice, "hello docs")
+        theirs = (await read_json(docs, NEXT))["message"]["conversation_id"]
+        waiting = await refused(docs, "alice", theirs)
+        answer = {"to": "alice", "task_id": task_id, "message": "done"}
+        await docs.call_tool("send_message", {**answer, "wait_seconds": 0})
+        answered = await refused(docs, "alice", theirs)
+        others = [
+            (await refused(client, to, given), missing(given, to))
+            for client, to, given in (
+                (bob, "alice", theirs),
+                (bob, "docs", theirs),
+                (docs, "bob", theirs),
+                (docs, "alice", "ctx_nobody"),
+            )
+        ]
+    assert (
+        waiting
+        == answered
+        == (
+            f"Context '{theirs}' belongs to 'alice', who wrote to you in it; "
+            "omit context_id: a new message needs none."
+        )
+    )
+    for got, plainly in others:
+        assert got == plainly
 
 
 async def test_a_message_and_its_row_show_who_signed_in(app, hub: Hub) -> None:
@@ -519,7 +568,7 @@ async def test_an_outcome_reads_as_its_end(app) -> None:
     assert got == [
         an_outcome(done, "completed", "done"),
         an_outcome(refused, "rejected", "not mine"),
-        an_outcome(expired, "failed", "no answer from docs"),
+        an_outcome(expired, "failed", "not read by docs"),
     ]
 
 
@@ -612,8 +661,9 @@ async def test_a_name_that_mails_itself(app) -> None:
         "id": sent["task_id"],
         "from": "docs",
         "task_id": sent["task_id"],
-        "context_id": sent["context_id"],
+        "conversation_id": sent["context_id"],
         "text": "note to self",
+        "needs_answer": True,
         "sender": None,
     }
     assert after == an_outcome(sent, "completed", "noted")

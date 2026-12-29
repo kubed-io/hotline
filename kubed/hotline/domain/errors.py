@@ -25,6 +25,9 @@ class Words:
     unlisted: str
     page_token: str
     given: str  # an argument with its value: "{name}" and "{value}"
+    # Two arguments of MCP's alone (MAIL-43, MAIL-44): no other door can send one.
+    needs_answer: str = "needs_answer"
+    also_answers: str = "also_answers"
 
 
 @dataclass(frozen=True)

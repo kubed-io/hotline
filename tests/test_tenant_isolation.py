@@ -545,7 +545,7 @@ async def test_a_queued_turn_and_an_expire_timer_run_in_their_tenant(
     await docket.fire(f"t:{PERSONAL}:expire:{mine.task_id}")
     ended = await records.get(PERSONAL, mine.task_id)
     assert ended is not None and ended.state == TaskState.FAILED
-    assert (ended.status_message or "").startswith("no answer")
+    assert (ended.status_message or "").startswith("not read by")
     open_one = await records.get(WORK, theirs.task_id)
     assert open_one is not None and open_one.state == TaskState.SUBMITTED
     for held in ("default", WORK):

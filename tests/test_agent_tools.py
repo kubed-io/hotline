@@ -31,7 +31,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Directory, Hub, Inboxes, Turns
 from kubed.hotline.main import create_app
-from kubed.hotline.mcp.agent_tools import agent_tool, describe
+from kubed.hotline.mcp.agent_tools import MAIL_ONLY, agent_tool, describe
 from tests.conftest import BACKENDS
 from tests.fakes import CALLER, CALLER_ID, Scripted, completed, naming, pending
 
@@ -152,7 +152,7 @@ def test_describe() -> None:
 
 def test_an_inboxs_tool_names_no_skill() -> None:
     """An inbox's ``mail`` skill says nothing a tool does not (MCP-26)."""
-    text = describe(Directory.inbox_card("ops/x", False))
+    text = describe(Directory.inbox_card("ops/x", False, waits="12 hours"))
     assert "Skills:" not in text
     assert text.endswith(
         "Sends a message to ops/x through Hotline; pass context_id to continue a conversation."
@@ -183,7 +183,10 @@ async def test_an_agent_tool_is_send_message_without_to(app) -> None:
     assert tool.description == describe(chosen.card)
     assert "to" not in tool.parameters["properties"]
     assert "to" not in tool.parameters.get("required", [])
-    others = {k: v for k, v in send.parameters["properties"].items() if k != "to"}
+    left_out = ("to", *MAIL_ONLY)
+    others = {
+        k: v for k, v in send.parameters["properties"].items() if k not in left_out
+    }
     assert tool.parameters["properties"] == others
     assert tool.annotations == send.annotations
     assert tool.output_schema == send.output_schema
@@ -243,7 +246,7 @@ async def test_a_selection_lists_inboxes_as_tools(app) -> None:
     async with over_http(app, headers) as client:
         (inbox,) = await client.list_tools()
     assert inbox.description == (
-        "An inbox; mail to it waits until it is read.\nSends a message to ops/x "
+        "An inbox; mail waits 12 hours to be read.\nSends a message to ops/x "
         "through Hotline; pass context_id to continue a conversation."
     )
 

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from ..backends.base import SLUG, TurnResult
 from ..backends.live import LiveAgent
 from ..backends.registry import BackendRegistry
-from ..config import PARK_MARGIN, HubSettings, MailSettings, canonical
+from ..config import PARK_MARGIN, RESULT_KEPT, HubSettings, MailSettings, canonical
 from ..domain import (
     INTERRUPTED_STATES,
     NO_NAMES,
@@ -57,9 +57,9 @@ NOT_OUR_TOKEN = "{page_token} is not one this server issued"
 CALLER_INDEX_MAX = 500
 CONTEXT_INDEX_MAX = 100
 
-# Seconds the open list and a notification series outlive ``mail.answer_timeout``,
-# so a crash can't leave them for good while the timer, which ends the task and drops
-# it, has room to fire.
+# Seconds the open lists and a notification series outlive the wait of the mail they
+# list, so a crash can't leave them for good while the timer, which ends the task and
+# drops it, has room to fire.
 OPEN_MARGIN = 60
 OPEN_MAX = 100  # most ids on an open list or a series; the oldest are dropped (STA-1)
 INBOX_INDEX_MAX = 1000  # most addresses a tenant's inbox index keeps, newest first
@@ -240,6 +240,11 @@ def mcp_task_key(tenant: str, mcp_task_id: str) -> str:
     return tenant_key(tenant, f"mcp:{mcp_task_id}")
 
 
+def mail_wait_key(tenant: str, mcp_task_id: str) -> str:
+    """The key noting that an MCP task waits for mail (MCP-44)."""
+    return tenant_key(tenant, f"mcp-mail:{mcp_task_id}")
+
+
 def backend_key(backend: str, rest: str) -> str:
     """``b:<backend>:<rest>``: a key of a backend's events, the one kind with no
     tenant segment (STA-1, TNT-4). An event names a backend and its job, never a
@@ -399,6 +404,17 @@ class TaskRecords:
         self._turns = turns
         self._jobs = jobs
         self._backends = backends
+        # The open lists outlast both of a mail task's waits: no write marks its take.
+        self._list_ttl = mail.open_for + OPEN_MARGIN
+        # What a task is kept while its mail waits (MAIL-27), and any after its end.
+        self._open_ttl = max(settings.task_ttl, mail.record_ttl)
+
+    def _ttl(self, record: TaskRecord) -> int:
+        """Seconds ``record`` is kept after a write: ``hub.task_ttl``, or as long as
+        its mail waits while it is open, when that is longer."""
+        if record.box is not None and record.state not in TERMINAL_STATES:
+            return self._open_ttl
+        return self._settings.task_ttl
 
     async def create(self, record: TaskRecord) -> TaskRecord:
         """Writes a new task, then prepends it to both indexes (STA-3). An id that
@@ -416,9 +432,12 @@ class TaskRecords:
             seen.append(TaskRecord.model_validate(existing))
             return Store.KEEP
 
-        ttl = self._settings.task_ttl
         await self._store.update(
-            task_key(tenant, record.task_id), write, create=True, ttl=ttl, notify=True
+            task_key(tenant, record.task_id),
+            write,
+            create=True,
+            ttl=self._ttl(record),
+            notify=True,
         )
         # The record that is there, never the argument, names the indexes.
         stored = seen[0]
@@ -428,7 +447,8 @@ class TaskRecords:
             [stored.task_id, stored.created_at],
             task_id=stored.task_id,
             cap=CALLER_INDEX_MAX,
-            ttl=ttl,
+            # Every write of the index, a turn's too, keeps the open mail listed.
+            ttl=self._open_ttl,
         )
         await self._prepend(
             tenant,
@@ -436,7 +456,7 @@ class TaskRecords:
             stored.task_id,
             task_id=stored.task_id,
             cap=CONTEXT_INDEX_MAX,
-            ttl=self._settings.context_ttl,
+            ttl=self._context_ttl(mail=stored.box is not None),
         )
         if stored.box is not None and stored.state not in TERMINAL_STATES:
             try:
@@ -484,9 +504,7 @@ class TaskRecords:
             kept = [i for i in ids or [] if i not in drop and i != record.task_id]
             return [*kept, record.task_id][-OPEN_MAX:]
 
-        await self._store.update(
-            key, write, create=True, ttl=self._mail.answer_timeout + OPEN_MARGIN
-        )
+        await self._store.update(key, write, create=True, ttl=self._list_ttl)
 
     async def _drop_open(self, record: TaskRecord) -> None:
         """Takes ``record`` off its open list; an emptied list is deleted."""
@@ -500,7 +518,7 @@ class TaskRecords:
         await self._store.update(
             open_key(record.tenant, record.caller, record.agent),
             write,
-            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+            ttl=self._list_ttl,
         )
 
     async def _join_inbox(self, record: TaskRecord) -> None:
@@ -516,7 +534,7 @@ class TaskRecords:
             inbox_mail_key(record.tenant, record.box),
             write,
             create=True,
-            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+            ttl=self._list_ttl,
         )
 
     async def _leave_inbox(self, record: TaskRecord) -> None:
@@ -533,7 +551,7 @@ class TaskRecords:
         await self._store.update(
             inbox_mail_key(record.tenant, record.box),
             write,
-            ttl=self._mail.answer_timeout + OPEN_MARGIN,
+            ttl=self._list_ttl,
         )
 
     async def inbox_mail(self, tenant: str, inbox: str) -> list[TaskRecord]:
@@ -574,7 +592,7 @@ class TaskRecords:
                 kept = [i for i in ids or [] if i not in gone and i != record.task_id]
                 return [*kept, record.task_id][-OPEN_MAX:]
 
-            await self._store.update(key, write, create=True, ttl=self._mail.inbox_ttl)
+            await self._store.update(key, write, create=True, ttl=self._mail.inbox_kept)
             await self._bus.publish(landed_topic(tenant, caller), record.task_id)
         except Exception as exc:  # noqa: BLE001 - the end stands
             log.warning(
@@ -645,7 +663,7 @@ class TaskRecords:
 
         # ``create``, so ``write`` runs on every attempt, a key gone since the read
         # included, and ``won`` is the last attempt's.
-        await self._store.update(key, write, create=True, ttl=self._mail.inbox_ttl)
+        await self._store.update(key, write, create=True, ttl=self._mail.inbox_kept)
         return first, bool(won)
 
     async def _entries(self, tenant: str, key: str) -> tuple[list[list[Any]], set[str]]:
@@ -923,7 +941,11 @@ class TaskRecords:
     ) -> TaskRecord | None:
         """``update``, where ``change`` may also mail the task it writes: it appends
         to ``mails``, which it clears on each run (``returned``). Without ``stamp``
-        the write keeps ``updated_at``: it changes nothing a caller is shown."""
+        the write keeps ``updated_at``: it changes nothing a caller is shown, and a
+        taken mail task's clock runs from it (``mail.read_until``).
+
+        The store takes the TTL before it reads the task, so the write asks for the
+        longest one, and a task that needs less is cut to its own after (``_cut``)."""
         seen: list[TaskRecord] = []
         before: list[TaskRecord] = []
         left: list[bool] = []
@@ -973,7 +995,7 @@ class TaskRecords:
         result = await self._store.update(
             task_key(tenant, task_id),
             write,
-            ttl=self._settings.task_ttl,
+            ttl=self._open_ttl,
             notify=True,
         )
         if result is None or not seen:
@@ -1017,7 +1039,24 @@ class TaskRecords:
             await self._next_in_queue(new)
         if ended:
             await self._end_job(before[0], new)
+        if new is not before[0]:
+            await self._cut(new)  # last: a cut-off call leaves only a longer life
         return new
+
+    async def _cut(self, record: TaskRecord) -> None:
+        """Cuts the just-written ``record``'s TTL to its own (``_ttl``), when the
+        write asked for more. Best effort: a failure leaves it kept longer."""
+        ttl = self._ttl(record)
+        if ttl == self._open_ttl:
+            return
+        try:
+            await self._store.touch(task_key(record.tenant, record.task_id), ttl)
+        except Exception as exc:  # noqa: BLE001 - the write stands
+            log.warning(
+                "task %s: it is kept longer than it needs (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
 
     async def returned(
         self, tenant: str, caller: str, task_id: str, state: TaskState, turn: int
@@ -1126,6 +1165,25 @@ class TaskRecords:
         if isinstance(task_id, str) and isinstance(caller, str):
             return task_id, caller
         return None
+
+    async def mail_wait(self, tenant: str, mcp_task_id: str) -> None:
+        """Notes that the MCP task ``mcp_task_id`` waits for mail, for
+        ``hub.task_ttl``, which outlasts any such wait (CFG-5). Never cleared: only a
+        poll of a task still working asks. An id no key can hold is not noted."""
+        if not is_key_safe(mcp_task_id):
+            return
+        await self._store.update(
+            mail_wait_key(tenant, mcp_task_id),
+            lambda _old: True,
+            create=True,
+            ttl=self._settings.task_ttl,
+        )
+
+    async def waits_for_mail(self, tenant: str, mcp_task_id: str) -> bool:
+        """Whether ``mail_wait`` noted the MCP task ``mcp_task_id`` in ``tenant``."""
+        if not is_key_safe(mcp_task_id):
+            return False
+        return await self._store.get(mail_wait_key(tenant, mcp_task_id)) is True
 
     async def index_job(
         self, backend: str, job: str, tenant: str, task_id: str
@@ -1288,6 +1346,12 @@ class TaskRecords:
             ttl=self._settings.context_ttl,
         )
 
+    def _context_ttl(self, *, mail: bool) -> int:
+        """Seconds a conversation is kept: ``hub.context_ttl``, or as long as its mail
+        may be open when that is longer, so its answer finds it there."""
+        kept = self._settings.context_ttl
+        return max(kept, self._mail.open_for + RESULT_KEPT) if mail else kept
+
     async def claim_context(
         self,
         tenant: str,
@@ -1297,6 +1361,7 @@ class TaskRecords:
         *,
         task_id: str,
         expected: str | None,
+        mail: bool = False,
     ) -> bool:
         """Makes ``task_id`` the conversation's latest task, keeping its cursor, only
         while its latest is ``expected``; ``expected=None`` claims a new conversation.
@@ -1326,7 +1391,7 @@ class TaskRecords:
             context_key(tenant, caller, canonical(agent), context_id),
             claim,
             create=True,
-            ttl=self._settings.context_ttl,
+            ttl=self._context_ttl(mail=mail),
         )
         return claimed[0]
 
@@ -1450,7 +1515,7 @@ class InboxRecords:
             inbox_record_key(tenant, address),
             write,
             create=True,
-            ttl=self._settings.inbox_ttl,
+            ttl=self._settings.inbox_kept,
         )
         if wrote:
             await self._join(tenant, address)
@@ -1474,7 +1539,7 @@ class InboxRecords:
             inbox_record_key(tenant, address),
             write,
             create=True,
-            ttl=self._settings.inbox_ttl,
+            ttl=self._settings.inbox_kept,
         )
         await self._join(tenant, address)
 
@@ -1488,7 +1553,7 @@ class InboxRecords:
 
         for key in (inbox_index_key(tenant), names_key(tenant, plain(address))):
             await self._store.update(
-                key, write, create=True, ttl=self._settings.inbox_ttl
+                key, write, create=True, ttl=self._settings.inbox_kept
             )
 
     async def exists(self, tenant: str, addresses: list[str]) -> list[bool]:
@@ -1536,7 +1601,7 @@ class InboxRecords:
                 return kept or Store.DELETE
 
             try:
-                await self._store.update(key, write, ttl=self._settings.inbox_ttl)
+                await self._store.update(key, write, ttl=self._settings.inbox_kept)
             except Exception as exc:  # noqa: BLE001 - the listing is right without it
                 log.warning("an inbox index wasn't pruned (%s)", type(exc).__name__)
         return [

@@ -2,10 +2,16 @@
 the inbox's own name (MCP-39, MAIL-28, MAIL-29).
 
 ``Mail`` owns kubed-mcp's ``Inbox`` and the ``expire:`` timer. A box is named by its
-inbox's address. A mail task runs no turn: it waits ``mail.answer_timeout`` for an
-answer and fails when none comes. Its message is never taken once it is that old,
-and the task's end never removes it. The box lives ``mail.inbox_ttl`` after its
-latest message.
+inbox's address. A mail task runs no turn: it waits ``mail.answer_timeout`` to be
+read, then ``mail.answer_timeout`` again to be answered, and fails when either runs
+out. Its message is never taken once it is that old, and the task's end never removes
+it. The box lives ``mail.inbox_ttl`` after its latest message.
+
+A take restarts the clock, and the record says so: a mail task ``working`` was taken
+at its ``updated_at``, as no write but the take stamps one before its end
+(``read_until``). So the ``expire:`` timer that was there decides nothing alone. One
+that fires early on a taken task, because the take's restart was lost or an older
+version took it, arms itself again.
 
 A message's id is its task's id. The folder and a message are read from the
 inbox's open mail tasks, not from the box, so a taken message stays in sight until
@@ -34,7 +40,7 @@ from ..domain import TERMINAL_STATES, NoScheduler, TaskRecord, TaskState, tenant
 from ..domain.identity import shown_name
 from ..views import MessageView, OutcomeView, sent_text
 from .inboxes import LIVE_FOR, Inboxes
-from .records import TaskRecords, box_name, is_key_safe, landed_topic
+from .records import TaskRecords, box_name, is_key_safe, landed_topic, own_end
 from .turns import resolved
 
 log = logging.getLogger(__name__)
@@ -63,15 +69,30 @@ RENEW_LIVE = LIVE_FOR / 3
 OPEN = (TaskState.SUBMITTED, TaskState.WORKING)
 
 
+def now() -> datetime:
+    """Now, by the clock that stamps a record's ``updated_at``, which a taken task's
+    time runs from; never ``records.clock``, which is liveness'."""
+    return datetime.now(UTC)
+
+
 def expire_key(tenant: str, task_id: str) -> str:
     """The Docket key of a task's ``expire:`` timer, under its tenant (MAIL-16)."""
     return tenant_key(tenant, f"expire:{task_id}")
 
 
-def no_answer(agent: str) -> str:
-    """The reason of a mail task nobody answered (MAIL-27): ``agent`` is the
+def not_read(agent: str) -> str:
+    """The reason of a mail task nobody took in time (MAIL-27): ``agent`` is the
     record's agent as it is shown (MAIL-24)."""
-    return f"no answer from {agent}"
+    return f"not read by {agent}"
+
+
+def not_answered(agent: str) -> str:
+    """The reason of a mail task taken and not answered in time, as ``not_read``."""
+    return f"read by {agent}, not answered"
+
+
+# The status of a mail task that needed no answer, once taken (MAIL-43).
+READ = "read"
 
 
 class MailTimers:
@@ -89,6 +110,17 @@ class MailTimers:
         from . import work
 
         await (await resolved(self._docket)).add(
+            work.expire_mail, when=when, key=expire_key(tenant, task_id)
+        )(tenant, task_id, box)
+
+    async def restart(
+        self, tenant: str, task_id: str, box: str, when: datetime
+    ) -> None:
+        """Puts the task's timer at ``when``, in place of the one under its key,
+        whether or not that one is running."""
+        from . import work
+
+        await (await resolved(self._docket)).replace(
             work.expire_mail, when=when, key=expire_key(tenant, task_id)
         )(tenant, task_id, box)
 
@@ -123,22 +155,44 @@ class Mail:
         self._inboxes = inboxes
         self._bus = bus
 
-    def _due(self) -> datetime:
-        return datetime.now(UTC) + timedelta(seconds=self._settings.answer_timeout)
-
     async def arm(self, tenant: str, task_id: str, box: str) -> None:
         """Schedules ``expire:<task_id>`` at ``answer_timeout``, before the task
         exists, so a crash at any later point is ended by it (MAIL-27): it fails a task
         still unanswered and touches no message."""
-        await self._timers.schedule(tenant, task_id, box, self._due())
+        due = now() + timedelta(seconds=self._settings.answer_timeout)
+        await self._timers.schedule(tenant, task_id, box, due)
+
+    def read_until(self, record: TaskRecord) -> datetime:
+        """When the taken mail task ``record`` runs out of time to be answered:
+        ``answer_timeout`` after its take, which its ``updated_at`` is."""
+        taken = datetime.fromisoformat(record.updated_at)
+        return taken + timedelta(seconds=self._settings.answer_timeout)
+
+    async def _restart(self, record: TaskRecord) -> None:
+        """The clock of ``record``, just taken, restarted. Never raises, cancellation
+        aside: the message goes out, and the timer that is there restarts itself."""
+        assert record.box is not None  # only mail is taken
+        try:
+            await self._timers.restart(
+                record.tenant, record.task_id, record.box, self.read_until(record)
+            )
+        except NoScheduler:
+            log.debug("task %s: no Docket here, so no expiry", record.task_id)
+        except Exception as exc:  # noqa: BLE001 - the message goes out all the same
+            log.warning(
+                "task %s: its time to answer wasn't restarted (%s)",
+                record.task_id,
+                type(exc).__name__,
+            )
 
     async def disarm(self, tenant: str, task_id: str) -> None:
-        """Cancels ``arm``'s timer when no task was made, best effort."""
+        """Cancels ``arm``'s timer when no task was made or it has ended, best
+        effort."""
         try:
             await self._timers.cancel(tenant, task_id)
         except Exception as exc:  # noqa: BLE001 - the caller's error is raised
             log.warning(
-                "task %s: an unused expiry wasn't cancelled (%s)",
+                "task %s: its expiry wasn't cancelled (%s)",
                 task_id,
                 type(exc).__name__,
             )
@@ -169,7 +223,7 @@ class Mail:
                 "text": sent_text(record),
             },
             max_len=BOX_MAX,
-            ttl=self._settings.inbox_ttl,
+            ttl=self._settings.inbox_kept,
             max_age=self._settings.answer_timeout,
         )
         await self._inboxes.landed(record.tenant, record.box)
@@ -185,10 +239,13 @@ class Mail:
             )
 
     async def expire(self, tenant: str, task_id: str, box: str) -> None:
-        """The ``expire:`` timer fired (MAIL-27): the task waited ``answer_timeout``
-        for an answer. A task still ``submitted`` or ``working`` fails with ``no
-        answer from <agent>``, by compare-and-set; a finished or a missing one is left
-        as it is.
+        """The ``expire:`` timer fired (MAIL-27). A task still ``submitted`` fails as
+        ``not_read``, and one taken ``answer_timeout`` ago as ``not_answered``, by
+        compare-and-set; a finished or a missing one is left as it is.
+
+        One taken since this timer was armed has time left (``read_until``): it is not
+        failed, and the timer is put at the end of that time. The take puts it there
+        too, so this counts only when that was lost.
 
         The message is not this timer's: it is over by its own ``max_age``, taken
         or not, and nothing here acks or removes it.
@@ -196,23 +253,30 @@ class Mail:
 
         # The box is the task's agent, read before the write (MAIL-24).
         shown = (await self._inboxes.shown(tenant, [box]))[box]
+        left: list[datetime] = []
 
         def fail(old: TaskRecord) -> TaskRecord | None:
-            if old.box != box or old.state not in (
-                TaskState.SUBMITTED,
-                TaskState.WORKING,
-            ):
+            left.clear()
+            if old.box != box or old.state not in OPEN:
                 return None
+            reason = not_read(shown)
+            if old.state == TaskState.WORKING:
+                if (until := self.read_until(old)) > now():
+                    left.append(until)
+                    return None
+                reason = not_answered(shown)
             # ``TaskRecords.update`` takes it off its open list once this write wins.
             return old.model_copy(
                 update={
                     "state": TaskState.FAILED,
-                    "status_message": no_answer(shown),
+                    "status_message": reason,
                     "pending_inputs": [],
                 }
             )
 
         await self._records.update(tenant, task_id, fail)
+        if left:
+            await self._timers.restart(tenant, task_id, box, left[0])
 
     async def withdraw(self, record: TaskRecord) -> int:
         """Removes the mail task ``record``'s message from its box, taken or not
@@ -309,8 +373,13 @@ class Mail:
         or no longer ``submitted``, or that names none, is acked and the next one
         taken, up to the box's size read before the first take.
 
-        Nothing after a move that won fails the read: its ack and its count are
-        logged by type, and the message goes out (a failed count says 0)."""
+        A message that needs no answer moves to ``completed`` instead (MAIL-43), and
+        its timer is cancelled.
+
+        A move that won restarts the task's clock (``_restart``, MAIL-27), once: no
+        other read moves it. Nothing after it fails the read: the restart, its ack and
+        its count are logged by type, and the message goes out (a failed count says
+        0)."""
         await self._inboxes.read(tenant, inbox)
         inbox = canonical(inbox)
         outcome = await self._records.take_outcome(tenant, inbox)
@@ -331,13 +400,18 @@ class Mail:
             if started is None:
                 await self._inbox.ack(box, [entry])
                 continue
+            if started.state == TaskState.WORKING:
+                await self._restart(started)
+            else:
+                await self.disarm(tenant, started.task_id)
             message = await self._message(started, taken=True)
             return message, await self._after(tenant, inbox, box, entry)
         return None, await self.waiting(tenant, inbox)
 
     async def _start(self, tenant: str, inbox: str, body: Any) -> TaskRecord | None:
         """The task the entry ``body`` names, moved from ``submitted`` to
-        ``working`` by compare-and-set; None when the move lost, or the entry names
+        ``working``, or to ``completed`` when it needs no answer (MAIL-43), by
+        compare-and-set; None when the move lost, or the entry names
         no task of ``inbox`` that is ``submitted``."""
         task_id = body.get("task_id") if isinstance(body, dict) else None
         if not isinstance(task_id, str) or not is_key_safe(task_id):
@@ -348,7 +422,12 @@ class Mail:
             won.clear()
             if old.box != inbox or old.state != TaskState.SUBMITTED:
                 return None
-            new = old.model_copy(update={"state": TaskState.WORKING})
+            if old.needs_answer:
+                new = old.model_copy(update={"state": TaskState.WORKING})
+            else:
+                # Its sender wants nothing back, so its end is never mailed.
+                read = {"state": TaskState.COMPLETED, "status_message": READ}
+                new = own_end(old.model_copy(update=read))
             won.append(new)
             return new
 

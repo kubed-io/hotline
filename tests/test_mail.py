@@ -27,7 +27,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Hub, Inboxes, Mail
 from kubed.hotline.hub import mail as mail_module
-from kubed.hotline.hub.mail import READER, expire_key, no_answer
+from kubed.hotline.hub.mail import READER, expire_key, not_read
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.mcp.hints import STILL_WORKING
 from tests.a2a_client import rpc
@@ -39,7 +39,7 @@ from tests.test_visibility import over_http
 pytestmark = pytest.mark.unit
 
 TTL = 604800  # mail.inbox_ttl's default
-ANSWER = 3600  # mail.answer_timeout's default
+ANSWER = 43200  # mail.answer_timeout's default
 ENDS = 5.0
 
 
@@ -381,8 +381,8 @@ async def test_firing_expiry_fails_a_submitted_task_and_keeps_the_message(
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored is not None
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "no answer from ops/x"
-    assert stored.status_message == no_answer(record.agent)
+    assert stored.status_message == "not read by ops/x"
+    assert stored.status_message == not_read(record.agent)
     assert await inbox.size(box_name(DEFAULT_TENANT, box)) == 1
 
 
@@ -396,25 +396,7 @@ async def test_the_expiry_names_a_default_namespace_inbox_bare(
     )
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.status_message == "no answer from x"
-
-
-async def test_firing_expiry_on_a_working_task_fails_it(
-    hub: Hub, docket, inbox, mail, records, service
-) -> None:
-    """Changed: a taken, unanswered task used to be left working. Now it fails."""
-    wire(docket, hub, mail)
-    await inboxed(service)
-    record = await mailed(hub)
-    taken, _ = await mail.next(DEFAULT_TENANT, "ops/x")
-    assert taken is not None and taken.task_id == record.task_id
-    assert (
-        await records.get(DEFAULT_TENANT, record.task_id)
-    ).state == TaskState.WORKING
-    await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
-    stored = await records.get(DEFAULT_TENANT, record.task_id)
-    assert stored is not None and stored.state == TaskState.FAILED
-    assert stored.status_message == "no answer from ops/x"
+    assert stored is not None and stored.status_message == "not read by x"
 
 
 async def test_an_expired_task_s_message_is_never_given(
@@ -559,7 +541,7 @@ async def test_a_crash_after_the_record_still_ends_by_the_expiry(
     await docket.fire(armed)
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "no answer from ops/x"
+    assert stored.status_message == "not read by ops/x"
 
 
 async def test_a_crash_after_the_send_still_ends_by_the_expiry(
@@ -584,7 +566,7 @@ async def test_a_crash_after_the_send_still_ends_by_the_expiry(
     await docket.fire(expire_key(DEFAULT_TENANT, record.task_id))
     stored = await records.get(DEFAULT_TENANT, record.task_id)
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == "no answer from ops/x"
+    assert stored.status_message == "not read by ops/x"
     # The expiry never removes a message: it stays for a take.
     assert await inbox.size(box_name(DEFAULT_TENANT, box)) == 1
 
@@ -887,7 +869,7 @@ async def test_a_next_and_an_expiry_end_in_one_state(
     # to the expiry, or the expiry then fails the working task. The take acks the
     # entry whichever won.
     assert stored.state == TaskState.FAILED
-    assert stored.status_message == no_answer("ops/x")
+    assert stored.status_message == not_read("ops/x")
     assert await inbox.size(box_name(DEFAULT_TENANT, "ops/x")) == 0
     assert not any(isinstance(r, BaseException) for r in results)
 

@@ -249,7 +249,8 @@ async def test_mail_in_a_tenant_reaches_nobody_else_and_expires_in_its_tenant(
     assert message["text"] == "ask"
     assert mail["text"] == "ping"
     assert nobody is None
-    assert expired.status_message.startswith("no answer from")
+    assert expired.status_message.startswith("read by ")
+    assert expired.status_message.endswith(", not answered")
     assert untouched.state == TaskState.COMPLETED
 
 

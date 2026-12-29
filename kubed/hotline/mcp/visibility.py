@@ -335,7 +335,13 @@ class HotlineVisibility(Middleware):
             raise ToolError(NOT_JOINED)
         if context.message.name == SEND and unheard is not None:
             raise ToolError(hints.written(unheard))  # names _me (GW-11)
-        if caller.tasks == "off":
+        arguments = context.message.arguments or {}
+        # Mail that needs no answer is over once it is sent: no MCP task to poll
+        # (MAIL-43).
+        at_once = (
+            context.message.name == SEND and arguments.get("needs_answer") is False
+        )
+        if caller.tasks == "off" or at_once:
             ctx = context.fastmcp_context
             request = ctx.request_context if ctx is not None else None
             if request is not None:

@@ -205,8 +205,9 @@ async def test_a_cold_start_is_notified_until_a_job_answers(
     assert (taken["message"]["text"], taken["message"]["from"]) == (SECRET, "alice")
     assert taken["message"]["task_id"] == task_id
     assert (task["state"], task["message"]) == ("completed", "done")
-    assert (
-        frame == f"Your message to {COLD} ended (completed): read a2a://inbox/{task_id}"
+    assert frame == (
+        f"Your message to {COLD} ended (completed): "
+        "read a2a://inbox/next until its message is null"
     )
     assert (outcome["message"]["task_id"], outcome["message"]["text"]) == (
         task_id,
@@ -252,8 +253,9 @@ async def test_an_answer_after_ten_minutes_reaches_the_listening_chat(
         again = await read(alice, "a2a://inbox/next?wait=0")
     assert taken["message"]["task_id"] == task_id
     assert online == "online"
-    assert (
-        frame == f"Your message to docs ended (completed): read a2a://inbox/{task_id}"
+    assert frame == (
+        "Your message to docs ended (completed): "
+        "read a2a://inbox/next until its message is null"
     )
     assert (outcome["message"]["task_id"], outcome["message"]["text"]) == (
         task_id,

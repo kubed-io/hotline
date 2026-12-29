@@ -33,6 +33,7 @@ from .config import (
     display,
     execution_ttl,
     job_timeouts,
+    lasting,
 )
 
 if TYPE_CHECKING:
@@ -278,6 +279,21 @@ class HubComponent(Component):
                 await running.stop()
 
 
+def says_how_long(answer_timeout: int) -> Callable[[Any, str], str]:
+    """A rewriter (``mcp.add_rewriter``) that writes the configured
+    ``mail.answer_timeout`` in Hotline's own skills (MCP-21), whose files say the
+    default's, so they read right on disk too."""
+    default = lasting(MailSettings.model_fields["answer_timeout"].default)
+    waits = lasting(answer_timeout)
+
+    def rewrite(site: Any, text: str) -> str:
+        if site.kind != "skill" or site.plugin.name != "hotline":
+            return text
+        return text.replace(default, waits)
+
+    return rewrite
+
+
 def plugin_path() -> Path:
     """The plugin folder: beside this module in a wheel, where pyproject maps it, else
     at the root of a source checkout, which an editable install runs from."""
@@ -305,6 +321,7 @@ class McpComponent(Component):
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions, resource_tool_words_for
         from .mcp.library import A2ALibrary
+        from .mcp.polls import TaskPolls
         from .mcp.visibility import HotlineVisibility
 
         async def caller() -> Caller:
@@ -335,6 +352,7 @@ class McpComponent(Component):
         )
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
+        mcp.add_middleware(TaskPolls(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.describe_resource_tools(
             list_resources=resource_tool_words_for("list_resources"),
@@ -343,6 +361,8 @@ class McpComponent(Component):
         # Its links name a skill, as [listen](hotline:listen). Served, each is an
         # address.
         mcp.add_rewriter(to_mcp_form)
+        mail = getattr(mcp.config, "mail")  # noqa: B009 - a section key
+        mcp.add_rewriter(says_how_long(mail.answer_timeout))
         mcp.add_plugin(plugin_path())
 
 

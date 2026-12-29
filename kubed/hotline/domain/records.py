@@ -60,6 +60,11 @@ class TaskRecord(BaseModel):
         description="The inbox's address, <namespace>/<name>, whose box holds its "
         "message; None for a turn.",
     )
+    needs_answer: bool = Field(
+        True,
+        description="Whether its sender wants an answer; false for mail that ends "
+        "when it is taken (MAIL-43).",
+    )
     queue: bool = Field(
         False,
         description="Whether it waits its turn in its conversation's queue "

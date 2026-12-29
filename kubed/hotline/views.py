@@ -157,8 +157,15 @@ class MessageView(BaseModel):
         description="Who signed in to send it (AUTH-7); null with no sign-in."
     )
     task_id: str
-    context_id: str
+    conversation_id: str = Field(
+        description="Which messages belong together. The conversation is the sender's: "
+        "send_message takes no such id."
+    )
     text: str
+    needs_answer: bool = Field(
+        description="Whether the sender wants an answer; false for a message that is "
+        "over once it is taken (MAIL-43)."
+    )
 
     @classmethod
     def of(cls, record: TaskRecord, *, from_: str) -> MessageView:
@@ -169,8 +176,9 @@ class MessageView(BaseModel):
             from_=from_,
             sender=record.sender,
             task_id=record.task_id,
-            context_id=record.context_id,
+            conversation_id=record.context_id,
             text=sent_text(record),
+            needs_answer=record.needs_answer,
         )
 
 
@@ -187,18 +195,18 @@ class OutcomeView(BaseModel):
     context_id: str
     state: TaskState = Field(description="The task's end (DOM-4).")
     text: str = Field(
-        description="The agent's message when the task completed, else its status "
-        "message; empty when there is none."
+        description="The agent's message when the task completed with one, else its "
+        "status message; empty when there is none."
     )
 
     @classmethod
     def of(cls, record: TaskRecord, *, from_: str) -> OutcomeView:
         """The ended task ``record``'s outcome, read as stored, so redacted
         (BCK-15), from its agent shown as ``from_`` (MAIL-24)."""
+        text = record.status_message
         if record.state == TaskState.COMPLETED:
-            text = agent_text(record)
-        else:
-            text = record.status_message
+            # Mail another message answered has none of its own (MAIL-44).
+            text = agent_text(record) or text
         return cls(
             id=record.task_id,
             from_=from_,

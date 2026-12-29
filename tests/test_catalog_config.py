@@ -10,7 +10,7 @@ from kubed.mcp import ConfigError
 
 from kubed.hotline.backends import resolve
 from kubed.hotline.backends.registry import UNREAD_URL
-from kubed.hotline.config import execution_ttl, job_timeouts
+from kubed.hotline.config import job_timeouts, turn_ttl
 from kubed.hotline.main import create_app
 from tests.fakes import load_file
 
@@ -79,7 +79,7 @@ def test_a_job_timeout_holds_for_a_catalogs_agents(using: dict[str, Any]) -> Non
         return create_app({"backends": [entry], **using}).config
 
     config = of(10800)
-    assert execution_ttl(config.hub, config.mail, job_timeouts(config)) == 14400
+    assert turn_ttl(config.hub, job_timeouts(config)) == 14400
     with pytest.raises(ValueError, match="must be greater than every job_timeout"):
         of(200_000)
 

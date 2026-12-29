@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 # MCP-13: a task still running, read or returned. A template: ``still_working``
 # writes it in the request's prefix (GW-11), as kubed-mcp writes no path A result.
 STILL_WORKING = "Still working; read a2a://tasks/{task_id}?wait=30 for completion."
+# In its place for mail that needs no answer (MAIL-43): there is nothing to wait for.
+DELIVERED = "Delivered: it needs no answer, and completes when it is read."
 # The states MCP-13 returns with ``STILL_WORKING``.
 RUNNING = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
 
@@ -45,11 +47,14 @@ def written(text: str) -> str:
     return gateway.prefixed(text, gateway.prefix())
 
 
-def still_working(view: TaskView) -> TaskView:
+def still_working(view: TaskView, *, needs_answer: bool = True) -> TaskView:
     """``view``, its status ``STILL_WORKING`` after its own while it runs (MCP-13,
-    MCP-18). Only the hint is written: the own status may be a backend's text."""
+    MCP-18), or ``DELIVERED`` when its task's ``needs_answer`` is false. Only the hint
+    is written: the own status may be a backend's text."""
     if view.state not in RUNNING:
         return view
+    if not needs_answer:
+        return view.model_copy(update={"status_message": DELIVERED})
     hint = written(STILL_WORKING.format(task_id=view.task_id))
     own = (view.status_message or "").rstrip()
     if not own:

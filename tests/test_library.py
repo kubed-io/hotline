@@ -116,7 +116,7 @@ async def test_a_rows_name_is_the_address_to_send_to() -> None:
     peer = rows["a2a://agents/repo/peer"]
     assert (peer["name"], peer["description"]) == (
         "repo/peer",
-        "peer (offline). An inbox; mail to it waits until it is read.",
+        "peer (offline). An inbox; mail waits 12 hours to be read.",
     )
     assert peer["_meta"] == {
         "io.kubed.hotline/status": "offline",

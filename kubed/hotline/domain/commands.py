@@ -18,7 +18,11 @@ class SendRequest(BaseModel):
 
     ``inputs`` answers pending inputs by ``input_id``: a bool for an approval, a
     string for a question. With ``task_id`` and no ``inputs``, ``message`` answers
-    every pending input."""
+    every pending input.
+
+    ``needs_answer`` False is mail that is over once it is read, for an inbox only
+    (MAIL-43). ``also_answers`` names the other messages an answer to the one
+    ``task_id`` names covers (MAIL-44)."""
 
     model_config = STRICT
 
@@ -27,6 +31,8 @@ class SendRequest(BaseModel):
     context_id: str | None = None
     task_id: str | None = None
     inputs: dict[str, bool | str] | None = None
+    needs_answer: bool = True
+    also_answers: list[str] = Field(default_factory=list)
 
 
 class RefuseRequest(BaseModel):

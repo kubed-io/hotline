@@ -578,7 +578,7 @@
         "task_ttl": {
           "arg": "--hub-task-ttl",
           "default": 86400,
-          "description": "Seconds a task record is kept after its last write.",
+          "description": "Seconds a task record is kept after its last write; an open mail task's is kept as long as its mail waits.",
           "env": "HUB_TASK_TTL",
           "exclusiveMinimum": 0,
           "title": "Task Ttl",
@@ -596,7 +596,7 @@
         "poll_interval": {
           "arg": "--hub-poll-interval",
           "default": 1.0,
-          "description": "Seconds an MCP tasks client is told to wait between polls.",
+          "description": "Seconds an MCP tasks client is told to wait between polls of a send. One that waits for mail starts here, then is told a quarter of the time it has waited, up to 30.",
           "env": "HUB_POLL_INTERVAL",
           "exclusiveMinimum": 0,
           "title": "Poll Interval",
@@ -718,12 +718,12 @@
     },
     "MailSettings": {
       "additionalProperties": false,
-      "description": "How long a mail task waits for its answer, and an inbox for a reader (CFG-20).",
+      "description": "How long mail waits to be read, then to be answered, and an inbox for a reader\n(CFG-20). ``answer_timeout`` alone is enough: every lifetime below follows it.",
       "properties": {
         "answer_timeout": {
           "arg": "--mail-answer-timeout",
-          "default": 3600,
-          "description": "Seconds a mail task waits for an answer before it fails, and its message for a reader; less than hub.task_ttl.",
+          "default": 43200,
+          "description": "Seconds mail waits to be read, then again to be answered once it is read, before its task fails.",
           "env": "MAIL_ANSWER_TIMEOUT",
           "exclusiveMinimum": 0,
           "title": "Answer Timeout",
@@ -732,7 +732,7 @@
         "inbox_ttl": {
           "arg": "--mail-inbox-ttl",
           "default": 604800,
-          "description": "Seconds an inbox is kept after its last read or mail, with what it holds; at least answer_timeout.",
+          "description": "Seconds an inbox is kept after its last read or mail, with what it holds; never less than its mail waits.",
           "env": "MAIL_INBOX_TTL",
           "exclusiveMinimum": 0,
           "title": "Inbox Ttl",

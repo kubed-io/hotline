@@ -110,6 +110,11 @@ log = logging.getLogger(__name__)
 # many times a send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
 HOLD_EVERY = 60.0  # how long ``hold`` waits on the bus before it looks again
+# A send waiting for mail is polled again after this share of the time it has waited,
+# so an answer is read late by at most that share, and by at most this many seconds
+# (MCP-44).
+MAIL_POLL_SHARE = 1 / 4
+MAIL_POLL_MAX = 30.0
 
 # The states of a mail task nobody has answered, taken or not.
 _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
@@ -150,12 +155,15 @@ class Accepted:
     ``waits`` says the task stands behind its queue's head: its turn is not queued
     until the head's leave or its fallback starts it (STA-18). ``answered`` says the
     request answered the mail task ``record`` (MAIL-33), a redelivered answer too, as
-    a door tells its caller (MCP-11)."""
+    a door tells its caller (MCP-11). ``covered`` are the other tasks the answer
+    settled, and ``uncovered`` those it named and couldn't (MAIL-44)."""
 
     record: TaskRecord
     turn: int
     waits: bool = False
     answered: bool = False
+    covered: tuple[str, ...] = ()
+    uncovered: tuple[str, ...] = ()
 
     @property
     def mail(self) -> bool:
@@ -214,6 +222,16 @@ SEVERAL_OPEN = (
     "Several messages from '{agent}' wait for your answer: {ids}. "
     "Answer one with {task_id}=<its id>."
 )
+# A flag a configured agent has no use for (MAIL-43).
+ALWAYS_ANSWERS = "Agent '{agent}' always answers: {needs_answer}=false is for an inbox."
+# An answer that would cover other tasks, refused whole (MAIL-44): it answers no mail,
+# or it names what is no open mail of the caller's from the same sender.
+COVERS_NOTHING = (
+    "{also_answers} goes with {task_id}, a message in your inbox that you answer."
+)
+NOT_OPEN = "Not open messages to you from '{agent}': {ids}. Nothing was answered."
+# The status of a mail task another task's answer covers (MAIL-44).
+ANSWERED_IN = "answered in task '{task}'"
 # MCP-35's refusals: a key that isn't pending, a value its input doesn't take.
 NOT_THOSE_INPUTS = (
     "Task '{task}' has pending inputs {pending}: pass {inputs} with those keys."
@@ -223,6 +241,23 @@ NO_CONTEXT = (
     "Context '{context}' not found for agent '{agent}'; "
     "omit {context_id} to start a new conversation."
 )
+# The same, for a conversation that the agent started with the caller (MCP-9).
+THEIR_CONTEXT = (
+    "Context '{context}' belongs to '{agent}', who wrote to you in it; "
+    "omit {context_id}: a new message needs none."
+)
+
+
+def _is_open(record: TaskRecord | None, asker: str, caller: str) -> bool:
+    """Whether ``record`` is mail from ``asker`` to ``caller``, identities, that
+    nobody has answered: what an answer settles, itself or with another."""
+    return (
+        record is not None
+        and record.box is not None
+        and canonical(record.caller) == canonical(asker)
+        and canonical(record.agent) == canonical(caller)
+        and record.state in _UNANSWERED
+    )
 
 
 def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
@@ -539,6 +574,11 @@ class Hub:
         lives, ``hub.task_ttl`` (``records.answered``), however late Docket
         redelivers.
 
+        An answer by ``task_id`` settles the tasks of ``also_answers`` with its own
+        (``_answer_mail``, MAIL-44); on any other request they are refused, before
+        its ``to`` is looked up. Mail that needs no answer (MAIL-43) is refused for a
+        configured agent.
+
         Raises:
             HotlineError: one of MCP-9's refusals, by its type.
         """
@@ -546,6 +586,8 @@ class Hub:
         answered = await self._answer_mail(tenant, caller, request, message_id)
         if answered is not None:
             return answered
+        if request.also_answers:
+            raise InvalidRequest.worded(COVERS_NOTHING)
         # A send to a `to` the lookup refuses may answer the one open mail task from
         # it (MAIL-33): its sender needn't be an agent at all. Any other `to` takes a
         # new message.
@@ -570,6 +612,8 @@ class Hub:
         shown = display(card.namespace, card.name)
         if not request.message and request.inputs is None:
             raise InvalidRequest.worded(NO_MESSAGE)
+        if not request.needs_answer and card.kind != "inbox":
+            raise InvalidRequest.worded(ALWAYS_ANSWERS, agent=shown)
         if request.inputs is not None and request.task_id is None:
             raise InvalidRequest.worded(INPUTS_NEED_TASK)
         if queued:
@@ -653,8 +697,14 @@ class Hub:
         for a ``task_id`` that names no such task, which goes on as before; one no key
         can hold is never asked for.
 
+        ``also_answers`` are checked first, each against the store, and one that is no
+        open mail of ``caller``'s from the same asker refuses the request with nothing
+        written (MAIL-44). Then the task is completed, and only once it is are they
+        (``_cover``), so an answer that loses covers nothing.
+
         Raises:
             TaskTerminal: the task was answered by another message, or has ended.
+            InvalidRequest: ``NOT_OPEN``, naming each such id of ``also_answers``.
         """
         task_id = request.task_id
         if task_id is None or request.inputs is not None or not request.message:
@@ -669,12 +719,15 @@ class Hub:
             or not await self._names_asker(tenant, request.to, record.caller, caller)
         ):
             return None
+        # Each once, in the order given, without the task itself.
+        others = [i for i in dict.fromkeys(request.also_answers) if i != task_id]
         if record.state in _UNANSWERED:
+            await self._check_open(tenant, others, record.caller, caller)
             done = await self._complete(
                 tenant, task_id, record.caller, caller, request.message, message_id
             )
             if done is not None:
-                return Accepted(done, 1, answered=True)
+                return await self._covering(done, others)
             # Another write won: a racing answer, a cancel, an expiry, or this same
             # answer delivered twice at once.
             record = await self._records.get(tenant, task_id)
@@ -683,8 +736,81 @@ class Hub:
         if _answered_with(record, message_id) or (
             await self._records.answered(tenant, message_id) == task_id
         ):
-            return Accepted(record, 1, answered=True)  # a redelivery of an answer
+            # A redelivery of an answer: it covers what the first left.
+            return await self._covering(record, others)
         raise TaskTerminal.worded(ANSWERED, task=task_id, state=f"{record.state}")
+
+    async def _check_open(
+        self, tenant: str, others: list[str], asker: str, caller: str
+    ) -> None:
+        """Every one of ``others`` is open mail from ``asker`` to ``caller``
+        (MAIL-44). The refusal says no more of an id than that it isn't.
+
+        Raises:
+            InvalidRequest: ``NOT_OPEN``, naming each that is not.
+        """
+        bad = [
+            i
+            for i in others
+            if not is_key_safe(i)
+            or not _is_open(await self._records.get(tenant, i), asker, caller)
+        ]
+        if bad:
+            shown = await self.shown(tenant, asker)
+            ids = ", ".join(f"'{i}'" for i in bad)
+            raise InvalidRequest.worded(NOT_OPEN, agent=shown[asker], ids=ids)
+
+    async def _covering(self, answer: TaskRecord, others: list[str]) -> Accepted:
+        """The accepted answer of the mail task ``answer``, with ``others`` settled by
+        it (MAIL-44). The answer stands whatever becomes of them: shielded, so a call
+        cut here still settles them, and one that fails is logged by type. One that
+        ended since ``_check_open``, or failed, is ``uncovered``."""
+        covered: list[str] = []
+        if others:
+            what = "its answer didn't settle every task it covers"
+            with cleanup.shielded(what, answer.task_id):
+                for other in others:
+                    if await self._cover(answer, other):
+                        covered.append(other)
+        return Accepted(
+            answer,
+            1,
+            answered=True,
+            covered=tuple(covered),
+            uncovered=tuple(i for i in others if i not in covered),
+        )
+
+    async def _cover(self, answer: TaskRecord, task_id: str) -> bool:
+        """Completes the mail task ``task_id``, while it is open mail of the pair of
+        ``answer``, as answered in that task (MAIL-44): by compare-and-set, its status
+        naming it, with no message of its own. True when it is, this call's or an
+        earlier delivery's."""
+        status = ANSWERED_IN.format(task=answer.task_id)
+        settled = False
+
+        def settle(old: TaskRecord) -> TaskRecord | None:
+            nonlocal settled
+            settled = _is_open(old, answer.caller, answer.agent)
+            if not settled:
+                settled = (old.state, old.status_message) == (
+                    TaskState.COMPLETED,
+                    status,
+                )
+                return None
+            return finished(old, TurnResult(state=TaskState.COMPLETED), status)
+
+        try:
+            await self._records.update(answer.tenant, task_id, settle)
+        except Exception as exc:  # noqa: BLE001 - the answer was written
+            log.warning(
+                "task %s: it wasn't settled by another's answer (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+            return False
+        if settled:
+            await self._mail.disarm(answer.tenant, task_id)
+        return settled
 
     async def _names_asker(self, tenant: str, to: str, asker: str, caller: str) -> bool:
         """Whether ``to`` names the asker ``asker`` of a mail task (MAIL-33): a plain
@@ -756,17 +882,11 @@ class Hub:
         nothing."""
         if not is_key_safe(task_id):
             return None
-        asker, sender = canonical(asker), canonical(sender)
         wrote = False
 
         def complete(old: TaskRecord) -> TaskRecord | None:
             nonlocal wrote
-            wrote = (
-                old.box is not None
-                and canonical(old.caller) == asker
-                and canonical(old.agent) == sender
-                and old.state in _UNANSWERED
-            )
+            wrote = _is_open(old, asker, sender)
             if not wrote:
                 return None
             answer = Message(
@@ -972,6 +1092,7 @@ class Hub:
                 )
             ],
             box=box,
+            needs_answer=request.needs_answer,
             queue=queue,
             created_at=now,
             updated_at=now,
@@ -979,7 +1100,13 @@ class Hub:
         try:
             expected = None if ctx is None else ctx.latest_task_id
             claimed = await self._records.claim_context(
-                tenant, caller, agent, context_id, task_id=new, expected=expected
+                tenant,
+                caller,
+                agent,
+                context_id,
+                task_id=new,
+                expected=expected,
+                mail=box is not None,
             )
             # No send makes its conversation busy (MAIL-32): a claim another sender
             # beat is read and made again, a bounded number of times.
@@ -996,6 +1123,7 @@ class Hub:
                     context_id,
                     task_id=new,
                     expected=again.latest_task_id,
+                    mail=box is not None,
                 )
             if not claimed:
                 raise StoreConflict("the conversation kept moving")
@@ -1074,16 +1202,18 @@ class Hub:
         makes a conversation busy (MAIL-32).
 
         Raises:
-            ContextNotFound: there is no such conversation.
+            ContextNotFound: there is no such conversation, or it is ``agent``'s own
+                with ``caller``. Only the caller, who received it, is told that.
         """
-        ctx = (
-            await self._records.context(tenant, caller, agent, context_id)
-            if is_key_safe(context_id)
-            else None
-        )
-        if ctx is None:
-            raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        return ctx
+        refusal = NO_CONTEXT
+        if is_key_safe(context_id):
+            ctx = await self._records.context(tenant, caller, agent, context_id)
+            if ctx is not None:
+                return ctx
+            theirs = await self._records.context(tenant, agent, caller, context_id)
+            if theirs is not None:
+                refusal = THEIR_CONTEXT
+        raise ContextNotFound.worded(refusal, context=context_id, agent=shown)
 
     async def start(self, tenant: str, task_id: str, turn: int) -> str:
         """Queues turn ``turn`` of the task, in its tenant, on Docket (STA-7); returns
@@ -2086,7 +2216,7 @@ class Hub:
         With ``early``, a new mail task to an inbox that isn't live is returned as it
         was posted, ``submitted``, without the wait (A2A-18): nobody reads it to
         answer in time. A liveness read that fails is logged by type, and the send
-        waits as usual.
+        waits as usual. Mail that needs no answer (MAIL-43) is always returned so.
 
         ``accepted`` is called with what ``accept`` returned before its turn is
         queued.
@@ -2125,6 +2255,8 @@ class Hub:
             with cleanup.shielded(what, task_id):
                 await self._end_unrun(tenant, task_id, message_id, self._ended(), what)
             raise
+        if not a.record.needs_answer:
+            return a.record
         box = a.record.box
         if early and box is not None and a.record.task_id == request_id:
             try:
@@ -2520,6 +2652,32 @@ class Hub:
                 type(exc).__name__,
             )
         return True
+
+    async def mail_wait(self, tenant: str, mcp_task_id: str, task_id: str) -> None:
+        """Notes that path A's MCP task ``mcp_task_id`` waits for ``task_id``'s mail,
+        so ``poll_after`` slows its polls. Best effort: a store that fails to note it
+        is one warning naming its type, and the polls stay at ``hub.poll_interval``."""
+        try:
+            await self._records.mail_wait(tenant, mcp_task_id)
+        except Exception as exc:  # noqa: BLE001 - the wait goes on
+            log.warning(
+                "task %s: its wait for mail wasn't noted (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def poll_after(self, tenant: str, mcp_task_id: str, waited: float) -> float:
+        """The seconds a client is told to wait before it polls the MCP task
+        ``mcp_task_id``, ``waited`` seconds old, again (MCP-44): ``hub.poll_interval``,
+        and for a wait on mail ``MAIL_POLL_SHARE`` of ``waited`` once that is more, up
+        to ``MAIL_POLL_MAX``."""
+        base = self.settings.poll_interval
+        slower = min(waited * MAIL_POLL_SHARE, MAIL_POLL_MAX)
+        if slower <= base or not await self._records.waits_for_mail(
+            tenant, mcp_task_id
+        ):
+            return base
+        return slower
 
     async def _reach_runner(self, record: TaskRecord) -> None:
         """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a
