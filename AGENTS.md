@@ -206,6 +206,13 @@ python -m kubed.mcp.generate kubed.hotline.main:create_app --check
 - **`A2A.default_agent` counts configured agents only:** `Directory.cards(inboxes=False, live=False)`.
 - **The catalog lists configured agents only** (A2A-24): `A2A.catalog` is the one chooser: `Directory.cards(tenant, status="all", inboxes=False, live=False)` without the `offline` ones, the cards A2A-5 serves. An agent read from another server's catalog stays out of it. Only `mapping.identifier_of` builds an identifier (A2A-25), from the base's host, the tenant and the address, and never from a title, a description or a backend, so an identifier stays the same.
 - **A send to an inbox is mail:** its box is its address (`TaskRecord.box` is `<namespace>/<name>`). `Hub` arms the `expire:` timer at `mail.answer_timeout` (moved by the take, below), records the task (with its `box`, which joins the inbox's `mail:` list), then calls `Inbox.send(ttl=mail.inbox_kept, max_age=mail.answer_timeout)` and `Inboxes.landed`: the box lives `mail.inbox_ttl` after its latest message, and no message is taken once it is `mail.answer_timeout` old. `Mail` owns the Inbox and the `expire:` timer, whose box name and Docket key carry the tenant (`box_name`, `expire_key`); no store key starts with `inbox:`. A mail task never runs a turn.
+- **An answer covers other tasks only by name** (MAIL-44, `Hub._covering`): all of `also_answers`
+  are checked before the first write, the answered task is written first, then each other by its own
+  compare-and-set, since no write spans two keys. What fails after the first is `uncovered`, never a
+  refusal: the answer stands.
+- **Mail with `needs_answer` false never waits** (MAIL-43): `HotlineVisibility` strips the tasks
+  opt-in as for `Hotline-Tasks: off`, `Hub.send` returns it unwaited, and `Mail._start` completes it
+  in the take's own write, told as its sender's own end so it is never mailed.
 - **A taken mail task's clock runs from its `updated_at`** (MAIL-27, `Mail.read_until`): the take
   is its last stamped write before its end, so a new write of a `working` mail task goes without
   `stamp` (`TaskRecords._update`). The `expire:` timer asks the record: one that fires on a task

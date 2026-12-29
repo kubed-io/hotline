@@ -1143,6 +1143,18 @@ SEND_MESSAGE_SCHEMA: dict[str, Any] = {
             "false for an approval, an option or text for a question. Only with "
             "task_id.",
         },
+        "needs_answer": {
+            "default": True,
+            "description": "false for mail that needs no answer: the call returns at "
+            "once and the task completes when it is read. Inboxes only.",
+            "type": "boolean",
+        },
+        "also_answers": {
+            "anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}],
+            "default": None,
+            "description": "With task_id: the task_ids of other messages from the "
+            "same sender that this message answers too.",
+        },
         "wait_seconds": {
             "anyOf": [{"minimum": 0, "type": "number"}, {"type": "null"}],
             "default": None,

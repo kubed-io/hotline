@@ -31,7 +31,7 @@ from kubed.hotline.domain import (
 )
 from kubed.hotline.hub import Directory, Hub, Inboxes, Turns
 from kubed.hotline.main import create_app
-from kubed.hotline.mcp.agent_tools import agent_tool, describe
+from kubed.hotline.mcp.agent_tools import MAIL_ONLY, agent_tool, describe
 from tests.conftest import BACKENDS
 from tests.fakes import CALLER, CALLER_ID, Scripted, completed, naming, pending
 
@@ -183,7 +183,10 @@ async def test_an_agent_tool_is_send_message_without_to(app) -> None:
     assert tool.description == describe(chosen.card)
     assert "to" not in tool.parameters["properties"]
     assert "to" not in tool.parameters.get("required", [])
-    others = {k: v for k, v in send.parameters["properties"].items() if k != "to"}
+    left_out = ("to", *MAIL_ONLY)
+    others = {
+        k: v for k, v in send.parameters["properties"].items() if k not in left_out
+    }
     assert tool.parameters["properties"] == others
     assert tool.annotations == send.annotations
     assert tool.output_schema == send.output_schema

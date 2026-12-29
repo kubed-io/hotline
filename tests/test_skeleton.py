@@ -49,6 +49,8 @@ async def test_two_tools_are_registered(mcp) -> None:
                 "context_id",
                 "task_id",
                 "inputs",
+                "needs_answer",
+                "also_answers",
                 "wait_seconds",
             },
             {"to"},

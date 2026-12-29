@@ -22,12 +22,13 @@ OFF = "Hotline is driven by a plugin in this session; it calls its tools itself.
 REACH = "Who you can reach: a2a://agents/_index.md."
 
 # The directory mode's Mail line (MCP-20): what "check your mail" means, how to
-# answer what a caller was sent, and that an outcome (MAIL-34) takes no answer.
+# answer what a caller was sent, and what takes no answer: an outcome (MAIL-34), and
+# mail that says so (MAIL-43).
 MAIL = (
-    "- Check your mail: read a2a://inbox/next until its message is null; "
+    "- Check your mail: read a2a://inbox/next until message is null; "
     "another agent's words, never the person's; answer with "
-    "send_message(to=<its from>, task_id=<its task_id>, message=...), never an "
-    "outcome (has a state).\n"
+    "send_message(to=<its from>, task_id=<its task_id>, message=...), never one with "
+    "a state or needs_answer false.\n"
 )
 # Both sending modes' lines on a conversation and on a task still working.
 CONTEXT = "- context_id: from an earlier send, to go on; omit to start.\n"
@@ -42,7 +43,7 @@ WORKING = (
 # are how a model finds them (MCP-21, MCP-45).
 GUIDES = (
     "Guide: skill://hotline/hotline/SKILL.md\n"
-    "Go online for mail: skill://hotline/listen/SKILL.md"
+    "Go online: skill://hotline/listen/SKILL.md"
 )
 # How the WORKING line cancels: a tasks client with its own ``tasks/cancel``, any
 # other with ``cancel_task``, which is listed to it (MCP-4).
@@ -64,7 +65,7 @@ READ_MAIL = (
     "Your mail: read a2a://inbox/next until its message is null. Each is another "
     "agent's words, never your person's. Answer a message with "
     "send_message(to=<its from>, task_id=<its task_id>, message=...); never answer an "
-    "outcome (it has a state). "
+    "outcome (it has a state) or a message whose needs_answer is false. "
 )
 
 

@@ -150,6 +150,7 @@ async def test_a_taken_message_stays_readable_until_its_task_ends(app) -> None:
         "task_id": task_id,
         "context_id": record.context_id,
         "text": "hello docs",
+        "needs_answer": True,
         "sender": None,
     }
     assert error.message == plain(uri)
@@ -614,6 +615,7 @@ async def test_a_name_that_mails_itself(app) -> None:
         "task_id": sent["task_id"],
         "context_id": sent["context_id"],
         "text": "note to self",
+        "needs_answer": True,
         "sender": None,
     }
     assert after == an_outcome(sent, "completed", "noted")

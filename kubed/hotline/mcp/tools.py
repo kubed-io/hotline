@@ -90,6 +90,10 @@ ANSWERED_MAIL = (
     "This answered task '{task_id}' from '{asker}'; it is completed with your message."
 )
 
+# Beside it, the other tasks it settled, and those it named and couldn't (MAIL-44).
+COVERED = " It also covers {ids}."
+UNCOVERED = " Not settled: {ids}, which ended meanwhile or couldn't be written."
+
 # MCP-6. A tool is registered under its function's name.
 ANNOTATIONS: dict[str, ToolAnnotations] = {
     "send_message": ToolAnnotations(
@@ -180,7 +184,9 @@ async def deliver(
     an inbox runs no turn, a task behind its queue's head runs on Docket, and a turn
     gone to the background (BCK-32) runs nowhere: each is held until its task settles,
     with no ``wait_seconds``, and a cancel of that hold cancels the task (``_settled``,
-    MCP-12). A task still working after it means the hub stopped. Called plainly
+    MCP-12). Mail that needs no answer never gets here: ``HotlineVisibility`` makes it
+    path B, which returns it at once (MAIL-43). A task still working after it means the
+    hub stopped. Called plainly
     (path B) it is ``Hub.send``, which returns a turn still working after
     ``wait_seconds`` with how to poll it, and the call reports progress every few
     seconds while it waits (MCP-14).
@@ -287,7 +293,7 @@ async def deliver(
                                 caller,
                                 await _returning(hub, caller, settled),
                                 via,
-                                answered=a.answered,
+                                accepted=a,
                             )
                         record = settled  # settled: ``_waited`` returns it as it is
                 record, stopped = await _waited(hub, caller, record)
@@ -311,11 +317,11 @@ async def deliver(
                     told(answers)
             return await _view(hub, caller.tenant, record, via)
         sent: TaskRecord | None = None
-        answered = False
+        answer: Accepted | None = None
 
         def took(a: Accepted) -> None:
-            nonlocal answered
-            answered = a.answered
+            nonlocal answer
+            answer = a
             accepted(a.record)
 
         try:
@@ -329,7 +335,7 @@ async def deliver(
                     scope=caller.agents,
                     sender=caller.sender,
                 )
-            view = await _answer(hub, caller, sent, via, answered=answered)
+            view = await _answer(hub, caller, sent, via, accepted=answer)
         except anyio.get_cancelled_exc_class():
             # Cut after ``Hub.send`` returned: the caller saw none of it, so the
             # task it accepted is what it was given. A cut inside ``Hub.send`` is
@@ -470,17 +476,29 @@ async def _view(
 
 
 async def _answer(
-    hub: Hub, caller: Caller, record: TaskRecord, via: str, *, answered: bool = False
+    hub: Hub,
+    caller: Caller,
+    record: TaskRecord,
+    via: str,
+    *,
+    accepted: Accepted | None = None,
 ) -> TaskView:
     """The view of a send's task, which names how to poll one still running, or,
-    when the send ``answered`` it, the task it answered and its asker as shown
-    (MCP-11, MAIL-24). An answered task is completed, so never both."""
+    when the send ``accepted`` answered it, the task it answered, its asker as shown
+    and the others it covers (MCP-11, MAIL-24, MAIL-44). An answered task is
+    completed, so never both."""
     view = await _view(hub, caller.tenant, record, via)
-    if answered and record.state not in RUNNING:
+    if accepted is not None and accepted.answered and record.state not in RUNNING:
         shown = await hub.shown(caller.tenant, record.caller, soft=True)
         text = ANSWERED_MAIL.format(task_id=record.task_id, asker=shown[record.caller])
+        for ids, said in (
+            (accepted.covered, COVERED),
+            (accepted.uncovered, UNCOVERED),
+        ):
+            if ids:
+                text += said.format(ids=", ".join(f"'{i}'" for i in ids))
         return view.model_copy(update={"status_message": text})
-    return hints.still_working(view)
+    return hints.still_working(view, needs_answer=record.needs_answer)
 
 
 async def _abandon(
@@ -559,6 +577,20 @@ async def send_message(
             "task_id."
         ),
     ] = None,
+    needs_answer: Annotated[
+        StrictBool,
+        Field(
+            description="false for mail that needs no answer: the call returns at once "
+            "and the task completes when it is read. Inboxes only."
+        ),
+    ] = True,
+    also_answers: Annotated[
+        list[str] | None,
+        Field(
+            description="With task_id: the task_ids of other messages from the same "
+            "sender that this message answers too."
+        ),
+    ] = None,
     wait_seconds: Annotated[
         float | None,
         Field(
@@ -583,6 +615,8 @@ async def send_message(
             context_id=context_id,
             task_id=task_id,
             inputs=inputs,
+            needs_answer=needs_answer,
+            also_answers=also_answers or [],
         )
         answered: list[dict[str, Answer]] = []
         view = await deliver(
@@ -597,7 +631,9 @@ async def send_message(
     if isinstance(view, types.InputRequiredResult):
         return view  # path A parked: fastmcp-tasks asks the form (MCP-15)
     said = [types.TextContent(type="text", text=forms.said(a)) for a in answered]
-    return hints.result(view, [*said, *await hints.links(view)])
+    # Mail that needs no answer leaves nothing to read next (MAIL-43).
+    links = await hints.links(view) if needs_answer else []
+    return hints.result(view, [*said, *links])
 
 
 async def cancel_task(

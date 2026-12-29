@@ -40,7 +40,7 @@ from ..domain import TERMINAL_STATES, NoScheduler, TaskRecord, TaskState, tenant
 from ..domain.identity import shown_name
 from ..views import MessageView, OutcomeView, sent_text
 from .inboxes import LIVE_FOR, Inboxes
-from .records import TaskRecords, box_name, is_key_safe, landed_topic
+from .records import TaskRecords, box_name, is_key_safe, landed_topic, own_end
 from .turns import resolved
 
 log = logging.getLogger(__name__)
@@ -89,6 +89,10 @@ def not_read(agent: str) -> str:
 def not_answered(agent: str) -> str:
     """The reason of a mail task taken and not answered in time, as ``not_read``."""
     return f"read by {agent}, not answered"
+
+
+# The status of a mail task that needed no answer, once taken (MAIL-43).
+READ = "read"
 
 
 class MailTimers:
@@ -182,12 +186,13 @@ class Mail:
             )
 
     async def disarm(self, tenant: str, task_id: str) -> None:
-        """Cancels ``arm``'s timer when no task was made, best effort."""
+        """Cancels ``arm``'s timer when no task was made or it has ended, best
+        effort."""
         try:
             await self._timers.cancel(tenant, task_id)
         except Exception as exc:  # noqa: BLE001 - the caller's error is raised
             log.warning(
-                "task %s: an unused expiry wasn't cancelled (%s)",
+                "task %s: its expiry wasn't cancelled (%s)",
                 task_id,
                 type(exc).__name__,
             )
@@ -368,6 +373,9 @@ class Mail:
         or no longer ``submitted``, or that names none, is acked and the next one
         taken, up to the box's size read before the first take.
 
+        A message that needs no answer moves to ``completed`` instead (MAIL-43), and
+        its timer is cancelled.
+
         A move that won restarts the task's clock (``_restart``, MAIL-27), once: no
         other read moves it. Nothing after it fails the read: the restart, its ack and
         its count are logged by type, and the message goes out (a failed count says
@@ -392,14 +400,18 @@ class Mail:
             if started is None:
                 await self._inbox.ack(box, [entry])
                 continue
-            await self._restart(started)
+            if started.state == TaskState.WORKING:
+                await self._restart(started)
+            else:
+                await self.disarm(tenant, started.task_id)
             message = await self._message(started, taken=True)
             return message, await self._after(tenant, inbox, box, entry)
         return None, await self.waiting(tenant, inbox)
 
     async def _start(self, tenant: str, inbox: str, body: Any) -> TaskRecord | None:
         """The task the entry ``body`` names, moved from ``submitted`` to
-        ``working`` by compare-and-set; None when the move lost, or the entry names
+        ``working``, or to ``completed`` when it needs no answer (MAIL-43), by
+        compare-and-set; None when the move lost, or the entry names
         no task of ``inbox`` that is ``submitted``."""
         task_id = body.get("task_id") if isinstance(body, dict) else None
         if not isinstance(task_id, str) or not is_key_safe(task_id):
@@ -410,7 +422,12 @@ class Mail:
             won.clear()
             if old.box != inbox or old.state != TaskState.SUBMITTED:
                 return None
-            new = old.model_copy(update={"state": TaskState.WORKING})
+            if old.needs_answer:
+                new = old.model_copy(update={"state": TaskState.WORKING})
+            else:
+                # Its sender wants nothing back, so its end is never mailed.
+                read = {"state": TaskState.COMPLETED, "status_message": READ}
+                new = own_end(old.model_copy(update=read))
             won.append(new)
             return new
 

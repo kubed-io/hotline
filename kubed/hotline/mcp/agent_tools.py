@@ -18,6 +18,8 @@ from ..domain import AgentCard, AgentTool
 
 # The longest description a tool is given.
 MAX_DESCRIPTION = 1024
+# What only mail takes (MAIL-43, MAIL-44): a configured agent's tool leaves them out.
+MAIL_ONLY = ("needs_answer", "also_answers")
 CUT = "…"
 
 
@@ -46,12 +48,14 @@ def describe(card: AgentCard) -> str:
 
 def agent_tool(send: Any, selected: AgentTool) -> Any:
     """``send``, ``send_message``'s registered ``Tool``, as ``selected``'s own: its
-    name, the card's title and ``describe(card)``, and the parameters without ``to``.
+    name, the card's title and ``describe(card)``, and the parameters without ``to``,
+    or ``MAIL_ONLY`` when the agent is no inbox.
     The parameters are deep-copied: a ``model_copy`` is shallow, so the registered
     tool would lose ``to`` too."""
     card = selected.card
     parameters = copy.deepcopy(send.parameters)
-    parameters.get("properties", {}).pop("to", None)
+    for name in ("to",) if card.kind == "inbox" else ("to", *MAIL_ONLY):
+        parameters.get("properties", {}).pop(name, None)
     required = [p for p in parameters.pop("required", []) if p != "to"]
     if required:
         parameters["required"] = required
