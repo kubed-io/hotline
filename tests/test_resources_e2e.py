@@ -155,7 +155,7 @@ async def test_two_names_need_only_send_message_and_resources(
             assert (out["task_id"], out["state"], out["message"]) == (
                 task_id,
                 "completed",
-                "pong",
+                None,
             )
             assert links_of(answered) == []
             # Answered, it is no longer in the inbox.

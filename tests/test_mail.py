@@ -26,6 +26,7 @@ from kubed.hotline.domain import (
     UnknownAgent,
 )
 from kubed.hotline.hub import Hub, Inboxes, Mail
+from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.hub import mail as mail_module
 from kubed.hotline.hub.mail import READER, expire_key, not_read
 from kubed.hotline.hub.records import box_name
@@ -1327,12 +1328,29 @@ async def test_an_answer_says_which_task_it_answered(
     answer = {"to": asker, "message": "done", "wait_seconds": 0}
     if by_id:
         answer["task_id"] = asked.task_id
-    out = (await call(app, "send_message", answer)).structured_content
+    result = await call(app, "send_message", answer)
+    out = result.structured_content
     assert (out["task_id"], out["state"]) == (asked.task_id, "completed")
     assert out["status_message"] == (
         f"This answered task '{asked.task_id}' from '{asker}'; it is completed with "
         "your message."
     )
+    # The answerer wrote it: its own result doesn't repeat it, the text block either.
+    assert (out["message"], out["artifacts"]) == (None, [])
+    assert json.loads(result.content[0].text) == out
+
+
+async def test_a_redelivered_answer_is_not_repeated_either(
+    app, hub: Hub, service, monkeypatch
+) -> None:
+    await inboxed(service)
+    await call(app, "send_message", {"to": "ops/x", "message": "hi", "wait_seconds": 0})
+    asked = await sent(hub, "ops/x", "q", to=CALLER)
+    answer = {"to": "ops/x", "message": "done", "task_id": asked.task_id}
+    monkeypatch.setattr(hub_module, "message_id_for", lambda _: "msg_same")
+    for _ in range(2):
+        out = (await call(app, "send_message", answer)).structured_content
+        assert (out["state"], out["message"]) == ("completed", None)
 
 
 async def test_an_answer_shows_in_the_senders_mcp_and_a2a_views(
