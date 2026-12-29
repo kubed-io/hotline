@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
 ### Added
 
 - `send_message` takes `needs_answer: false` for mail to an inbox that wants no answer: the call returns at once, and the task completes when the message is read.
