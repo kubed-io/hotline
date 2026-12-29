@@ -749,12 +749,12 @@ async def test_a_listen_grant_is_taken_once_across_replicas(shared) -> None:
             async with socket(b.asgi, path) as ws:
                 await ws.accepted()
                 await ws.silent(0.2)
-                task_id = await mail(alice)
+                await mail(alice)
                 frame = await ws.text()
             async with socket(a.asgi, path) as again:
                 await again.accepted()
                 closed = await again.closed()
-    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert frame == "Mail from alice: read a2a://inbox/next until its message is null"
     assert closed == (4001, "expired or used: read a2a://inbox/_listen again")
 
 

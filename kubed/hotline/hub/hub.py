@@ -223,6 +223,11 @@ NO_CONTEXT = (
     "Context '{context}' not found for agent '{agent}'; "
     "omit {context_id} to start a new conversation."
 )
+# The same, for a conversation that the agent started with the caller (MCP-9).
+THEIR_CONTEXT = (
+    "Context '{context}' belongs to '{agent}', who wrote to you in it; "
+    "omit {context_id}: a new message needs none."
+)
 
 
 def _no_input(record: TaskRecord) -> TaskNotAcceptingInput:
@@ -1074,16 +1079,18 @@ class Hub:
         makes a conversation busy (MAIL-32).
 
         Raises:
-            ContextNotFound: there is no such conversation.
+            ContextNotFound: there is no such conversation, or it is ``agent``'s own
+                with ``caller``. Only the caller, who received it, is told that.
         """
-        ctx = (
-            await self._records.context(tenant, caller, agent, context_id)
-            if is_key_safe(context_id)
-            else None
-        )
-        if ctx is None:
-            raise ContextNotFound.worded(NO_CONTEXT, context=context_id, agent=shown)
-        return ctx
+        refusal = NO_CONTEXT
+        if is_key_safe(context_id):
+            ctx = await self._records.context(tenant, caller, agent, context_id)
+            if ctx is not None:
+                return ctx
+            theirs = await self._records.context(tenant, agent, caller, context_id)
+            if theirs is not None:
+                refusal = THEIR_CONTEXT
+        raise ContextNotFound.worded(refusal, context=context_id, agent=shown)
 
     async def start(self, tenant: str, task_id: str, turn: int) -> str:
         """Queues turn ``turn`` of the task, in its tenant, on Docket (STA-7); returns

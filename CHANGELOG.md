@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING:** a message in your inbox has `conversation_id` instead of `context_id`, and so has its row's `_meta`; an outcome keeps `context_id`.
+- `send_message` with the `context_id` of a conversation another agent started with you says whose it is.
+
+### Fixed
+
+- Every line a listener gets says to read `a2a://inbox/next` until its message is null, so no message is read twice.
+
 ## [0.12.1] - 2026-12-28
 
 ### Fixed

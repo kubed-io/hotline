@@ -371,7 +371,7 @@ async def test_the_listen_socket_needs_no_bearer(
         async with socket(served.asgi, path) as ws:
             await ws.accepted()
             await ws.silent(0.2)
-            task_id = await mail(alice)
+            await mail(alice)
             frame = await ws.text()
     assert refused[0] == 4001
-    assert frame == f"Mail from alice: read a2a://inbox/{task_id}"
+    assert frame == "Mail from alice: read a2a://inbox/next until its message is null"
