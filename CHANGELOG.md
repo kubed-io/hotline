@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mail.answer_timeout` can be raised alone, to a week for example: `hub.task_ttl` and `mail.inbox_ttl` no longer have to be raised with it.
 - The directory says how long an inbox's mail waits to be read, and the `hotline` and `listen` skills how long there is to answer it.
 - **BREAKING:** Upgrade every replica on a shared Redis store together: 0.12 can't read a task that this version wrote.
+### Changed
+
+- A send that waits for mail is polled less the longer it waits, up to every 30 seconds, not every second.
 
 ## [0.12.1] - 2026-12-28
 

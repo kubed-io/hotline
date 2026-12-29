@@ -596,7 +596,7 @@
         "poll_interval": {
           "arg": "--hub-poll-interval",
           "default": 1.0,
-          "description": "Seconds an MCP tasks client is told to wait between polls.",
+          "description": "Seconds an MCP tasks client is told to wait between polls of a send. One that waits for mail starts here, then is told a quarter of the time it has waited, up to 30.",
           "env": "HUB_POLL_INTERVAL",
           "exclusiveMinimum": 0,
           "title": "Poll Interval",

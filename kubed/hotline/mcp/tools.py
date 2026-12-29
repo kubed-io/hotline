@@ -286,7 +286,12 @@ async def deliver(
                         # task settles (MCP-12). A cancel of the hold
                         # (``tasks/cancel``) cancels the task, shielded; mail's
                         # message stays in its box (MAIL-23).
-                        settled = await _settled(hub, caller, a.record)
+                        settled = await _settled(
+                            hub,
+                            caller,
+                            a.record,
+                            mail_wait=(ctx.task_id or request_id) if a.mail else None,
+                        )
                         if a.mail or settled.state in RUNNING:
                             return await _answer(
                                 hub,
@@ -408,12 +413,17 @@ async def _run_answer(
         raise
 
 
-async def _settled(hub: Hub, caller: Caller, record: TaskRecord) -> TaskRecord:
+async def _settled(
+    hub: Hub, caller: Caller, record: TaskRecord, *, mail_wait: str | None = None
+) -> TaskRecord:
     """``Hub.hold``: a path A wait on a task no worker of this call runs (mail, one
     behind its queue's head, or one pending on its job), held until it settles (MCP-12,
     STA-19). A cancel of the hold (``tasks/cancel``) cancels the task, shielded
-    (``Hub.withdraw``)."""
+    (``Hub.withdraw``). ``mail_wait`` is the MCP task that waits for mail, noted so
+    that its client polls it less often (MCP-44)."""
     try:
+        if mail_wait is not None and record.state in RUNNING:
+            await hub.mail_wait(record.tenant, mail_wait, record.task_id)
         return await hub.hold(record)
     except anyio.get_cancelled_exc_class():
         what = "a cancelled wait's task wasn't cancelled"
@@ -664,7 +674,8 @@ def _hub_settings(mcp: QuickMCP) -> HubSettings:
 
 def register(mcp: QuickMCP) -> None:
     """The tools. ``send_message`` may run as an MCP task (MCP-12), and tells a
-    tasks client to poll every ``hub.poll_interval`` seconds. Each returns a
+    tasks client to poll every ``hub.poll_interval`` seconds, until ``TaskPolls``
+    slows a wait for mail (MCP-44). Each returns a
     ``ToolResult``, so its output schema is given: the view's (MCP-11)."""
     poll = timedelta(seconds=_hub_settings(mcp).poll_interval)
     for tool in TOOLS:

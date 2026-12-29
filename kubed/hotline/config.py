@@ -81,7 +81,9 @@ class HubSettings(BaseModel):
     poll_interval: float = Item(
         1.0,
         gt=0,
-        doc="Seconds an MCP tasks client is told to wait between polls.",
+        doc="Seconds an MCP tasks client is told to wait between polls of a send. One "
+        "that waits for mail starts here, then is told a quarter of the time it has "
+        "waited, up to 30.",
         env="HUB_POLL_INTERVAL",
         arg="--hub-poll-interval",
     )
