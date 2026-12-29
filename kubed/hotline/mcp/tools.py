@@ -496,7 +496,7 @@ async def _answer(
     """The view of a send's task, which names how to poll one still running, or,
     when the send ``accepted`` answered it, the task it answered, its asker as shown
     and the others it covers (MCP-11, MAIL-24, MAIL-44). An answered task is
-    completed, so never both."""
+    completed, so never both. Its ``message`` is left out: the answerer wrote it."""
     view = await _view(hub, caller.tenant, record, via)
     if accepted is not None and accepted.answered and record.state not in RUNNING:
         shown = await hub.shown(caller.tenant, record.caller, soft=True)
@@ -507,7 +507,7 @@ async def _answer(
         ):
             if ids:
                 text += said.format(ids=", ".join(f"'{i}'" for i in ids))
-        return view.model_copy(update={"status_message": text})
+        return view.model_copy(update={"message": None, "status_message": text})
     return hints.still_working(view, needs_answer=record.needs_answer)
 
 

@@ -21,6 +21,7 @@ from kubed.hotline.hub import hub as hub_module
 from kubed.hotline.hub import records as records_module
 from kubed.hotline.hub.records import box_name
 from kubed.hotline.main import create_app
+from kubed.hotline.views import agent_text
 from tests.a2a_sdk import a2a_client, a2a_send
 from tests.conftest import covering
 from tests.fakes import CALLER, CALLER_ID, until
@@ -307,6 +308,8 @@ async def test_an_answer_by_task_id_over_an_mcp_task_returns_the_completed_task(
         f"This answered task '{first['task_id']}' from '{first['from']}'; it is "
         "completed with your message."
     )
+    assert (done["message"], done["artifacts"]) == (None, [])
+    assert agent_text(record) == "ok"
     assert record.state == TaskState.COMPLETED
     assert other.state == TaskState.WORKING
     # Review Focus 2: the answering call returned the asker's task and recorded

@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Answering mail with `send_message` no longer echoes your answer back: the result's `message` is null.
+
 ## [0.13.0] - 2026-12-29
 
 ### Added
