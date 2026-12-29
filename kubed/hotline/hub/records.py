@@ -240,6 +240,11 @@ def mcp_task_key(tenant: str, mcp_task_id: str) -> str:
     return tenant_key(tenant, f"mcp:{mcp_task_id}")
 
 
+def mail_wait_key(tenant: str, mcp_task_id: str) -> str:
+    """The key noting that an MCP task waits for mail (MCP-44)."""
+    return tenant_key(tenant, f"mcp-mail:{mcp_task_id}")
+
+
 def backend_key(backend: str, rest: str) -> str:
     """``b:<backend>:<rest>``: a key of a backend's events, the one kind with no
     tenant segment (STA-1, TNT-4). An event names a backend and its job, never a
@@ -1126,6 +1131,25 @@ class TaskRecords:
         if isinstance(task_id, str) and isinstance(caller, str):
             return task_id, caller
         return None
+
+    async def mail_wait(self, tenant: str, mcp_task_id: str) -> None:
+        """Notes that the MCP task ``mcp_task_id`` waits for mail, for
+        ``hub.task_ttl``, which outlasts any such wait (CFG-5). Never cleared: only a
+        poll of a task still working asks. An id no key can hold is not noted."""
+        if not is_key_safe(mcp_task_id):
+            return
+        await self._store.update(
+            mail_wait_key(tenant, mcp_task_id),
+            lambda _old: True,
+            create=True,
+            ttl=self._settings.task_ttl,
+        )
+
+    async def waits_for_mail(self, tenant: str, mcp_task_id: str) -> bool:
+        """Whether ``mail_wait`` noted the MCP task ``mcp_task_id`` in ``tenant``."""
+        if not is_key_safe(mcp_task_id):
+            return False
+        return await self._store.get(mail_wait_key(tenant, mcp_task_id)) is True
 
     async def index_job(
         self, backend: str, job: str, tenant: str, task_id: str

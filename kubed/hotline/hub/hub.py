@@ -110,6 +110,11 @@ log = logging.getLogger(__name__)
 # many times a send claims its conversation again after losing (MAIL-32).
 CREATE_RETRIES = 3
 HOLD_EVERY = 60.0  # how long ``hold`` waits on the bus before it looks again
+# A send waiting for mail is polled again after this share of the time it has waited,
+# so an answer is read late by at most that share, and by at most this many seconds
+# (MCP-44).
+MAIL_POLL_SHARE = 1 / 4
+MAIL_POLL_MAX = 30.0
 
 # The states of a mail task nobody has answered, taken or not.
 _UNANSWERED = frozenset({TaskState.SUBMITTED, TaskState.WORKING})
@@ -2520,6 +2525,32 @@ class Hub:
                 type(exc).__name__,
             )
         return True
+
+    async def mail_wait(self, tenant: str, mcp_task_id: str, task_id: str) -> None:
+        """Notes that path A's MCP task ``mcp_task_id`` waits for ``task_id``'s mail,
+        so ``poll_after`` slows its polls. Best effort: a store that fails to note it
+        is one warning naming its type, and the polls stay at ``hub.poll_interval``."""
+        try:
+            await self._records.mail_wait(tenant, mcp_task_id)
+        except Exception as exc:  # noqa: BLE001 - the wait goes on
+            log.warning(
+                "task %s: its wait for mail wasn't noted (%s)",
+                task_id,
+                type(exc).__name__,
+            )
+
+    async def poll_after(self, tenant: str, mcp_task_id: str, waited: float) -> float:
+        """The seconds a client is told to wait before it polls the MCP task
+        ``mcp_task_id``, ``waited`` seconds old, again (MCP-44): ``hub.poll_interval``,
+        and for a wait on mail ``MAIL_POLL_SHARE`` of ``waited`` once that is more, up
+        to ``MAIL_POLL_MAX``."""
+        base = self.settings.poll_interval
+        slower = min(waited * MAIL_POLL_SHARE, MAIL_POLL_MAX)
+        if slower <= base or not await self._records.waits_for_mail(
+            tenant, mcp_task_id
+        ):
+            return base
+        return slower
 
     async def _reach_runner(self, record: TaskRecord) -> None:
         """Tells whoever runs ``record``'s turn that it is cancelled, best effort: a

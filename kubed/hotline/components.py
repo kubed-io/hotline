@@ -305,6 +305,7 @@ class McpComponent(Component):
         from .mcp.cancels import TaskCancels
         from .mcp.instructions import instructions, resource_tool_words_for
         from .mcp.library import A2ALibrary
+        from .mcp.polls import TaskPolls
         from .mcp.visibility import HotlineVisibility
 
         async def caller() -> Caller:
@@ -335,6 +336,7 @@ class McpComponent(Component):
         )
         # A parked task's tasks/cancel reaches the hub only through its park index.
         mcp.add_middleware(TaskCancels(lambda: mcp.resolve(Hub)))
+        mcp.add_middleware(TaskPolls(lambda: mcp.resolve(Hub)))
         mcp.instructions(instructions)
         mcp.describe_resource_tools(
             list_resources=resource_tool_words_for("list_resources"),

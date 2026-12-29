@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A send that waits for mail is polled less the longer it waits, up to every 30 seconds, not every second.
+
 ## [0.12.1] - 2026-12-28
 
 ### Fixed
