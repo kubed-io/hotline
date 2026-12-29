@@ -154,14 +154,17 @@ async def test_progress_sets_the_message_only_while_working(records) -> None:
     assert await records.get(DEFAULT_TENANT, done.task_id) == done
 
 
-async def short_lived(app) -> Any:
+async def short_lived(app, monkeypatch) -> Any:
     """Records of seconds, built from the app's parts: the load refuses a ``task_ttl``
     under the MCP task's lifetime, which holds a config, not a record store."""
     from kubed.mcp.store import Store
 
+    from kubed.hotline import config
     from kubed.hotline.config import HubSettings, MailSettings
     from kubed.hotline.hub import Jobs, TaskRecords, Turns
 
+    # An open mail task's records outlive its wait by this (MAIL-27).
+    monkeypatch.setattr(config, "RESULT_KEPT", 0)
     return TaskRecords(
         await app.resolve(Store),
         await app.resolve(Bus),
@@ -173,8 +176,8 @@ async def short_lived(app) -> Any:
     )
 
 
-async def test_records_expire(state) -> None:
-    records = await short_lived(state())
+async def test_records_expire(state, monkeypatch) -> None:
+    records = await short_lived(state(), monkeypatch)
     t = task()
     await records.create(t)
     await records.put_context(DEFAULT_TENANT, "alice", "assistant", "ctx_1", context())
@@ -184,13 +187,13 @@ async def test_records_expire(state) -> None:
     assert await records.context(DEFAULT_TENANT, "alice", "assistant", "ctx_1") is None
 
 
-async def test_the_indexes_expire_with_their_records(state) -> None:
+async def test_the_indexes_expire_with_their_records(state, monkeypatch) -> None:
     """STA-1/STA-3: an index is written with the TTL of the tasks it lists, so it
     does not outlive them."""
     from kubed.mcp.store import Store
 
     app = state()
-    records = await short_lived(app)
+    records = await short_lived(app, monkeypatch)
     store = await app.resolve(Store)
     t = task()
     keys = [
@@ -1040,14 +1043,14 @@ async def test_two_mail_creates_at_once_both_join(records, round_: int) -> None:
     assert sorted(await open_ids(records)) == sorted([a.task_id, b.task_id])
 
 
-async def test_the_open_list_lives_answer_timeout_plus_60(app, records) -> None:
+async def test_the_open_list_outlives_both_waits_by_60(app, records) -> None:
     from kubed.mcp.store import Store
 
     await records.create(mail())
     store = await app.resolve(Store)
     conn = await store._conn()
     ttl = await conn.ttl(store._full(open_key_of()))
-    limit = 3600 + 60  # mail.answer_timeout's default, plus 60 s (STA-1)
+    limit = 2 * 43200 + 60  # to be read, then answered, plus 60 s (STA-1)
     assert 0 < ttl <= limit
     assert ttl > limit - 30
 

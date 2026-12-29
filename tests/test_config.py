@@ -34,6 +34,7 @@ from kubed.hotline.config import (
     display,
     execution_ttl,
     job_timeouts,
+    lasting,
 )
 from kubed.hotline.domain import Selection
 from kubed.hotline.main import build, cli, components, create_app
@@ -531,10 +532,9 @@ def test_the_hub_and_a2a_defaults_are_the_specs() -> None:
 def test_each_item_reads_its_env_var_and_its_flag(
     env: str, arg: str, section: str, field: str, raw: str, value: Any
 ) -> None:
-    # hub.task_ttl must stay over mail.answer_timeout (CFG-20) and
-    # hub.input_timeout (CFG-6), so a small task_ttl is loaded with smaller ones
-    # beside it.
-    beside = {"MAIL_ANSWER_TIMEOUT": "1", "HUB_INPUT_TIMEOUT": "1"}
+    # hub.task_ttl must stay over hub.input_timeout (CFG-6), so a small task_ttl is
+    # loaded with a smaller one beside it.
+    beside = {"HUB_INPUT_TIMEOUT": "1"}
     assert getattr(getattr(load(environ={**beside, env: raw}), section), field) == value
     assert getattr(getattr(load([arg, raw], beside), section), field) == value
 
@@ -613,31 +613,45 @@ def test_input_timeout_is_under_task_ttl() -> None:
 
 
 def test_mail_section_defaults() -> None:
-    assert load().mail.model_dump() == {"answer_timeout": 3600, "inbox_ttl": 604800}
+    assert load().mail.model_dump() == {"answer_timeout": 43200, "inbox_ttl": 604800}
 
 
-def test_task_ttl_must_exceed_mail_answer_timeout() -> None:
-    text = "hub.task_ttl must be greater than mail.answer_timeout"
-    with pytest.raises(ValueError, match=text):
-        load(environ={"HUB_TASK_TTL": "3600"})
-    with pytest.raises(ValueError, match=text):
-        load(environ={"MAIL_ANSWER_TIMEOUT": "86400"})
-    config = load(environ={"MAIL_ANSWER_TIMEOUT": "86400", "HUB_TASK_TTL": "90000"})
-    assert config.mail.answer_timeout == 86400
+@pytest.mark.parametrize(
+    "environ",
+    [
+        # One setting is enough (CFG-20).
+        {"MAIL_ANSWER_TIMEOUT": "604800"},
+        {"MAIL_ANSWER_TIMEOUT": "2592000"},
+        # Every config that loaded before it was still loads.
+        {"MAIL_ANSWER_TIMEOUT": "43200", "HUB_TASK_TTL": "46800"},
+        {"MAIL_ANSWER_TIMEOUT": "86400", "HUB_TASK_TTL": "90000"},
+        {"HUB_TASK_TTL": "7200"},
+        {"MAIL_INBOX_TTL": "3600"},
+        {"MAIL_INBOX_TTL": "900000"},
+    ],
+)
+def test_no_other_setting_is_checked_against_the_mails(environ) -> None:
+    config = load(environ=environ)
+    assert config.hub.task_ttl == int(environ.get("HUB_TASK_TTL", 86400))
+    assert config.mail.answer_timeout == int(environ.get("MAIL_ANSWER_TIMEOUT", 43200))
+    assert config.mail.inbox_ttl == int(environ.get("MAIL_INBOX_TTL", 604800))
 
 
-def test_inbox_ttl_is_independent_of_task_ttl() -> None:
-    """An inbox outlives its tasks: no check ties the two (CFG-20)."""
-    assert load(environ={"MAIL_INBOX_TTL": "900000"}).mail.inbox_ttl == 900000
-
-
-def test_inbox_ttl_must_cover_answer_timeout() -> None:
-    """A box outlives the wait for its message's answer (CFG-20)."""
-    with pytest.raises(
-        ValueError, match=r"mail\.inbox_ttl must be at least mail\.answer_timeout"
-    ):
-        load(environ={"MAIL_INBOX_TTL": "3599"})
-    assert load(environ={"MAIL_INBOX_TTL": "3600"}).mail.inbox_ttl == 3600
+@pytest.mark.parametrize(
+    ("seconds", "said"),
+    [
+        (43200, "12 hours"),
+        (3600, "1 hour"),
+        (86400, "24 hours"),
+        (604800, "7 days"),
+        (5400, "90 minutes"),
+        (60, "1 minute"),
+        (90, "90 seconds"),
+        (1, "1 second"),
+    ],
+)
+def test_a_time_is_said_in_its_largest_whole_unit(seconds, said) -> None:
+    assert lasting(seconds) == said
 
 
 def test_mail_lifetimes_must_be_positive() -> None:
@@ -647,29 +661,23 @@ def test_mail_lifetimes_must_be_positive() -> None:
 
 
 def test_execution_ttl_outlasts_the_longest_wait() -> None:
-    defaults = (HubSettings(), MailSettings())
-    assert execution_ttl(*defaults, [3600.0]) == 7200
-    assert (
-        execution_ttl(
-            HubSettings(input_timeout=3000), MailSettings(answer_timeout=60), []
-        )
-        == 3660
-    )
-    assert execution_ttl(HubSettings(), MailSettings(answer_timeout=60), [1.0]) == 3660
-    assert (
-        execution_ttl(HubSettings(), MailSettings(answer_timeout=1), [7200.0]) == 10800
-    )
-    short = HubSettings(input_timeout=60)
-    assert execution_ttl(short, MailSettings(answer_timeout=1), [1.0]) == 3601
+    """Mail waits twice, to be read and to be answered (CFG-5)."""
+    minute = MailSettings(answer_timeout=60)
+    assert execution_ttl(HubSettings(), MailSettings(), [3600.0]) == 90000
+    assert execution_ttl(HubSettings(input_timeout=3000), minute, []) == 3720
+    assert execution_ttl(HubSettings(), minute, [1.0]) == 3720
+    brief = MailSettings(answer_timeout=1)
+    assert execution_ttl(HubSettings(), brief, [7200.0]) == 10800
+    assert execution_ttl(HubSettings(input_timeout=60), brief, [1.0]) == 3602
 
 
-def test_task_ttl_must_cover_execution_ttl() -> None:
+def test_task_ttl_must_cover_a_turn() -> None:
     with pytest.raises(
         ValueError, match=r"hub\.task_ttl must be at least the MCP task's execution_ttl"
     ) as refused:
-        create_app({"hub": {"task_ttl": 5000}})
-    assert "5000" not in str(refused.value)
-    assert create_app({"hub": {"task_ttl": 7200}}).config.hub.task_ttl == 7200
+        create_app({"hub": {"task_ttl": 2000}})
+    assert "2000" not in str(refused.value)
+    assert create_app({"hub": {"task_ttl": 2100}}).config.hub.task_ttl == 2100
 
 
 def test_an_agents_job_timeout_lengthens_execution_ttl() -> None:

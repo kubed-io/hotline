@@ -519,7 +519,7 @@ async def test_an_outcome_reads_as_its_end(app) -> None:
     assert got == [
         an_outcome(done, "completed", "done"),
         an_outcome(refused, "rejected", "not mine"),
-        an_outcome(expired, "failed", "no answer from docs"),
+        an_outcome(expired, "failed", "not read by docs"),
     ]
 
 

@@ -979,7 +979,13 @@ class Hub:
         try:
             expected = None if ctx is None else ctx.latest_task_id
             claimed = await self._records.claim_context(
-                tenant, caller, agent, context_id, task_id=new, expected=expected
+                tenant,
+                caller,
+                agent,
+                context_id,
+                task_id=new,
+                expected=expected,
+                mail=box is not None,
             )
             # No send makes its conversation busy (MAIL-32): a claim another sender
             # beat is read and made again, a bounded number of times.
@@ -996,6 +1002,7 @@ class Hub:
                     context_id,
                     task_id=new,
                     expected=again.latest_task_id,
+                    mail=box is not None,
                 )
             if not claimed:
                 raise StoreConflict("the conversation kept moving")

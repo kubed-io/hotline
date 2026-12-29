@@ -15,7 +15,7 @@ from kubed.mcp.auth import OidcSettings
 
 from ..backends import AgentEntry, BackendRegistry
 from ..backends.base import SLUG
-from ..config import address, canonical, display
+from ..config import MailSettings, address, canonical, display, lasting
 from ..domain import (
     EVERY,
     NO_NAMES,
@@ -59,8 +59,8 @@ LIVE_LISTED = 20
 # placeholders: ``listed`` is their shown full addresses (MAIL-24).
 SHARED = "'{agent}' names several inboxes. Send to one of: {listed}."
 
-# An inbox card's description (MAIL-23).
-INBOX = "An inbox; mail to it waits until it is read."
+# An inbox card's description (MAIL-23): ``time`` is ``mail.answer_timeout``.
+INBOX = "An inbox; mail waits {time} to be read."
 
 # The longest name a tool may have.
 MAX_TOOL = 64
@@ -79,26 +79,32 @@ class Directory:
         inboxes: Inboxes,
         notifiers: NotifierRegistry,
         oidc: OidcSettings,
+        mail: MailSettings,
     ) -> None:
         self._backends = backends
         self._inboxes = inboxes
         self._notifiers = notifiers
         self._oidc = oidc.issuer is not None
+        self._waits = lasting(mail.answer_timeout)
 
     @staticmethod
-    def inbox_card(inbox: str, live: bool, shown: str | None = None) -> AgentCard:
+    def inbox_card(
+        inbox: str, live: bool, shown: str | None = None, *, waits: str
+    ) -> AgentCard:
         """The card of the inbox of the identity ``inbox`` (MAIL-23, DOM-1), under
         ``shown``, what is shown for it (MAIL-24; its plain name when not given): a
-        ``mail`` skill, as mail is all an inbox takes; ``online`` while it is live."""
+        ``mail`` skill, as mail is all an inbox takes; ``online`` while it is live.
+        ``waits`` is how long its mail waits to be read (``lasting``)."""
         namespace, name = address(shown or plain(inbox))
+        description = INBOX.format(time=waits)
         return AgentCard(
             namespace=namespace,
             name=name,
             title=name,
-            description=INBOX,
+            description=description,
             kind="inbox",
             status="online" if live else "offline",
-            skills=[AgentSkill(id="mail", name=name, description=INBOX)],
+            skills=[AgentSkill(id="mail", name=name, description=description)],
             capabilities=AgentCapabilities(
                 streaming=True, multi_turn=True, approvals=False
             ),
@@ -112,7 +118,7 @@ class Directory:
         live = await self._inboxes.live(tenant, inboxes)
         shown = await self._inboxes.shown(tenant, inboxes)
         return [
-            self.inbox_card(inbox, up, shown[inbox])
+            self.inbox_card(inbox, up, shown[inbox], waits=self._waits)
             for inbox, up in zip(inboxes, live, strict=True)
         ]
 

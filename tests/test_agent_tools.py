@@ -152,7 +152,7 @@ def test_describe() -> None:
 
 def test_an_inboxs_tool_names_no_skill() -> None:
     """An inbox's ``mail`` skill says nothing a tool does not (MCP-26)."""
-    text = describe(Directory.inbox_card("ops/x", False))
+    text = describe(Directory.inbox_card("ops/x", False, waits="12 hours"))
     assert "Skills:" not in text
     assert text.endswith(
         "Sends a message to ops/x through Hotline; pass context_id to continue a conversation."
@@ -243,7 +243,7 @@ async def test_a_selection_lists_inboxes_as_tools(app) -> None:
     async with over_http(app, headers) as client:
         (inbox,) = await client.list_tools()
     assert inbox.description == (
-        "An inbox; mail to it waits until it is read.\nSends a message to ops/x "
+        "An inbox; mail waits 12 hours to be read.\nSends a message to ops/x "
         "through Hotline; pass context_id to continue a conversation."
     )
 

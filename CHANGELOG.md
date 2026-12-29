@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reading a message restarts its time limit: there is the full `mail.answer_timeout` to read it, then the full time again to answer it.
+- `mail.answer_timeout` is 12 hours by default, up from 1 hour, and an MCP task of `send_message` lives 25 hours.
+- **BREAKING:** Mail that runs out of time fails with `not read by <agent>` or `read by <agent>, not answered`, in place of `no answer from <agent>`.
+- `mail.answer_timeout` can be raised alone, to a week for example: `hub.task_ttl` and `mail.inbox_ttl` no longer have to be raised with it.
+- The directory says how long an inbox's mail waits to be read, and the `hotline` and `listen` skills how long there is to answer it.
+
 ## [0.12.1] - 2026-12-28
 
 ### Fixed

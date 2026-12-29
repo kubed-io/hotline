@@ -114,7 +114,7 @@ async def test_an_unanswered_mail_expires_on_the_real_worker(engine) -> None:
 
             await until(failed, timeout=ENDS)
             record = await stored(app, task_id)
-    assert record.status_message == "no answer from idle"
+    assert record.status_message == "not read by idle"
 
 
 async def test_mail_to_a_covered_name_is_taken_once_it_is_used(engine) -> None:

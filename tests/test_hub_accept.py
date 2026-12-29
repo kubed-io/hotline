@@ -860,7 +860,7 @@ async def mail_to_docs(app, hub) -> Accepted:
 async def test_mail_to_an_inbox_waits_in_its_box(app, hub, records, sent) -> None:
     a = await mail_to_docs(app, hub)
     assert (a.record.state, a.record.box) == (TaskState.SUBMITTED, "default/docs")
-    assert sent == [(box_name("default", "default/docs"), 604800, 3600)]
+    assert sent == [(box_name("default", "default/docs"), 604800, 43200)]
     waiting = await records.inbox_mail(DEFAULT_TENANT, "default/docs")
     assert [r.task_id for r in waiting] == [a.record.task_id]
 

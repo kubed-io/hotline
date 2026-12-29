@@ -47,6 +47,16 @@ def display(namespace: str, name: str) -> str:
     return name if namespace == "default" else f"{namespace}/{name}"
 
 
+def lasting(seconds: int) -> str:
+    """``seconds`` as a caller reads it, in the largest unit that is whole: ``12
+    hours``, ``7 days``, ``90 seconds``. A single day is ``24 hours``."""
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        count = seconds // size
+        if seconds % size == 0 and count >= (2 if unit == "day" else 1):
+            return f"{count} {unit}{'' if count == 1 else 's'}"
+    return f"{seconds} second{'' if seconds == 1 else 's'}"
+
+
 @config("hub")
 class HubSettings(BaseModel):
     """How long the hub keeps records, and how long a call waits for a turn (CFG-6)."""
@@ -56,7 +66,8 @@ class HubSettings(BaseModel):
     task_ttl: int = Item(
         86400,
         gt=0,
-        doc="Seconds a task record is kept after its last write.",
+        doc="Seconds a task record is kept after its last write; an open mail task's "
+        "is kept as long as its mail waits.",
         env="HUB_TASK_TTL",
         arg="--hub-task-ttl",
     )
@@ -133,10 +144,15 @@ def execution_ttl(
     """An MCP task's TTL, kubed-mcp's ``execution_ttl`` (CFG-5): the longest answer a
     held send can wait for, and ``RESULT_KEPT`` past a mail answer or a job, never
     under ``TTL_FLOOR``, in whole seconds."""
+    return max(turn_ttl(hub, job_timeouts), mail.open_for + RESULT_KEPT)
+
+
+def turn_ttl(hub: HubSettings, job_timeouts: Iterable[float]) -> int:
+    """``execution_ttl`` with no mail: what a configured agent's turn needs, which
+    ``hub.task_ttl`` must cover (CFG-5). Mail keeps its own records (MAIL-27)."""
     longest = max(
         TTL_FLOOR,
         hub.input_timeout + PARK_MARGIN,
-        mail.answer_timeout + RESULT_KEPT,
         *(timeout + RESULT_KEPT for timeout in job_timeouts),
     )
     return math.ceil(longest)
@@ -197,15 +213,16 @@ def public_base(settings: A2ASettings, own: str) -> str:
 
 @config("mail")
 class MailSettings(BaseModel):
-    """How long a mail task waits for its answer, and an inbox for a reader (CFG-20)."""
+    """How long mail waits to be read, then to be answered, and an inbox for a reader
+    (CFG-20). ``answer_timeout`` alone is enough: every lifetime below follows it."""
 
     model_config = STRICT
 
     answer_timeout: int = Item(
-        3600,
+        43200,
         gt=0,
-        doc="Seconds a mail task waits for an answer before it fails, and its message "
-        "for a reader; less than hub.task_ttl.",
+        doc="Seconds mail waits to be read, then again to be answered once it is read, "
+        "before its task fails.",
         env="MAIL_ANSWER_TIMEOUT",
         arg="--mail-answer-timeout",
     )
@@ -213,17 +230,28 @@ class MailSettings(BaseModel):
         604800,
         gt=0,
         doc="Seconds an inbox is kept after its last read or mail, with what it holds; "
-        "at least answer_timeout.",
+        "never less than its mail waits.",
         env="MAIL_INBOX_TTL",
         arg="--mail-inbox-ttl",
     )
 
-    @model_validator(mode="after")
-    def _inbox_ttl_covers_answer_timeout(self) -> MailSettings:
-        """CFG-20: a box outlives the wait for its message's answer."""
-        if self.inbox_ttl < self.answer_timeout:
-            raise ValueError("mail.inbox_ttl must be at least mail.answer_timeout")
-        return self
+    @property
+    def open_for(self) -> int:
+        """The longest a mail task is open: its wait to be read, then to be answered
+        (MAIL-27)."""
+        return 2 * self.answer_timeout
+
+    @property
+    def record_ttl(self) -> int:
+        """Seconds an open mail task's record needs after a write, for its ``expire:``
+        timer to end it even when no server ran at its time (MAIL-16)."""
+        return self.answer_timeout + RESULT_KEPT
+
+    @property
+    def inbox_kept(self) -> int:
+        """Seconds an inbox and its box are kept: ``inbox_ttl``, or as long as the
+        mail in it waits when that is longer."""
+        return max(self.inbox_ttl, self.answer_timeout)
 
 
 def _backend_entry() -> Any:
@@ -402,16 +430,6 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _answer_timeout_is_under_task_ttl(self) -> HotlineConfig:
-        """CFG-20: both sections are fields only on the composed config. A task must
-        outlive the wait for its answer."""
-        mail = getattr(self, "mail", None)
-        hub = getattr(self, "hub", None)
-        if mail is not None and hub is not None and hub.task_ttl <= mail.answer_timeout:
-            raise ValueError("hub.task_ttl must be greater than mail.answer_timeout")
-        return self
-
-    @model_validator(mode="after")
     def _job_timeout_is_under_task_ttl(self) -> HotlineConfig:
         """CFG-15: ``hub`` is a field only on the composed config. A task must outlive
         every agent's job, its own limit or its backend's; the text names the settings,
@@ -425,17 +443,15 @@ class HotlineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _task_ttl_covers_execution_ttl(self) -> HotlineConfig:
-        """CFG-5: an MCP task is kept for ``execution_ttl``, and a task record must
-        outlast it. ``hub`` and ``mail`` are fields only on the composed config."""
+    def _task_ttl_covers_a_turn(self) -> HotlineConfig:
+        """CFG-5: a turn's task record must outlast the MCP task that waits on it.
+        Mail is not checked: its records are kept as long as it waits (CFG-20).
+        ``hub`` is a field only on the composed config."""
         hub = getattr(self, "hub", None)
-        mail = getattr(self, "mail", None)
-        if hub is None or mail is None:
-            return self
-        if hub.task_ttl < execution_ttl(hub, mail, job_timeouts(self)):
+        if hub is not None and hub.task_ttl < turn_ttl(hub, job_timeouts(self)):
             raise ValueError(
                 "hub.task_ttl must be at least the MCP task's execution_ttl, "
-                "from hub.input_timeout, mail.answer_timeout and every job_timeout"
+                "from hub.input_timeout and every job_timeout"
             )
         return self
 

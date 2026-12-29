@@ -18,7 +18,7 @@ from kubed.hotline.backends import (
     TurnResult,
     discover,
 )
-from kubed.hotline.config import AgentEntry
+from kubed.hotline.config import AgentEntry, MailSettings
 from kubed.hotline.domain import (
     DEFAULT_TENANT,
     AgentCapabilities,
@@ -139,10 +139,11 @@ async def test_configured_skills_replace_the_default() -> None:
 async def test_streaming_is_offered_whatever_the_kind_does() -> None:
     with BACKENDS.add("plain", PlainBackend):
         app = create_app({})
-        inboxes, notifiers, oidc = (
+        inboxes, notifiers, oidc, mail = (
             await app.resolve(Inboxes),
             await app.resolve(NotifierRegistry),
             await app.resolve(OidcSettings),
+            await app.resolve(MailSettings),
         )
         registry = BackendRegistry(
             [PlainConfig(name="p", kind="plain", url="http://x.example.com")],
@@ -150,7 +151,7 @@ async def test_streaming_is_offered_whatever_the_kind_does() -> None:
             discover(),
             build=never,
         )
-        card = await Directory(registry, inboxes, notifiers, oidc).card(
+        card = await Directory(registry, inboxes, notifiers, oidc, mail).card(
             DEFAULT_TENANT, "a"
         )
     assert card.capabilities.streaming is True
@@ -461,7 +462,7 @@ async def test_an_exact_item_reaches_a_covered_name() -> None:
         {"backends": [BACKEND], "agents": ROSTER, "notifiers": covering("jobs")}
     )
     d = await app.resolve(Directory)
-    description = "An inbox; mail to it waits until it is read."
+    description = "An inbox; mail waits 12 hours to be read."
     assert await d.card(DEFAULT_TENANT, "jobs/x") == AgentCard(
         namespace="jobs",
         name="x",
